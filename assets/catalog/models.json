@@ -3,22 +3,97 @@
     {
       "name": "Avatar A",
       "url": "https://raw.githubusercontent.com/madjin/vrm-samples/master/vroid/stable/AvatarSample_A.vrm",
-      "size": 15100000
+      "size": 15096320
     },
     {
       "name": "Avatar B",
       "url": "https://raw.githubusercontent.com/madjin/vrm-samples/master/vroid/stable/AvatarSample_B.vrm",
-      "size": 15430000
+      "size": 15433736
     },
     {
       "name": "Avatar C",
       "url": "https://raw.githubusercontent.com/madjin/vrm-samples/master/vroid/stable/AvatarSample_C.vrm",
-      "size": 13130000
+      "size": 13132268
+    },
+    {
+      "name": "Fem VRoid",
+      "url": "https://raw.githubusercontent.com/madjin/vrm-samples/master/vroid/fem_vroid.vrm",
+      "size": 12041088
+    },
+    {
+      "name": "Masc VRoid",
+      "url": "https://raw.githubusercontent.com/madjin/vrm-samples/master/vroid/masc_vroid.vrm",
+      "size": 11844156
+    },
+    {
+      "name": "Vivi",
+      "url": "https://raw.githubusercontent.com/madjin/vrm-samples/master/vroid/beta/Vivi.vrm",
+      "size": 18089136
+    },
+    {
+      "name": "Vita",
+      "url": "https://raw.githubusercontent.com/madjin/vrm-samples/master/vroid/beta/Vita.vrm",
+      "size": 14359044
+    },
+    {
+      "name": "Victoria Rubin",
+      "url": "https://raw.githubusercontent.com/madjin/vrm-samples/master/vroid/beta/Victoria_Rubin.vrm",
+      "size": 15479480
+    },
+    {
+      "name": "Sendagaya Shibu",
+      "url": "https://raw.githubusercontent.com/madjin/vrm-samples/master/vroid/beta/Sendagaya_Shibu.vrm",
+      "size": 17049284
+    },
+    {
+      "name": "Sendagaya Shino",
+      "url": "https://raw.githubusercontent.com/madjin/vrm-samples/master/vroid/beta/Sendagaya_Shino.vrm",
+      "size": 15074328
+    },
+    {
+      "name": "Sakurada Fumiriya",
+      "url": "https://raw.githubusercontent.com/madjin/vrm-samples/master/vroid/beta/Sakurada_Fumiriya.vrm",
+      "size": 19342280
+    },
+    {
+      "name": "Darkness Shibu",
+      "url": "https://raw.githubusercontent.com/madjin/vrm-samples/master/vroid/beta/Darkness_Shibu.vrm",
+      "size": 20423112
+    },
+    {
+      "name": "Hair Sample Female",
+      "url": "https://raw.githubusercontent.com/madjin/vrm-samples/master/vroid/beta/HairSample_Female.vrm",
+      "size": 17518216
+    },
+    {
+      "name": "Hair Sample Male",
+      "url": "https://raw.githubusercontent.com/madjin/vrm-samples/master/vroid/beta/HairSample_Male.vrm",
+      "size": 18481892
+    },
+    {
+      "name": "Seed-san",
+      "url": "https://raw.githubusercontent.com/madjin/vrm-samples/master/Seed-san/vrm/Seed-san.vrm",
+      "size": 10745680
+    },
+    {
+      "name": "Orion",
+      "url": "https://raw.githubusercontent.com/madjin/vrm-samples/master/Avatar_Orion.vrm",
+      "size": 6148340
+    },
+    {
+      "name": "Meebit 09842",
+      "url": "https://raw.githubusercontent.com/madjin/vrm-samples/master/meebits/meebit_09842.vrm",
+      "size": 725512
+    },
+    {
+      "name": "Cryptovoxels",
+      "url": "https://raw.githubusercontent.com/madjin/vrm-samples/master/cryptovoxels.vrm",
+      "size": 238284
     },
     {
       "name": "VRM1 Sample",
       "url": "https://raw.githubusercontent.com/pixiv/three-vrm/dev/packages/three-vrm/examples/models/VRM1_Constraint_Twist_Sample.vrm",
-      "size": 10780000
+      "size": 10776032
     }
   ]
 }

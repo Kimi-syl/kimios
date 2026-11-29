@@ -1004,7 +1004,7 @@ pub fn cycle_active(step: i32, out: &mut [u8]) -> usize {
 pub const CATALOG_URL: &str =
     "https://raw.githubusercontent.com/Kimi-syl/kimios/feat/runtime-3d/assets/catalog/models.json";
 const REMOTE_CACHE: &str = "/disk/pet/catalog.remote.json";
-const MAX_REMOTE: usize = 24;
+const MAX_REMOTE: usize = 64;
 
 #[derive(Clone, Copy)]
 pub struct RemoteEntry {

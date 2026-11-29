@@ -460,7 +460,7 @@ fn in_web_content(point: (i64, i64)) -> bool {
     point.0 >= WEB_X0 && point.0 < WEB_X1 && point.1 >= WEB_Y0 && point.1 < WEB_Y1
 }
 
-/// Bounds-checked RGBA?RGB blit of a sw?sh source into the back buffer at
+/// Bounds-checked RGBA??豏B blit of a sw?sh source into the back buffer at
 /// (dx,dy); clips to max_w?max_h. Returns the number of rows written.
 pub fn blit_rgba_to_xrgb(
     src: *const u8,
@@ -984,6 +984,95 @@ fn push_str(dst: &mut [u8], used: &mut usize, src: &[u8]) {
     let take = src.len().min(dst.len() - *used);
     dst[*used..*used + take].copy_from_slice(&src[..take]);
     *used += take;
+}
+
+fn push_int(dst: &mut [u8], used: &mut usize, mut v: usize) {
+    let mut digits = [0u8; 8];
+    let mut n = 0usize;
+    if v == 0 {
+        push_str(dst, used, b"0");
+        return;
+    }
+    while v > 0 && n < digits.len() {
+        digits[n] = b'0' + (v % 10) as u8;
+        v /= 10;
+        n += 1;
+    }
+    while n > 0 {
+        n -= 1;
+        push_str(dst, used, &digits[n..n + 1]);
+    }
+}
+
+/// Rows visible at once in the Avatars list.
+const AV_ROWS: i64 = 5;
+
+/// Case-insensitive substring match, used by the Avatars search field.
+fn av_matches(name: &str, query: &[u8]) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    let hay = name.as_bytes();
+    if query.len() > hay.len() {
+        return false;
+    }
+    let lower = |b: u8| -> u8 {
+        if b.is_ascii_uppercase() {
+            b + 32
+        } else {
+            b
+        }
+    };
+    for start in 0..=(hay.len() - query.len()) {
+        let mut ok = true;
+        for k in 0..query.len() {
+            if lower(hay[start + k]) != lower(query[k]) {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            return true;
+        }
+    }
+    false
+}
+
+/// How many catalog entries match the current query.
+fn av_match_count(query: &[u8]) -> usize {
+    let n = crate::pet3d::remote_count();
+    let mut c = 0usize;
+    for i in 0..n {
+        if let Some((name, _)) = crate::pet3d::remote_entry(i) {
+            if av_matches(name, query) {
+                c += 1;
+            }
+        }
+    }
+    c
+}
+
+/// Catalog index of the `row`-th entry matching `query`, skipping `scroll`.
+fn av_entry_at(query: &[u8], scroll: usize, row: i64) -> Option<usize> {
+    let n = crate::pet3d::remote_count();
+    let mut matched = 0usize;
+    let mut shown = 0i64;
+    for i in 0..n {
+        let (name, _) = crate::pet3d::remote_entry(i)?;
+        if !av_matches(name, query) {
+            continue;
+        }
+        if matched < scroll {
+            matched += 1;
+            continue;
+        }
+        if shown == row {
+            return Some(i);
+        }
+        matched += 1;
+        shown += 1;
+    }
+    None
 }
 
 fn coord_x10k(value: f64) -> i64 {
@@ -5881,6 +5970,11 @@ pub struct Market {
     run_title_len: usize,
     store: [StoreRow; 320],
     store_count: usize,
+    /// Avatars tab: search query, focus, and scroll offset.
+    av_search: [u8; 24],
+    av_search_len: usize,
+    av_searching: bool,
+    av_scroll: usize,
 }
 
 const EMPTY_ITEM: MarketItem = MarketItem {
@@ -5941,6 +6035,10 @@ impl Market {
             run_title_len: 0,
             store: [EMPTY_STORE; 320],
             store_count: 0,
+            av_search: [0; 24],
+            av_search_len: 0,
+            av_searching: false,
+            av_scroll: 0,
         };
         m.set_status("Themes, fonts & the plugin store (Alpine / npm)");
         m
@@ -6546,10 +6644,15 @@ fn market_tap(screen: &Screen, apps: &mut Apps, point: (i64, i64)) {
     }
     if point.1 >= 150 && point.1 <= 186 {
         if m.tab == 3 {
-            // Refresh the remote avatar catalog.
+            // Search field, or refresh the remote catalog.
+            if point.0 < 300 {
+                m.av_searching = true;
+                return;
+            }
             if point.0 >= 320 {
                 if crate::pet3d::fetch_catalog() {
                     m.set_status("Avatar catalog updated");
+                    m.av_scroll = 0;
                 } else {
                     m.set_status("Catalog fetch failed");
                 }
@@ -6594,21 +6697,40 @@ fn market_tap(screen: &Screen, apps: &mut Apps, point: (i64, i64)) {
         let row = ((point.1 - 196) / 96) as usize;
         if row >= 6 { return; }
         if m.tab == 3 {
-            // Install the remote (or bundled) entry on the tapped row.
+            // Install the entry shown on the tapped row (respecting the search
+            // filter and scroll offset).
+            if point.1 >= 796 {
+                let total = av_match_count(&m.av_search[..m.av_search_len]);
+                if point.0 < 160 {
+                    m.av_scroll = m.av_scroll.saturating_sub(AV_ROWS as usize);
+                } else if point.0 > 320 {
+                    let max = total.saturating_sub(AV_ROWS as usize);
+                    if m.av_scroll < max {
+                        m.av_scroll = (m.av_scroll + AV_ROWS as usize).min(max);
+                    }
+                }
+                return;
+            }
             if point.1 < 250 {
                 return;
             }
-            let row3 = ((point.1 - 250) / 96) as usize;
-            if row3 >= 5 {
+            let row3 = (point.1 - 250) / 96;
+            if row3 >= AV_ROWS {
                 return;
             }
             if crate::pet3d::remote_count() > 0 {
-                if crate::pet3d::remote_installed(row3) {
-                    m.set_status("Already installed");
-                } else if crate::pet3d::start_remote_install(row3) {
-                    m.set_status("Downloading...");
-                } else {
-                    m.set_status("Download failed");
+                let mut query = [0u8; 24];
+                let qn = m.av_search_len.min(query.len());
+                query[..qn].copy_from_slice(&m.av_search[..qn]);
+                let entry = av_entry_at(&query[..qn], m.av_scroll, row3);
+                if let Some(i) = entry {
+                    if crate::pet3d::remote_installed(i) {
+                        m.set_status("Already installed");
+                    } else if crate::pet3d::start_remote_install(i) {
+                        m.set_status("Downloading...");
+                    } else {
+                        m.set_status("Download failed");
+                    }
                 }
                 return;
             }
@@ -6619,7 +6741,7 @@ fn market_tap(screen: &Screen, apps: &mut Apps, point: (i64, i64)) {
             while off < n {
                 let rest = &buf[off..n];
                 let len = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
-                if idx == row3 {
+                if idx as i64 == row3 {
                     if let Ok(name) = core::str::from_utf8(&rest[..len]) {
                         if crate::pet3d::install_catalog_model(name) {
                             m.set_status("Installed - open Pet to use it");
@@ -6650,6 +6772,37 @@ fn market_tap(screen: &Screen, apps: &mut Apps, point: (i64, i64)) {
 
 fn market_key(apps: &mut Apps, code: u16, shift: bool) -> bool {
     let m = &mut apps.market;
+    if m.tab == 3 {
+        // Avatars search field.
+        if !m.av_searching {
+            return false;
+        }
+        match key_event(code, shift) {
+            Some((0, true)) => {
+                m.av_search_len = m.av_search_len.saturating_sub(1);
+                m.av_scroll = 0;
+                true
+            }
+            Some((b'\n', _)) => {
+                m.av_searching = false;
+                true
+            }
+            Some((byte, _)) => {
+                if m.av_search_len < m.av_search.len() {
+                    m.av_search[m.av_search_len] = byte;
+                    m.av_search_len += 1;
+                }
+                m.av_scroll = 0;
+                true
+            }
+            None => false,
+        }
+    } else {
+        market_key_store(m, code, shift)
+    }
+}
+
+fn market_key_store(m: &mut Market, code: u16, shift: bool) -> bool {
     if m.tab != 2 || !m.searching {
         return false;
     }
@@ -6741,6 +6894,21 @@ fn draw_market(screen: &Screen, m: &Market, osk: bool) {
         let status_shown = m.status_len.min(32);
         screen.text(24, 162, slice_str(&m.status[..status_shown]), 1, MUTED());
         if m.tab == 3 {
+            // Search field for the avatar catalog.
+            screen.round_rect(20, 150, 276, 36, 18, if m.av_searching { SURFACE_HI() } else { SURFACE() });
+            let label = if m.av_search_len > 0 {
+                slice_str(&m.av_search[..m.av_search_len])
+            } else {
+                "Search avatars..."
+            };
+            let shown = label.len().min(30);
+            screen.text(
+                36,
+                162,
+                &label[..shown],
+                1,
+                if m.av_search_len > 0 { TEXT() } else { MUTED() },
+            );
             button(screen, 320, 150, 140, 36, "Refresh", RED_DIM(), TEXT());
         } else {
             button(screen, 200, 150, 120, 36, "Import", RED_DIM(), TEXT());
@@ -6787,11 +6955,25 @@ fn draw_market(screen: &Screen, m: &Market, osk: bool) {
         }
 
         if remote_n > 0 {
-            for i in 0..remote_n.min(5) {
+            // Filter by the search query (case-insensitive substring), then show
+            // a window of the matches so the whole catalog is reachable.
+            let mut matched = 0usize;
+            let mut shown = 0i64;
+            for i in 0..remote_n {
                 let Some((name, _url)) = crate::pet3d::remote_entry(i) else {
                     continue;
                 };
-                let y = 250 + i as i64 * 96;
+                if !av_matches(name, &m.av_search[..m.av_search_len]) {
+                    continue;
+                }
+                if matched < m.av_scroll {
+                    matched += 1;
+                    continue;
+                }
+                if shown >= AV_ROWS {
+                    break;
+                }
+                let y = 250 + shown * 96;
                 screen.round_rect(20, y, 440, 84, 24, SURFACE());
                 screen.text(44, y + 16, name, 2, TEXT());
                 if crate::pet3d::remote_installed(i) {
@@ -6799,7 +6981,30 @@ fn draw_market(screen: &Screen, m: &Market, osk: bool) {
                 } else {
                     button(screen, 320, y + 20, 120, 44, "Install", RED_DIM(), TEXT());
                 }
+                matched += 1;
+                shown += 1;
             }
+            if shown == 0 {
+                screen.text_centered(
+                    width / 2,
+                    320,
+                    if m.av_search_len > 0 { "No matches" } else { "No avatars" },
+                    2,
+                    MUTED(),
+                );
+            }
+            // Result count and scroll affordances.
+            let total = av_match_count(&m.av_search[..m.av_search_len]);
+            if total > 0 {
+                let mut cnt = [0u8; 24];
+                let mut cn = 0usize;
+                push_int(&mut cnt, &mut cn, (m.av_scroll + 1).min(total));
+                push_str(&mut cnt, &mut cn, b" / ");
+                push_int(&mut cnt, &mut cn, total);
+                screen.text(24, 762, slice_str(&cnt[..cn]), 1, MUTED());
+            }
+            button(screen, 20, 796, 120, 40, "Up", SURFACE_HI(), TEXT());
+            button(screen, 340, 796, 120, 40, "Down", SURFACE_HI(), TEXT());
             return;
         }
 
