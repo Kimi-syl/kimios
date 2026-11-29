@@ -6644,12 +6644,21 @@ fn market_tap(screen: &Screen, apps: &mut Apps, point: (i64, i64)) {
     }
     if point.1 >= 150 && point.1 <= 186 {
         if m.tab == 3 {
-            // Search field, or refresh the remote catalog.
-            if point.0 < 300 {
+            // Search field, or load a catalog source.
+            if point.0 < 220 {
                 m.av_searching = true;
                 return;
             }
-            if point.0 >= 320 {
+            if point.0 >= 232 && point.0 < 328 {
+                if crate::hub::load_first_page() {
+                    m.set_status("VRoid Hub catalog loaded");
+                    m.av_scroll = 0;
+                } else {
+                    m.set_status("Hub fetch failed");
+                }
+                return;
+            }
+            if point.0 >= 340 {
                 if crate::pet3d::fetch_catalog() {
                     m.set_status("Avatar catalog updated");
                     m.av_scroll = 0;
@@ -6697,9 +6706,28 @@ fn market_tap(screen: &Screen, apps: &mut Apps, point: (i64, i64)) {
         let row = ((point.1 - 196) / 96) as usize;
         if row >= 6 { return; }
         if m.tab == 3 {
-            // Install the entry shown on the tapped row (respecting the search
-            // filter and scroll offset).
+            let hub_n = crate::hub::count();
             if point.1 >= 796 {
+                if hub_n > 0 {
+                    if point.0 >= 190 && point.0 < 310 {
+                        if crate::hub::load_next_page() {
+                            m.set_status("Loaded more");
+                        } else {
+                            m.set_status("No more pages");
+                        }
+                        return;
+                    }
+                    let total = hub_n;
+                    if point.0 < 160 {
+                        m.av_scroll = m.av_scroll.saturating_sub(AV_ROWS as usize);
+                    } else if point.0 > 320 {
+                        let max = total.saturating_sub(AV_ROWS as usize);
+                        if m.av_scroll < max {
+                            m.av_scroll = (m.av_scroll + AV_ROWS as usize).min(max);
+                        }
+                    }
+                    return;
+                }
                 let total = av_match_count(&m.av_search[..m.av_search_len]);
                 if point.0 < 160 {
                     m.av_scroll = m.av_scroll.saturating_sub(AV_ROWS as usize);
@@ -6716,6 +6744,19 @@ fn market_tap(screen: &Screen, apps: &mut Apps, point: (i64, i64)) {
             }
             let row3 = (point.1 - 250) / 96;
             if row3 >= AV_ROWS {
+                return;
+            }
+            if hub_n > 0 {
+                // Hub models need an OAuth session to obtain a download licence;
+                // until that is wired, say so instead of failing silently.
+                if let Some((name, dl, _)) = crate::hub::entry(m.av_scroll + row3 as usize) {
+                    let _ = name;
+                    m.set_status(if dl {
+                        "Downloadable - sign-in required"
+                    } else {
+                        "Creator disabled download"
+                    });
+                }
                 return;
             }
             if crate::pet3d::remote_count() > 0 {
@@ -6894,14 +6935,14 @@ fn draw_market(screen: &Screen, m: &Market, osk: bool) {
         let status_shown = m.status_len.min(32);
         screen.text(24, 162, slice_str(&m.status[..status_shown]), 1, MUTED());
         if m.tab == 3 {
-            // Search field for the avatar catalog.
-            screen.round_rect(20, 150, 276, 36, 18, if m.av_searching { SURFACE_HI() } else { SURFACE() });
+            // Search field plus catalog sources.
+            screen.round_rect(20, 150, 200, 36, 18, if m.av_searching { SURFACE_HI() } else { SURFACE() });
             let label = if m.av_search_len > 0 {
                 slice_str(&m.av_search[..m.av_search_len])
             } else {
                 "Search avatars..."
             };
-            let shown = label.len().min(30);
+            let shown = label.len().min(20);
             screen.text(
                 36,
                 162,
@@ -6909,7 +6950,8 @@ fn draw_market(screen: &Screen, m: &Market, osk: bool) {
                 1,
                 if m.av_search_len > 0 { TEXT() } else { MUTED() },
             );
-            button(screen, 320, 150, 140, 36, "Refresh", RED_DIM(), TEXT());
+            button(screen, 232, 150, 96, 36, "Hub", RED_DIM(), TEXT());
+            button(screen, 340, 150, 120, 36, "Refresh", SURFACE_HI(), TEXT());
         } else {
             button(screen, 200, 150, 120, 36, "Import", RED_DIM(), TEXT());
             button(screen, 330, 150, 126, 36, "Refresh", SURFACE_HI(), TEXT());
@@ -6920,6 +6962,62 @@ fn draw_market(screen: &Screen, m: &Market, osk: bool) {
         // Avatars: remote catalog (real 3rd-party VRMs) with a bundled fallback.
         let _ = crate::pet3d::poll_remote_install();
         let remote_n = crate::pet3d::remote_count();
+
+        // When the Hub catalog has been loaded it takes precedence: it is the
+        // real VRoid Hub listing, filtered here because the API ignores search.
+        let hub_n = crate::hub::count();
+        if hub_n > 0 {
+            let mut shown = 0i64;
+            let mut idx = 0usize;
+            for i in 0..hub_n {
+                let Some((name, downloadable, tris)) = crate::hub::entry(i) else {
+                    continue;
+                };
+                if !av_matches(name, &m.av_search[..m.av_search_len]) {
+                    continue;
+                }
+                if idx < m.av_scroll {
+                    idx += 1;
+                    continue;
+                }
+                if shown >= AV_ROWS {
+                    break;
+                }
+                let y = 250 + shown * 96;
+                screen.round_rect(20, y, 440, 84, 24, SURFACE());
+                let shown_name = if name.is_empty() { "(untitled)" } else { name };
+                screen.text(44, y + 14, &shown_name[..shown_name.len().min(30)], 2, TEXT());
+                // Triangle count tells us whether the renderer can handle it.
+                let mut sub = [0u8; 28];
+                let mut sn = 0usize;
+                if downloadable {
+                    push_str(&mut sub, &mut sn, b"Downloadable");
+                } else {
+                    push_str(&mut sub, &mut sn, b"View only");
+                }
+                if tris > 0 {
+                    push_str(&mut sub, &mut sn, b"  ");
+                    push_int(&mut sub, &mut sn, tris as usize);
+                    push_str(&mut sub, &mut sn, b" tris");
+                }
+                screen.text(44, y + 48, slice_str(&sub[..sn]), 1, if downloadable { GREEN() } else { MUTED() });
+                idx += 1;
+                shown += 1;
+            }
+            if shown == 0 {
+                screen.text_centered(width / 2, 320, "No matches", 2, MUTED());
+            }
+            let mut cnt = [0u8; 40];
+            let mut cn = 0usize;
+            push_str(&mut cnt, &mut cn, b"VRoid Hub  ");
+            push_int(&mut cnt, &mut cn, hub_n);
+            push_str(&mut cnt, &mut cn, b" loaded");
+            screen.text(24, 762, slice_str(&cnt[..cn]), 1, MUTED());
+            button(screen, 20, 796, 120, 40, "Up", SURFACE_HI(), TEXT());
+            button(screen, 190, 796, 120, 40, "More", RED_DIM(), TEXT());
+            button(screen, 340, 796, 120, 40, "Down", SURFACE_HI(), TEXT());
+            return;
+        }
 
         // Download progress for whichever entry is in flight.
         if crate::pet3d::remote_busy() {

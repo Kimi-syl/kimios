@@ -17,6 +17,7 @@ mod chat;
 mod opencode;
 mod pet;
 mod k3d;
+mod hub;
 mod pet3d;
 
 use core::panic::PanicInfo;
@@ -1081,6 +1082,23 @@ pub extern "C" fn kimi_test_pet_pack(jp: u64, jl: u64, pp: u64, pl: u64) -> u64 
         pet3d::test_render(bytes)
     }
 
+
+    /// Host-only test hook: GET with a custom header, returns bytes fetched.
+    #[no_mangle]
+    #[cfg(not(target_os = "none"))]
+    pub extern "C" fn kimi_test_fetch_hdr(up: u64, ul: u64, np: u64, nl: u64, vp: u64, vl: u64) -> u64 {
+        let url = unsafe { core::slice::from_raw_parts(up as *const u8, ul as usize) };
+        let name = unsafe { core::slice::from_raw_parts(np as *const u8, nl as usize) };
+        let value = unsafe { core::slice::from_raw_parts(vp as *const u8, vl as usize) };
+        let (Ok(u), Ok(n), Ok(v)) = (
+            core::str::from_utf8(url),
+            core::str::from_utf8(name),
+            core::str::from_utf8(value),
+        ) else {
+            return u64::MAX;
+        };
+        k::fetch_hdr(u, "/disk/pet/hub.json", n, v).unwrap_or(u64::MAX)
+    }
 
     /// Host-only test hook: fetch+cache the kpkg repo (1 = success).
 #[no_mangle]
