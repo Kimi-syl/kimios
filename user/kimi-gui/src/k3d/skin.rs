@@ -5,7 +5,7 @@
 //! procedurally (idle sway, breathing, blink, look-at) and letting the skinning
 //! matrices fall out of the node hierarchy.
 
-use super::model::{ModelArena, MAX_NODES, MAX_JOINTS, BONE_NONE};
+use super::model::{ModelArena, Node, MAX_NODES, MAX_JOINTS, BONE_NONE};
 use super::{cos, sin, Mat4, Quat, Vec3};
 
 /// Humanoid bone ids we map from the VRM bone names. Index 0 is unused so that
@@ -100,6 +100,17 @@ pub fn procedural_pose(state: usize, t: f32, arm_lift: f32, out: &mut Pose) {
 /// glTF does not guarantee parents precede children, so this resolves in passes
 /// (cheap: a character has a few hundred nodes at most).
 pub fn compute_world(arena: &ModelArena, pose: &Pose, world: &mut [Mat4; MAX_NODES]) -> usize {
+    compute_world_with(arena, &arena.nodes, pose, world)
+}
+
+/// Same as [`compute_world`], but reading node transforms from the supplied
+/// array so an animated copy can be used instead of the bind pose in the arena.
+pub fn compute_world_with(
+    arena: &ModelArena,
+    nodes: &[Node; MAX_NODES],
+    pose: &Pose,
+    world: &mut [Mat4; MAX_NODES],
+) -> usize {
     let mut done = [false; MAX_NODES];
     let mut count = 0usize;
     let limit = arena.node_count.min(MAX_NODES);
@@ -110,7 +121,7 @@ pub fn compute_world(arena: &ModelArena, pose: &Pose, world: &mut [Mat4; MAX_NOD
             if done[i] {
                 continue;
             }
-            let node = arena.nodes[i];
+            let node = nodes[i];
             let parent = node.parent;
             if parent >= 0 {
                 let pi = parent as usize;

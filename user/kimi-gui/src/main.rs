@@ -1081,6 +1081,7 @@ pub extern "C" fn kimi_test_pet_pack(jp: u64, jl: u64, pp: u64, pl: u64) -> u64 
         pet3d::test_render(bytes)
     }
 
+
     /// Host-only test hook: fetch+cache the kpkg repo (1 = success).
 #[no_mangle]
 #[cfg(not(target_os = "none"))]

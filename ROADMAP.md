@@ -4,7 +4,7 @@
 phone (the WSL1 syscall-translation model), efficiently. The **library-OS** is
 the native, no-QEMU realization of that goal; the bare-metal kernel + QEMU was
 the first implementation and remains the foundation. One pure-Rust userland,
-three ways to run it. Detailed per-phase write-ups (Ph1?h52) live in
+three ways to run it. Detailed per-phase write-ups (Ph1??淦52) live in
 [docs/phases.md](docs/phases.md).
 
 - **Library-OS (the product):** the userland compiled as a native ARM64 library,
@@ -35,7 +35,7 @@ route to a `kimi_host_syscall` dispatcher; everything above is unchanged.
 | Alpine `apk` compatibility (`apkg`: APKINDEX/deps/download/extract; nodejs+python3 verified) | done | done |
 | Thin platform shell (UIKit Activity / SurfaceView Activity) | done | done |
 | CI build ??artifact (`.ipa` / signed APK) | done (`macos-latest`) | done (`ubuntu`) |
-| Signing | unsigned (sideload re-sign) | phone debug key (`b1339cd3?圳) |
+| Signing | unsigned (sideload re-sign) | phone debug key (`b1339cd3??? |
 | Native contract verification (shell, DNS, HTTP fetch; GUI render+touch) | done | done (shared harness) |
 | On-device runtime verification | pending hardware | done (Andarium, SDK 37) |
 | Desktop Lite binary hosting (native musl ELF execution) | not yet | **done** (python3.14 + node24 on device) |
@@ -47,7 +47,7 @@ Linux kernel, the libOS runs dynamic musl ELF guests directly ??a forked child
 maps the exe + `ld-musl` (`mmap(NULL)`), builds a SysV auxv/stack, and jumps to
 the interpreter; the guest's real `svc #0` syscalls are serviced by the device
 kernel (threads/futex/epoll/sockets/dlopen/`/proc` all native, no ABI emulation).
-Three platform mitigations make it work: a SIGSYS?NOSYS shim (seccomp probes),
+Three platform mitigations make it work: a SIGSYS??OSYS shim (seccomp probes),
 targetSdk 28 (`untrusted_app_27` W^X/execve), and 4 KiB pages. CPython 3.14.10
 and Node v24.22.3 verified executing on the Andarium device. Full design, the
 bionic-sigchain/TLS bug that blocked Node, and build/deploy steps:
@@ -67,7 +67,7 @@ KVM); `spes` needs vendor firmware/Linux drivers for most peripherals.
 | # | Milestone | QEMU | spes |
 |---|---|---|---|
 | 1 | Boot chain accepts a dev image | done (raw ELF `-kernel`) | blocked: locked bootloader |
-| 2 | ARM64 entry executes (EL2?L1 drop for UTM) | done | - |
+| 2 | ARM64 entry executes (EL2??1 drop for UTM) | done | - |
 | 3 | Early debug output | done (PL011 UART) | needs UART/fb path |
 | 4 | Discover/map RAM | done (DTB + PFA) | needs khaje DTB |
 | 5 | Interrupt controller + timer | done (GICv3, CNTP) | needs khaje addresses |
@@ -91,7 +91,7 @@ uptime; PE32+ loader (9 `kernel32` imports); `brk` heaps + user `GlobalAlloc`;
 `ps`/`kill`; rename; PL031 rtc; stat; virtio-keyboard + tablet input ring;
 double-buffered 1080p Nothing/Material-3 phone GUI with 12 interactive apps;
 virtio-net + smoltcp (DHCP/DNS/TCP) + mini browser; APK inspector; mini-Dalvik
-DEX interpreter; shared CLI/Terminal shell; touch?isplay latency instrumentation
+DEX interpreter; shared CLI/Terminal shell; touch??姆splay latency instrumentation
 + dirty-rect optimisation. Full detail: [docs/phases.md](docs/phases.md).
 
 ## History: the pivots
@@ -131,11 +131,11 @@ Priority is the library-OS product; kernel items continue as the foundation.
    (HTTPS browser/kpkg), background audio, performance/battery tuning of the
    render+input loop.
 4. **3D pet follow-ups** ([docs/pet-avatars.md](docs/pet-avatars.md)):
-   multi-skin support is **done** — face/body/hair split VRoid avatars render
-   correctly now. Next: glTF animation playback, a per-model orientation override,
-   and Draco/meshopt geometry plus JPEG texture decode. Separately, the pet's
-   repaint cost is dominated by the full-width wallpaper `memcpy`, not by 3D — fix
-   the compositor dirty rects.
+   multi-skin support **and glTF animation playback** are **done** — split-skin
+   VRoid avatars render correctly, and files with an `animations` block are driven
+   by the clip. Next: a per-model orientation override, Draco/meshopt geometry and
+   JPEG texture decode. Separately, the pet's repaint cost is dominated by the
+   full-width wallpaper `memcpy`, not by 3D — fix the compositor dirty rects.
 5. **Publish releases** (iOS `.ipa`, Android APK) out of draft once verified.
 6. Kernel: VirtIO-GPU `attach_backing` debug ??staged accelerated backends; SMP
    scheduling (per-CPU runqueues, GIC redistributor, timer/IPIs).

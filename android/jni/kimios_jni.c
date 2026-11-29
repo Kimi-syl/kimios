@@ -23,6 +23,12 @@
 #include <errno.h>
 #include <time.h>
 #include <sys/stat.h>
+
+// The Rust staticlib's compiler_builtins carries a debug-info reference to the
+// panic personality even with panic=abort. Android's dynamic loader refuses to
+// dlopen a library with any unresolved symbol, so define it here (it is never
+// called: the userland aborts rather than unwinding).
+void rust_eh_personality(void) {}
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <sys/socket.h>

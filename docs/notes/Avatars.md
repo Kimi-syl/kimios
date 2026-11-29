@@ -72,7 +72,8 @@ There is deliberately no database: **the file names are the library**. Drop a
 | Multiple skins (up to 8) | **supported** |
 | Draco / meshopt geometry | not supported |
 | JPEG / WebP / KTX2; 16-bit, palette, interlaced PNG | skipped |
-| Animations, MToon shading | not parsed (unlit fallback) |
+| glTF animations (translation / rotation / scale, LINEAR + STEP) | supported, first clip only |
+| MToon shading | not parsed (unlit fallback) |
 
 ## Converting a stubborn model
 

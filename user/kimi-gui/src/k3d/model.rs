@@ -30,6 +30,36 @@ pub const MAX_MORPH_TARGETS: usize = 16;
 /// Total sparse (vertex, delta) entries across all morph targets.
 pub const MAX_MORPH_ENTRIES: usize = 16384;
 
+/// Animated node properties (glTF animation channels) retained at once.
+pub const MAX_ANIM_CHANNELS: usize = 160;
+/// Total keyframes across every channel.
+pub const MAX_ANIM_KEYS: usize = 8192;
+
+/// Which node property an animation channel drives.
+pub const ANIM_TRANSLATION: u8 = 0;
+pub const ANIM_ROTATION: u8 = 1;
+pub const ANIM_SCALE: u8 = 2;
+
+/// One keyframe: a time and a value. Rotation uses all four components (xyzw);
+/// translation and scale use the first three.
+#[derive(Clone, Copy, Default)]
+pub struct AnimKey {
+    pub time: f32,
+    pub value: [f32; 4],
+}
+
+/// One animation channel: a node property and its run of keyframes.
+#[derive(Clone, Copy, Default)]
+pub struct AnimChannel {
+    pub node: u16,
+    /// One of `ANIM_TRANSLATION` / `ANIM_ROTATION` / `ANIM_SCALE`.
+    pub path: u8,
+    /// 1 when keyframes hold values until the next one (glTF `STEP`).
+    pub step: u8,
+    pub first_key: u32,
+    pub key_count: u32,
+}
+
 /// One morph target: a contiguous run of [`MorphEntry`] records.
 #[derive(Clone, Copy, Default)]
 pub struct MorphTarget {
@@ -236,6 +266,13 @@ pub struct ModelArena {
     pub morph_entry_count: usize,
     /// Per-target weights, driven by the expression system each frame.
     pub morph_weights: [f32; MAX_MORPH_TARGETS],
+    /// Animation channels (node TRS over time), when the file has any.
+    pub anim_channels: [AnimChannel; MAX_ANIM_CHANNELS],
+    pub anim_channel_count: usize,
+    pub anim_keys: [AnimKey; MAX_ANIM_KEYS],
+    pub anim_key_count: usize,
+    /// Longest keyframe time across all channels, in seconds.
+    pub anim_duration: f32,
     /// Extra Y rotation applied by the renderer. VRM 0.x models face -Z while
     /// VRM 1.0 / plain glTF face +Z, so the loader sets PI for the former.
     pub yaw_offset: f32,
@@ -295,6 +332,20 @@ impl ModelArena {
             morph_entries: [MorphEntry { vertex: 0, delta: [0.0; 3] }; MAX_MORPH_ENTRIES],
             morph_entry_count: 0,
             morph_weights: [0.0; MAX_MORPH_TARGETS],
+            anim_channels: [AnimChannel {
+                node: 0,
+                path: 0,
+                step: 0,
+                first_key: 0,
+                key_count: 0,
+            }; MAX_ANIM_CHANNELS],
+            anim_channel_count: 0,
+            anim_keys: [AnimKey {
+                time: 0.0,
+                value: [0.0; 4],
+            }; MAX_ANIM_KEYS],
+            anim_key_count: 0,
+            anim_duration: 0.0,
             yaw_offset: 0.0,
             min: Vec3::new(0.0, 0.0, 0.0),
             max: Vec3::new(0.0, 1.0, 0.0),
@@ -313,6 +364,9 @@ impl ModelArena {
         self.yaw_offset = 0.0;
         self.morph_target_count = 0;
         self.morph_entry_count = 0;
+        self.anim_channel_count = 0;
+        self.anim_key_count = 0;
+        self.anim_duration = 0.0;
         for w in self.morph_weights.iter_mut() {
             *w = 0.0;
         }

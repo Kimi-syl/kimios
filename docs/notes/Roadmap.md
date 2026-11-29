@@ -21,14 +21,15 @@ up: "[[KimiOS]]"
 
 ## Next
 
-1. **glTF animation playback** — parse `animations` (sampler/channel keyframes)
-   and drive node TRS from them instead of the procedural pose.
-2. **Per-model orientation override** — the converter's geometric facing guess is
+1. ~~**glTF animation playback**~~ — **done**: `animations` are parsed
+   into the arena and drive node TRS; animated nodes reset to bind once
+   per frame.
+2. **Per-model orientation override** ??the converter's geometric facing guess is
    wrong for at least one asset; a persisted flip toggle is the cheap fix.
-3. **Compositor dirty rects** — the pet repaint cost is the wallpaper `memcpy`,
+3. **Compositor dirty rects** ??the pet repaint cost is the wallpaper `memcpy`,
    not the 3D. See [[Runtime 3D#Honest performance note]].
-4. **Draco / meshopt geometry, JPEG textures** — real coverage gaps in the loader.
-5. **iOS on-device verification** — needs hardware.
+4. **Draco / meshopt geometry, JPEG textures** ??real coverage gaps in the loader.
+5. **iOS on-device verification** ??needs hardware.
 
 ## Blocked
 

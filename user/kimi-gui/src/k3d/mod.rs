@@ -9,6 +9,7 @@
 //! module provides its own. Everything else (add/mul/dot) is plain f32 arithmetic,
 //! which the FPU handles directly (`CPACR_EL1.FPEN` is set at boot).
 
+pub mod anim;
 pub mod gltf;
 pub mod model;
 pub mod raster;

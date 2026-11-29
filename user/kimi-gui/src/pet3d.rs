@@ -11,6 +11,8 @@ use crate::k3d::model::{
     TEX_MAX_DIM,
 };
 use crate::k3d::raster::{self, DrawParams, DrawStats};
+use crate::k3d::anim;
+use crate::k3d::model::{Node, BONE_NONE};
 use crate::k3d::skin::{self, Pose, BONE_COUNT};
 use crate::k3d::{Camera, Mat4, Quat, Target, Vec3, MAX_JOINTS, MAX_TRIS, MAX_VERTS};
 
@@ -107,6 +109,18 @@ static mut ARM_LIFT: f32 = 0.0;
 static mut SPIN_START: u64 = 0;
 /// Yaw the user set by dragging the pet, added to the idle sway.
 static mut USER_YAW: f32 = 0.0;
+/// Node transforms for the current frame: the bind pose, or the sampled clip.
+static mut ANIM_NODES: [Node; MAX_NODES] = [Node {
+    translation: [0.0; 3],
+    rotation: [0.0, 0.0, 0.0, 1.0],
+    scale: [1.0; 3],
+    parent: -1,
+    mesh: -1,
+    skin: -1,
+    bone: BONE_NONE,
+}; MAX_NODES];
+/// Seconds since the clip started, advanced per frame while a clip plays.
+static mut ANIM_TIME: f32 = 0.0;
 
 /// Set the drag-controlled yaw (radians, wrapped to +/- PI).
 pub fn set_user_yaw(yaw: f32) {
@@ -196,6 +210,9 @@ fn ensure_model() {
     // any exporter's bone axes instead of assuming one.
     unsafe {
         ARM_LIFT = skin::calibrate_arm_lift(model());
+        // Bind pose for nodes the clip does not animate.
+        *core::ptr::addr_of_mut!(ANIM_NODES) = model().nodes;
+        ANIM_TIME = 0.0;
     }
 }
 
@@ -405,7 +422,8 @@ fn render_frame(arena: &ModelArena, yaw: f32, pitch: f32, bounce: f32) -> DrawSt
         unsafe {
             let world = &mut *core::ptr::addr_of_mut!(WORLD);
             let pose = &*core::ptr::addr_of!(POSE);
-            skin::compute_world(arena, pose, world);
+            let nodes = &*core::ptr::addr_of!(ANIM_NODES);
+            skin::compute_world_with(arena, nodes, pose, world);
             let joints = &mut *core::ptr::addr_of_mut!(JOINTS);
             let n = skin::compute_joint_matrices(arena, world, joints);
             Some(&(&*core::ptr::addr_of!(JOINTS))[..n])
@@ -484,6 +502,46 @@ pub fn test_render(bytes: &[u8]) -> u64 {
     }
     // Skins parsed, so the harness can prove multi-skin support.
     bits |= (arena.skin_count.min(15) as u64) << 16;
+    // Animation: a clip exists, and sampling it actually moves the rig.
+    if anim::has_clip(arena) {
+        bits |= 1 << 10;
+        let mut nodes = arena.nodes;
+        anim::apply(arena, 0.0, &mut nodes);
+        let start = nodes;
+        anim::apply(arena, anim::duration(arena) * 0.5, &mut nodes);
+        let mut moved = false;
+        for i in 0..arena.node_count.min(nodes.len()) {
+            if nodes[i].rotation != start[i].rotation
+                || nodes[i].translation != start[i].translation
+                || nodes[i].scale != start[i].scale
+            {
+                moved = true;
+                break;
+            }
+        }
+        if moved {
+            bits |= 1 << 11;
+        }
+        // The clip must also reach pixels, not just the node array.
+        unsafe {
+            ANIM_TIME = 0.0;
+            let nodes = &mut *core::ptr::addr_of_mut!(ANIM_NODES);
+            anim::apply(arena, 0.0, nodes);
+        }
+        render_frame(arena, 0.0, 0.02, 0.0);
+        let h_anim0 = framebuffer_hash();
+        unsafe {
+            let nodes = &mut *core::ptr::addr_of_mut!(ANIM_NODES);
+            anim::apply(arena, anim::duration(arena) * 0.5, nodes);
+        }
+        render_frame(arena, 0.0, 0.02, 0.0);
+        if framebuffer_hash() != h_anim0 {
+            bits |= 1 << 12;
+        }
+        unsafe {
+            *core::ptr::addr_of_mut!(ANIM_NODES) = arena.nodes;
+        }
+    }
 
     let stats = render_frame(arena, 0.0, 0.02, 0.0);
     if stats.triangles > 0 {
@@ -1256,11 +1314,21 @@ pub fn update_pose(state: usize, t_seconds: f32) {
     } else {
         (now.saturating_sub(last) as f32 / 1000.0).clamp(0.0, 0.1)
     };
+    let arena = model();
     unsafe {
         let pose = &mut *core::ptr::addr_of_mut!(POSE);
-        skin::procedural_pose(state, t_seconds, ARM_LIFT, pose);
-        let sprung = skin::apply_springs(pose, dt);
-        *pose = sprung;
+        if anim::has_clip(arena) {
+            // The clip drives every animated bone, so the procedural pose would
+            // only fight it: leave the pose neutral and sample the clip.
+            *pose = Pose::default();
+            ANIM_TIME += dt;
+            let nodes = &mut *core::ptr::addr_of_mut!(ANIM_NODES);
+            anim::apply(arena, ANIM_TIME, nodes);
+        } else {
+            skin::procedural_pose(state, t_seconds, ARM_LIFT, pose);
+            let sprung = skin::apply_springs(pose, dt);
+            *pose = sprung;
+        }
     }
 }
 

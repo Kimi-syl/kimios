@@ -27,7 +27,7 @@ uint64_t kimi_host_cntpct(void) { return 0; }
 
 extern uint64_t kimi_test_pet3d(uint64_t ptr, uint64_t len);
 
-static const char *kNames[10] = {
+static const char *kNames[13] = {
     "loaded",        "vertices",     "triangles",   "skin/joints",
     "morph-targets", "raster-tris",  "drawn",       "pixels-covered",
     "non-blank",     "morph-changes-image",
@@ -67,7 +67,7 @@ int main(int argc, char **argv) {
     printf("model: %s (%ld bytes)\n", argv[1], size);
     uint64_t r = kimi_test_pet3d((uint64_t)(uintptr_t)data, (uint64_t)size);
     printf("pet3d result = 0x%llx  (skins = %llu)\n", (unsigned long long)r, (unsigned long long)((r >> 16) & 0xf));
-    for (int i = 0; i < 10; i++) {
+    for (int i = 0; i < 13; i++) {
         printf("  [%-20s] %s\n", kNames[i], (r >> i) & 1 ? "PASS" : "FAIL");
     }
     free(data);

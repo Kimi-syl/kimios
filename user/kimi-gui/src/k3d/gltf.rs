@@ -2662,7 +2662,196 @@ fn parse_pass2(
         };
         match &key[..n] {
             b"meshes" => parse_meshes(s, st, arena, glb)?,
+            b"animations" => parse_animations(s, st, arena, glb)?,
             _ => s.skip_value(MAX_DEPTH)?,
+        }
+    }
+    Ok(())
+}
+
+/// Parse `animations`: channels name a node and property, and reference a sampler
+/// that holds the time and value accessors. Keyframes are copied into the arena,
+/// so playback never needs the file again.
+///
+/// Only the first animation is kept ??the pet loops one clip.
+fn parse_animations(
+    s: &mut Src,
+    st: &mut State,
+    arena: &mut ModelArena,
+    glb: &Glb,
+) -> Result<(), LoadError> {
+    use super::model::{
+        AnimChannel, ANIM_ROTATION, ANIM_SCALE, ANIM_TRANSLATION, MAX_ANIM_CHANNELS,
+        MAX_ANIM_KEYS,
+    };
+    s.expect(b'[')?;
+    let mut key = [0u8; KEY_MAX];
+    let mut k2 = [0u8; KEY_MAX];
+    let mut k3 = [0u8; KEY_MAX];
+    while s.arr_next()? {
+        if arena.anim_channel_count > 0 {
+            // A second clip would fight the first; skip it.
+            s.skip_value(MAX_DEPTH)?;
+            continue;
+        }
+        // Samplers and channels may appear in either order, so collect both
+        // before resolving channel -> sampler.
+        let mut s_in = [-1i64; MAX_ANIM_CHANNELS];
+        let mut s_out = [-1i64; MAX_ANIM_CHANNELS];
+        let mut s_step = [0u8; MAX_ANIM_CHANNELS];
+        let mut n_samplers = 0usize;
+        let mut ch_node = [0u16; MAX_ANIM_CHANNELS];
+        let mut ch_sampler = [0u16; MAX_ANIM_CHANNELS];
+        let mut ch_path = [0xFFu8; MAX_ANIM_CHANNELS];
+        let mut n_channels = 0usize;
+
+        s.expect(b'{')?;
+        loop {
+            let n = match s.obj_key(&mut key)? {
+                Some(n) => n,
+                None => break,
+            };
+            match &key[..n] {
+                b"samplers" => {
+                    s.expect(b'[')?;
+                    while s.arr_next()? {
+                        let mut input: i64 = -1;
+                        let mut output: i64 = -1;
+                        let mut step = 0u8;
+                        s.expect(b'{')?;
+                        loop {
+                            let m = match s.obj_key(&mut k2)? {
+                                Some(m) => m,
+                                None => break,
+                            };
+                            match &k2[..m] {
+                                b"input" => input = s.number_i64()?,
+                                b"output" => output = s.number_i64()?,
+                                b"interpolation" => {
+                                    let mut name = [0u8; 16];
+                                    let nn = s.string_into(&mut name)?;
+                                    step = u8::from(&name[..nn] == b"STEP");
+                                }
+                                _ => s.skip_value(MAX_DEPTH)?,
+                            }
+                        }
+                        if n_samplers < MAX_ANIM_CHANNELS {
+                            s_in[n_samplers] = input;
+                            s_out[n_samplers] = output;
+                            s_step[n_samplers] = step;
+                        }
+                        n_samplers += 1;
+                    }
+                }
+                b"channels" => {
+                    s.expect(b'[')?;
+                    while s.arr_next()? {
+                        let mut sampler: i64 = -1;
+                        let mut node: i64 = -1;
+                        let mut path = 0xFFu8;
+                        s.expect(b'{')?;
+                        loop {
+                            let m = match s.obj_key(&mut k2)? {
+                                Some(m) => m,
+                                None => break,
+                            };
+                            match &k2[..m] {
+                                b"sampler" => sampler = s.number_i64()?,
+                                b"target" => {
+                                    s.expect(b'{')?;
+                                    loop {
+                                        let q = match s.obj_key(&mut k3)? {
+                                            Some(q) => q,
+                                            None => break,
+                                        };
+                                        match &k3[..q] {
+                                            b"node" => node = s.number_i64()?,
+                                            b"path" => {
+                                                let mut name = [0u8; 16];
+                                                let nn = s.string_into(&mut name)?;
+                                                path = match &name[..nn] {
+                                                    b"translation" => ANIM_TRANSLATION,
+                                                    b"rotation" => ANIM_ROTATION,
+                                                    b"scale" => ANIM_SCALE,
+                                                    _ => 0xFF,
+                                                };
+                                            }
+                                            _ => s.skip_value(MAX_DEPTH)?,
+                                        }
+                                    }
+                                }
+                                _ => s.skip_value(MAX_DEPTH)?,
+                            }
+                        }
+                        if n_channels < MAX_ANIM_CHANNELS {
+                            ch_node[n_channels] = node.clamp(0, u16::MAX as i64) as u16;
+                            ch_sampler[n_channels] = sampler.clamp(0, u16::MAX as i64) as u16;
+                            ch_path[n_channels] = path;
+                        }
+                        n_channels += 1;
+                    }
+                }
+                _ => s.skip_value(MAX_DEPTH)?,
+            }
+        }
+
+        for c in 0..n_channels.min(MAX_ANIM_CHANNELS) {
+            if ch_path[c] == 0xFF || arena.anim_channel_count >= MAX_ANIM_CHANNELS {
+                continue;
+            }
+            let si = ch_sampler[c] as usize;
+            if si >= n_samplers.min(MAX_ANIM_CHANNELS) {
+                continue;
+            }
+            let (acc_in, acc_out) = (s_in[si], s_out[si]);
+            if acc_in < 0 || acc_out < 0 {
+                continue;
+            }
+            let ai_in = acc_info(st, acc_in as usize, glb)?;
+            let ai_out = acc_info(st, acc_out as usize, glb)?;
+            let first = arena.anim_key_count;
+            if first >= MAX_ANIM_KEYS {
+                break;
+            }
+            let n = (ai_in.count as usize)
+                .min(ai_out.count as usize)
+                .min(MAX_ANIM_KEYS - first);
+            if n == 0 {
+                continue;
+            }
+            // Times first, then values: two streams over the same file handle
+            // cannot be open at once.
+            {
+                let mut es = ElemStream::new(&mut *s.r, &ai_in);
+                let mut out = [0.0f32; 16];
+                for i in 0..n {
+                    let b = es.next()?;
+                    decode_f32(b, ai_in.comp, ai_in.comps, ai_in.normalized, &mut out);
+                    arena.anim_keys[first + i].time = out[0];
+                }
+            }
+            {
+                let mut es = ElemStream::new(&mut *s.r, &ai_out);
+                let mut out = [0.0f32; 16];
+                for i in 0..n {
+                    let b = es.next()?;
+                    decode_f32(b, ai_out.comp, ai_out.comps, ai_out.normalized, &mut out);
+                    arena.anim_keys[first + i].value = [out[0], out[1], out[2], out[3]];
+                }
+            }
+            arena.anim_key_count += n;
+            let last = arena.anim_keys[first + n - 1].time;
+            if last > arena.anim_duration {
+                arena.anim_duration = last;
+            }
+            arena.anim_channels[arena.anim_channel_count] = AnimChannel {
+                node: ch_node[c],
+                path: ch_path[c],
+                step: s_step[si],
+                first_key: first as u32,
+                key_count: n as u32,
+            };
+            arena.anim_channel_count += 1;
         }
     }
     Ok(())
