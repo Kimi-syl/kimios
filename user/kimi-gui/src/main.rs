@@ -19,6 +19,7 @@ mod pet;
 mod k3d;
 mod hub;
 mod pet3d;
+mod sha256;
 
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -1098,6 +1099,41 @@ pub extern "C" fn kimi_test_pet_pack(jp: u64, jl: u64, pp: u64, pl: u64) -> u64 
             return u64::MAX;
         };
         k::fetch_hdr(u, "/disk/pet/hub.json", n, v).unwrap_or(u64::MAX)
+    }
+
+    /// Host-only test hook: self-check the PKCE primitives used by the VRoid Hub
+    /// OAuth flow. Returns a bitmask; 0 means every check passed.
+    ///
+    /// Bit 0: SHA-256 of "" is wrong. Bit 1: SHA-256 of "abc" is wrong.
+    /// Bit 2: the RFC 7636 Appendix B challenge is wrong. Bit 3: base64url
+    /// encoding is wrong.
+    #[no_mangle]
+    #[cfg(not(target_os = "none"))]
+    pub extern "C" fn kimi_test_pkce() -> u64 {
+        let mut fail = 0u64;
+
+        let empty = sha256::sha256(b"");
+        if empty[0] != 0xe3 || empty[31] != 0x55 {
+            fail |= 1;
+        }
+        let abc = sha256::sha256(b"abc");
+        if abc[0] != 0xba || abc[31] != 0xad {
+            fail |= 2;
+        }
+
+        // RFC 7636 Appendix B: the exact pair the authorization server checks.
+        let challenge = sha256::pkce_challenge(b"dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk");
+        if &challenge != b"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM" {
+            fail |= 4;
+        }
+
+        let mut buf = [0u8; 8];
+        let n = sha256::base64url(&[0xfb, 0xff, 0xbf], &mut buf);
+        if &buf[..n] != b"-_-_" {
+            fail |= 8;
+        }
+
+        fail
     }
 
     /// Host-only test hook: fetch+cache the kpkg repo (1 = success).
