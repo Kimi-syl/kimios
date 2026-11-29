@@ -49,6 +49,9 @@ public class MainActivity extends Activity
         new Thread(new Runnable() {
             @Override public void run() { Toolbox.ensure(MainActivity.this); }
         }, "kimi-toolbox").start();
+        new Thread(new Runnable() {
+            @Override public void run() { Models.ensure(MainActivity.this); }
+        }, "kimi-models").start();
         maybeRunGuest(getIntent());
     }
 

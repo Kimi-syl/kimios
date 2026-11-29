@@ -1,0 +1,24 @@
+{
+  "models": [
+    {
+      "name": "Avatar A",
+      "url": "https://raw.githubusercontent.com/madjin/vrm-samples/master/vroid/stable/AvatarSample_A.vrm",
+      "size": 15100000
+    },
+    {
+      "name": "Avatar B",
+      "url": "https://raw.githubusercontent.com/madjin/vrm-samples/master/vroid/stable/AvatarSample_B.vrm",
+      "size": 15430000
+    },
+    {
+      "name": "Avatar C",
+      "url": "https://raw.githubusercontent.com/madjin/vrm-samples/master/vroid/stable/AvatarSample_C.vrm",
+      "size": 13130000
+    },
+    {
+      "name": "VRM1 Sample",
+      "url": "https://raw.githubusercontent.com/pixiv/three-vrm/dev/packages/three-vrm/examples/models/VRM1_Constraint_Twist_Sample.vrm",
+      "size": 10780000
+    }
+  ]
+}

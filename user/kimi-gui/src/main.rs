@@ -3558,16 +3558,29 @@ fn draw_pet_app(screen: &Screen, ui: &mut Ui, x_offset: i64) {
         RED_DIM(),
         TEXT(),
     );
+    // Model picker: cycles through the installed library.
+    {
+        let mut name = [0u8; 96];
+        let n = pet3d::active_name(&mut name);
+        let label = if n > 0 {
+            core::str::from_utf8(&name[..n]).unwrap_or("Default")
+        } else {
+            "Default (built-in)"
+        };
+        screen.text(x + 24, 712, "Model", 1, MUTED());
+        screen.text(x + 88, 712, label, 1, TEXT());
+        pet_pill(screen, x + 300, 704, 56, 34, "<", SURFACE_HI(), TEXT());
+        pet_pill(screen, x + 364, 704, 56, 34, ">", SURFACE_HI(), TEXT());
+    }
     let installed = pet::Pet::pack_present();
     screen.text(
         x + 44,
-        686,
+        764,
         if installed { "Imported pack installed" } else { "Using the built-in whale" },
         1,
         MUTED(),
     );
-    screen.text(x + 44, 708, "Pick any .json + .png pair, or drop", 1, MUTED());
-    screen.text(x + 44, 730, "them in /disk/import/pet", 1, MUTED());
+
 
     match ui.pet_msg {
         1 => {
@@ -3645,6 +3658,19 @@ fn pet_app_hit(ui: &mut Ui, point: (i64, i64)) {
                 } else {
                     ui.pet_msg = 3;
                 }
+                return;
+            }
+        }
+        if py >= 704 && py < 740 {
+            // Model picker: cycle through the installed library.
+            if px >= 300 && px < 356 {
+                let mut name = [0u8; 96];
+                pet3d::cycle_active(-1, &mut name);
+                return;
+            }
+            if px >= 364 && px < 420 {
+                let mut name = [0u8; 96];
+                pet3d::cycle_active(1, &mut name);
                 return;
             }
         }

@@ -460,8 +460,8 @@ fn in_web_content(point: (i64, i64)) -> bool {
     point.0 >= WEB_X0 && point.0 < WEB_X1 && point.1 >= WEB_Y0 && point.1 < WEB_Y1
 }
 
-/// Bounds-checked RGBA→XRGB blit of a sw×sh source into the back buffer at
-/// (dx,dy); clips to max_w×max_h. Returns the number of rows written.
+/// Bounds-checked RGBA?RGB blit of a sw?sh source into the back buffer at
+/// (dx,dy); clips to max_w?max_h. Returns the number of rows written.
 pub fn blit_rgba_to_xrgb(
     src: *const u8,
     sw: i64,
@@ -5123,7 +5123,7 @@ fn draw_apk(screen: &Screen, apk: &ApkApp) {
             screen.text(150, 664, "methods", 1, MUTED());
             screen.text(210, 664, slice_str(&num_buf(info.dex_methods)), 1, TEXT());
         }
-        screen.text(20, 700, "inspection only — tap to go back", 1, MUTED());
+        screen.text(20, 700, "inspection only ??tap to go back", 1, MUTED());
         return;
     }
 
@@ -6000,7 +6000,7 @@ impl Market {
         if self.tab == 2 {
             self.rebuild_store();
         }
-        for t in 0..3 {
+        for t in 0..4 {
             let n = self.tab_count(t);
             if self.scroll[t] + 6 > n { self.scroll[t] = n.saturating_sub(6); }
         }
@@ -6532,7 +6532,7 @@ fn market_tap(screen: &Screen, apps: &mut Apps, point: (i64, i64)) {
         return;
     }
     if point.1 >= 100 && point.1 <= 142 {
-        let tab = ((point.0 - 20) / 112).clamp(0, 2) as usize;
+        let tab = ((point.0 - 20) / 100).clamp(0, 3) as usize;
         if tab != m.tab {
             m.tab = tab;
             m.searching = false;
@@ -6545,6 +6545,17 @@ fn market_tap(screen: &Screen, apps: &mut Apps, point: (i64, i64)) {
         return;
     }
     if point.1 >= 150 && point.1 <= 186 {
+        if m.tab == 3 {
+            // Refresh the remote avatar catalog.
+            if point.0 >= 320 {
+                if crate::pet3d::fetch_catalog() {
+                    m.set_status("Avatar catalog updated");
+                } else {
+                    m.set_status("Catalog fetch failed");
+                }
+            }
+            return;
+        }
         if m.tab == 2 {
             if point.0 >= 20 && point.0 < 300 {
                 m.searching = true;
@@ -6582,6 +6593,47 @@ fn market_tap(screen: &Screen, apps: &mut Apps, point: (i64, i64)) {
     if point.1 >= 196 && point.0 >= 20 && point.0 < 460 {
         let row = ((point.1 - 196) / 96) as usize;
         if row >= 6 { return; }
+        if m.tab == 3 {
+            // Install the remote (or bundled) entry on the tapped row.
+            if point.1 < 250 {
+                return;
+            }
+            let row3 = ((point.1 - 250) / 96) as usize;
+            if row3 >= 5 {
+                return;
+            }
+            if crate::pet3d::remote_count() > 0 {
+                if crate::pet3d::remote_installed(row3) {
+                    m.set_status("Already installed");
+                } else if crate::pet3d::start_remote_install(row3) {
+                    m.set_status("Downloading...");
+                } else {
+                    m.set_status("Download failed");
+                }
+                return;
+            }
+            let mut buf = [0u8; 512];
+            let n = crate::pet3d::list_models(crate::pet3d::CATALOG_DIR, &mut buf);
+            let mut off = 0usize;
+            let mut idx = 0usize;
+            while off < n {
+                let rest = &buf[off..n];
+                let len = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+                if idx == row3 {
+                    if let Ok(name) = core::str::from_utf8(&rest[..len]) {
+                        if crate::pet3d::install_catalog_model(name) {
+                            m.set_status("Installed - open Pet to use it");
+                        } else {
+                            m.set_status("Install failed");
+                        }
+                    }
+                    return;
+                }
+                off += len + 1;
+                idx += 1;
+            }
+            return;
+        }
         if m.tab == 2 {
             let pos = m.scroll[2] + row;
             if pos < m.store_count {
@@ -6660,10 +6712,10 @@ fn draw_market(screen: &Screen, m: &Market, osk: bool) {
         return;
     }
 
-    let tabs = ["Themes", "Fonts", "Store"];
-    for t in 0..3 {
-        let x = 20 + t as i64 * 112;
-        let w = 108;
+    let tabs = ["Themes", "Fonts", "Store", "Avatars"];
+    for t in 0..4 {
+        let x = 20 + t as i64 * 100;
+        let w = 96;
         let active = m.tab == t;
         screen.round_rect(x, 100, w, 42, 21, if active { RED_DIM() } else { SURFACE() });
         screen.text_centered(x + w / 2, 110, tabs[t], 2, if active { TEXT() } else { MUTED() });
@@ -6690,6 +6742,98 @@ fn draw_market(screen: &Screen, m: &Market, osk: bool) {
         screen.text(24, 162, slice_str(&m.status[..status_shown]), 1, MUTED());
         button(screen, 200, 150, 120, 36, "Import", RED_DIM(), TEXT());
         button(screen, 330, 150, 126, 36, "Refresh", SURFACE_HI(), TEXT());
+    }
+
+    if m.tab == 3 {
+        // Avatars: remote catalog (real 3rd-party VRMs) with a bundled fallback.
+        let _ = crate::pet3d::poll_remote_install();
+        let remote_n = crate::pet3d::remote_count();
+
+        screen.text(
+            24,
+            126,
+            if remote_n > 0 { "Remote avatars" } else { "Bundled avatars" },
+            1,
+            MUTED(),
+        );
+        button(screen, 320, 150, 140, 36, "Refresh", RED_DIM(), TEXT());
+
+        // Download progress for whichever entry is in flight.
+        if crate::pet3d::remote_busy() {
+            if let Some((done, total)) = crate::pet3d::remote_progress() {
+                let pct = if total > 0 { done * 100 / total } else { 0 };
+                let mut txt = [0u8; 40];
+                let mut n = 0usize;
+                for &b in b"Downloading " {
+                    txt[n] = b;
+                    n += 1;
+                }
+                let mut v = pct.min(999);
+                let mut digits = [0u8; 4];
+                let mut dn = 0usize;
+                if v == 0 {
+                    digits[0] = b'0';
+                    dn = 1;
+                }
+                while v > 0 {
+                    digits[dn] = b'0' + (v % 10) as u8;
+                    v /= 10;
+                    dn += 1;
+                }
+                while dn > 0 {
+                    dn -= 1;
+                    txt[n] = digits[dn];
+                    n += 1;
+                }
+                txt[n] = b'%';
+                n += 1;
+                screen.text(24, 200, slice_str(&txt[..n]), 2, RED());
+            }
+        }
+
+        if remote_n > 0 {
+            for i in 0..remote_n.min(5) {
+                let Some((name, _url)) = crate::pet3d::remote_entry(i) else {
+                    continue;
+                };
+                let y = 250 + i as i64 * 96;
+                screen.round_rect(20, y, 440, 84, 24, SURFACE());
+                screen.text(44, y + 16, name, 2, TEXT());
+                if crate::pet3d::remote_installed(i) {
+                    screen.text(320, y + 34, "Installed", 1, GREEN());
+                } else {
+                    button(screen, 320, y + 20, 120, 44, "Install", RED_DIM(), TEXT());
+                }
+            }
+            return;
+        }
+
+        let mut buf = [0u8; 512];
+        let n = crate::pet3d::list_models(crate::pet3d::CATALOG_DIR, &mut buf);
+        let mut off = 0usize;
+        let mut idx = 0i64;
+        while off < n && idx < 6 {
+            let rest = &buf[off..n];
+            let len = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+            if len > 0 {
+                if let Ok(name) = core::str::from_utf8(&rest[..len]) {
+                    let y = 250 + idx * 96;
+                    screen.round_rect(20, y, 440, 84, 24, SURFACE());
+                    screen.text(44, y + 16, name, 2, TEXT());
+                    if crate::pet3d::is_installed(name) {
+                        screen.text(320, y + 34, "Installed", 1, GREEN());
+                    } else {
+                        button(screen, 320, y + 20, 120, 44, "Install", RED_DIM(), TEXT());
+                    }
+                }
+            }
+            off += len + 1;
+            idx += 1;
+        }
+        if n == 0 {
+            screen.text_centered(width / 2, 300, "No model catalog", 2, MUTED());
+        }
+        return;
     }
 
     let max_y = if osk { 452 } else { 760 };

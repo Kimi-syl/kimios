@@ -681,6 +681,462 @@ pub fn install_model_from(dir: &str) -> bool {
     reload()
 }
 
+/// Directory holding the prebundled model catalog (extracted from the APK).
+pub const CATALOG_DIR: &str = "/disk/pet/catalog";
+/// Directory holding models the user has installed.
+pub const MODELS_DIR: &str = "/disk/pet/models";
+/// Name of the currently active model, recorded as plain text.
+const ACTIVE_FILE: &str = "/disk/pet/active.txt";
+
+/// Copy a file in 64 KiB chunks (no RAM-sized buffer).
+fn copy_file(src: &str, dst: &str) -> bool {
+    let Some(ih) = k::open(src) else {
+        return false;
+    };
+    if let Some(parent) = dst.rfind('/') {
+        k::mkdir(&dst[..parent]);
+    }
+    let Some(oh) = k::create(dst) else {
+        k::close(ih);
+        return false;
+    };
+    let mut chunk = [0u8; 65536];
+    let mut offset = 0usize;
+    let mut ok = true;
+    loop {
+        let got = k::read_file(ih, offset, &mut chunk);
+        if got == 0 {
+            break;
+        }
+        if k::write_file(oh, offset, &chunk[..got]) != got {
+            ok = false;
+            break;
+        }
+        offset += got;
+        if offset > 64 * 1024 * 1024 {
+            ok = false;
+            break;
+        }
+    }
+    k::close(ih);
+    k::close(oh);
+    ok && offset > 0
+}
+
+/// List `*.glb` files in `dir` into `out` as NUL-separated names. Returns bytes written.
+pub fn list_models(dir: &str, out: &mut [u8]) -> usize {
+    let mut listing = [0u8; 1024];
+    let Some(n) = k::listdir(dir, &mut listing) else {
+        return 0;
+    };
+    let listing = &listing[..n];
+    let mut w = 0usize;
+    let mut off = 0usize;
+    while off < listing.len() {
+        let rest = &listing[off..];
+        let len = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+        let name = &rest[..len];
+        off += len + 1;
+        if !name.ends_with(b".glb") && !name.ends_with(b".vrm") {
+            continue;
+        }
+        for &b in name {
+            if w < out.len() {
+                out[w] = b;
+                w += 1;
+            }
+        }
+        if w < out.len() {
+            out[w] = 0;
+            w += 1;
+        }
+    }
+    w
+}
+
+/// True when a model with this name is already installed.
+pub fn is_installed(name: &str) -> bool {
+    let mut path = [0u8; 160];
+    let Some(p) = dir_path(MODELS_DIR, name, &mut path) else {
+        return false;
+    };
+    k::stat(p).is_some()
+}
+
+fn dir_path<'a>(dir: &str, name: &str, out: &'a mut [u8; 160]) -> Option<&'a str> {
+    let mut n = 0usize;
+    for &b in dir.as_bytes() {
+        if n >= out.len() {
+            return None;
+        }
+        out[n] = b;
+        n += 1;
+    }
+    if n > 0 && out[n - 1] != b'/' && n < out.len() {
+        out[n] = b'/';
+        n += 1;
+    }
+    for &b in name.as_bytes() {
+        if n >= out.len() {
+            return None;
+        }
+        out[n] = b;
+        n += 1;
+    }
+    core::str::from_utf8(&out[..n]).ok()
+}
+
+/// Install a model from the prebundled catalog into the user library.
+pub fn install_catalog_model(name: &str) -> bool {
+    let mut src_buf = [0u8; 160];
+    let mut dst_buf = [0u8; 160];
+    let (Some(src), Some(dst)) = (
+        dir_path(CATALOG_DIR, name, &mut src_buf),
+        dir_path(MODELS_DIR, name, &mut dst_buf),
+    ) else {
+        return false;
+    };
+    k::mkdir(MODELS_DIR);
+    copy_file(src, dst)
+}
+
+/// Read the name of the active model into `out` (empty when unset).
+pub fn active_name(out: &mut [u8]) -> usize {
+    let Some(h) = k::open(ACTIVE_FILE) else {
+        return 0;
+    };
+    let n = k::read_file(h, 0, out);
+    k::close(h);
+    let mut end = 0usize;
+    while end < n && out[end] != b'\n' && out[end] != 0 {
+        end += 1;
+    }
+    end
+}
+
+/// Activate an installed model: copy it to the renderer path, remember the name,
+/// and reload.
+pub fn set_active(name: &str) -> bool {
+    let mut src_buf = [0u8; 160];
+    let Some(src) = dir_path(MODELS_DIR, name, &mut src_buf) else {
+        return false;
+    };
+    if !copy_file(src, "/disk/pet/model.glb") {
+        return false;
+    }
+    if let Some(h) = k::create(ACTIVE_FILE) {
+        k::write_file(h, 0, name.as_bytes());
+        k::close(h);
+    }
+    reload()
+}
+
+/// Activate the next (step = +1) or previous (step = -1) installed model.
+///
+/// Returns the byte length of the newly active name written to `out`, or 0 when
+/// the library holds fewer than two models.
+pub fn cycle_active(step: i32, out: &mut [u8]) -> usize {
+    let mut buf = [0u8; 512];
+    let n = list_models(MODELS_DIR, &mut buf);
+    if n == 0 {
+        return 0;
+    }
+    // Collect the names first so we can index them.
+    let mut starts = [0usize; 16];
+    let mut lens = [0usize; 16];
+    let mut count = 0usize;
+    let mut off = 0usize;
+    while off < n && count < 16 {
+        let len = buf[off..n].iter().position(|&b| b == 0).unwrap_or(n - off);
+        if len > 0 {
+            starts[count] = off;
+            lens[count] = len;
+            count += 1;
+        }
+        off += len + 1;
+    }
+    if count < 2 {
+        return 0;
+    }
+    let mut active = [0u8; 96];
+    let alen = active_name(&mut active);
+    let mut current = 0usize;
+    for i in 0..count {
+        if lens[i] == alen && &buf[starts[i]..starts[i] + lens[i]] == &active[..alen] {
+            current = i;
+            break;
+        }
+    }
+    let next = if step >= 0 {
+        (current + 1) % count
+    } else {
+        (current + count - 1) % count
+    };
+    let name = &buf[starts[next]..starts[next] + lens[next]];
+    let Ok(name_str) = core::str::from_utf8(name) else {
+        return 0;
+    };
+    if !set_active(name_str) {
+        return 0;
+    }
+    let w = name.len().min(out.len());
+    out[..w].copy_from_slice(&name[..w]);
+    w
+}
+
+/// Remote catalog of downloadable avatars.
+///
+/// Fetched over HTTPS by the host (the userland has no TLS stack) and cached in
+/// `/disk/pet/catalog.remote.json`. Entries are real third-party VRM files.
+pub const CATALOG_URL: &str =
+    "https://raw.githubusercontent.com/Kimi-syl/kimios/feat/runtime-3d/assets/catalog/models.json";
+const REMOTE_CACHE: &str = "/disk/pet/catalog.remote.json";
+const MAX_REMOTE: usize = 24;
+
+#[derive(Clone, Copy)]
+pub struct RemoteEntry {
+    pub name: [u8; 64],
+    pub name_len: usize,
+    pub url: [u8; 256],
+    pub url_len: usize,
+    pub size: u32,
+}
+
+const EMPTY_REMOTE: RemoteEntry = RemoteEntry {
+    name: [0; 64],
+    name_len: 0,
+    url: [0; 256],
+    url_len: 0,
+    size: 0,
+};
+
+static mut REMOTE: [RemoteEntry; MAX_REMOTE] = [EMPTY_REMOTE; MAX_REMOTE];
+static mut REMOTE_COUNT: usize = 0;
+/// Index of the entry currently downloading, or -1.
+static mut PENDING: i32 = -1;
+
+/// Copy the string value that follows `key` in a JSON blob.
+fn json_str(buf: &[u8], mut i: usize, out: &mut [u8]) -> (usize, usize) {
+    // Skip whitespace and the colon.
+    while i < buf.len() && buf[i] != b':' {
+        i += 1;
+    }
+    if i >= buf.len() {
+        return (i, 0);
+    }
+    i += 1;
+    while i < buf.len() && (buf[i] == b' ' || buf[i] == b'\n' || buf[i] == b'\t' || buf[i] == b'\r') {
+        i += 1;
+    }
+    if i >= buf.len() || buf[i] != b'"' {
+        return (i, 0);
+    }
+    i += 1;
+    let mut n = 0usize;
+    while i < buf.len() && buf[i] != b'"' {
+        if n < out.len() {
+            out[n] = buf[i];
+            n += 1;
+        }
+        i += 1;
+    }
+    (i, n)
+}
+
+/// Download the remote catalog and parse it. Blocking, but the file is small.
+pub fn fetch_catalog() -> bool {
+    if k::fetch_url(CATALOG_URL, REMOTE_CACHE).is_none() {
+        return false;
+    }
+    parse_cached_catalog()
+}
+
+/// Parse the cached catalog file into the entry table.
+pub fn parse_cached_catalog() -> bool {
+    let Some(h) = k::open(REMOTE_CACHE) else {
+        return false;
+    };
+    let mut buf = [0u8; 8192];
+    let n = k::read_file(h, 0, &mut buf);
+    k::close(h);
+    if n == 0 {
+        return false;
+    }
+    let buf = &buf[..n];
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i + 6 < buf.len() && count < MAX_REMOTE {
+        // Find "name" then "url" in order.
+        if &buf[i..i + 6] == b"\"name\"" {
+            let (mut j, name_len) = json_str(buf, i + 6, &mut [0u8; 0]);
+            let _ = j;
+            let mut name = [0u8; 64];
+            let (j2, nl) = json_str(buf, i + 6, &mut name);
+            j = j2;
+            // Find the following "url" key.
+            let mut k2 = j;
+            let mut found_url = false;
+            while k2 + 5 < buf.len() {
+                if &buf[k2..k2 + 5] == b"\"url\"" {
+                    found_url = true;
+                    break;
+                }
+                if buf[k2] == b'}' {
+                    break;
+                }
+                k2 += 1;
+            }
+            if found_url {
+                let mut url = [0u8; 256];
+                let (j3, ul) = json_str(buf, k2 + 5, &mut url);
+                if nl > 0 && ul > 0 {
+                    unsafe {
+                        REMOTE[count] = RemoteEntry {
+                            name,
+                            name_len: nl,
+                            url,
+                            url_len: ul,
+                            size: 0,
+                        };
+                    }
+                    count += 1;
+                }
+                i = j3;
+                let _ = name_len;
+                continue;
+            }
+            i = j;
+        }
+        i += 1;
+    }
+    unsafe {
+        REMOTE_COUNT = count;
+        PENDING = -1;
+    }
+    count > 0
+}
+
+/// Number of parsed remote entries.
+pub fn remote_count() -> usize {
+    unsafe { REMOTE_COUNT }
+}
+
+/// Name and URL of a remote entry.
+pub fn remote_entry(i: usize) -> Option<(&'static str, &'static str)> {
+    unsafe {
+        if i >= REMOTE_COUNT {
+            return None;
+        }
+        let e = &REMOTE[i];
+        let name = core::str::from_utf8(&e.name[..e.name_len]).ok()?;
+        let url = core::str::from_utf8(&e.url[..e.url_len]).ok()?;
+        Some((name, url))
+    }
+}
+
+/// File name an entry installs to (basename of its URL).
+fn remote_file_name(i: usize, out: &mut [u8; 80]) -> usize {
+    let Some((_, url)) = remote_entry(i) else {
+        return 0;
+    };
+    let base = url.rsplit('/').next().unwrap_or("model.vrm");
+    let b = base.as_bytes();
+    let n = b.len().min(out.len());
+    out[..n].copy_from_slice(&b[..n]);
+    n
+}
+
+/// True when the entry's model is already in the library.
+pub fn remote_installed(i: usize) -> bool {
+    let mut name = [0u8; 80];
+    let n = remote_file_name(i, &mut name);
+    if n == 0 {
+        return false;
+    }
+    let Ok(s) = core::str::from_utf8(&name[..n]) else {
+        return false;
+    };
+    is_installed(s)
+}
+
+/// Start downloading entry `i` into the library.
+pub fn start_remote_install(i: usize) -> bool {
+    let Some((_, url)) = remote_entry(i) else {
+        return false;
+    };
+    let mut name = [0u8; 80];
+    let n = remote_file_name(i, &mut name);
+    if n == 0 {
+        return false;
+    }
+    let Ok(file) = core::str::from_utf8(&name[..n]) else {
+        return false;
+    };
+    let mut dest = [0u8; 160];
+    let Some(path) = dir_path(MODELS_DIR, file, &mut dest) else {
+        return false;
+    };
+    k::mkdir(MODELS_DIR);
+    if k::fetch_async(url, path) {
+        unsafe {
+            PENDING = i as i32;
+        }
+        true
+    } else {
+        false
+    }
+}
+
+/// Poll the pending download. Returns Some(true) when it completed and the model
+/// was activated, Some(false) on error, None while still running.
+pub fn poll_remote_install() -> Option<bool> {
+    let idx = unsafe { PENDING };
+    if idx < 0 {
+        return None;
+    }
+    let mut p = [0u64; 3];
+    if !k::fetch_progress(&mut p) {
+        return None;
+    }
+    match p[2] {
+        2 => {
+            unsafe { PENDING = -1 };
+            let i = idx as usize;
+            let mut name = [0u8; 80];
+            let n = remote_file_name(i, &mut name);
+            if n == 0 {
+                return Some(false);
+            }
+            let Ok(file) = core::str::from_utf8(&name[..n]) else {
+                return Some(false);
+            };
+            Some(set_active(file))
+        }
+        3 => {
+            unsafe { PENDING = -1 };
+            Some(false)
+        }
+        _ => None,
+    }
+}
+
+/// Download progress of the pending entry as (done, total), or None.
+pub fn remote_progress() -> Option<(u64, u64)> {
+    if unsafe { PENDING } < 0 {
+        return None;
+    }
+    let mut p = [0u64; 3];
+    if !k::fetch_progress(&mut p) {
+        return None;
+    }
+    Some((p[0], p[1]))
+}
+
+/// True while a remote model is downloading.
+pub fn remote_busy() -> bool {
+    unsafe { PENDING >= 0 }
+}
+
 /// True when a model was loaded from `/disk/pet/model.glb` (not the placeholder).
 pub fn model_is_loaded() -> bool {
     model().loaded
