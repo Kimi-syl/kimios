@@ -2861,6 +2861,11 @@ fn draw_home(
 
     if ui.settings.pet && ui.folder_view.is_none() {
         if ui.settings.pet3d {
+            // Finish a Marketplace avatar download wherever the user is, then
+            // activate it.
+            if pet3d::remote_busy() {
+                pet3d::poll_remote_install();
+            }
             // Offscreen 3D render blitted 1:1 into the pet's rect.
             let (px, py, wid, hgt) = pet3d_rect(width, height, y_offset);
             let t = k::uptime_ms();

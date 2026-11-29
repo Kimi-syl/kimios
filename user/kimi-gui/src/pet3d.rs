@@ -1116,6 +1116,27 @@ pub fn poll_remote_install() -> Option<bool> {
             unsafe { PENDING = -1 };
             Some(false)
         }
+        0 => {
+            // Idle again: the host clears its state once finished, so treat a
+            // non-empty destination file as success.
+            let i = idx as usize;
+            let mut name = [0u8; 80];
+            let n = remote_file_name(i, &mut name);
+            if n == 0 {
+                unsafe { PENDING = -1 };
+                return Some(false);
+            }
+            let Ok(file) = core::str::from_utf8(&name[..n]) else {
+                unsafe { PENDING = -1 };
+                return Some(false);
+            };
+            if is_installed(file) {
+                unsafe { PENDING = -1 };
+                Some(set_active(file))
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }

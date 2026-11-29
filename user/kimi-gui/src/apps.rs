@@ -6740,23 +6740,18 @@ fn draw_market(screen: &Screen, m: &Market, osk: bool) {
     } else {
         let status_shown = m.status_len.min(32);
         screen.text(24, 162, slice_str(&m.status[..status_shown]), 1, MUTED());
-        button(screen, 200, 150, 120, 36, "Import", RED_DIM(), TEXT());
-        button(screen, 330, 150, 126, 36, "Refresh", SURFACE_HI(), TEXT());
+        if m.tab == 3 {
+            button(screen, 320, 150, 140, 36, "Refresh", RED_DIM(), TEXT());
+        } else {
+            button(screen, 200, 150, 120, 36, "Import", RED_DIM(), TEXT());
+            button(screen, 330, 150, 126, 36, "Refresh", SURFACE_HI(), TEXT());
+        }
     }
 
     if m.tab == 3 {
         // Avatars: remote catalog (real 3rd-party VRMs) with a bundled fallback.
         let _ = crate::pet3d::poll_remote_install();
         let remote_n = crate::pet3d::remote_count();
-
-        screen.text(
-            24,
-            126,
-            if remote_n > 0 { "Remote avatars" } else { "Bundled avatars" },
-            1,
-            MUTED(),
-        );
-        button(screen, 320, 150, 140, 36, "Refresh", RED_DIM(), TEXT());
 
         // Download progress for whichever entry is in flight.
         if crate::pet3d::remote_busy() {
