@@ -532,14 +532,34 @@ impl Screen {
         // together ("KimiOS 0.1 is up to date" rendered as "KimiOS0lisuptodate").
         let mut pen_fp = x * em;
         for ch in text.chars() {
-            let Some(glyph) = font.glyph_for(ch as u32) else {
+            // Fall back to the bundled CJK atlas for codepoints the UI font has
+            // no glyph for (Japanese Hub model names).
+            let mut use_font = font;
+            let mut glyph = font.glyph_for(ch as u32);
+            if glyph.is_none() {
+                if let Some(fb) = crate::font_store::cjk() {
+                    if let Some(g) = fb.glyph_for(ch as u32) {
+                        use_font = fb;
+                        glyph = Some(g);
+                    }
+                }
+            }
+            let Some(glyph) = glyph else {
                 pen_fp += (size * 4 / 10) * em;
                 continue;
             };
             if glyph.w > 0 && glyph.h > 0 {
-                self.draw_font_glyph(font, glyph, pen_fp / em, y, size, color);
+                self.draw_font_glyph(use_font, glyph, pen_fp / em, y, size, color);
             }
-            pen_fp += advance_units(font, ch, glyph) * size;
+            // `pen_fp` is in 1/em units of the PRIMARY font, so a fallback
+            // advance (expressed in the fallback's own em) is converted first.
+            let adv = advance_units(use_font, ch, glyph);
+            let adv = if use_font.em == font.em {
+                adv
+            } else {
+                adv * em / use_font.em as i64
+            };
+            pen_fp += adv * size;
         }
         pen_fp / em
     }

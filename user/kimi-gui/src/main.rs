@@ -831,7 +831,8 @@ fn gui_run() -> ! {
     k::kplugin::start_services();
     // Pick up a VRoid Hub token from an earlier run, if one was stored.
     oauthflow::init();
-    let mut last_minute = u64::MAX;
+    // Japanese Hub names need the bundled CJK fallback atlas.
+    let _ = font_store::init_cjk();    let mut last_minute = u64::MAX;
     let mut last_second = u64::MAX;
     let mut dirty = true;
 
@@ -1061,6 +1062,53 @@ pub extern "C" fn kimi_request_app(kind: u64) -> u64 {
 #[cfg(not(target_os = "none"))]
 pub extern "C" fn kimi_test_oauth_capture() -> u64 {
     oauthflow::test_capture() as u64
+}
+
+/// Host test hook: verify the bundled CJK fallback atlas.
+/// bit0 = atlas failed to load, bit1 = hiragana missing, bit2 = kanji missing,
+/// bit3 = ASCII missing, bit4 = a codepoint resolved to an empty glyph.
+#[no_mangle]
+#[cfg(not(target_os = "none"))]
+pub extern "C" fn kimi_test_font() -> u64 {
+    let mut fail = 0u64;
+    if !font_store::init_cjk() {
+        return 1;
+    }
+    let Some(fb) = font_store::cjk() else { return 1 };
+    if fb.glyph_for(0x3042).is_none() { fail |= 2; }   // ??
+    if fb.glyph_for(0x53EF).is_none() { fail |= 4; }   // ??
+    if fb.glyph_for(b'A' as u32).is_none() { fail |= 8; }
+    for cp in [0x3042u32, 0x30A2, 0x53EF, 0x672C, 0xFF21] {
+        match fb.glyph_for(cp) {
+            Some(g) if g.w > 0 && g.h > 0 => {}
+            _ => fail |= 16,
+        }
+    }
+    // The records are reinterpreted straight from the blob, so their layout must
+    // match the on-disk format exactly.
+    if core::mem::size_of::<crate::font_data::Glyph>() != 16 { fail |= 32; }
+    if core::mem::size_of::<crate::font_data::CmapEntry>() != 8 { fail |= 4096; }
+    // `offset` is a u32, so `repr(C)` pads it to byte 12; the on-disk record
+    // must use the same layout for the blob to be reinterpreted in place.
+    if core::mem::offset_of!(crate::font_data::Glyph, offset) != 12 { fail |= 8192; }
+    match fb.glyph_for(0x53EF) {
+        None => fail |= 2048,
+        Some(g) => {
+            if g.w != 12 { fail |= 256; }
+            if g.h != 12 { fail |= 512; }
+            if g.offset != 117216 { fail |= 1024; }
+            if g.w == 12 && g.h == 12 && g.offset == 117216 {
+                // Second row of ??is "###########." (see tools/_dump_kfont.py).
+                let row = &fb.alpha[g.offset as usize + 12..g.offset as usize + 24];
+                for i in 0..11 {
+                    if row[i] < 128 { fail |= 128; }
+                }
+            } else {
+                fail |= 64;
+            }
+        }
+    }
+    fail
 }
 
 /// Host/bridge test hook: verify the VRoid download parser pieces.

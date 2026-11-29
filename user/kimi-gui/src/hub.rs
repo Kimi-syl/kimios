@@ -237,6 +237,25 @@ fn parse_entry(buf: &[u8], i: usize) -> (Entry, usize) {
             i = skip_value(buf, j);
         }
     }
+    // The Hub returns `"name": null` for a fair share of models. A short stable
+    // id reads far better in the list than several rows of "(untitled)".
+    if e.name_len == 0 && e.id_len > 0 {
+        let mut tail = [0u8; 6];
+        let take = e.id_len.min(6);
+        tail[..take].copy_from_slice(&e.id[e.id_len - take..e.id_len]);
+        let mut n = 0usize;
+        for &b in b"Model " {
+            e.name[n] = b;
+            n += 1;
+        }
+        for &b in &tail[..take] {
+            if n < NAME_LEN {
+                e.name[n] = b;
+                n += 1;
+            }
+        }
+        e.name_len = n;
+    }
     (e, i)
 }
 
