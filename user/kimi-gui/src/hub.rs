@@ -339,6 +339,15 @@ fn fetch_page(query: &str) -> bool {
     parse_page() > 0
 }
 
+/// Parse the on-disk cache without touching the network. Used at startup so the
+/// list is populated instantly; `load_first_page` then refreshes it.
+pub fn load_cached() -> bool {
+    unsafe {
+        HUB_COUNT = 0;
+    }
+    parse_page() > 0
+}
+
 /// Fetch the first page of the Hub catalog, replacing whatever was loaded.
 pub fn load_first_page() -> bool {
     unsafe {
