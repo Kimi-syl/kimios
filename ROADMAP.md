@@ -39,6 +39,8 @@ route to a `kimi_host_syscall` dispatcher; everything above is unchanged.
 | Native contract verification (shell, DNS, HTTP fetch; GUI render+touch) | done | done (shared harness) |
 | On-device runtime verification | pending hardware | done (Andarium, SDK 37) |
 | Desktop Lite binary hosting (native musl ELF execution) | not yet | **done** (python3.14 + node24 on device) |
+| Desktop pet: sprite packs + runtime 3D (software rasteriser, streaming glTF/VRM) | done | done (emulator + device + host harness) |
+| Avatar marketplace tab: remote VRM catalog, install, per-app model switching ([docs/pet-avatars.md](docs/pet-avatars.md)) | done | done |
 
 **Desktop Lite achieved natively on Android.** Because the Android host *is* a
 Linux kernel, the libOS runs dynamic musl ELF guests directly — a forked child
@@ -128,9 +130,14 @@ Priority is the library-OS product; kernel items continue as the foundation.
 3. **Library-OS polish:** richer FS (file picker / import), TLS networking
    (HTTPS browser/kpkg), background audio, performance/battery tuning of the
    render+input loop.
-4. **Publish releases** (iOS `.ipa`, Android APK) out of draft once verified.
-5. Kernel: VirtIO-GPU `attach_backing` debug → staged accelerated backends; SMP
+4. **3D pet follow-ups** ([docs/pet-avatars.md](docs/pet-avatars.md)):
+   **multi-skin support** (the blocker for many VRoid avatars — face/body/hair as
+   three skins), then per-model orientation override, Draco/meshopt geometry and
+   JPEG texture decode. Separately, the pet's repaint cost is dominated by the
+   full-width wallpaper `memcpy`, not by 3D — fix the compositor dirty rects.
+5. **Publish releases** (iOS `.ipa`, Android APK) out of draft once verified.
+6. Kernel: VirtIO-GPU `attach_backing` debug → staged accelerated backends; SMP
    scheduling (per-CPU runqueues, GIC redistributor, timer/IPIs).
-6. Kernel: Linux ABI growth (fork/execve, threads/futex/epoll, sockets) for the
+7. Kernel: Linux ABI growth (fork/execve, threads/futex/epoll, sockets) for the
    QEMU/Desktop-Lite path.
-7. Bare metal: UFS + spes partition table (blocked on bootloader unlock).
+8. Bare metal: UFS + spes partition table (blocked on bootloader unlock).
