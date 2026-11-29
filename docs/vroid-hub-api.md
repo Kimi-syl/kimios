@@ -100,17 +100,29 @@ path is GET-only, so token exchange needs new plumbing regardless of anything el
 
 ### Redirect URI: what actually works
 
-The official example (`pixiv/VRoidHub-API-Example`, a Next.js app) instructs
-registrants to use scope `default` and redirect URI:
+The registration form states this outright:
+
+> For mobile applications, use a Custom URL Scheme like
+> `my-vroidsdk-app://vroidhub`.
+> Use `urn:ietf:wg:oauth:2.0:oob` if your application can not set the redirect
+> URI.
+
+So for KimiOS the redirect is a **custom scheme**, not a loopback listener:
 
 ```
-http://localhost:3000/api/auth/callback/vroid
+kimios://oauth
+urn:ietf:wg:oauth:2.0:oob
 ```
 
-So **plain `http://localhost` is accepted**, not just `https://`. That is the
-RFC 8252 loopback pattern, and it is the one that suits KimiOS: register
-`http://localhost:<port>/callback`, have the app listen on loopback, let the
-system browser do the sign-in and redirect back.
+The `oob` value is the fallback for builds that cannot receive a scheme (the
+user copies the code back by hand). Both are registered on the application, and
+`redirect_uri` in the authorize *and* token requests must match one of them
+**exactly**.
+
+Note this contradicts the loopback advice that used to live in this section: a
+plain `http://localhost` URI does work for a *desktop* example app, but for
+KimiOS a custom scheme is simpler and is what the form recommends. There is no
+need to run a loopback HTTP listener inside the OS.
 
 ### Registering an application is gated
 
@@ -119,6 +131,25 @@ and creation goes through the developer-registration form at
 `https://hub.vroid.com/developer/registration` ("please make application from
 here"). It is not self-serve anonymous. ClientID + ClientSecret come from the
 application's own page afterwards.
+
+Note `https://hub.vroid.com/en/oauth/applications` is a **404** — the path takes
+no locale prefix.
+
+### The KimiOS application
+
+Created 2026-11-29: <https://hub.vroid.com/oauth/applications/1972>
+
+| field | value |
+| --- | --- |
+| scope | `default` |
+| redirect URI | `kimios://oauth`, `urn:ietf:wg:oauth:2.0:oob` |
+| platforms | Android, iOS |
+| supported formats | VRM 0.0, VRM 1.0 |
+| browsing restrictions | all ages (editable on the application page) |
+
+ClientID and ClientSecret live in `.oauth-credentials.json` at the repo root,
+which is **git-ignored**. Do not commit them, do not paste them into an issue,
+and rotate them from the application page if they ever leak.
 
 ## Downloading: the license flow
 
@@ -148,10 +179,12 @@ Browsing already works: `SYS_FETCH_HDR` (syscall 61) sends `X-Api-Version`, and
 
 Downloading needs, in order:
 
-1. SHA-256 + base64url in `no_std` for the PKCE challenge
-2. POST with a form body on the fetch path
-3. A loopback listener (or a pasted-back code) to catch the redirect
-4. ClientID + ClientSecret from a registered application
+1. ~~SHA-256 + base64url in `no_std` for the PKCE challenge~~ — done,
+   `user/kimi-gui/src/sha256.rs`
+2. ~~POST with a form body on the fetch path~~ — done, `SYS_FETCH_POST` (62)
+3. A custom-scheme intent filter for `kimios://oauth`, plus a paste-a-code path
+   for the `oob` redirect
+4. ~~ClientID + ClientSecret from a registered application~~ — done, see above
 5. Token storage, plus refresh
 
 Until then, the shipped catalog is the set of models published as plain

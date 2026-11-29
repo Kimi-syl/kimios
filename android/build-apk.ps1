@@ -16,6 +16,28 @@ $OUT    = "$AD\build"
 $env:JAVA_HOME = "$env:LOCALAPPDATA\Programs\jdk17"
 $env:PATH = "$env:JAVA_HOME\bin;$env:USERPROFILE\.cargo\bin;$env:PATH"
 
+# VRoid Hub OAuth credentials. `oauth.rs` reads these with option_env!, so they
+# are baked into libkimios.so and ship inside the APK without ever being
+# committed. Missing file is not an error: the build simply has downloads
+# disabled and browsing still works.
+$credFile = Join-Path $repo ".oauth-credentials.json"
+if (Test-Path $credFile) {
+    try {
+        $cred = Get-Content $credFile -Raw | ConvertFrom-Json
+        if ($cred.application_id -and $cred.secret) {
+            $env:KIMIOS_VROID_CLIENT_ID = $cred.application_id
+            $env:KIMIOS_VROID_CLIENT_SECRET = $cred.secret
+            Write-Host "  OAuth credentials loaded (client $($cred.application_id.Substring(0,8))...)"
+        } else {
+            Write-Host "  WARNING: $credFile lacks application_id/secret - building without OAuth"
+        }
+    } catch {
+        Write-Host "  WARNING: cannot parse $credFile - building without OAuth"
+    }
+} else {
+    Write-Host "  No .oauth-credentials.json - building without OAuth downloads"
+}
+
 New-Item -ItemType Directory -Force -Path $OUT | Out-Null
 
 Write-Host "[1/7] Rust staticlib (aarch64-linux-android)"

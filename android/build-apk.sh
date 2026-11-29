@@ -20,8 +20,37 @@ ANDROID_JAR="$SDK/platforms/android-34/android.jar"
 NDK="${ANDROID_NDK:-$SDK/ndk/26.1.10909125}"
 export JAVA_HOME="${JAVA_HOME:-/opt/jdk17}"
 export PATH="$JAVA_HOME/bin:$HOME/.cargo/bin:$PATH"
-KS="${KIMIOS_KEYSTORE:-$HOME/.android/debug.keystore}"
-if [ ! -f "$KS" ]; then
+
+# VRoid Hub OAuth credentials. `oauth.rs` reads these with option_env!, so they
+# are baked into libkimios.so and ship inside the APK without ever being
+# committed. A missing file is not an error: the build simply has downloads
+# disabled and browsing still works.
+CRED_FILE="$ROOT/.oauth-credentials.json"
+if [ -f "$CRED_FILE" ]; then
+  if command -v python3 >/dev/null 2>&1; then
+    eval "$(python3 - "$CRED_FILE" <<'PY'
+import json, shlex, sys
+try:
+    d = json.load(open(sys.argv[1]))
+    cid, sec = d.get("application_id", ""), d.get("secret", "")
+except Exception:
+    sys.exit(0)
+if cid and sec:
+    print(f"export KIMIOS_VROID_CLIENT_ID={shlex.quote(cid)}")
+    print(f"export KIMIOS_VROID_CLIENT_SECRET={shlex.quote(sec)}")
+PY
+)"
+  fi
+  if [ -n "${KIMIOS_VROID_CLIENT_ID:-}" ]; then
+    echo "  OAuth credentials loaded (client ${KIMIOS_VROID_CLIENT_ID:0:8}...)"
+  else
+    echo "  WARNING: could not read $CRED_FILE (python3 missing?) - building without OAuth"
+  fi
+else
+  echo "  No .oauth-credentials.json - building without OAuth downloads"
+fi
+
+KS="${KIMIOS_KEYSTORE:-$HOME/.android/debug.keystore}"if [ ! -f "$KS" ]; then
   KS="$OUT/debug.keystore"
   "$JAVA_HOME/bin/keytool" -genkeypair -keystore "$KS" -storepass android \
     -keypass android -alias androiddebugkey -dname "CN=KimiOS Debug,O=KimiOS,C=US" \

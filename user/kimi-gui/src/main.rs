@@ -18,6 +18,7 @@ mod opencode;
 mod pet;
 mod k3d;
 mod hub;
+mod oauth;
 mod pet3d;
 mod sha256;
 
@@ -1131,6 +1132,61 @@ pub extern "C" fn kimi_test_pet_pack(jp: u64, jl: u64, pp: u64, pl: u64) -> u64 
         let n = sha256::base64url(&[0xfb, 0xff, 0xbf], &mut buf);
         if &buf[..n] != b"-_-_" {
             fail |= 8;
+        }
+
+        fail
+    }
+
+    /// Host-only test hook: exercise the VRoid Hub OAuth request builders and
+    /// confirm this build carries usable credentials.
+    ///
+    /// Returns a bitmask; 0 means everything checked out.
+    /// Bit 0: no credentials in this build (informational, not a defect).
+    /// Bit 1: authorize URL malformed. Bit 2: token body malformed.
+    /// Bit 3: redirect parsing failed. Bit 4: token response parsing failed.
+    #[no_mangle]
+    #[cfg(not(target_os = "none"))]
+    pub extern "C" fn kimi_test_oauth() -> u64 {
+        let mut fail = 0u64;
+        if !oauth::configured() {
+            fail |= 1;
+        }
+
+        let mut buf = [0u8; oauth::AUTHORIZE_MAX];
+        let n = oauth::build_authorize_url(
+            "0123456789abcdef",
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+            &mut buf,
+        );
+        let url = core::str::from_utf8(&buf[..n]).unwrap_or("");
+        if n == 0
+            || !url.starts_with(oauth::AUTHORIZE_URL)
+            || !url.contains("code_challenge_method=S256")
+            || !url.contains("redirect_uri=kimios%3A%2F%2Foauth")
+            || !url.contains("scope=default")
+        {
+            fail |= 2;
+        }
+
+        let mut body = [0u8; oauth::TOKEN_BODY_MAX];
+        let m = oauth::build_token_body("THE_CODE", "0123456789abcdef", &mut body);
+        let b = core::str::from_utf8(&body[..m]).unwrap_or("");
+        if m == 0
+            || !b.contains("grant_type=authorization_code")
+            || !b.contains("client_secret=")
+            || !b.contains("code=THE_CODE")
+        {
+            fail |= 4;
+        }
+
+        if oauth::query_param("kimios://oauth?code=abc123&state=ff", "code") != Some("abc123") {
+            fail |= 8;
+        }
+
+        let mut store = oauth::TokenStore::new();
+        let canned = r#"{"access_token":"AT","expires_in":3599,"refresh_token":"RT"}"#;
+        if !store.parse(canned) || store.access() != "AT" || store.refresh() != "RT" {
+            fail |= 16;
         }
 
         fail
