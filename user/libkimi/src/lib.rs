@@ -645,6 +645,28 @@ pub fn fetch_auth(url: &str, dest: &str, key: &str) -> Option<u64> {
     if r == ERROR { None } else { Some(r) }
 }
 
+/// GET `url` -> `/disk/...` dest, adding one request header (`name: value`).
+///
+/// Needed by APIs that require a custom header, e.g. VRoid Hub's mandatory
+/// `X-Api-Version`. Returns bytes written, or None. Host-only.
+pub fn fetch_hdr(url: &str, dest: &str, name: &str, value: &str) -> Option<u64> {
+    #[repr(C)]
+    struct Req {
+        up: u64, ul: u64,
+        dp: u64, dl: u64,
+        np: u64, nl: u64,
+        vp: u64, vl: u64,
+    }
+    let req = Req {
+        up: url.as_ptr() as u64, ul: url.len() as u64,
+        dp: dest.as_ptr() as u64, dl: dest.len() as u64,
+        np: name.as_ptr() as u64, nl: name.len() as u64,
+        vp: value.as_ptr() as u64, vl: value.len() as u64,
+    };
+    let r = syscall3(SYS_FETCH_HDR, &req as *const _ as u64, 0, 0);
+    if r == ERROR { None } else { Some(r) }
+}
+
 /// Local device time: `[epoch, year, month, day, hour, minute, second,
 /// weekday (0=Sunday), tz_offset_minutes]`. Host-only (None on bare metal).
 pub fn local_time() -> Option<[u64; 9]> {
@@ -735,6 +757,8 @@ pub const SYS_FETCH_ASYNC: u64 = 57;
 pub const SYS_FETCH_PROGRESS: u64 = 58;
 pub const SYS_FETCH_AUTH: u64 = 59;
 pub const SYS_UI_READ: u64 = 60;
+/// GET a URL to a file with one extra request header (name, value).
+pub const SYS_FETCH_HDR: u64 = 61;
 
 /// Instant UI-element snapshot from the host accessibility layer (Android
 /// AccessibilityService). Writes a text snapshot into `out`; returns the byte
