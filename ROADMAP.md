@@ -1,10 +1,10 @@
 # KimiOS roadmap
 
-**Goal: Desktop Lite** — run standard static Linux binaries and native apps on a
+**Goal: Desktop Lite** ??run standard static Linux binaries and native apps on a
 phone (the WSL1 syscall-translation model), efficiently. The **library-OS** is
 the native, no-QEMU realization of that goal; the bare-metal kernel + QEMU was
 the first implementation and remains the foundation. One pure-Rust userland,
-three ways to run it. Detailed per-phase write-ups (Ph1–Ph52) live in
+three ways to run it. Detailed per-phase write-ups (Ph1?h52) live in
 [docs/phases.md](docs/phases.md).
 
 - **Library-OS (the product):** the userland compiled as a native ARM64 library,
@@ -24,18 +24,18 @@ route to a `kimi_host_syscall` dispatcher; everything above is unchanged.
 
 | Capability | iOS | Android |
 |---|---|---|
-| Rust userland → native staticlib (`aarch64-apple-ios` / `-linux-android`) | done | done |
+| Rust userland ??native staticlib (`aarch64-apple-ios` / `-linux-android`) | done | done |
 | Host syscall dispatcher (Swift `@_cdecl` / C JNI) | done | done |
 | Display (Metal double-fb, on-demand / `ANativeWindow` dirty-rect) | done | done |
-| Touch input (UIKit / JNI → virtio-style events) | done | done |
+| Touch input (UIKit / JNI ??virtio-style events) | done | done |
 | Sandboxed `/disk/` filesystem + RamFS (full CRUD/dirs/stat/df) | done | done |
 | Networking (DNS + TCP; Browser/dns/fetch/kpkg) | done | done |
 | Time / rtc / ps / mem | done | done |
 | Marketplace + runtime themes/fonts (kpkg-powered, [`market/`](market/README.md)) | done | done |
 | Alpine `apk` compatibility (`apkg`: APKINDEX/deps/download/extract; nodejs+python3 verified) | done | done |
 | Thin platform shell (UIKit Activity / SurfaceView Activity) | done | done |
-| CI build → artifact (`.ipa` / signed APK) | done (`macos-latest`) | done (`ubuntu`) |
-| Signing | unsigned (sideload re-sign) | phone debug key (`b1339cd3…`) |
+| CI build ??artifact (`.ipa` / signed APK) | done (`macos-latest`) | done (`ubuntu`) |
+| Signing | unsigned (sideload re-sign) | phone debug key (`b1339cd3?圳) |
 | Native contract verification (shell, DNS, HTTP fetch; GUI render+touch) | done | done (shared harness) |
 | On-device runtime verification | pending hardware | done (Andarium, SDK 37) |
 | Desktop Lite binary hosting (native musl ELF execution) | not yet | **done** (python3.14 + node24 on device) |
@@ -43,11 +43,11 @@ route to a `kimi_host_syscall` dispatcher; everything above is unchanged.
 | Avatar marketplace tab: remote VRM catalog, install, per-app model switching ([docs/pet-avatars.md](docs/pet-avatars.md)) | done | done |
 
 **Desktop Lite achieved natively on Android.** Because the Android host *is* a
-Linux kernel, the libOS runs dynamic musl ELF guests directly — a forked child
+Linux kernel, the libOS runs dynamic musl ELF guests directly ??a forked child
 maps the exe + `ld-musl` (`mmap(NULL)`), builds a SysV auxv/stack, and jumps to
 the interpreter; the guest's real `svc #0` syscalls are serviced by the device
 kernel (threads/futex/epoll/sockets/dlopen/`/proc` all native, no ABI emulation).
-Three platform mitigations make it work: a SIGSYS→ENOSYS shim (seccomp probes),
+Three platform mitigations make it work: a SIGSYS?NOSYS shim (seccomp probes),
 targetSdk 28 (`untrusted_app_27` W^X/execve), and 4 KiB pages. CPython 3.14.10
 and Node v24.22.3 verified executing on the Andarium device. Full design, the
 bionic-sigchain/TLS bug that blocked Node, and build/deploy steps:
@@ -67,7 +67,7 @@ KVM); `spes` needs vendor firmware/Linux drivers for most peripherals.
 | # | Milestone | QEMU | spes |
 |---|---|---|---|
 | 1 | Boot chain accepts a dev image | done (raw ELF `-kernel`) | blocked: locked bootloader |
-| 2 | ARM64 entry executes (EL2→EL1 drop for UTM) | done | - |
+| 2 | ARM64 entry executes (EL2?L1 drop for UTM) | done | - |
 | 3 | Early debug output | done (PL011 UART) | needs UART/fb path |
 | 4 | Discover/map RAM | done (DTB + PFA) | needs khaje DTB |
 | 5 | Interrupt controller + timer | done (GICv3, CNTP) | needs khaje addresses |
@@ -75,12 +75,12 @@ KVM); `spes` needs vendor firmware/Linux drivers for most peripherals.
 | 7 | Display | done (ramfb) | needs panel/DSI |
 | 8 | Input | keyboard + tablet (virtio-input) | needs touch controller |
 | 9 | Persistent storage | done (virtio-blk + KimiFS) | needs UFS + partitions |
-| 10–17 | USB / battery / GPU / Wi-Fi / audio / sensors / camera / cellular | n/a in QEMU | need vendor firmware/blobs |
+| 10??7 | USB / battery / GPU / Wi-Fi / audio / sensors / camera / cellular | n/a in QEMU | need vendor firmware/blobs |
 
-`spes` milestones 10–17 realistically require reusing vendor binaries; documented
+`spes` milestones 10??7 realistically require reusing vendor binaries; documented
 up front rather than promised. See [docs/hardware.md](docs/hardware.md).
 
-### Kernel foundations (Ph1–40, all done on QEMU)
+### Kernel foundations (Ph1??0, all done on QEMU)
 
 Per-process TTBR0 address spaces; PIDs/states/reaping; `spawn`/`exec`/`wait`
 (no `fork`); fd tables + safe teardown; VFS (RamFS + KimiFS on virtio-blk,
@@ -91,26 +91,26 @@ uptime; PE32+ loader (9 `kernel32` imports); `brk` heaps + user `GlobalAlloc`;
 `ps`/`kill`; rename; PL031 rtc; stat; virtio-keyboard + tablet input ring;
 double-buffered 1080p Nothing/Material-3 phone GUI with 12 interactive apps;
 virtio-net + smoltcp (DHCP/DNS/TCP) + mini browser; APK inspector; mini-Dalvik
-DEX interpreter; shared CLI/Terminal shell; touch→display latency instrumentation
+DEX interpreter; shared CLI/Terminal shell; touch?isplay latency instrumentation
 + dirty-rect optimisation. Full detail: [docs/phases.md](docs/phases.md).
 
 ## History: the pivots
 
-1. **Ph1–44 — bare-metal kernel + phone GUI.** A working ARM64 OS on QEMU.
-2. **Android APK compatibility — abandoned.** APK inspector (Ph45) + mini-Dalvik
+1. **Ph1??4 ??bare-metal kernel + phone GUI.** A working ARM64 OS on QEMU.
+2. **Android APK compatibility ??abandoned.** APK inspector (Ph45) + mini-Dalvik
    (Ph46) shipped and verified, but Play-Store apps need the full Android runtime
-   (Bionic/ART/framework/Binder) — team-scale.
+   (Bionic/ART/framework/Binder) ??team-scale.
    [docs/android-feasibility.md](docs/android-feasibility.md).
-3. **Ph47+ — Desktop Lite adopted as the goal (WSL1 model).** A Linux
+3. **Ph47+ ??Desktop Lite adopted as the goal (WSL1 model).** A Linux
    syscall-translation layer (`src/linux.rs`) ran static Linux binaries
    (musl/glibc, BusyBox 402 applets) and native Rust apps on the kernel; kpkg
-   package manager; ~0.4 s boot. This proved the model — the first implementation,
+   package manager; ~0.4 s boot. This proved the model ??the first implementation,
    inside QEMU, with its emulation and display-latency costs.
-4. **Library-OS — Desktop Lite done efficiently (current).** The same userland as
+4. **Library-OS ??Desktop Lite done efficiently (current).** The same userland as
    a native library on iOS/Android: no QEMU, native speed, host FS/net. The
    three-primitive `cfg` gate made the port a dispatcher implementation, not an
    OS rewrite. The JIT ELF loader + host-side Linux syscall translation bring the
-   Desktop Lite binary-hosting capability natively to the device — the goal,
+   Desktop Lite binary-hosting capability natively to the device ??the goal,
    achieved the efficient way.
 
 ## Next
@@ -119,10 +119,10 @@ Priority is the library-OS product; kernel items continue as the foundation.
 
 1. **On-device verification.** Android done (Andarium SDK 37: GUI render+touch,
    FS/net, and native python3.14/node24 guests). iOS still pending hardware.
-2. **Desktop Lite natively — Android DONE** ([docs/desktop-lite-native.md](docs/desktop-lite-native.md)):
+2. **Desktop Lite natively ??Android DONE** ([docs/desktop-lite-native.md](docs/desktop-lite-native.md)):
    a forked child maps dynamic musl ELFs and runs them on the device kernel
-   (no ABI emulation — Android *is* Linux). Remaining: port the loader to iOS
-   (no `fork`, stricter JIT/W^X — StikDebug-style enablement); wire
+   (no ABI emulation ??Android *is* Linux). Remaining: port the loader to iOS
+   (no `fork`, stricter JIT/W^X ??StikDebug-style enablement); wire
    `run /disk/<binary>` / a Terminal app to `nativeRunElf`; stdin/REPL pipes;
    production hardening against the phantom-process killer (`:guest` registered
    process); 16 KiB-page sysroot. The QEMU-path `src/linux.rs` ABI growth is now
@@ -131,12 +131,13 @@ Priority is the library-OS product; kernel items continue as the foundation.
    (HTTPS browser/kpkg), background audio, performance/battery tuning of the
    render+input loop.
 4. **3D pet follow-ups** ([docs/pet-avatars.md](docs/pet-avatars.md)):
-   **multi-skin support** (the blocker for many VRoid avatars — face/body/hair as
-   three skins), then per-model orientation override, Draco/meshopt geometry and
-   JPEG texture decode. Separately, the pet's repaint cost is dominated by the
-   full-width wallpaper `memcpy`, not by 3D — fix the compositor dirty rects.
+   multi-skin support is **done** — face/body/hair split VRoid avatars render
+   correctly now. Next: glTF animation playback, a per-model orientation override,
+   and Draco/meshopt geometry plus JPEG texture decode. Separately, the pet's
+   repaint cost is dominated by the full-width wallpaper `memcpy`, not by 3D — fix
+   the compositor dirty rects.
 5. **Publish releases** (iOS `.ipa`, Android APK) out of draft once verified.
-6. Kernel: VirtIO-GPU `attach_backing` debug → staged accelerated backends; SMP
+6. Kernel: VirtIO-GPU `attach_backing` debug ??staged accelerated backends; SMP
    scheduling (per-CPU runqueues, GIC redistributor, timer/IPIs).
 7. Kernel: Linux ABI growth (fork/execve, threads/futex/epoll, sockets) for the
    QEMU/Desktop-Lite path.

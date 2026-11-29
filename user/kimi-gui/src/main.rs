@@ -721,6 +721,8 @@ struct Ui {
     /// True while waiting for the picker to deliver a 3D model.
     pet3d_busy: bool,
     pet3d_poll_ms: u64,
+    /// Last tap on the 3D pet, for double-tap detection.
+    pet_last_tap: u64,
 }
 
 impl Ui {
@@ -764,6 +766,7 @@ impl Ui {
             pet_poll_ms: 0,
             pet3d_busy: false,
             pet3d_poll_ms: 0,
+            pet_last_tap: 0,
         }
     }
 
@@ -1949,7 +1952,13 @@ fn tapped(screen: &Screen, ui: &mut Ui, point: (i64, i64), clock: [u64; 7]) {
                         && point.1 >= ry
                         && point.1 < ry + rh
                     {
-                        ui.pet.tap(k::uptime_ms(), point.0 < rx + rw / 2);
+                        let now = k::uptime_ms();
+                        if now.saturating_sub(ui.pet_last_tap) < 350 {
+                            // Second tap in quick succession: spin once.
+                            pet3d::spin();
+                        }
+                        ui.pet_last_tap = now;
+                        ui.pet.tap(now, point.0 < rx + rw / 2);
                         pet3d::bounce();
                         ui.paint_bg = true;
                         render(screen, ui, clock);
@@ -2872,7 +2881,7 @@ fn draw_home(
             pet3d::update_pose(ui.pet.state(), (t as f32) * 0.001);
             pet3d::update_expressions((t as f32) * 0.001);
             // Gentle sway around the front instead of a constant spin, so the face stays visible.
-            let yaw = crate::k3d::sin((t as f32) * 0.0004) * 0.34;
+            let yaw = crate::k3d::sin((t as f32) * 0.0004) * 0.34 + pet3d::spin_yaw(t);
             pet3d::draw(screen, px, py, wid, hgt, yaw, 0.02);
         } else if ui.pet.valid {
             let (ax, ay) = ui.pet.clamped_anchor(

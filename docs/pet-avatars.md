@@ -84,6 +84,22 @@ expression presets (and glTF shape-key names) onto three behaviours: automatic
 blink every four seconds, a happy reaction for ~0.7 s after a tap, and whatever
 the state machine asks for.
 
+### Interaction
+
+The GUI input model is tap-only — there are no drag or move events to hook — so
+every interaction is expressed as taps:
+
+| Input | Reaction |
+|---|---|
+| Tap the pet | state machine reacts, happy expression, hop (bounce) |
+| Tap left / right half | reaction biased to that side |
+| **Double tap** (two taps < 350 ms) | one full eased 360° spin |
+| Size slider | rescales the pet, persisted to `/disk/config.cfg` |
+
+The spin is time-driven, not frame-driven: `pet3d::spin` records a start time and
+`spin_yaw` returns an ease-out-cubic revolution, so it stays correct regardless of
+the repaint rate.
+
 ## 3. Installing models
 
 Three routes, all ending in `/disk/pet/models`:
@@ -134,14 +150,20 @@ textures. Use it when a raw model misbehaves.
 | glTF 2.0 / GLB, VRM 0.x and 1.0 humanoid maps | supported |
 | Sparse accessors, morph targets, 4-weight LBS | supported |
 | PNG textures (any size, non-interlaced, 8-bit RGB/RGBA) | supported, downsampled to 128 px |
-| **Multiple skins per file** | **not supported** — only the first skin is used |
+| **Multiple skins per file** | **supported** (up to 8) — each primitive uses its own skin |
 | Draco / meshopt compressed geometry | not supported |
 | JPEG / WebP / KTX2 textures; 16-bit, palette, interlaced PNG | skipped (material base colour kept) |
 | Animations, MToon shading | not parsed (unlit fallback) |
 
-The multi-skin gap is the important one: VRoid exports commonly split face, body
-and hair into three skins, and such a file currently renders incorrectly. Test
-each new avatar before trusting it.
+VRoid Studio exports split face, body and hair into three skins; that is handled —
+the skin comes from the node that references the mesh, and each primitive carries
+its own joint base.
+
+Arena caps are a budget, not a wall: a file that overruns them (a 90-primitive
+avatar that references 664k vertices because every material split repeats the same
+POSITION accessor) loads with the primitives that fit instead of failing. Expect a
+*partial* character rather than an error — run such models through
+`tools/blender/vrm_to_kimios.py`, which merges and decimates them properly.
 
 ## 5. Verifying a model without a device
 

@@ -103,6 +103,36 @@ static mut LOAD_ATTEMPTED: bool = false;
 /// Timestamp of the last tap, used for the hop animation.
 static mut BOUNCE_START: u64 = 0;
 static mut ARM_LIFT: f32 = 0.0;
+/// Start time of the double-tap spin, or 0 when idle.
+static mut SPIN_START: u64 = 0;
+
+/// Begin a full-turn spin (double tap on the pet).
+pub fn spin() {
+    unsafe {
+        SPIN_START = k::uptime_ms();
+    }
+}
+
+/// Extra yaw contributed by an in-progress spin: one eased revolution.
+pub fn spin_yaw(now_ms: u64) -> f32 {
+    let start = unsafe { SPIN_START };
+    if start == 0 {
+        return 0.0;
+    }
+    const DUR_MS: f32 = 900.0;
+    let dt = now_ms.saturating_sub(start) as f32;
+    if dt >= DUR_MS {
+        unsafe {
+            SPIN_START = 0;
+        }
+        return 0.0;
+    }
+    let p = dt / DUR_MS;
+    // Ease-out cubic, so it settles rather than stopping dead.
+    let inv = 1.0 - p;
+    let eased = 1.0 - inv * inv * inv;
+    core::f32::consts::PI * 2.0 * eased
+}
 
 /// Trigger a short hop so tapping the 3D pet visibly responds.
 pub fn bounce() {
