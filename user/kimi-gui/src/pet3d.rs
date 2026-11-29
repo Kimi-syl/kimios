@@ -105,6 +105,28 @@ static mut BOUNCE_START: u64 = 0;
 static mut ARM_LIFT: f32 = 0.0;
 /// Start time of the double-tap spin, or 0 when idle.
 static mut SPIN_START: u64 = 0;
+/// Yaw the user set by dragging the pet, added to the idle sway.
+static mut USER_YAW: f32 = 0.0;
+
+/// Set the drag-controlled yaw (radians, wrapped to +/- PI).
+pub fn set_user_yaw(yaw: f32) {
+    let mut y = yaw;
+    let tau = core::f32::consts::PI * 2.0;
+    while y > core::f32::consts::PI {
+        y -= tau;
+    }
+    while y < -core::f32::consts::PI {
+        y += tau;
+    }
+    unsafe {
+        USER_YAW = y;
+    }
+}
+
+/// Current drag-controlled yaw.
+pub fn user_yaw() -> f32 {
+    unsafe { USER_YAW }
+}
 
 /// Begin a full-turn spin (double tap on the pet).
 pub fn spin() {

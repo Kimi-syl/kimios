@@ -723,6 +723,8 @@ struct Ui {
     pet3d_poll_ms: u64,
     /// Last tap on the 3D pet, for double-tap detection.
     pet_last_tap: u64,
+    /// Active pet drag: (touch x at press, yaw at press).
+    pet_drag: Option<(i64, f32)>,
 }
 
 impl Ui {
@@ -767,6 +769,7 @@ impl Ui {
             pet3d_busy: false,
             pet3d_poll_ms: 0,
             pet_last_tap: 0,
+            pet_drag: None,
         }
     }
 
@@ -1425,6 +1428,14 @@ fn handle(screen: &Screen, ui: &mut Ui, event: k::InputEvent, clock: [u64; 7]) -
     match (event.kind, event.code) {
         (k::EV_ABS, k::ABS_X) => {
             ui.touch.0 = scale(event.value, width);
+            // Dragging the pet rotates it: horizontal travel maps to yaw.
+            if let Some((start_x, base_yaw)) = ui.pet_drag {
+                let dx = (ui.touch.0 - start_x) as f32;
+                pet3d::set_user_yaw(base_yaw + dx * 0.02);
+                ui.paint_bg = true;
+                render(screen, ui, clock);
+                return true;
+            }
             if drag_move(screen, ui, clock) {
                 return true;
             }
@@ -1502,6 +1513,24 @@ fn handle(screen: &Screen, ui: &mut Ui, event: k::InputEvent, clock: [u64; 7]) -
         }
         (k::EV_KEY, k::BTN_LEFT) | (k::EV_KEY, k::BTN_TOUCH) => {
             if event.value == 0 {
+                // Finish a pet rotation drag: a near-still release is a tap.
+                if let Some((start_x, _base_yaw)) = ui.pet_drag.take() {
+                    let moved = (ui.touch.0 - start_x).abs();
+                    ui.press = None;
+                    ui.gesture.active = false;
+                    if moved < 6 {
+                        let now = k::uptime_ms();
+                        if now.saturating_sub(ui.pet_last_tap) < 350 {
+                            pet3d::spin();
+                        }
+                        ui.pet_last_tap = now;
+                        ui.pet.tap(now, ui.touch.0 < start_x);
+                        pet3d::bounce();
+                    }
+                    ui.paint_bg = true;
+                    render(screen, ui, clock);
+                    return true;
+                }
                 if ui.scene == Scene::App(AppKind::Browser) && !ui.shade {
                     let point = app_point(screen, ui.touch);
                     apps::browser_touch_up(&mut ui.apps, point);
@@ -1608,6 +1637,19 @@ fn handle(screen: &Screen, ui: &mut Ui, event: k::InputEvent, clock: [u64; 7]) -
                     mode: GMode::None,
                     long_tried: false,
                 };
+                // Pressing on the 3D pet starts a rotation drag instead of any
+                // other gesture: the pet is a 3D object, so dragging turns it.
+                if ui.scene == Scene::Home && ui.settings.pet && ui.settings.pet3d {
+                    let (rx, ry, rw, rh) = pet3d_rect(width, height, 0);
+                    if ui.touch.0 >= rx
+                        && ui.touch.0 < rx + rw
+                        && ui.touch.1 >= ry
+                        && ui.touch.1 < ry + rh
+                    {
+                        ui.pet_drag = Some((ui.touch.0, pet3d::user_yaw()));
+                        ui.gesture.mode = GMode::Consumed;
+                    }
+                }
                 if ui.scene != Scene::Lock && !ui.shade {
                     let bottom_band = height - 60;
                     if ui.touch.1 >= bottom_band {
@@ -2881,7 +2923,9 @@ fn draw_home(
             pet3d::update_pose(ui.pet.state(), (t as f32) * 0.001);
             pet3d::update_expressions((t as f32) * 0.001);
             // Gentle sway around the front instead of a constant spin, so the face stays visible.
-            let yaw = crate::k3d::sin((t as f32) * 0.0004) * 0.34 + pet3d::spin_yaw(t);
+            let yaw = crate::k3d::sin((t as f32) * 0.0004) * 0.34
+                + pet3d::spin_yaw(t)
+                + pet3d::user_yaw();
             pet3d::draw(screen, px, py, wid, hgt, yaw, 0.02);
         } else if ui.pet.valid {
             let (ax, ay) = ui.pet.clamped_anchor(
