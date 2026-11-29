@@ -333,7 +333,10 @@ fn fetch_page(query: &str) -> bool {
     let Ok(url) = core::str::from_utf8(&url[..n]) else {
         return false;
     };
-    k::fetch_hdr(url, CACHE, "X-Api-Version", "11").is_some()
+    let _ = k::fetch_ex(
+        "GET", url, CACHE, "", &[("X-Api-Version", "11")], false, "",
+    ).is_some();
+    parse_page() > 0
 }
 
 /// Fetch the first page of the Hub catalog, replacing whatever was loaded.

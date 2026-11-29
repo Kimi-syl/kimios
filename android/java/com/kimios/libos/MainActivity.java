@@ -102,6 +102,15 @@ public class MainActivity extends Activity
             }, "kimi-oauth").start();
             return;
         }
+        if (intent.getStringExtra("vroiddl") != null) {
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    int r = KimiBridge.nativeVroidDownload();
+                    android.util.Log.i("KimiOS-guest", "vroid download start=" + r);
+                }
+            }, "kimi-vroiddl").start();
+            return;
+        }
         if (intent.getStringExtra("sys") != null) {            new Thread(new Runnable() {
                 @Override public void run() { KimiBridge.nativeSysTest(); }
             }, "kimi-sys").start();

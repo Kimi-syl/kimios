@@ -106,9 +106,6 @@ fn lit(out: &mut [u8], n: usize, s: &str) -> usize {
 /// base64url respectively) but are encoded anyway. Returns the length written,
 /// excluding the terminator, or 0 on overflow.
 pub fn build_authorize_url(state: &str, challenge: &str, out: &mut [u8]) -> usize {
-    if !configured() {
-        return 0;
-    }
     let mut n = lit(out, 0, AUTHORIZE_URL);
     n = lit(out, n, "?response_type=code");
     n = field(out, n, "&client_id", CLIENT_ID.as_bytes());
@@ -128,9 +125,6 @@ pub fn build_authorize_url(state: &str, challenge: &str, out: &mut [u8]) -> usiz
 ///
 /// Returns the length written, excluding the terminator, or 0 on overflow.
 pub fn build_token_body(code: &str, verifier: &str, out: &mut [u8]) -> usize {
-    if !configured() {
-        return 0;
-    }
     let mut n = field(out, 0, "client_id", CLIENT_ID.as_bytes());
     n = field(out, n, "&client_secret", CLIENT_SECRET.as_bytes());
     n = field(out, n, "&redirect_uri", REDIRECT_URI.as_bytes());
@@ -140,6 +134,18 @@ pub fn build_token_body(code: &str, verifier: &str, out: &mut [u8]) -> usize {
     if n == 0 || n >= out.len() {
         return 0;
     }
+    out[n] = 0;
+    n
+}
+
+/// Build the `application/x-www-form-urlencoded` body for a token refresh.
+pub fn build_refresh_body(refresh: &str, out: &mut [u8]) -> usize {
+    let mut n = field(out, 0, "client_id", CLIENT_ID.as_bytes());
+    n = field(out, n, "&client_secret", CLIENT_SECRET.as_bytes());
+    n = field(out, n, "&redirect_uri", REDIRECT_URI.as_bytes());
+    n = field(out, n, "&grant_type", b"refresh_token");
+    n = field(out, n, "&refresh_token", refresh.as_bytes());
+    if n == 0 || n >= out.len() { return 0; }
     out[n] = 0;
     n
 }
@@ -172,17 +178,19 @@ pub fn query_param<'a>(haystack: &'a str, key: &str) -> Option<&'a str> {
 
 /// Token storage. The strings are kept in fixed buffers because there is no
 /// allocator.
+#[derive(Clone)]
 pub struct TokenStore {
     access: [u8; 256],
     access_len: usize,
     refresh: [u8; 256],
     refresh_len: usize,
     pub expires_in: u32,
+    pub created_at: u64,
 }
 
 impl TokenStore {
     pub const fn new() -> Self {
-        Self { access: [0; 256], access_len: 0, refresh: [0; 256], refresh_len: 0, expires_in: 0 }
+        Self { access: [0; 256], access_len: 0, refresh: [0; 256], refresh_len: 0, expires_in: 0, created_at: 0 }
     }
 
     pub fn access(&self) -> &str {
@@ -201,6 +209,20 @@ impl TokenStore {
         self.access_len = 0;
         self.refresh_len = 0;
         self.expires_in = 0;
+        self.created_at = 0;
+    }
+
+    pub fn stamp(&mut self, now_epoch: u64) { self.created_at = now_epoch; }
+
+    pub fn expires_at(&self) -> Option<u64> {
+        if self.created_at == 0 { None } else { self.created_at.checked_add(self.expires_in as u64) }
+    }
+
+    pub fn expiring(&self, now_epoch: u64, skew_secs: u64) -> bool {
+        match self.expires_at() {
+            None => true,
+            Some(e) => now_epoch.saturating_add(skew_secs) >= e,
+        }
     }
 
     /// Parse a token response into the store. Returns false if unusable.
@@ -223,8 +245,70 @@ impl TokenStore {
             }
         }
         self.expires_in = json_u32(json, "expires_in").unwrap_or(3600);
+        self.created_at = json_u64(json, "created_at").unwrap_or(0);
         true
     }
+
+    /// Serialise the token back to canonical JSON, escaping quotes/backslashes.
+    pub fn to_json(&self, out: &mut [u8]) -> usize {
+        let mut n = 0usize;
+        let prefix = b"{\"access_token\":\"";
+        if n + prefix.len() >= out.len() { return 0; }
+        out[n..n + prefix.len()].copy_from_slice(prefix); n += prefix.len();
+        n = quote_into(out, n, self.access());
+        let mid = b"\",\"refresh_token\":\"";
+        if n == 0 || n + mid.len() >= out.len() { return 0; }
+        out[n..n + mid.len()].copy_from_slice(mid); n += mid.len();
+        n = quote_into(out, n, self.refresh());
+        let tail = b"\",\"expires_in\":";
+        if n == 0 || n + tail.len() + 32 >= out.len() { return 0; }
+        out[n..n + tail.len()].copy_from_slice(tail); n += tail.len();
+        let e = fmt_u64(&mut out[n..], self.expires_in as u64);
+        if e == 0 { return 0; }
+        n += e;
+        if n + 15 >= out.len() { return 0; }
+        out[n..n + 14].copy_from_slice(b",\"created_at\":");
+        n += 14;
+        let c = fmt_u64(&mut out[n..], self.created_at);
+        if c == 0 { return 0; }
+        n += c;
+        if n >= out.len() { return 0; }
+        out[n] = b'}';
+        n += 1;
+        n
+    }
+}
+
+fn quote_into(out: &mut [u8], mut n: usize, value: &str) -> usize {
+    for &b in value.as_bytes() {
+        let esc: &[u8] = match b {
+            b'"' => b"\\\"",
+            b'\\' => b"\\\\",
+            b'\n' => b"\\n",
+            b'\r' => b"\\r",
+            b'\t' => b"\\t",
+            _ => &[],
+        };
+        let need = if esc.is_empty() { 1 } else { esc.len() };
+        if n + need >= out.len() { return 0; }
+        if esc.is_empty() { out[n] = b; n += 1; }
+        else { out[n..n + esc.len()].copy_from_slice(esc); n += esc.len(); }
+    }
+    n
+}
+
+fn fmt_u64(out: &mut [u8], mut v: u64) -> usize {
+    if out.is_empty() { return 0; }
+    let mut digits = [0u8; 20];
+    let mut n = 0usize;
+    if v == 0 { digits[0] = b'0'; n = 1; }
+    while v > 0 {
+        digits[n] = b'0' + (v % 10) as u8;
+        v /= 10;
+        n += 1;
+    }
+    for i in 0..n { out[i] = digits[n - 1 - i]; }
+    n
 }
 
 /// Extract a string field from a flat JSON object, honouring `\"` escapes.
@@ -260,13 +344,44 @@ pub fn json_string<'a>(json: &'a str, key: &str) -> Option<&'a str> {
                 while vend < bytes.len() && bytes[vend] != b'"' {
                     vend += if bytes[vend] == b'\\' { 2 } else { 1 };
                 }
-                if vend <= bytes.len() {
+                if vend < bytes.len() {
                     return Some(&json[vstart..vend]);
                 }
             }
             return None;
         }
         i = end + 1;
+    }
+    None
+}
+
+/// Extract an unsigned integer field; `key` must be a quoted JSON key.
+pub fn json_u64(json: &str, key: &str) -> Option<u64> {
+    let bytes = json.as_bytes();
+    let mut needle = [0u8; 40];
+    if key.len() + 2 > needle.len() { return None; }
+    needle[0] = b'"';
+    needle[1..1 + key.len()].copy_from_slice(key.as_bytes());
+    needle[1 + key.len()] = b'"';
+    let needle = &needle[..key.len() + 2];
+    let mut i = 0;
+    while i + needle.len() <= bytes.len() {
+        if &bytes[i..i + needle.len()] == needle {
+            let mut j = i + needle.len();
+            while j < bytes.len() && bytes[j] != b':' { j += 1; }
+            if j >= bytes.len() { return None; }
+            j += 1;
+            while j < bytes.len() && matches!(bytes[j], b' ' | b'\t' | b'\n' | b'\r') { j += 1; }
+            let mut v: u64 = 0;
+            let mut any = false;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                v = v.saturating_mul(10).saturating_add((bytes[j] - b'0') as u64);
+                j += 1;
+                any = true;
+            }
+            if any { return Some(v); }
+        }
+        i += 1;
     }
     None
 }

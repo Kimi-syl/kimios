@@ -705,6 +705,67 @@ pub fn fetch_post(
     if r == ERROR { None } else { Some(r) }
 }
 
+/// General HTTP(S) request used by the VRoid Hub license flow.
+///
+/// `method` is `GET`, `POST` or `DELETE`; `body` is only meaningful for POST.
+/// Up to four `(name, value)` request headers may be supplied — the license
+/// POST needs `Authorization`, `X-Api-Version` **and** `Content-Type` at once,
+/// which the single-header `fetch_hdr`/`fetch_post` helpers cannot express.
+///
+/// `follow=false` is mandatory when fetching a presigned redirect: the bearer
+/// token must never be forwarded to the CDN. When `headers_out` names a
+/// `/disk/...` path, the response status and headers (notably `Location`) are
+/// written there as `STATUS <code>\n` followed by `Name: value\n` lines — even
+/// for non-2xx replies, which is the only way to see a 302.
+///
+/// Returns bytes written on 2xx, None otherwise. Host-only.
+pub fn fetch_ex(
+    method: &str,
+    url: &str,
+    dest: &str,
+    body: &str,
+    headers: &[(&str, &str)],
+    follow: bool,
+    headers_out: &str,
+) -> Option<u64> {
+    let mut n = [0u64; 4];
+    let mut v = [0u64; 4];
+    let mut nl = [0u64; 4];
+    let mut vl = [0u64; 4];
+    for (i, (name, value)) in headers.iter().take(4).enumerate() {
+        if name.is_empty() { continue; }
+        n[i] = name.as_ptr() as u64; nl[i] = name.len() as u64;
+        v[i] = value.as_ptr() as u64; vl[i] = value.len() as u64;
+    }
+    #[repr(C)]
+    struct Req {
+        mp: u64, ml: u64,
+        up: u64, ul: u64,
+        dp: u64, dl: u64,
+        bp: u64, bl: u64,
+        n0p: u64, n0l: u64, v0p: u64, v0l: u64,
+        n1p: u64, n1l: u64, v1p: u64, v1l: u64,
+        n2p: u64, n2l: u64, v2p: u64, v2l: u64,
+        n3p: u64, n3l: u64, v3p: u64, v3l: u64,
+        follow: u64,
+        hp: u64, hl: u64,
+    }
+    let req = Req {
+        mp: method.as_ptr() as u64, ml: method.len() as u64,
+        up: url.as_ptr() as u64, ul: url.len() as u64,
+        dp: dest.as_ptr() as u64, dl: dest.len() as u64,
+        bp: body.as_ptr() as u64, bl: body.len() as u64,
+        n0p: n[0], n0l: nl[0], v0p: v[0], v0l: vl[0],
+        n1p: n[1], n1l: nl[1], v1p: v[1], v1l: vl[1],
+        n2p: n[2], n2l: nl[2], v2p: v[2], v2l: vl[2],
+        n3p: n[3], n3l: nl[3], v3p: v[3], v3l: vl[3],
+        follow: if follow { 1 } else { 0 },
+        hp: headers_out.as_ptr() as u64, hl: headers_out.len() as u64,
+    };
+    let r = syscall3(SYS_FETCH_EX, &req as *const _ as u64, 0, 0);
+    if r == ERROR { None } else { Some(r) }
+}
+
 /// Local device time: `[epoch, year, month, day, hour, minute, second,
 /// weekday (0=Sunday), tz_offset_minutes]`. Host-only (None on bare metal).
 pub fn local_time() -> Option<[u64; 9]> {
@@ -799,6 +860,9 @@ pub const SYS_UI_READ: u64 = 60;
 pub const SYS_FETCH_HDR: u64 = 61;
 /// POST a form body to a URL with one extra request header (name, value).
 pub const SYS_FETCH_POST: u64 = 62;
+/// General-purpose HTTP(S) request with up to four headers, a method, and
+/// optional redirect following (used by the VRoid Hub license flow).
+pub const SYS_FETCH_EX: u64 = 63;
 
 /// Instant UI-element snapshot from the host accessibility layer (Android
 /// AccessibilityService). Writes a text snapshot into `out`; returns the byte

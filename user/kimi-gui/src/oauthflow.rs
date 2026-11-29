@@ -11,7 +11,7 @@
 //! persistence: it holds `access_token` and `refresh_token`, so a restart just
 //! re-parses it in `init()`.
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use libkimi as k;
 
@@ -24,6 +24,8 @@ const PENDING: &str = "/disk/pet/oauth_pending.txt";
 const CALLBACK: &str = "/disk/oauth_callback.txt";
 /// The token endpoint's response, kept verbatim.
 const TOKEN: &str = "/disk/pet/oauth_token.json";
+const TOKEN_NEW: &str = "/disk/pet/oauth_token.new";
+const REFRESH_HDRS: &str = "/disk/pet/oauth_refresh_headers.txt";
 /// The authorize URL we last opened, so it can be inspected or replayed.
 const URL_FILE: &str = "/disk/pet/oauth_url.txt";
 
@@ -63,6 +65,58 @@ static mut URL: [u8; oauth::AUTHORIZE_MAX] = [0; oauth::AUTHORIZE_MAX];
 static mut BODY: [u8; oauth::TOKEN_BODY_MAX] = [0; oauth::TOKEN_BODY_MAX];
 static mut ERROR: [u8; ERROR_MAX] = [0; ERROR_MAX];
 static mut ERROR_LEN: usize = 0;
+/// Boot time as reported by the monotonic clock, used to expire the access
+/// token a little before the server does. 0 until `init()` succeeds.
+static TOKEN_AT_MS: AtomicU64 = AtomicU64::new(0);
+const REFRESH_SKEW_SECS: u64 = 60;
+const REFRESH_RETRY_MS: u64 = 30_000;
+const REFRESH_FAIL_LIMIT: u32 = 3;
+static REFRESH_ATTEMPT_MS: AtomicU64 = AtomicU64::new(0);
+static REFRESH_FAILS: AtomicU32 = AtomicU32::new(0);
+static REFRESH_FAIL: AtomicU32 = AtomicU32::new(0);
+// 0 idle, 1 in-flight, 2 backoff, 3 terminal.
+static REFRESH_PHASE: AtomicU32 = AtomicU32::new(0);
+
+fn epoch_secs() -> u64 {
+    if let Some(t) = k::local_time() { return t[0]; }
+    if let Some(t) = k::rtc() { return t[0]; }
+    0
+}
+
+pub fn token_expiring_soon() -> bool {
+    if status() != Status::SignedIn { return false; }
+    if unsafe { TOKENS.refresh() }.is_empty() { return false; }
+    let now = epoch_secs();
+    if now != 0 && unsafe { TOKENS.created_at != 0 } {
+        return unsafe { TOKENS.expiring(now, REFRESH_SKEW_SECS) };
+    }
+    // Legacy token or no wall clock: fall back to the boot-relative stamp.
+    if unsafe { TOKENS.created_at == 0 } { return true; }
+    let elapsed = k::uptime_ms().saturating_sub(TOKEN_AT_MS.load(Ordering::Relaxed));
+    let lifetime = unsafe { TOKENS.expires_in as u64 } * 1000;
+    elapsed >= lifetime.saturating_sub(REFRESH_SKEW_SECS * 1000)
+}
+
+fn status_code(hdrs: &str) -> u32 {
+    for line in hdrs.lines() {
+        if let Some(code) = line.strip_prefix("STATUS ") {
+            if let Ok(v) = code.trim().parse::<u32>() { return v; }
+        }
+    }
+    0
+}
+
+fn token_request(body: &str, dest: &str, headers_out: &str) -> Option<u64> {
+    k::fetch_ex(
+        "POST", oauth::TOKEN_URL, dest, body,
+        &[
+            ("Content-Type", "application/x-www-form-urlencoded"),
+            ("X-Api-Version", "11"),
+            ("Accept", "application/json"),
+        ],
+        false, headers_out,
+    )
+}
 
 fn set(status: u32) {
     STATUS.store(status, Ordering::Relaxed);
@@ -122,7 +176,140 @@ pub fn init() {
     }
     let json = core::str::from_utf8(&buf[..count]).unwrap_or("");
     let parsed = unsafe { TOKENS.parse(json) };
+    if parsed {
+        TOKEN_AT_MS.store(k::uptime_ms(), Ordering::Relaxed);
+    }
     set(if parsed { S_SIGNED_IN } else { S_SIGNED_OUT });
+}
+
+fn perform_refresh(force: bool) -> bool {
+    if status() != Status::SignedIn { return false; }
+    if REFRESH_PHASE.load(Ordering::Relaxed) == 1 { return false; }
+    let refresh = unsafe { TOKENS.refresh() };
+    if refresh.is_empty() || unsafe { !TOKENS.valid() } { return false; }
+    if !force && !token_expiring_soon() { return false; }
+    if !force {
+        let fails = REFRESH_FAILS.load(Ordering::Relaxed);
+        let backoff = REFRESH_RETRY_MS << fails.min(4);
+        let last = REFRESH_ATTEMPT_MS.load(Ordering::Relaxed);
+        if last != 0 && k::uptime_ms().saturating_sub(last) < backoff { return false; }
+    }
+
+    REFRESH_PHASE.store(1, Ordering::Relaxed);
+    REFRESH_ATTEMPT_MS.store(k::uptime_ms(), Ordering::Relaxed);
+    let body_len = oauth::build_refresh_body(refresh, unsafe { &mut BODY });
+    if body_len == 0 {
+        REFRESH_PHASE.store(0, Ordering::Relaxed);
+        return false;
+    }
+    let body = core::str::from_utf8(unsafe { &BODY[..body_len] }).unwrap_or("");
+    k::unlink(TOKEN_NEW);
+    k::unlink(REFRESH_HDRS);
+    let fetched = token_request(body, TOKEN_NEW, REFRESH_HDRS);
+    let mut response = [0u8; RESPONSE_MAX];
+    let got = read_all(TOKEN_NEW, &mut response);
+    let json = core::str::from_utf8(&response[..got]).unwrap_or("");
+    let mut hdrs = [0u8; 512];
+    let hn = read_all(REFRESH_HDRS, &mut hdrs);
+    let code = status_code(core::str::from_utf8(&hdrs[..hn]).unwrap_or(""));
+
+    let mut tmp = unsafe { TOKENS.clone() };
+    let success = fetched.is_some()
+        && tmp.parse(json)
+        && tmp.valid()
+        && oauth::json_string(json, "error").is_none();
+    if success {
+        tmp.stamp(epoch_secs());
+        let n = tmp.to_json(unsafe { &mut BODY });
+        if n > 0 && write_all(TOKEN_NEW, &unsafe { &BODY[..n] }) && k::rename(TOKEN_NEW, TOKEN) {
+            unsafe { TOKENS = tmp; }
+            TOKEN_AT_MS.store(k::uptime_ms(), Ordering::Relaxed);
+            REFRESH_FAILS.store(0, Ordering::Relaxed);
+            REFRESH_FAIL.store(0, Ordering::Relaxed);
+            REFRESH_PHASE.store(0, Ordering::Relaxed);
+            set(S_SIGNED_IN);
+            return true;
+        }
+        REFRESH_FAIL.store(18, Ordering::Relaxed);
+        REFRESH_PHASE.store(3, Ordering::Relaxed);
+        return true;
+    }
+
+    remember_error(json);
+    let err = oauth::json_string(json, "error").unwrap_or("");
+    let definitive = code == 401 || matches!(err, "invalid_grant" | "invalid_client" | "unauthorized_client");
+    if definitive || fetched.is_none() {
+        REFRESH_FAIL.store(if definitive { 15 } else { 13 }, Ordering::Relaxed);
+        REFRESH_PHASE.store(3, Ordering::Relaxed);
+        sign_out();
+        return true;
+    }
+    let fails = REFRESH_FAILS.fetch_add(1, Ordering::Relaxed) + 1;
+    REFRESH_PHASE.store(2, Ordering::Relaxed);
+    if fails >= REFRESH_FAIL_LIMIT {
+        REFRESH_FAIL.store(19, Ordering::Relaxed);
+        REFRESH_PHASE.store(3, Ordering::Relaxed);
+        sign_out();
+    }
+    true
+}
+
+pub fn refresh_if_needed() -> bool { perform_refresh(false) }
+
+/// Force a refresh (e.g. after a 401 from the Hub API).
+pub fn refresh_now() -> bool {
+    if unsafe { TOKENS.refresh() }.is_empty() { return false; }
+    let _ = perform_refresh(true);
+    status() == Status::SignedIn
+}
+
+pub fn refresh_fail_code() -> u32 { REFRESH_FAIL.load(Ordering::Relaxed) }
+
+/// Status line for the Avatars session bar: expiry in whole minutes, or the
+/// current refresh/backoff state. No floating point and no extra requests.
+pub fn session_label(buf: &mut [u8]) -> usize {
+    let text: &[u8] = match status() {
+        Status::Unconfigured => b"Hub: no credentials",
+        Status::SignedOut => b"Hub: signed out",
+        Status::Waiting => b"Hub: waiting for approval",
+        Status::Failed => b"Hub: sign-in failed",
+        Status::SignedIn => {
+            if REFRESH_PHASE.load(Ordering::Relaxed) == 1 {
+                b"Hub: refreshing session..."
+            } else if token_expiring_soon() && REFRESH_PHASE.load(Ordering::Relaxed) == 2 {
+                b"Hub: session stale"
+            } else if token_expiring_soon() {
+                b"Hub: refreshing session..."
+            } else {
+                let now = epoch_secs();
+                let left = unsafe { TOKENS.expires_at() }.unwrap_or(0).saturating_sub(now);
+                let mins = left / 60;
+                let mut n = 0usize;
+                for &b in b"Hub: signed in (" {
+                    if n >= buf.len() { return n; }
+                    buf[n] = b; n += 1;
+                }
+                let mut digits = [0u8; 6];
+                let mut dn = 0usize;
+                let mut v = mins.min(999999);
+                if v == 0 { digits[0] = b'0'; dn = 1; }
+                while v > 0 { digits[dn] = b'0' + (v % 10) as u8; v /= 10; dn += 1; }
+                while dn > 0 {
+                    dn -= 1;
+                    if n >= buf.len() { return n; }
+                    buf[n] = digits[dn]; n += 1;
+                }
+                for &b in b"m left)" {
+                    if n >= buf.len() { return n; }
+                    buf[n] = b; n += 1;
+                }
+                return n;
+            }
+        }
+    };
+    let n = text.len().min(buf.len());
+    buf[..n].copy_from_slice(&text[..n]);
+    n
 }
 
 pub fn status() -> Status {
@@ -310,23 +497,26 @@ pub fn poll() -> Option<bool> {
     }
     let body = core::str::from_utf8(unsafe { &BODY[..body_len] }).unwrap_or("");
 
-    k::unlink(TOKEN);
-    let _ = k::fetch_post(
-        oauth::TOKEN_URL,
-        TOKEN,
-        body,
-        "application/x-www-form-urlencoded",
-        "X-Api-Version",
-        "11",
-    );
+    k::unlink(TOKEN_NEW);
+    k::unlink(REFRESH_HDRS);
+    let _ = token_request(body, TOKEN_NEW, REFRESH_HDRS);
 
     // Even a rejected exchange leaves a body behind, so parse the file rather
     // than trusting the return code.
     let mut response = [0u8; RESPONSE_MAX];
-    let got = read_all(TOKEN, &mut response);
+    let got = read_all(TOKEN_NEW, &mut response);
     let json = core::str::from_utf8(&response[..got]).unwrap_or("");
-    let parsed = unsafe { TOKENS.parse(json) };
+    let mut tmp = unsafe { TOKENS.clone() };
+    let parsed = tmp.parse(json) && tmp.valid();
     if parsed {
+        tmp.stamp(epoch_secs());
+        let n = tmp.to_json(unsafe { &mut BODY });
+        if n == 0 || !write_all(TOKEN_NEW, &unsafe { &BODY[..n] }) || !k::rename(TOKEN_NEW, TOKEN) {
+            fail(10);
+            return Some(false);
+        }
+        unsafe { TOKENS = tmp; }
+        TOKEN_AT_MS.store(k::uptime_ms(), Ordering::Relaxed);
         k::unlink(PENDING);
         set(S_SIGNED_IN);
         Some(true)
@@ -340,11 +530,18 @@ pub fn poll() -> Option<bool> {
 /// Forget the token on this device.
 pub fn sign_out() {
     k::unlink(TOKEN);
+    k::unlink(TOKEN_NEW);
+    k::unlink(REFRESH_HDRS);
     k::unlink(PENDING);
     unsafe {
         TOKENS.clear();
         ERROR_LEN = 0;
     }
     FAIL.store(0, Ordering::Relaxed);
+    TOKEN_AT_MS.store(0, Ordering::Relaxed);
+    REFRESH_ATTEMPT_MS.store(0, Ordering::Relaxed);
+    REFRESH_FAILS.store(0, Ordering::Relaxed);
+    REFRESH_FAIL.store(0, Ordering::Relaxed);
+    REFRESH_PHASE.store(0, Ordering::Relaxed);
     set(if oauth::configured() { S_SIGNED_OUT } else { S_UNCONFIGURED });
 }

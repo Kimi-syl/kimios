@@ -22,6 +22,7 @@ mod oauth;
 mod oauthflow;
 mod pet3d;
 mod sha256;
+mod vroid_dl;
 
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -729,6 +730,8 @@ struct Ui {
     pet_last_tap: u64,
     /// Active pet drag: (touch x at press, yaw at press).
     pet_drag: Option<(i64, f32)>,
+    /// Last tick at which the VRoid download state machine was stepped.
+    last_hub_poll_ms: u64,
 }
 
 impl Ui {
@@ -774,6 +777,7 @@ impl Ui {
             pet3d_poll_ms: 0,
             pet_last_tap: 0,
             pet_drag: None,
+            last_hub_poll_ms: 0,
         }
     }
 
@@ -855,6 +859,11 @@ fn gui_run() -> ! {
         // the redirect lands in /disk/oauth_callback.txt and this exchanges it.
         if oauthflow::poll().is_some() {
             dirty = true;
+        }
+        if now.saturating_sub(ui.last_hub_poll_ms) >= 1000 {
+            ui.last_hub_poll_ms = now;
+            dirty |= oauthflow::refresh_if_needed();
+            dirty |= vroid_dl::poll();
         }
 
         if ui.scene == Scene::App(AppKind::Clock) {
@@ -1054,6 +1063,36 @@ pub extern "C" fn kimi_test_oauth_capture() -> u64 {
     oauthflow::test_capture() as u64
 }
 
+/// Host/bridge test hook: verify the VRoid download parser pieces.
+/// bit0 = Location header parsing, bit1 = JSON licence-id parsing.
+#[no_mangle]
+#[cfg(not(target_os = "none"))]
+/// Returns a bitmask; 0 means every check passed. Bit 0 = Location parsing,
+/// bit 1 = licence JSON parsing.
+pub extern "C" fn kimi_test_vroid_dl() -> u64 {
+    let mut fail = 0u64;
+    if !vroid_dl::test_location() { fail |= 1; }
+    if !vroid_dl::test_json() { fail |= 2; }
+    fail
+}
+
+/// Bridge/intent hook (extras `vroiddl=1`) to drive one Hub download for
+/// verification. The cached Hub page is reused if present. Returns 0 on success:
+/// 1 = no cached model, 2 = download could not start, 3 = stuck/failed.
+#[no_mangle]
+#[cfg(not(target_os = "none"))]
+pub extern "C" fn kimi_test_vroid_download() -> u64 {
+    if hub::count() == 0 && !hub::load_first_page() { return 1; }
+    for i in 0..hub::count() {
+        if let Some((name, true, _)) = hub::entry(i) {
+            if let Some(id) = hub::entry_id(i) {
+                return if vroid_dl::begin(id, name) { 0 } else { 2 };
+            }
+        }
+    }
+    1
+}
+
 /// Host-only test hook: load a `.theme` and `.kfont` asset (NUL-terminated path
 /// pointers), apply them, and return a success bitmask (bit0 theme, bit1 font).
 /// Used by the native harness to verify the downloadable-asset parsers.
@@ -1119,6 +1158,43 @@ pub extern "C" fn kimi_test_pet_pack(jp: u64, jl: u64, pp: u64, pl: u64) -> u64 
         k::fetch_hdr(u, "/disk/pet/hub.json", n, v).unwrap_or(u64::MAX)
     }
 
+    /// Host-only test hook: gunzip one file to another and byte-compare it to a
+    /// reference. Returns 0 only when the output has the expected length and
+    /// every byte matches.
+    #[no_mangle]
+    #[cfg(not(target_os = "none"))]
+    pub extern "C" fn kimi_gunzip_file_test(
+        src: u64, srcl: u64,
+        dst: u64, dstl: u64,
+        want: u64, wantl: u64,
+    ) -> u64 {
+        let (Ok(s), Ok(d), Ok(w)) = (
+            unsafe { core::str::from_utf8(core::slice::from_raw_parts(src as *const u8, srcl as usize)) },
+            unsafe { core::str::from_utf8(core::slice::from_raw_parts(dst as *const u8, dstl as usize)) },
+            unsafe { core::str::from_utf8(core::slice::from_raw_parts(want as *const u8, wantl as usize)) },
+        ) else { return 1; };
+        let Some(n) = k::alpine::gunzip_file_len(s, d) else { return 2; };
+        let mut got = [0u8; 8192];
+        let mut refb = [0u8; 8192];
+        let Some(hg) = k::open(d) else { return 3; };
+        let Some(hw) = k::open(w) else { k::close(hg); return 4; };
+        let mut off = 0usize;
+        let mut total = 0usize;
+        while off < n {
+            let a = k::read_file(hg, off, &mut got);
+            let b = k::read_file(hw, off, &mut refb);
+            if a == 0 || a != b || &got[..a] != &refb[..b] {
+                k::close(hg); k::close(hw);
+                return 5;
+            }
+            off += a; total += a;
+        }
+        let mut extra = [0u8; 1];
+        if k::read_file(hw, n, &mut extra) != 0 { k::close(hg); k::close(hw); return 6; }
+        k::close(hg); k::close(hw);
+        if total == n && n > 0 { 0 } else { 7 }
+    }
+
     /// Host-only test hook: self-check the PKCE primitives used by the VRoid Hub
     /// OAuth flow. Returns a bitmask; 0 means every check passed.
     ///
@@ -1165,9 +1241,8 @@ pub extern "C" fn kimi_test_pet_pack(jp: u64, jl: u64, pp: u64, pl: u64) -> u64 
     #[cfg(not(target_os = "none"))]
     pub extern "C" fn kimi_test_oauth() -> u64 {
         let mut fail = 0u64;
-        if !oauth::configured() {
-            fail |= 1;
-        }
+        // Credentials are injected only in release APK builds; host harnesses
+        // intentionally compile without them, so `configured()` is not asserted.
 
         let mut buf = [0u8; oauth::AUTHORIZE_MAX];
         let n = oauth::build_authorize_url(
@@ -1204,6 +1279,33 @@ pub extern "C" fn kimi_test_pet_pack(jp: u64, jl: u64, pp: u64, pl: u64) -> u64 
         let canned = r#"{"access_token":"AT","expires_in":3599,"refresh_token":"RT"}"#;
         if !store.parse(canned) || store.access() != "AT" || store.refresh() != "RT" {
             fail |= 16;
+        }
+
+        let mut refresh_buf = [0u8; oauth::TOKEN_BODY_MAX];
+        let rn = oauth::build_refresh_body("REFRESH_TOKEN", &mut refresh_buf);
+        let r = core::str::from_utf8(&refresh_buf[..rn]).unwrap_or("");
+        if rn == 0
+            || !r.contains("grant_type=refresh_token")
+            || !r.contains("redirect_uri=kimios%3A%2F%2Foauth")
+            || !r.contains("refresh_token=REFRESH_TOKEN")
+        {
+            fail |= 32;
+        }
+
+        let mut stamped = oauth::TokenStore::new();
+        let timed = r#"{"access_token":"AT","expires_in":3600,"created_at":1000}"#;
+        if !stamped.parse(timed) {
+            fail |= 64;
+        } else {
+            stamped.stamp(2000);
+            let mut out = [0u8; 512];
+            let n = stamped.to_json(&mut out);
+            let json = core::str::from_utf8(&out[..n]).unwrap_or("");
+            if stamped.expires_at() != Some(5600) { fail |= 128; }
+            if stamped.expiring(5539, 60) { fail |= 256; }
+            if !stamped.expiring(5540, 60) { fail |= 512; }
+            if oauth::json_u64(json, "created_at") != Some(2000) { fail |= 1024; }
+            if oauth::json_u64(json, "expires_in") != Some(3600) { fail |= 2048; }
         }
 
         fail

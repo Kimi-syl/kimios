@@ -58,6 +58,9 @@ public final class KimiBridge {
      *  kimios:// redirect (intent extra "oauthcap"). 1 = started. */
     public static native int nativeOAuthCapture();
 
+    /** Test hook: start one cached-Hub model download (intent extra "vroiddl"). */
+    public static native int nativeVroidDownload();
+
     /** Test hook (SYS_PLUGIN_API/RUN): id=null starts/queries the Plugin API
      *  server and returns its port; otherwise runs plugin id (background=1
      *  detaches). Returns the syscall result (ERROR = -1). */
@@ -188,6 +191,68 @@ public final class KimiBridge {
             android.util.Log.d("KimiOS", "fetchPost " + code + " " + total + "B");
             return (code >= 200 && code < 300) ? total : -1;
         } catch (Exception e) { android.util.Log.e("KimiOS", "fetchPost: " + e); return -1; }
+    }
+
+    /**
+     * General HTTP(S) request. Returns {status, bytes} for any HTTP response;
+     * {-1,-1} only for transport/validation failure. Non-2xx bodies are written
+     * to dest so the caller can read server error JSON. When responseHeaderFile
+     * is set, status and all response headers (including Location) go there.
+     * Redirect handling is per-connection; callers carrying a bearer token pass
+     * follow=false so it never leaks to a CDN presigned URL.
+     */
+    public static long[] nativeFetchEx(String method, String url, String dest, String body,
+                                       String[] headerNames, String[] headerValues,
+                                       boolean follow, String responseHeaderFile) {
+        long[] fail = new long[]{-1, -1};
+        try {
+            java.io.File f = new java.io.File(dest);
+            java.io.File parent = f.getParentFile();
+            if (parent != null) parent.mkdirs();
+            java.net.HttpURLConnection c = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
+            c.setInstanceFollowRedirects(follow);
+            c.setConnectTimeout(15000);
+            c.setReadTimeout(60000);
+            c.setRequestMethod(method);
+            c.setRequestProperty("User-Agent", "KimiOS-libos");
+            for (int i = 0; headerNames != null && i < headerNames.length; i++) {
+                if (headerNames[i] != null && headerNames[i].length() > 0)
+                    c.setRequestProperty(headerNames[i], headerValues[i] == null ? "" : headerValues[i]);
+            }
+            if ("POST".equals(method) && body != null) {
+                byte[] payload = body.getBytes("UTF-8");
+                c.setDoOutput(true);
+                c.setFixedLengthStreamingMode(payload.length);
+                java.io.OutputStream os = c.getOutputStream();
+                os.write(payload); os.close();
+            }
+            int code = c.getResponseCode(); // non-2xx does not throw here
+            java.io.InputStream in = (code >= 200 && code < 300) ? c.getInputStream() : c.getErrorStream();
+            java.io.FileOutputStream out = new java.io.FileOutputStream(f); // truncate stale data
+            byte[] buf = new byte[8192]; long total = 0; int n;
+            if (in != null) while ((n = in.read(buf)) > 0) { out.write(buf, 0, n); total += n; }
+            out.close();
+            if (in != null) in.close();
+            if (responseHeaderFile != null && responseHeaderFile.length() > 0) {
+                java.io.File hf = new java.io.File(responseHeaderFile);
+                java.io.File hp = hf.getParentFile();
+                if (hp != null) hp.mkdirs();
+                StringBuilder sb = new StringBuilder();
+                sb.append("STATUS ").append(code).append('\n');
+                for (int i = 0; ; i++) {
+                    String key = c.getHeaderFieldKey(i);
+                    String val = c.getHeaderField(i);
+                    if (key == null && val == null) break;
+                    if (key == null) continue;
+                    sb.append(key).append(": ").append(val == null ? "" : val).append('\n');
+                }
+                java.io.FileOutputStream ho = new java.io.FileOutputStream(hf);
+                ho.write(sb.toString().getBytes("UTF-8")); ho.close();
+            }
+            c.disconnect();
+            android.util.Log.d("KimiOS", "fetchEx " + method + " " + code + " " + total + "B");
+            return new long[]{code, total};
+        } catch (Exception e) { android.util.Log.e("KimiOS", "fetchEx: " + e); return fail; }
     }
 
     // ---- async download with real progress (for installers) ----

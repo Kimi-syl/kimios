@@ -3802,7 +3802,7 @@ pub fn draw(screen: &Screen, apps: &mut Apps, app: AppKind, clock: [u64; 7], osk
         AppKind::Browser => draw_browser(screen, &mut apps.browser, osk),
         AppKind::Apk => draw_apk(screen, &apps.apk),
         AppKind::Dvm => draw_dvm(screen, &apps.dvm),
-        AppKind::Market => draw_market(screen, &apps.market, osk),
+        AppKind::Market => draw_market(screen, &mut apps.market, osk),
         AppKind::Monitor => draw_monitor(screen, &mut apps.monitor),
         AppKind::Plugins => draw_plugins(screen, &apps.plugins),
         AppKind::AiStudio => draw_ai(screen, &apps.ai, osk),
@@ -5975,6 +5975,12 @@ pub struct Market {
     av_search_len: usize,
     av_searching: bool,
     av_scroll: usize,
+    toast: [u8; 72],
+    toast_len: usize,
+    toast_is_error: bool,
+    toast_until_ms: u64,
+    seen_dl_error: u32,
+    seen_dl_done: bool,
 }
 
 const EMPTY_ITEM: MarketItem = MarketItem {
@@ -6039,6 +6045,12 @@ impl Market {
             av_search_len: 0,
             av_searching: false,
             av_scroll: 0,
+            toast: [0; 72],
+            toast_len: 0,
+            toast_is_error: false,
+            toast_until_ms: 0,
+            seen_dl_error: 0,
+            seen_dl_done: false,
         };
         m.set_status("Themes, fonts & the plugin store (Alpine / npm)");
         m
@@ -6048,6 +6060,40 @@ impl Market {
         let b = s.as_bytes();
         self.status_len = b.len().min(64);
         self.status[..self.status_len].copy_from_slice(&b[..self.status_len]);
+    }
+
+    fn set_toast(&mut self, is_error: bool, s: &str) {
+        let b = s.as_bytes();
+        self.toast_len = b.len().min(self.toast.len());
+        self.toast[..self.toast_len].copy_from_slice(&b[..self.toast_len]);
+        self.toast_is_error = is_error;
+        self.toast_until_ms = k::uptime_ms() + 3500;
+    }
+
+    fn sync_download_status(&mut self) {
+        use crate::vroid_dl::Phase;
+        match crate::vroid_dl::phase() {
+            Phase::Failed => {
+                let code = crate::vroid_dl::error_code();
+                if code != self.seen_dl_error {
+                    self.seen_dl_error = code;
+                    let mut text = [0u8; 72];
+                    let n = crate::vroid_dl::status_text(&mut text);
+                    self.set_toast(true, slice_str(&text[..n]));
+                }
+            }
+            Phase::Done => {
+                if !self.seen_dl_done {
+                    self.seen_dl_done = true;
+                    self.set_toast(false, "Download complete - avatar activated");
+                }
+            }
+            Phase::Idle => {
+                self.seen_dl_error = 0;
+                self.seen_dl_done = false;
+            }
+            _ => {}
+        }
     }
 
     fn push(&mut self, name: &str, desc: &str, kind: u8, source: u8, index: usize, installed: bool) {
@@ -6693,7 +6739,13 @@ fn market_tap(screen: &Screen, apps: &mut Apps, point: (i64, i64)) {
             return;
         }
     }
-    if point.1 >= 760 {
+    // Toast strip (all tabs): tapping it acknowledges and clears the notice.
+    if point.1 >= 732 && point.1 < 768 && m.toast_len > 0 {
+        m.toast_len = 0;
+        crate::vroid_dl::acknowledge();
+        return;
+    }
+    if point.1 >= 760 && m.tab != 3 {
         if point.0 < 160 {
             m.scroll[m.tab] = m.scroll[m.tab].saturating_sub(1);
         } else if point.0 > 320 {
@@ -6710,14 +6762,14 @@ fn market_tap(screen: &Screen, apps: &mut Apps, point: (i64, i64)) {
             if point.1 < 244 && point.0 >= 320 {
                 if crate::oauthflow::signed_in() {
                     crate::oauthflow::sign_out();
-                    m.set_status("Signed out of VRoid Hub");
+                    m.set_toast(false, "Signed out of VRoid Hub");
                 } else if crate::oauthflow::status() == crate::oauthflow::Status::Waiting {
                     crate::oauthflow::sign_out();
-                    m.set_status("Sign-in cancelled");
+                    m.set_toast(false, "Sign-in cancelled");
                 } else if crate::oauthflow::begin() {
-                    m.set_status("Approve in the browser, then return");
+                    m.set_toast(false, "Approve in the browser, then return");
                 } else {
-                    m.set_status("Cannot start sign-in");
+                    m.set_toast(true, "Cannot start sign-in");
                 }
                 return;
             }
@@ -6762,17 +6814,23 @@ fn market_tap(screen: &Screen, apps: &mut Apps, point: (i64, i64)) {
                 return;
             }
             if hub_n > 0 {
-                // Hub models need an OAuth session to obtain a download licence;
-                // until that is wired, say so instead of failing silently.
-                if let Some((name, dl, _)) = crate::hub::entry(m.av_scroll + row3 as usize) {
-                    let _ = name;
-                    m.set_status(if !dl {
-                        "Creator disabled download"
-                    } else if crate::oauthflow::signed_in() {
-                        "Download not wired up yet"
+                if let Some((_name, dl, _)) = crate::hub::entry(m.av_scroll + row3 as usize) {
+                    if !dl {
+                        m.set_toast(true, "Creator disabled download");
+                    } else if crate::vroid_dl::busy() {
+                        m.set_toast(true, "A download is already running");
+                    } else if !crate::oauthflow::signed_in() {
+                        m.set_toast(true, "Downloadable - sign in first");
                     } else {
-                        "Downloadable - sign in first"
-                    });
+                        let ix = m.av_scroll + row3 as usize;
+                        let id = crate::hub::entry_id(ix).unwrap_or("");
+                        let name = crate::hub::entry(ix).map(|e| e.0).unwrap_or("model");
+                        if crate::vroid_dl::begin(id, name) {
+                            m.set_toast(false, "Requesting download...");
+                        } else {
+                            m.set_toast(true, "Could not start download");
+                        }
+                    }
                 }
                 return;
             }
@@ -6888,7 +6946,18 @@ fn market_key_store(m: &mut Market, code: u16, shift: bool) -> bool {
     }
 }
 
-fn draw_market(screen: &Screen, m: &Market, osk: bool) {
+fn draw_toast(screen: &Screen, m: &Market) {
+    if m.toast_len == 0
+        || k::uptime_ms() >= m.toast_until_ms
+    {
+        return;
+    }
+    screen.round_rect(20, 732, 440, 34, 17, if m.toast_is_error { RED_DIM() } else { SURFACE_HI() });
+    screen.text(32, 740, slice_str(&m.toast[..m.toast_len]), 1, TEXT());
+}
+
+fn draw_market(screen: &Screen, m: &mut Market, osk: bool) {
+    m.sync_download_status();
     let width = screen.width();
     screen.fill(0, 93, width, screen.height() - 93, BLACK());
 
@@ -6920,8 +6989,11 @@ fn draw_market(screen: &Screen, m: &Market, osk: bool) {
         if m.run_len == 0 {
             screen.text_centered(width / 2, 380, "Working...", 2, MUTED());
         }
+        draw_toast(screen, m);
         return;
     }
+
+    m.sync_download_status();
 
     let tabs = ["Themes", "Fonts", "Store", "Avatars"];
     for t in 0..4 {
@@ -6984,18 +7056,35 @@ fn draw_market(screen: &Screen, m: &Market, osk: bool) {
         // API key, so this bar gates the whole Hub list below it.
         let session = crate::oauthflow::status();
         let signed = session == crate::oauthflow::Status::SignedIn;
-        let (head, action) = match session {
-            crate::oauthflow::Status::Unconfigured => ("Hub: no credentials", ""),
-            crate::oauthflow::Status::SignedOut => ("Hub: signed out", "Sign in"),
-            crate::oauthflow::Status::Waiting => ("Hub: waiting for approval", "Cancel"),
-            crate::oauthflow::Status::SignedIn => ("Hub: signed in", "Sign out"),
-            crate::oauthflow::Status::Failed => ("Hub: sign-in failed", "Retry"),
+        let action = match session {
+            crate::oauthflow::Status::Unconfigured => "",
+            crate::oauthflow::Status::SignedOut => "Sign in",
+            crate::oauthflow::Status::Waiting => "Cancel",
+            crate::oauthflow::Status::SignedIn => "Sign out",
+            crate::oauthflow::Status::Failed => "Retry",
         };
+        let mut head_buf = [0u8; 72];
+        let hn = crate::oauthflow::session_label(&mut head_buf);
         screen.round_rect(20, 196, 440, 48, 24, SURFACE());
-        screen.text(36, 212, head, 1, if signed { GREEN() } else { MUTED() });
+        screen.text(36, 212, slice_str(&head_buf[..hn]), 1, if signed { GREEN() } else { MUTED() });
         if !action.is_empty() {
             let fill = if signed { SURFACE_HI() } else { RED_DIM() };
             button(screen, 320, 200, 120, 40, action, fill, TEXT());
+        }
+
+        // Download progress and status, shared by every Hub list row. The bar
+        // sits directly under the session panel; row 1 starts at y=250.
+        if crate::vroid_dl::busy() || crate::vroid_dl::phase() == crate::vroid_dl::Phase::Done
+            || crate::vroid_dl::phase() == crate::vroid_dl::Phase::Failed {
+            let mut st = [0u8; 72];
+            let sn = crate::vroid_dl::status_text(&mut st);
+            screen.text(24, 244, slice_str(&st[..sn]), 1, if signed { TEXT() } else { MUTED() });
+            let mut p = [0u64; 2];
+            if crate::vroid_dl::progress(&mut p) {
+                let pct = if p[1] > 0 { p[0] * 100 / p[1] } else { 0 };
+                screen.round_rect(20, 238, 440, 6, 3, SURFACE_HI());
+                screen.round_rect(20, 238, (440 * pct.min(100) / 100) as i64, 6, 3, RED());
+            }
         }
 
         // When the Hub catalog has been loaded it takes precedence: it is the
@@ -7036,6 +7125,9 @@ fn draw_market(screen: &Screen, m: &Market, osk: bool) {
                     push_str(&mut sub, &mut sn, b" tris");
                 }
                 screen.text(44, y + 48, slice_str(&sub[..sn]), 1, if downloadable { GREEN() } else { MUTED() });
+                if downloadable && signed {
+                    screen.text(392, y + 14, "DL", 1, GREEN());
+                }
                 idx += 1;
                 shown += 1;
             }
@@ -7051,6 +7143,7 @@ fn draw_market(screen: &Screen, m: &Market, osk: bool) {
             button(screen, 20, 796, 120, 40, "Up", SURFACE_HI(), TEXT());
             button(screen, 190, 796, 120, 40, "More", RED_DIM(), TEXT());
             button(screen, 340, 796, 120, 40, "Down", SURFACE_HI(), TEXT());
+            draw_toast(screen, m);
             return;
         }
 
@@ -7138,6 +7231,7 @@ fn draw_market(screen: &Screen, m: &Market, osk: bool) {
             }
             button(screen, 20, 796, 120, 40, "Up", SURFACE_HI(), TEXT());
             button(screen, 340, 796, 120, 40, "Down", SURFACE_HI(), TEXT());
+            draw_toast(screen, m);
             return;
         }
 
@@ -7166,8 +7260,11 @@ fn draw_market(screen: &Screen, m: &Market, osk: bool) {
         if n == 0 {
             screen.text_centered(width / 2, 300, "No model catalog", 2, MUTED());
         }
+        draw_toast(screen, m);
         return;
     }
+
+    draw_toast(screen, m);
 
     let max_y = if osk { 452 } else { 760 };
     let mut row = 0i64;
