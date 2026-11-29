@@ -46,8 +46,23 @@ repo — ours:
   folder. That is what makes the plugin useful for the *code* repo, not just notes.
 
 The plugin runs git at the **repo root**, so commits you make here include code
-changes too. Auto-backup is off by default; configure it in
-Settings → Community plugins → Git.
+changes too.
+
+> [!important] Automated git policy: pull only
+> The plugin is configured to **never commit or push on its own**. It only pulls,
+> so the vault and repo stay current with the remote:
+>
+> | Setting | Value | Meaning |
+> |---|---|---|
+> | `autoSaveInterval` | `0` | no automatic commit-and-sync |
+> | `autoPushInterval` | `0` | no automatic push |
+> | `autoBackupAfterFileChange` | `false` | no commit on save |
+> | `autoPullInterval` | `60` | pull remote changes hourly |
+> | `autoPullOnBoot` | `true` | pull when Obsidian starts |
+>
+> Committing and pushing stay manual and deliberate: use the plugin's Source
+> Control panel, or the terminal. That keeps the plugin from turning half-finished
+> work into `vault backup: …` commits on a pull request.
 
 > [!warning] A nested repository would break this
 > `docs/notes` must not contain its own `.git` — that would make it a separate
