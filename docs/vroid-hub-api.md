@@ -182,10 +182,49 @@ Downloading needs, in order:
 1. ~~SHA-256 + base64url in `no_std` for the PKCE challenge~~ — done,
    `user/kimi-gui/src/sha256.rs`
 2. ~~POST with a form body on the fetch path~~ — done, `SYS_FETCH_POST` (62)
-3. A custom-scheme intent filter for `kimios://oauth`, plus a paste-a-code path
-   for the `oob` redirect
+3. ~~A redirect target for `kimios://oauth`~~ — done, see "How sign-in works"
+   below. No intent filter is involved: the redirect is caught inside the
+   in-app WebView.
 4. ~~ClientID + ClientSecret from a registered application~~ — done, see above
-5. Token storage, plus refresh
+5. ~~Token storage~~ — done, `/disk/pet/oauth_token.json`; **refresh is not
+   implemented yet** (`TokenStore` keeps `refresh_token` but nothing calls it)
+6. The license flow itself — not wired up yet
 
-Until then, the shipped catalog is the set of models published as plain
-downloadable files — see `assets/catalog/models.json`.
+## How sign-in works
+
+`SYS_OPEN_URL` (45) already opened an in-app `WebActivity`, so the whole
+round-trip stays inside one process and needs no manifest changes:
+
+1. `oauthflow::begin()` mints a PKCE verifier and `state`, writes both to
+   `/disk/pet/oauth_pending.txt`, and opens the authorize URL with `k::open_url`.
+   The exact URL is also written to `/disk/pet/oauth_url.txt` so a failed
+   sign-in can be diagnosed from a shell.
+2. `WebActivity.CallbackClient.shouldOverrideUrlLoading` intercepts the
+   `kimios://oauth?code=…&state=…` redirect, writes it atomically to
+   `/disk/oauth_callback.txt` and closes itself. Without this override the
+   WebView would just fail on the unknown scheme.
+3. The main loop calls `oauthflow::poll()`, which checks `state` against the
+   pending value, POSTs the code to `/oauth/token`, and parses the response.
+   `access_token` and `refresh_token` are kept in `/disk/pet/oauth_token.json`,
+   which `oauthflow::init()` re-reads at startup.
+
+The Avatars tab shows the session state in a bar above the list
+(`Hub: signed out` / `waiting for approval` / `signed in` / `sign-in failed`)
+with a Sign in / Cancel / Retry / Sign out button.
+
+### Verifying the capture without a login
+
+`kimi_test_oauth_capture()` (JNI `nativeOAuthCapture`, intent extra `oauthcap`)
+mints a real verifier/state pair and opens a throwaway page that redirects to
+`kimios://oauth?code=bogus_code&state=…`. That exercises capture, the state
+check, the token POST and the error path in one pass; VRoid answers
+`400 invalid_grant`, which is the correct end state for a bogus code:
+
+```sh
+adb shell am start -n com.kimios.libos/.MainActivity --es oauthcap 1
+adb shell run-as com.kimios.libos cat files/disk/pet/oauth_token.json
+```
+
+Only a genuine code — which needs the user's pixiv password — is left to a
+human.
+

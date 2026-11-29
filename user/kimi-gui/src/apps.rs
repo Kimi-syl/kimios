@@ -6706,6 +6706,21 @@ fn market_tap(screen: &Screen, apps: &mut Apps, point: (i64, i64)) {
         let row = ((point.1 - 196) / 96) as usize;
         if row >= 6 { return; }
         if m.tab == 3 {
+            // VRoid Hub session bar sits above the list.
+            if point.1 < 244 && point.0 >= 320 {
+                if crate::oauthflow::signed_in() {
+                    crate::oauthflow::sign_out();
+                    m.set_status("Signed out of VRoid Hub");
+                } else if crate::oauthflow::status() == crate::oauthflow::Status::Waiting {
+                    crate::oauthflow::sign_out();
+                    m.set_status("Sign-in cancelled");
+                } else if crate::oauthflow::begin() {
+                    m.set_status("Approve in the browser, then return");
+                } else {
+                    m.set_status("Cannot start sign-in");
+                }
+                return;
+            }
             let hub_n = crate::hub::count();
             if point.1 >= 796 {
                 if hub_n > 0 {
@@ -6751,10 +6766,12 @@ fn market_tap(screen: &Screen, apps: &mut Apps, point: (i64, i64)) {
                 // until that is wired, say so instead of failing silently.
                 if let Some((name, dl, _)) = crate::hub::entry(m.av_scroll + row3 as usize) {
                     let _ = name;
-                    m.set_status(if dl {
-                        "Downloadable - sign-in required"
-                    } else {
+                    m.set_status(if !dl {
                         "Creator disabled download"
+                    } else if crate::oauthflow::signed_in() {
+                        "Download not wired up yet"
+                    } else {
+                        "Downloadable - sign in first"
                     });
                 }
                 return;
@@ -6962,6 +6979,24 @@ fn draw_market(screen: &Screen, m: &Market, osk: bool) {
         // Avatars: remote catalog (real 3rd-party VRMs) with a bundled fallback.
         let _ = crate::pet3d::poll_remote_install();
         let remote_n = crate::pet3d::remote_count();
+
+        // VRoid Hub session. A download licence needs a signed-in user, not an
+        // API key, so this bar gates the whole Hub list below it.
+        let session = crate::oauthflow::status();
+        let signed = session == crate::oauthflow::Status::SignedIn;
+        let (head, action) = match session {
+            crate::oauthflow::Status::Unconfigured => ("Hub: no credentials", ""),
+            crate::oauthflow::Status::SignedOut => ("Hub: signed out", "Sign in"),
+            crate::oauthflow::Status::Waiting => ("Hub: waiting for approval", "Cancel"),
+            crate::oauthflow::Status::SignedIn => ("Hub: signed in", "Sign out"),
+            crate::oauthflow::Status::Failed => ("Hub: sign-in failed", "Retry"),
+        };
+        screen.round_rect(20, 196, 440, 48, 24, SURFACE());
+        screen.text(36, 212, head, 1, if signed { GREEN() } else { MUTED() });
+        if !action.is_empty() {
+            let fill = if signed { SURFACE_HI() } else { RED_DIM() };
+            button(screen, 320, 200, 120, 40, action, fill, TEXT());
+        }
 
         // When the Hub catalog has been loaded it takes precedence: it is the
         // real VRoid Hub listing, filtered here because the API ignores search.

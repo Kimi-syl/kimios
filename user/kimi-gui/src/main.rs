@@ -19,6 +19,7 @@ mod pet;
 mod k3d;
 mod hub;
 mod oauth;
+mod oauthflow;
 mod pet3d;
 mod sha256;
 
@@ -824,6 +825,8 @@ fn gui_run() -> ! {
     while k::input_poll().is_some() {}
     let mut ui = Ui::new(screen.width(), screen.height());
     k::kplugin::start_services();
+    // Pick up a VRoid Hub token from an earlier run, if one was stored.
+    oauthflow::init();
     let mut last_minute = u64::MAX;
     let mut last_second = u64::MAX;
     let mut dirty = true;
@@ -846,6 +849,12 @@ fn gui_run() -> ! {
             ui.fps_x10 = (ui.loop_count * 10).min(9990);
             ui.loop_count = 0;
             ui.fps_window_ms = now;
+        }
+
+        // A VRoid Hub sign-in may have finished while the WebView was on top:
+        // the redirect lands in /disk/oauth_callback.txt and this exchanges it.
+        if oauthflow::poll().is_some() {
+            dirty = true;
         }
 
         if ui.scene == Scene::App(AppKind::Clock) {
@@ -1035,6 +1044,14 @@ pub extern "C" fn kimi_gui_start() -> ! {
 pub extern "C" fn kimi_request_app(kind: u64) -> u64 {
     REQUEST_APP.store(kind + 1, Ordering::Relaxed);
     1
+}
+
+/// Host/bridge test hook: exercise the VRoid Hub callback capture by driving a
+/// synthetic `kimios://` redirect through the WebView. 1 = the page was opened.
+#[no_mangle]
+#[cfg(not(target_os = "none"))]
+pub extern "C" fn kimi_test_oauth_capture() -> u64 {
+    oauthflow::test_capture() as u64
 }
 
 /// Host-only test hook: load a `.theme` and `.kfont` asset (NUL-terminated path

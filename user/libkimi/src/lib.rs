@@ -667,6 +667,44 @@ pub fn fetch_hdr(url: &str, dest: &str, name: &str, value: &str) -> Option<u64> 
     if r == ERROR { None } else { Some(r) }
 }
 
+/// POST `body` to `url`, writing the response to `/disk/...` dest.
+///
+/// `content_type` defaults to `application/x-www-form-urlencoded` when empty,
+/// which is what an OAuth token endpoint expects. `name`/`value` add one extra
+/// request header (empty name = none). Returns bytes written, or None.
+///
+/// On a non-2xx status the response body is still written to `dest` so the
+/// caller can read the server's error JSON, but this returns None so the
+/// failure cannot be mistaken for success. Host-only.
+pub fn fetch_post(
+    url: &str,
+    dest: &str,
+    body: &str,
+    content_type: &str,
+    name: &str,
+    value: &str,
+) -> Option<u64> {
+    #[repr(C)]
+    struct Req {
+        up: u64, ul: u64,
+        dp: u64, dl: u64,
+        bp: u64, bl: u64,
+        cp: u64, cl: u64,
+        np: u64, nl: u64,
+        vp: u64, vl: u64,
+    }
+    let req = Req {
+        up: url.as_ptr() as u64, ul: url.len() as u64,
+        dp: dest.as_ptr() as u64, dl: dest.len() as u64,
+        bp: body.as_ptr() as u64, bl: body.len() as u64,
+        cp: content_type.as_ptr() as u64, cl: content_type.len() as u64,
+        np: name.as_ptr() as u64, nl: name.len() as u64,
+        vp: value.as_ptr() as u64, vl: value.len() as u64,
+    };
+    let r = syscall3(SYS_FETCH_POST, &req as *const _ as u64, 0, 0);
+    if r == ERROR { None } else { Some(r) }
+}
+
 /// Local device time: `[epoch, year, month, day, hour, minute, second,
 /// weekday (0=Sunday), tz_offset_minutes]`. Host-only (None on bare metal).
 pub fn local_time() -> Option<[u64; 9]> {
@@ -759,6 +797,8 @@ pub const SYS_FETCH_AUTH: u64 = 59;
 pub const SYS_UI_READ: u64 = 60;
 /// GET a URL to a file with one extra request header (name, value).
 pub const SYS_FETCH_HDR: u64 = 61;
+/// POST a form body to a URL with one extra request header (name, value).
+pub const SYS_FETCH_POST: u64 = 62;
 
 /// Instant UI-element snapshot from the host accessibility layer (Android
 /// AccessibilityService). Writes a text snapshot into `out`; returns the byte

@@ -54,6 +54,10 @@ public final class KimiBridge {
     /** Test hook: open an app by AppKind discriminant (0=Music..14=Monitor). */
     public static native int nativeOpenApp(int kind);
 
+    /** Test hook: drive the VRoid Hub OAuth callback capture with a synthetic
+     *  kimios:// redirect (intent extra "oauthcap"). 1 = started. */
+    public static native int nativeOAuthCapture();
+
     /** Test hook (SYS_PLUGIN_API/RUN): id=null starts/queries the Plugin API
      *  server and returns its port; otherwise runs plugin id (background=1
      *  detaches). Returns the syscall result (ERROR = -1). */
@@ -142,6 +146,48 @@ public final class KimiBridge {
             out.close(); in.close(); c.disconnect();
             return total;
         } catch (Exception e) { android.util.Log.e("KimiOS", "fetchHdr: " + e); return -1; }
+    }
+
+    /**
+     * POST a body to url, writing the response to dest, plus one extra header.
+     * Returns bytes written on 2xx, or -1. On a non-2xx status the response
+     * body is still written so the caller can read the server's error JSON.
+     */
+    public static long nativeFetchPost(String url, String dest, String body,
+                                       String contentType, String name, String value) {
+        try {
+            java.io.File f = new java.io.File(dest);
+            java.io.File parent = f.getParentFile();
+            if (parent != null) parent.mkdirs();
+            java.net.HttpURLConnection c = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
+            c.setInstanceFollowRedirects(false);
+            c.setConnectTimeout(15000);
+            c.setReadTimeout(25000);
+            c.setRequestMethod("POST");
+            c.setDoOutput(true);
+            c.setRequestProperty("User-Agent", "KimiOS-libos");
+            c.setRequestProperty("Content-Type",
+                    (contentType == null || contentType.length() == 0)
+                            ? "application/x-www-form-urlencoded" : contentType);
+            if (name != null && name.length() > 0) c.setRequestProperty(name, value == null ? "" : value);
+            byte[] payload = (body == null ? "" : body).getBytes("UTF-8");
+            c.setFixedLengthStreamingMode(payload.length);
+            java.io.OutputStream os = c.getOutputStream();
+            os.write(payload);
+            os.close();
+            int code = c.getResponseCode();
+            java.io.InputStream in = (code >= 200 && code < 300) ? c.getInputStream() : c.getErrorStream();
+            long total = 0;
+            if (in != null) {
+                java.io.FileOutputStream out = new java.io.FileOutputStream(f);
+                byte[] buf = new byte[8192]; int n;
+                while ((n = in.read(buf)) > 0) { out.write(buf, 0, n); total += n; }
+                out.close(); in.close();
+            }
+            c.disconnect();
+            android.util.Log.d("KimiOS", "fetchPost " + code + " " + total + "B");
+            return (code >= 200 && code < 300) ? total : -1;
+        } catch (Exception e) { android.util.Log.e("KimiOS", "fetchPost: " + e); return -1; }
     }
 
     // ---- async download with real progress (for installers) ----
