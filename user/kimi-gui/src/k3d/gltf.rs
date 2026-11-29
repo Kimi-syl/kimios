@@ -90,6 +90,8 @@ const MAX_SPARSE: usize = 256;
 const MAX_IMAGES: usize = 32;
 /// Flat node->children storage (each parent's list is contiguous).
 const MAX_CHILD: usize = 512;
+/// Mesh slots tracked for the node->mesh->skin mapping.
+const MAX_MESH_SLOTS: usize = 64;
 /// Humanoid bone assignments collected before nodes are indexed.
 const MAX_BONE_PAIRS: usize = 48;
 /// Longest JSON key we compare against (longer keys are truncated -> skipped).
@@ -937,8 +939,10 @@ struct State {
     nchildren: usize,
     bone_pairs: [BonePair; MAX_BONE_PAIRS],
     nbone: usize,
-    /// Accessor index holding the skin's inverse bind matrices, or -1.
-    skin_ibm: i32,
+    /// Accessor index holding each skin's inverse bind matrices, or -1.
+    skin_ibms: [i32; super::model::MAX_SKINS],
+    /// Skin index for each mesh (glTF puts the skin on the node, not the mesh).
+    mesh_skin: [i16; MAX_MESH_SLOTS],
     /// Morph-target names and VRM preset bindings gathered across both passes.
     morph: MorphBook,
     /// True when the file declares the VRM 0.x extension (which faces -Z).
@@ -997,7 +1001,8 @@ const EMPTY_STATE: State = State {
     nchildren: 0,
     bone_pairs: [EMPTY_BONE; MAX_BONE_PAIRS],
     nbone: 0,
-    skin_ibm: -1,
+    skin_ibms: [-1; super::model::MAX_SKINS],
+    mesh_skin: [-1; MAX_MESH_SLOTS],
     morph: MorphBook::empty(),
     vrm0: false,
 };
@@ -1348,6 +1353,11 @@ fn parse_nodes(s: &mut Src, st: &mut State, arena: &mut ModelArena) -> Result<()
         }
         st.child_off[idx] = child_off as u16;
         st.child_num[idx] = child_num as u16;
+        // glTF attaches the skin to the *node*, not the mesh, so remember which
+        // skin drives each mesh while the geometry pass is still ahead of us.
+        if node.mesh >= 0 && node.skin >= 0 && (node.mesh as usize) < MAX_MESH_SLOTS {
+            st.mesh_skin[node.mesh as usize] = node.skin;
+        }
         arena.nodes[idx] = node;
         arena.node_count = idx + 1;
     }
@@ -1446,13 +1456,11 @@ fn quat_from_basis(
 
 fn parse_skins(s: &mut Src, st: &mut State, arena: &mut ModelArena) -> Result<(), LoadError> {
     s.expect(b'[')?;
-    let mut index = 0usize;
     let mut key = [0u8; KEY_MAX];
     while s.arr_next()? {
-        if index > 0 || arena.skin_count > 0 {
-            // The arena holds one skin; extra skins are skipped.
+        if arena.skin_count >= super::model::MAX_SKINS {
+            // Past the arena's skin capacity: skip, but keep the file loadable.
             s.skip_value(MAX_DEPTH)?;
-            index += 1;
             continue;
         }
         let first_joint = arena.joint_count;
@@ -1473,7 +1481,8 @@ fn parse_skins(s: &mut Src, st: &mut State, arena: &mut ModelArena) -> Result<()
                             return Err(LoadError::BadJson);
                         }
                         if arena.joint_count >= MAX_JOINTS {
-                            return Err(LoadError::ArenaFull);
+                            // No room for more joints: stop recording this skin.
+                            break;
                         }
                         arena.joint_nodes[arena.joint_count] = v as u16;
                         arena.joint_count += 1;
@@ -1485,19 +1494,20 @@ fn parse_skins(s: &mut Src, st: &mut State, arena: &mut ModelArena) -> Result<()
             }
         }
         if joint_num > 0 {
-            arena.skins[0] = Skin {
+            // Joints of every skin share one table, so a skin only needs the
+            // offset of its own run; per-vertex joint indices stay skin-local.
+            arena.skins[arena.skin_count] = Skin {
                 first_joint: first_joint as u16,
                 joint_count: joint_num as u16,
                 first_ibm: first_joint as u16,
             };
-            arena.skin_count = 1;
+            st.skin_ibms[arena.skin_count] = if ibm >= 0 && ibm <= i32::MAX as i64 {
+                ibm as i32
+            } else {
+                -1
+            };
+            arena.skin_count += 1;
         }
-        st.skin_ibm = if ibm >= 0 && ibm <= i32::MAX as i64 {
-            ibm as i32
-        } else {
-            -1
-        };
-        index += 1;
     }
     Ok(())
 }
@@ -2607,20 +2617,28 @@ fn read_ibm(
             0.0, 0.0, 0.0, 1.0,
         ];
     }
-    if arena.skin_count == 0 || st.skin_ibm < 0 {
+    if arena.skin_count == 0 {
         return Ok(());
     }
-    let ai = acc_info(st, st.skin_ibm as usize, glb)?;
-    if ai.comp != 5126 || ai.comps != 16 {
-        return Err(LoadError::BadAccessor);
-    }
-    let n = arena.joint_count.min(ai.count as usize);
-    let mut es = ElemStream::new(&mut *read, &ai);
-    let mut out = [0.0f32; 16];
-    for j in 0..n {
-        let b = es.next()?;
-        decode_f32(b, ai.comp, ai.comps, ai.normalized, &mut out);
-        arena.joint_ibm[j] = out;
+    // Each skin owns a contiguous run of joints and its own inverse bind matrices.
+    for si in 0..arena.skin_count {
+        let acc = st.skin_ibms[si];
+        if acc < 0 {
+            continue;
+        }
+        let skin = arena.skins[si];
+        let ai = acc_info(st, acc as usize, glb)?;
+        if ai.comp != 5126 || ai.comps != 16 {
+            return Err(LoadError::BadAccessor);
+        }
+        let n = (skin.joint_count as usize).min(ai.count as usize);
+        let mut es = ElemStream::new(&mut *read, &ai);
+        let mut out = [0.0f32; 16];
+        for j in 0..n {
+            let b = es.next()?;
+            decode_f32(b, ai.comp, ai.comps, ai.normalized, &mut out);
+            arena.joint_ibm[skin.first_ibm as usize + j] = out;
+        }
     }
     Ok(())
 }
@@ -2825,8 +2843,13 @@ fn parse_primitives(
         if mode != 4 {
             continue;
         }
+        let prim_skin = if (mesh_index as usize) < MAX_MESH_SLOTS {
+            st.mesh_skin[mesh_index as usize]
+        } else {
+            -1
+        };
         if let Some((v0, n)) = build_primitive(
-            s, st, arena, glb, pos, normal, uv, joints, weights, indices, material,
+            s, st, arena, glb, pos, normal, uv, joints, weights, indices, material, prim_skin,
         )? {
             append_morph_targets(
                 s,
@@ -2965,6 +2988,7 @@ fn build_primitive(
     acc_weights: i64,
     acc_indices: i64,
     material: i64,
+    skin: i16,
 ) -> Result<Option<(usize, usize)>, LoadError> {
     if acc_pos < 0 {
         return Ok(None);
@@ -2978,10 +3002,12 @@ fn build_primitive(
         return Ok(None);
     }
     if arena.vertex_count.saturating_add(n) > MAX_VERTS {
-        return Err(LoadError::ArenaFull);
+        // Out of vertex budget: skip this primitive rather than failing the file.
+        return Ok(None);
     }
     if arena.primitive_count >= MAX_PRIMS {
-        return Err(LoadError::ArenaFull);
+        // Out of draw-call slots: skip the rest of the material splits.
+        return Ok(None);
     }
     let v0 = arena.vertex_count;
     let first_index = arena.index_count;
@@ -3094,7 +3120,7 @@ fn build_primitive(
             return Err(LoadError::BadAccessor);
         }
         if arena.index_count.saturating_add(m) > MAX_TRIS {
-            return Err(LoadError::ArenaFull);
+            return Ok(None);
         }
         let mut es = ElemStream::new(&mut *s.r, &ax);
         for i in 0..m {
@@ -3114,7 +3140,7 @@ fn build_primitive(
             return Ok(None);
         }
         if arena.index_count.saturating_add(m) > MAX_TRIS {
-            return Err(LoadError::ArenaFull);
+            return Ok(None);
         }
         for i in 0..m {
             arena.indices[arena.index_count + i] = (v0 as u32) + i as u32;
@@ -3131,6 +3157,7 @@ fn build_primitive(
         first_index: first_index as u32,
         index_count: idx_count as u32,
         material: mat,
+        skin,
     };
     arena.primitive_count += 1;
     arena.index_count += idx_count;

@@ -7,13 +7,15 @@ use super::Vec3;
 
 /// Vertices retained at once. A 300 px character needs far fewer than this; the
 /// ceiling is what keeps a hostile file from running the loader out of arena.
-pub const MAX_VERTS: usize = 49152;
+pub const MAX_VERTS: usize = 65536;
 /// Indices retained at once (triangles = indices / 3).
 pub const MAX_TRIS: usize = 196608;
 /// Joints across all skins.
-pub const MAX_JOINTS: usize = 256;
+pub const MAX_JOINTS: usize = 768;
+/// Skins per file: VRoid exports commonly split face, body and hair.
+pub const MAX_SKINS: usize = 8;
 /// Primitives (draw calls).
-pub const MAX_PRIMS: usize = 48;
+pub const MAX_PRIMS: usize = 64;
 /// Material slots.
 pub const MAX_MATERIALS: usize = 32;
 /// Node records (scene graph).
@@ -115,6 +117,8 @@ pub struct Primitive {
     pub first_index: u32,
     pub index_count: u32,
     pub material: u16,
+    /// Skin that drives this primitive, or -1 for a rigid mesh.
+    pub skin: i16,
 }
 
 #[derive(Clone, Copy)]
@@ -133,6 +137,13 @@ pub struct Node {
 }
 
 pub const BONE_NONE: u8 = 255;
+
+/// Placeholder skin used to initialise the arena.
+const EMPTY_SKIN: Skin = Skin {
+    first_joint: 0,
+    joint_count: 0,
+    first_ibm: 0,
+};
 
 impl Default for Node {
     fn default() -> Self {
@@ -211,7 +222,7 @@ pub struct ModelArena {
     pub material_count: usize,
     pub nodes: [Node; MAX_NODES],
     pub node_count: usize,
-    pub skins: [Skin; 1],
+    pub skins: [Skin; MAX_SKINS],
     pub skin_count: usize,
     /// Joint index -> node index.
     pub joint_nodes: [u16; MAX_JOINTS],
@@ -251,6 +262,7 @@ impl ModelArena {
                 first_index: 0,
                 index_count: 0,
                 material: 0,
+                skin: -1,
             }; MAX_PRIMS],
             primitive_count: 0,
             materials: [Material {
@@ -272,11 +284,7 @@ impl ModelArena {
                 bone: BONE_NONE,
             }; MAX_NODES],
             node_count: 0,
-            skins: [Skin {
-                first_joint: 0,
-                joint_count: 0,
-                first_ibm: 0,
-            }; 1],
+            skins: [EMPTY_SKIN; MAX_SKINS],
             skin_count: 0,
             joint_nodes: [0; MAX_JOINTS],
             joint_ibm: [[0.0; 16]; MAX_JOINTS],

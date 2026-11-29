@@ -9,7 +9,7 @@
 //! Depth is u16 fixed point. Textures are nearest-neighbour, matching the GUI.
 //! Interpolated attributes are perspective-correct (they carry `1/w`).
 
-use super::model::{AlphaMode, Material, ModelArena, Texture, NO_TEXTURE};
+use super::model::{AlphaMode, Material, ModelArena, Primitive, Texture, NO_TEXTURE};
 use super::{Mat4, Target, Vec3, Vec4};
 
 /// Near plane epsilon in clip space.
@@ -112,9 +112,10 @@ pub fn draw_outline(
             ) else {
                 continue;
             };
-            let (pa, na) = skinned(morphed(va.pos, ia, morph), va.normal, va.joints, va.weights, skin);
-            let (pb, nb) = skinned(morphed(vb.pos, ib, morph), vb.normal, vb.joints, vb.weights, skin);
-            let (pc, nc) = skinned(morphed(vc.pos, ic, morph), vc.normal, vc.joints, vc.weights, skin);
+            let base = primitive_joint_base(arena, &prim);
+            let (pa, na) = skinned(morphed(va.pos, ia, morph), va.normal, va.joints, va.weights, skin, base);
+            let (pb, nb) = skinned(morphed(vb.pos, ib, morph), vb.normal, vb.joints, vb.weights, skin, base);
+            let (pc, nc) = skinned(morphed(vc.pos, ic, morph), vc.normal, vc.joints, vc.weights, skin, base);
             // Push each vertex out along its own normal.
             let pa = pa.add(na.normalised().scale(expand));
             let pb = pb.add(nb.normalised().scale(expand));
@@ -220,9 +221,10 @@ pub fn draw(params: DrawParams<'_>) -> DrawStats {
                 continue;
             };
 
-            let (pa, na) = skinned(morphed(va.pos, ia, morph), va.normal, va.joints, va.weights, skin);
-            let (pb, nb) = skinned(morphed(vb.pos, ib, morph), vb.normal, vb.joints, vb.weights, skin);
-            let (pc, nc) = skinned(morphed(vc.pos, ic, morph), vc.normal, vc.joints, vc.weights, skin);
+            let base = primitive_joint_base(arena, &prim);
+            let (pa, na) = skinned(morphed(va.pos, ia, morph), va.normal, va.joints, va.weights, skin, base);
+            let (pb, nb) = skinned(morphed(vb.pos, ib, morph), vb.normal, vb.joints, vb.weights, skin, base);
+            let (pc, nc) = skinned(morphed(vc.pos, ic, morph), vc.normal, vc.joints, vc.weights, skin, base);
 
             let tri = [
                 clip(mvp, pa, na, va.uv),
@@ -299,6 +301,9 @@ fn skinned(
     joints: [u16; 4],
     weights: [f32; 4],
     skin: Option<&[Mat4]>,
+    // First joint matrix of this primitive's skin: vertex joint indices are
+    // relative to their own skin, not the global joint table.
+    joint_base: usize,
 ) -> (Vec3, Vec3) {
     let p = Vec3::new(pos[0], pos[1], pos[2]);
     let n = Vec3::new(normal[0], normal[1], normal[2]);
@@ -313,7 +318,7 @@ fn skinned(
         if w <= 0.0 {
             continue;
         }
-        let Some(m) = mats.get(joints[k] as usize) else {
+        let Some(m) = mats.get(joint_base + joints[k] as usize) else {
             continue;
         };
         out_p = out_p.add(m.transform_point(p).scale(w));
@@ -324,6 +329,16 @@ fn skinned(
         (p, n)
     } else {
         (out_p, out_n)
+    }
+}
+
+/// First joint matrix for a primitive: its skin's offset, or 0 when rigid.
+#[inline]
+fn primitive_joint_base(arena: &ModelArena, prim: &Primitive) -> usize {
+    if prim.skin >= 0 && (prim.skin as usize) < arena.skin_count {
+        arena.skins[prim.skin as usize].first_joint as usize
+    } else {
+        0
     }
 }
 

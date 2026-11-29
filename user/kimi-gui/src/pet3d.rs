@@ -299,6 +299,7 @@ pub fn build_cube(size: f32, centre: Vec3) -> bool {
         first_index: 0,
         index_count: i as u32,
         material: 0,
+        skin: -1,
     };
     m.primitive_count = 1;
     m.node_count = 0;
@@ -429,6 +430,8 @@ pub fn test_render(bytes: &[u8]) -> u64 {
     if arena.morph_target_count > 0 {
         bits |= 1 << 4;
     }
+    // Skins parsed, so the harness can prove multi-skin support.
+    bits |= (arena.skin_count.min(15) as u64) << 16;
 
     let stats = render_frame(arena, 0.0, 0.02, 0.0);
     if stats.triangles > 0 {
