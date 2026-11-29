@@ -1568,8 +1568,8 @@ fn handle(screen: &Screen, ui: &mut Ui, event: k::InputEvent, clock: [u64; 7]) -
                     if dy_total.abs() >= dx.abs() && dx * dx + dy_total * dy_total >= 24 * 24 {
                         let point = app_point(screen, (ui.touch.0, new_y));
                         let osk_now = ui.osk && apps::text_focused(&ui.apps, app);
-                        if !(osk_now && point.1 >= keyboard::TOP)
-                            && apps::scroll_drag_hit(&ui.apps, app, point, osk_now)
+                        let osk_owns = osk_owns_point(ui, point);
+                        if !osk_owns && apps::scroll_drag_hit(&ui.apps, app, point, osk_now)
                         {
                             let dy_app = dy * 800 / screen.height();
                             if apps::drag_scroll(&mut ui.apps, app, dy_app, &mut ui.scroll_accum) {
@@ -1650,6 +1650,11 @@ fn handle(screen: &Screen, ui: &mut Ui, event: k::InputEvent, clock: [u64; 7]) -
                 let gesture = ui.gesture;
                 ui.gesture.active = false;
                 let now = k::uptime_ms();
+                // Whether this touch began inside the keyboard panel, judged by
+                // the press point so a finger that slides out of the panel still
+                // counts as a key press rather than a swipe.
+                let osk_owns_release =
+                    osk_owns_point(ui, app_point(screen, (gesture.start_x, gesture.start_y)));
                 let mut handled = false;
                 if released.is_some() && ui.scene != Scene::Lock {
                     let dx = ui.touch.0 - gesture.start_x;
@@ -1712,7 +1717,11 @@ fn handle(screen: &Screen, ui: &mut Ui, event: k::InputEvent, clock: [u64; 7]) -
                             let dy = ui.touch.1 - start.1;
                             if dx * dx + dy * dy < 24 * 24 {
                                 tapped(screen, ui, ui.touch, clock);
-                            } else if ui.scene == Scene::Home && dx.abs() > 60 && dx.abs() > dy.abs() * 2 {
+                            } else if !osk_owns_release
+                                && ui.scene == Scene::Home
+                                && dx.abs() > 60
+                                && dx.abs() > dy.abs() * 2
+                            {
                                 let next = if dx < 0 { (ui.home_page + 1).min(2) } else { ui.home_page.saturating_sub(1) };
                                 if ui.searching {
                                     ui.searching = false;
@@ -1748,9 +1757,15 @@ fn handle(screen: &Screen, ui: &mut Ui, event: k::InputEvent, clock: [u64; 7]) -
                     mode: GMode::None,
                     long_tried: false,
                 };
+                // The keyboard, when up, outranks every gesture below. A press
+                // that lands in its panel must not start a pet drag, a bottom
+                // bar swipe, an edge swipe, a home-screen drag, or a browser
+                // pan; the tap is still delivered on release through `tapped`,
+                // which routes it to the key under the finger.
+                let osk_owns = osk_owns_point(ui, app_point(screen, ui.touch));
                 // Pressing on the 3D pet starts a rotation drag instead of any
                 // other gesture: the pet is a 3D object, so dragging turns it.
-                if ui.scene == Scene::Home && ui.settings.pet && ui.settings.pet3d {
+                if !osk_owns && ui.scene == Scene::Home && ui.settings.pet && ui.settings.pet3d {
                     let (rx, ry, rw, rh) = pet3d_rect(width, height, 0);
                     if ui.touch.0 >= rx
                         && ui.touch.0 < rx + rw
@@ -1761,7 +1776,7 @@ fn handle(screen: &Screen, ui: &mut Ui, event: k::InputEvent, clock: [u64; 7]) -
                         ui.gesture.mode = GMode::Consumed;
                     }
                 }
-                if ui.scene != Scene::Lock && !ui.shade {
+                if !osk_owns && ui.scene != Scene::Lock && !ui.shade {
                     let bottom_band = height - 60;
                     if ui.touch.1 >= bottom_band {
                         ui.gesture.mode = GMode::Bottom;
@@ -1773,7 +1788,7 @@ fn handle(screen: &Screen, ui: &mut Ui, event: k::InputEvent, clock: [u64; 7]) -
                         }
                     }
                 }
-                if ui.scene == Scene::Home && ui.edit_mode && !ui.searching {
+                if !osk_owns && ui.scene == Scene::Home && ui.edit_mode && !ui.searching {
                     if let Some((loc, slot)) = home_slot_hit(screen, ui, ui.touch) {
                         let allowed = match loc {
                             Loc::Folder(_, _) => ui.folder_view.is_some(),
@@ -1785,12 +1800,9 @@ fn handle(screen: &Screen, ui: &mut Ui, event: k::InputEvent, clock: [u64; 7]) -
                         }
                     }
                 }
-                if ui.scene == Scene::App(AppKind::Browser) && !ui.shade {
+                if !osk_owns && ui.scene == Scene::App(AppKind::Browser) && !ui.shade {
                     let point = app_point(screen, ui.touch);
-                    let osk_now = ui.osk && apps::text_focused(&ui.apps, AppKind::Browser);
-                    if !(osk_now && point.1 >= keyboard::TOP)
-                        && apps::browser_touch_down(&mut ui.apps, point)
-                    {
+                    if apps::browser_touch_down(&mut ui.apps, point) {
                         return false;
                     }
                 }
@@ -1977,6 +1989,41 @@ fn app_point(screen: &Screen, point: (i64, i64)) -> (i64, i64) {
     (point.0, point.1 * 800 / screen.height())
 }
 
+/// The on-screen keyboard has the highest priority of anything on screen: while
+/// it is up, every touch inside its panel belongs to it and nothing else may act
+/// on one.
+///
+/// Without this, a key press that drifts a few pixels while the finger lands
+/// gets classified as an edge or bottom-bar swipe and closes the app instead of
+/// typing, and app content underneath would see taps through the gaps between
+/// keys. The gesture bar just below the panel stays live on purpose, so the
+/// keyboard cannot trap the user in an app.
+///
+/// Returns `None` when no keyboard is showing.
+fn osk_panel(ui: &Ui) -> Option<(i64, i64)> {
+    if !ui.osk {
+        return None;
+    }
+    let active = match ui.scene {
+        Scene::App(app) => apps::text_focused(&ui.apps, app),
+        Scene::Home => ui.searching,
+        _ => false,
+    };
+    if active {
+        Some((keyboard::TOP, keyboard::BOTTOM))
+    } else {
+        None
+    }
+}
+
+/// Whether an app-space point falls inside the live keyboard panel.
+fn osk_owns_point(ui: &Ui, app_pt: (i64, i64)) -> bool {
+    match osk_panel(ui) {
+        Some((top, bottom)) => app_pt.1 >= top && app_pt.1 < bottom,
+        None => false,
+    }
+}
+
 fn browser_drag_move(screen: &Screen, ui: &mut Ui) {
     if ui.scene != Scene::App(AppKind::Browser) || ui.shade || ui.press.is_none() {
         return;
@@ -2030,7 +2077,7 @@ fn tapped(screen: &Screen, ui: &mut Ui, point: (i64, i64), clock: [u64; 7]) {
                     osk_key_home(screen, ui, key, clock);
                     return;
                 }
-                if app_point.1 >= keyboard::TOP && app_point.1 <= 770 {
+                if osk_owns_point(ui, app_point) {
                     return;
                 }
             }
@@ -2176,7 +2223,7 @@ fn tapped(screen: &Screen, ui: &mut Ui, point: (i64, i64), clock: [u64; 7]) {
                 }
                 // Swallow taps in the keyboard panel (gaps included) so they
                 // never reach app logic; the gesture bar below still closes.
-                if app_point.1 >= keyboard::TOP && app_point.1 <= 770 {
+                if osk_owns_point(ui, app_point) {
                     return;
                 }
             }
