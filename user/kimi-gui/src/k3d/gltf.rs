@@ -42,7 +42,11 @@
 //! - JPEG / external-URI images (texture skipped);
 //! - animations, MToon shading (materials get a flat "unlit" flag instead),
 //!   non-triangle primitive modes (skipped);
-//! - more than `MAX_VERTS`/`MAX_TRIS`/`MAX_NODES`/... -> `LoadError::ArenaFull`.
+//! - more than `MAX_VERTS`/`MAX_TRIS`/`MAX_NODES`/... -> `LoadError::ArenaFull`
+//!   for nodes and scene-graph records; individual primitives that would exceed
+//!   the vertex, index or draw-call arenas are skipped instead, so a file that
+//!   is merely too detailed still shows as much as fits. Primitives of one mesh
+//!   that share an attribute accessor set reuse a single vertex range.
 //! - only the first morph target bind of a VRM preset expression is recorded,
 //!   and only six presets (blink/happy/angry/sad/relaxed/surprised) are mapped.
 //!
@@ -2982,6 +2986,11 @@ fn parse_primitives(
 ) -> Result<(), LoadError> {
     s.expect(b'[')?;
     let mut key = [0u8; KEY_MAX];
+    // Material splits of one mesh reference the same attribute accessors, so
+    // remember the vertex range each unique attribute set was decoded into.
+    // Entries: (POSITION, NORMAL, UV, JOINTS, WEIGHTS, v0, count).
+    let mut shared = [(-1i64, -1i64, -1i64, -1i64, -1i64, 0usize, 0usize); MAX_PRIMS];
+    let mut nshared = 0usize;
     while s.arr_next()? {
         let mut pos: i64 = -1;
         let mut normal: i64 = -1;
@@ -3037,20 +3046,37 @@ fn parse_primitives(
         } else {
             -1
         };
+        let mut reuse: Option<(usize, usize)> = None;
+        if pos >= 0 {
+            for e in shared[..nshared].iter() {
+                if e.0 == pos && e.1 == normal && e.2 == uv && e.3 == joints && e.4 == weights {
+                    reuse = Some((e.5, e.6));
+                    break;
+                }
+            }
+        }
         if let Some((v0, n)) = build_primitive(
-            s, st, arena, glb, pos, normal, uv, joints, weights, indices, material, prim_skin,
+            s, st, arena, glb, pos, normal, uv, joints, weights, indices, material, prim_skin, reuse,
         )? {
-            append_morph_targets(
-                s,
-                st,
-                arena,
-                glb,
-                &target_accs,
-                target_count,
-                v0,
-                n,
-                mesh_index,
-            )?;
+            // The first primitive of a shared set owns the vertices, so only it
+            // contributes morph targets (the deltas belong to those vertices).
+            if reuse.is_none() {
+                append_morph_targets(
+                    s,
+                    st,
+                    arena,
+                    glb,
+                    &target_accs,
+                    target_count,
+                    v0,
+                    n,
+                    mesh_index,
+                )?;
+                if nshared < shared.len() {
+                    shared[nshared] = (pos, normal, uv, joints, weights, v0, n);
+                    nshared += 1;
+                }
+            }
         }
     }
     Ok(())
@@ -3164,46 +3190,26 @@ fn append_morph_targets(
     Ok(())
 }
 
+/// Decode POSITION/NORMAL/TEXCOORD_0/JOINTS_0/WEIGHTS_0 into `arena.vertices`
+/// starting at `v0`. A primitive that shares another primitive's attribute set
+/// reuses the range instead of calling this again.
 #[allow(clippy::too_many_arguments)]
-fn build_primitive(
+fn decode_vertices(
     s: &mut Src,
     st: &mut State,
     arena: &mut ModelArena,
     glb: &Glb,
-    acc_pos: i64,
+    v0: usize,
+    n: usize,
+    ai: &AccInfo,
     acc_norm: i64,
     acc_uv: i64,
     acc_joints: i64,
     acc_weights: i64,
-    acc_indices: i64,
-    material: i64,
-    skin: i16,
-) -> Result<Option<(usize, usize)>, LoadError> {
-    if acc_pos < 0 {
-        return Ok(None);
-    }
-    let ai = acc_info(st, acc_pos as usize, glb)?;
-    if ai.comps < 3 || ai.comp != 5126 {
-        return Err(LoadError::BadAccessor);
-    }
-    let n = ai.count as usize;
-    if n == 0 {
-        return Ok(None);
-    }
-    if arena.vertex_count.saturating_add(n) > MAX_VERTS {
-        // Out of vertex budget: skip this primitive rather than failing the file.
-        return Ok(None);
-    }
-    if arena.primitive_count >= MAX_PRIMS {
-        // Out of draw-call slots: skip the rest of the material splits.
-        return Ok(None);
-    }
-    let v0 = arena.vertex_count;
-    let first_index = arena.index_count;
-
+) -> Result<(), LoadError> {
     // POSITION
     {
-        let mut es = ElemStream::new(&mut *s.r, &ai);
+        let mut es = ElemStream::new(&mut *s.r, ai);
         let mut out = [0.0f32; 16];
         for i in 0..n {
             let b = es.next()?;
@@ -3296,6 +3302,60 @@ fn build_primitive(
             arena.vertices[v0 + i].weights = w;
         }
     }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_primitive(
+    s: &mut Src,
+    st: &mut State,
+    arena: &mut ModelArena,
+    glb: &Glb,
+    acc_pos: i64,
+    acc_norm: i64,
+    acc_uv: i64,
+    acc_joints: i64,
+    acc_weights: i64,
+    acc_indices: i64,
+    material: i64,
+    skin: i16,
+    shared: Option<(usize, usize)>,
+) -> Result<Option<(usize, usize)>, LoadError> {
+    if acc_pos < 0 {
+        return Ok(None);
+    }
+    let ai = acc_info(st, acc_pos as usize, glb)?;
+    if ai.comps < 3 || ai.comp != 5126 {
+        return Err(LoadError::BadAccessor);
+    }
+    let n = ai.count as usize;
+    if n == 0 {
+        return Ok(None);
+    }
+    if arena.primitive_count >= MAX_PRIMS {
+        // Out of draw-call slots: skip the rest of the material splits.
+        return Ok(None);
+    }
+    // A mesh that splits by material repeats the same attribute accessors once
+    // per split, so decoding every split would blow the vertex budget on a
+    // detailed VRM (one 50k-vertex body repeated ten times). The caller passes
+    // the range already filled by an earlier primitive with an identical
+    // attribute set; only the index buffer differs.
+    let (v0, n) = match shared {
+        Some((v0, n)) => (v0, n),
+        None => {
+            if arena.vertex_count.saturating_add(n) > MAX_VERTS {
+                // Out of vertex budget: skip this primitive rather than failing the file.
+                return Ok(None);
+            }
+            let v0 = arena.vertex_count;
+            decode_vertices(
+                s, st, arena, glb, v0, n, &ai, acc_norm, acc_uv, acc_joints, acc_weights,
+            )?;
+            (v0, n)
+        }
+    };
+    let first_index = arena.index_count;
 
     // Indices (or generated 0..n).
     let idx_count;
@@ -3350,7 +3410,9 @@ fn build_primitive(
     };
     arena.primitive_count += 1;
     arena.index_count += idx_count;
-    arena.vertex_count = v0 + n;
+    // A shared range was already counted when its first primitive was built, and
+    // later material splits must not rewind the high-water mark.
+    arena.vertex_count = arena.vertex_count.max(v0 + n);
     Ok(Some((v0, n)))
 }
 

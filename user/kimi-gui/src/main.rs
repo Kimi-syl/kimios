@@ -1160,6 +1160,20 @@ pub extern "C" fn kimi_test_load(theme_path: u64, font_path: u64) -> u64 {
     (ot as u64) | ((of as u64) << 1)
 }
 
+/// Host-only test hook: load a `.glb`/`.vrm` named by a NUL-terminated path and
+/// return `(error << 56) | (primitives << 32) | vertices`.
+#[no_mangle]
+#[cfg(not(target_os = "none"))]
+pub extern "C" fn kimi_test_load_model(path: u64) -> u64 {
+    let mut n = 0;
+    unsafe {
+        while *(path as *const u8).add(n) != 0 { n += 1; }
+        let s = core::str::from_utf8(core::slice::from_raw_parts(path as *const u8, n))
+            .unwrap_or("");
+        pet3d::test_load(s)
+    }
+}
+
 /// Host-only test hook: verify the OSK symbol layer (63 = all checks pass).
 #[no_mangle]
 #[cfg(not(target_os = "none"))]

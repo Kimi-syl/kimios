@@ -7,9 +7,12 @@ use super::Vec3;
 
 /// Vertices retained at once. A 300 px character needs far fewer than this; the
 /// ceiling is what keeps a hostile file from running the loader out of arena.
-pub const MAX_VERTS: usize = 65536;
-/// Indices retained at once (triangles = indices / 3).
-pub const MAX_TRIS: usize = 196608;
+/// A detailed VRoid body (one vertex range shared by all its material splits)
+/// lands around 60k, so leave headroom above that.
+pub const MAX_VERTS: usize = 81920;
+/// Indices retained at once (triangles = indices / 3). A VRoid body plus hair
+/// and clothing splits reaches ~285k indices, so leave room above that.
+pub const MAX_TRIS: usize = 393216;
 /// Joints across all skins.
 pub const MAX_JOINTS: usize = 768;
 /// Skins per file: VRoid exports commonly split face, body and hair.

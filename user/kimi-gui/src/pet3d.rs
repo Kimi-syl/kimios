@@ -203,9 +203,17 @@ fn ensure_model() {
     unsafe {
         LOAD_ATTEMPTED = true;
     }
-    if load_from_disk("/disk/pet/model.glb").is_err() {
-        build_cube(1.0, Vec3::new(0.0, 1.0, 0.0));
-    }
+    let err = match load_from_disk("/disk/pet/model.glb") {
+        Ok(()) => 0,
+        Err(e) => {
+            build_cube(1.0, Vec3::new(0.0, 1.0, 0.0));
+            e as u32
+        }
+    };
+    // A model can load "successfully" with most of its primitives dropped (the
+    // loader skips geometry that would exceed a budget), which renders as an
+    // empty pet with no other symptom. Record what actually landed.
+    write_load_diag(err);
     // Measure this rig's arm orientation once, so the pose correction works for
     // any exporter's bone axes instead of assuming one.
     unsafe {
@@ -214,6 +222,88 @@ fn ensure_model() {
         *core::ptr::addr_of_mut!(ANIM_NODES) = model().nodes;
         ANIM_TIME = 0.0;
     }
+}
+
+/// Dump the arena counters after a load to `/disk/pet/load_diag.txt`.
+///
+/// Read it with
+/// `adb shell run-as com.kimios.libos cat files/disk/pet/load_diag.txt`.
+/// `err` is the `LoadError` discriminant (0 = the file parsed).
+fn write_load_diag(err: u32) {
+    const PATH: &str = "/disk/pet/load_diag.txt";
+    let m = model();
+    let mut buf = [0u8; 512];
+    let mut n = 0usize;
+    for (label, value) in [
+        ("err", err),
+        ("loaded", m.loaded as u32),
+        ("verts", m.vertex_count as u32),
+        ("indices", m.index_count as u32),
+        ("prims", m.primitive_count as u32),
+        ("nodes", m.node_count as u32),
+        ("joints", m.joint_count as u32),
+        ("skins", m.skin_count as u32),
+        ("materials", m.material_count as u32),
+        ("textures", m.textures.iter().filter(|t| t.loaded).count() as u32),
+        ("morphs", m.morph_target_count as u32),
+        ("morph_entries", m.morph_entry_count as u32),
+    ] {
+        for &b in label.as_bytes() {
+            if n < buf.len() {
+                buf[n] = b;
+                n += 1;
+            }
+        }
+        if n < buf.len() {
+            buf[n] = b'=';
+            n += 1;
+        }
+        n = push_u32(&mut buf, n, value);
+        if n < buf.len() {
+            buf[n] = b'\n';
+            n += 1;
+        }
+    }
+    if let Some(h) = k::create(PATH) {
+        k::write_file(h, 0, &buf[..n]);
+        k::close(h);
+    }
+}
+
+/// Append `value` as decimal digits; returns the new write position.
+fn push_u32(buf: &mut [u8], mut n: usize, mut value: u32) -> usize {
+    let mut digits = [0u8; 10];
+    let mut d = 0usize;
+    loop {
+        digits[d] = b'0' + (value % 10) as u8;
+        value /= 10;
+        d += 1;
+        if value == 0 || d == digits.len() {
+            break;
+        }
+    }
+    while d > 0 {
+        d -= 1;
+        if n < buf.len() {
+            buf[n] = digits[d];
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Host-harness entry point: load `path` and report what landed in the arena.
+///
+/// Returns `(error << 56) | (primitives << 32) | vertices`, so a harness can
+/// assert the deduplicated vertex count without needing a device.
+pub fn test_load(path: &str) -> u64 {
+    let err = match load_from_disk(path) {
+        Ok(()) => 0u64,
+        Err(e) => e as u64,
+    };
+    write_load_diag(err as u32);
+    let m = model();
+    (err << 56) | ((m.primitive_count as u64) << 32) | (m.vertex_count as u64)
 }
 
 /// Last frame's counters, for the FPS overlay.
