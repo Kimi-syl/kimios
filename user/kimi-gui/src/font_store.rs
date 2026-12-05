@@ -11,7 +11,7 @@
 //! The built-in atlas typefaces (NType82 / Ndot / Mono / Pixel) stay in
 //! `font_data`; this holds the most recently applied downloaded font.
 
-use crate::font_data::{Font, Glyph};
+use crate::font_data::{CmapEntry, Font, Glyph};
 use libkimi as k;
 
 const ZERO: Glyph = Glyph { advance: 0, x0: 0, y0: 0, w: 0, h: 0, offset: 0 };
@@ -20,7 +20,7 @@ const ALPHA_CAP: usize = 131072;
 const META_CAP: usize = 16384;
 
 static mut GLYPHS: [Glyph; MAX_GLYPHS] = [ZERO; MAX_GLYPHS];
-static mut CMAP: [(u32, u16); MAX_GLYPHS] = [(0, 0); MAX_GLYPHS];
+static mut CMAP: [CmapEntry; MAX_GLYPHS] = [CmapEntry { cp: 0, glyph: 0 }; MAX_GLYPHS];
 static mut ALPHA: [u8; ALPHA_CAP] = [0; ALPHA_CAP];
 static mut META: [u8; META_CAP] = [0; META_CAP];
 static mut GLYPH_COUNT: usize = 0;
@@ -122,8 +122,8 @@ pub fn load(path: &str, label: &str) -> bool {
             let coff = 32 + gc * 16;
             for i in 0..cc {
                 let o = coff + i * 8;
-                cmap[i] = (rd_u32(meta, o), rd_u16(meta, o + 4));
-                if cmap[i].1 as usize >= gc { return false; }
+                cmap[i] = CmapEntry { cp: rd_u32(meta, o), glyph: rd_u16(meta, o + 4) };
+                if cmap[i].glyph as usize >= gc { return false; }
             }
         }
         GLYPH_COUNT = gc;
@@ -167,4 +167,85 @@ pub fn export_pixel(path: &str) -> bool {
     let w = k::write_file(h, 0, &buf[..total]);
     k::close(h);
     w == total
+}
+
+// --- CJK fallback ---------------------------------------------------------
+//
+// The built-in typefaces and the downloaded `.kfont` slot are ASCII-only, so
+// Japanese VRoid Hub model names rendered as blank rows. A CJK atlas generated
+// by `tools/make_cjk_font.py` (JIS X 0208 level-1 kanji + kana + punctuation)
+// ships in `.rodata` and is used as a per-glyph fallback.
+//
+// The blob is laid out exactly as `KFONT003`, and its glyph/cmap records are
+// byte-compatible with `Glyph` and `(u32, u16)`, so the font borrows the bytes
+// instead of copying them into BSS.
+
+/// Byte size of `assets/cjk.kfont`; the compile fails if it is regenerated at a
+/// different size (re-run the tool, then update this constant).
+const CJK_BLOB_LEN: usize = 593552;
+
+#[repr(align(16))]
+struct Blob([u8; CJK_BLOB_LEN]);
+
+static CJK_BLOB: Blob = Blob(*include_bytes!("../assets/cjk.kfont"));
+
+static mut CJK_FONT: Font = Font {
+    em: 12,
+    ascent: 11,
+    descent: 2,
+    glyphs: &[],
+    cmap: &[],
+    alpha: &[],
+};
+static mut CJK_VALID: bool = false;
+
+/// The CJK fallback font, if it initialised.
+pub fn cjk() -> Option<&'static Font> {
+    unsafe {
+        if CJK_VALID {
+            Some(&*core::ptr::addr_of!(CJK_FONT))
+        } else {
+            None
+        }
+    }
+}
+
+/// Point the fallback slot at the bundled atlas. Safe to call more than once.
+pub fn init_cjk() -> bool {
+    if unsafe { CJK_VALID } {
+        return true;
+    }
+    let b: &'static [u8] = unsafe { &(*core::ptr::addr_of!(CJK_BLOB)).0 };
+    if b.len() < 32 || &b[..8] != b"KFONT003" {
+        return false;
+    }
+    let em = rd_u16(b, 8);
+    let ascent = rd_i16(b, 10);
+    let descent = rd_i16(b, 12);
+    let gc = rd_u16(b, 16) as usize;
+    let cc = rd_u16(b, 18) as usize;
+    let alen = rd_u32(b, 24) as usize;
+    let cmap_off = 32 + gc * 16;
+    let atlas_off = cmap_off + cc * 8;
+    if em == 0 || gc == 0 || cc != gc || atlas_off + alen != b.len() {
+        return false;
+    }
+    unsafe {
+        let f = &mut *core::ptr::addr_of_mut!(CJK_FONT);
+        f.em = em;
+        f.ascent = ascent;
+        f.descent = descent;
+        f.glyphs = core::slice::from_raw_parts(b.as_ptr().add(32) as *const Glyph, gc);
+        f.cmap = core::slice::from_raw_parts(b.as_ptr().add(cmap_off) as *const CmapEntry, cc);
+        f.alpha = core::slice::from_raw_parts(b.as_ptr().add(atlas_off), alen);
+        // Reject a blob whose records do not fit the atlas.
+        for g in f.glyphs.iter() {
+            if g.w > 0 && g.h > 0 && g.offset as usize + g.w as usize * g.h as usize > alen {
+                CJK_VALID = false;
+                return false;
+            }
+        }
+        CJK_VALID = true;
+    }
+    true
 }

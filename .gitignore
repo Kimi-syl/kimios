@@ -24,3 +24,6 @@ tools/__pycache__/
 ios/deps/ish/
 ios/deps/cache/
 ios/deps/rootfs/
+
+# OAuth client credentials for the VRoid Hub application. Never commit these.
+/.oauth-credentials.json

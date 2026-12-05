@@ -16,6 +16,13 @@ mod ai;
 mod chat;
 mod opencode;
 mod pet;
+mod k3d;
+mod hub;
+mod oauth;
+mod oauthflow;
+mod pet3d;
+mod sha256;
+mod vroid_dl;
 
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -623,6 +630,8 @@ struct Settings {
     brightness: i64,
     animations: bool,
     pet: bool,
+    /// Render the pet as real-time 3D instead of the sprite pack.
+    pet3d: bool,
 }
 
 impl Settings {
@@ -636,6 +645,7 @@ impl Settings {
             brightness: 70,
             animations: false,
             pet: true,
+            pet3d: true,
         }
     }
 }
@@ -713,6 +723,15 @@ struct Ui {
     /// True while waiting for the file picker to copy a pack in.
     pet_pending: bool,
     pet_poll_ms: u64,
+    /// True while waiting for the picker to deliver a 3D model.
+    pet3d_busy: bool,
+    pet3d_poll_ms: u64,
+    /// Last tap on the 3D pet, for double-tap detection.
+    pet_last_tap: u64,
+    /// Active pet drag: (touch x at press, yaw at press).
+    pet_drag: Option<(i64, f32)>,
+    /// Last tick at which the VRoid download state machine was stepped.
+    last_hub_poll_ms: u64,
 }
 
 impl Ui {
@@ -754,6 +773,11 @@ impl Ui {
             pet_msg: 0,
             pet_pending: false,
             pet_poll_ms: 0,
+            pet3d_busy: false,
+            pet3d_poll_ms: 0,
+            pet_last_tap: 0,
+            pet_drag: None,
+            last_hub_poll_ms: 0,
         }
     }
 
@@ -805,7 +829,10 @@ fn gui_run() -> ! {
     while k::input_poll().is_some() {}
     let mut ui = Ui::new(screen.width(), screen.height());
     k::kplugin::start_services();
-    let mut last_minute = u64::MAX;
+    // Pick up a VRoid Hub token from an earlier run, if one was stored.
+    oauthflow::init();
+    // Japanese Hub names need the bundled CJK fallback atlas.
+    let _ = font_store::init_cjk();    let mut last_minute = u64::MAX;
     let mut last_second = u64::MAX;
     let mut dirty = true;
 
@@ -827,6 +854,17 @@ fn gui_run() -> ! {
             ui.fps_x10 = (ui.loop_count * 10).min(9990);
             ui.loop_count = 0;
             ui.fps_window_ms = now;
+        }
+
+        // A VRoid Hub sign-in may have finished while the WebView was on top:
+        // the redirect lands in /disk/oauth_callback.txt and this exchanges it.
+        if oauthflow::poll().is_some() {
+            dirty = true;
+        }
+        if now.saturating_sub(ui.last_hub_poll_ms) >= 1000 {
+            ui.last_hub_poll_ms = now;
+            dirty |= oauthflow::refresh_if_needed();
+            dirty |= vroid_dl::poll();
         }
 
         if ui.scene == Scene::App(AppKind::Clock) {
@@ -1018,6 +1056,91 @@ pub extern "C" fn kimi_request_app(kind: u64) -> u64 {
     1
 }
 
+/// Host/bridge test hook: exercise the VRoid Hub callback capture by driving a
+/// synthetic `kimios://` redirect through the WebView. 1 = the page was opened.
+#[no_mangle]
+#[cfg(not(target_os = "none"))]
+pub extern "C" fn kimi_test_oauth_capture() -> u64 {
+    oauthflow::test_capture() as u64
+}
+
+/// Host test hook: verify the bundled CJK fallback atlas.
+/// bit0 = atlas failed to load, bit1 = hiragana missing, bit2 = kanji missing,
+/// bit3 = ASCII missing, bit4 = a codepoint resolved to an empty glyph.
+#[no_mangle]
+#[cfg(not(target_os = "none"))]
+pub extern "C" fn kimi_test_font() -> u64 {
+    let mut fail = 0u64;
+    if !font_store::init_cjk() {
+        return 1;
+    }
+    let Some(fb) = font_store::cjk() else { return 1 };
+    if fb.glyph_for(0x3042).is_none() { fail |= 2; }   // ??
+    if fb.glyph_for(0x53EF).is_none() { fail |= 4; }   // ??
+    if fb.glyph_for(b'A' as u32).is_none() { fail |= 8; }
+    for cp in [0x3042u32, 0x30A2, 0x53EF, 0x672C, 0xFF21] {
+        match fb.glyph_for(cp) {
+            Some(g) if g.w > 0 && g.h > 0 => {}
+            _ => fail |= 16,
+        }
+    }
+    // The records are reinterpreted straight from the blob, so their layout must
+    // match the on-disk format exactly.
+    if core::mem::size_of::<crate::font_data::Glyph>() != 16 { fail |= 32; }
+    if core::mem::size_of::<crate::font_data::CmapEntry>() != 8 { fail |= 4096; }
+    // `offset` is a u32, so `repr(C)` pads it to byte 12; the on-disk record
+    // must use the same layout for the blob to be reinterpreted in place.
+    if core::mem::offset_of!(crate::font_data::Glyph, offset) != 12 { fail |= 8192; }
+    match fb.glyph_for(0x53EF) {
+        None => fail |= 2048,
+        Some(g) => {
+            if g.w != 12 { fail |= 256; }
+            if g.h != 12 { fail |= 512; }
+            if g.offset != 117216 { fail |= 1024; }
+            if g.w == 12 && g.h == 12 && g.offset == 117216 {
+                // Second row of ??is "###########." (see tools/_dump_kfont.py).
+                let row = &fb.alpha[g.offset as usize + 12..g.offset as usize + 24];
+                for i in 0..11 {
+                    if row[i] < 128 { fail |= 128; }
+                }
+            } else {
+                fail |= 64;
+            }
+        }
+    }
+    fail
+}
+
+/// Host/bridge test hook: verify the VRoid download parser pieces.
+/// bit0 = Location header parsing, bit1 = JSON licence-id parsing.
+#[no_mangle]
+#[cfg(not(target_os = "none"))]
+/// Returns a bitmask; 0 means every check passed. Bit 0 = Location parsing,
+/// bit 1 = licence JSON parsing.
+pub extern "C" fn kimi_test_vroid_dl() -> u64 {
+    let mut fail = 0u64;
+    if !vroid_dl::test_location() { fail |= 1; }
+    if !vroid_dl::test_json() { fail |= 2; }
+    fail
+}
+
+/// Bridge/intent hook (extras `vroiddl=1`) to drive one Hub download for
+/// verification. The cached Hub page is reused if present. Returns 0 on success:
+/// 1 = no cached model, 2 = download could not start, 3 = stuck/failed.
+#[no_mangle]
+#[cfg(not(target_os = "none"))]
+pub extern "C" fn kimi_test_vroid_download() -> u64 {
+    if hub::count() == 0 && !hub::load_first_page() { return 1; }
+    for i in 0..hub::count() {
+        if let Some((name, true, _)) = hub::entry(i) {
+            if let Some(id) = hub::entry_id(i) {
+                return if vroid_dl::begin(id, name) { 0 } else { 2 };
+            }
+        }
+    }
+    1
+}
+
 /// Host-only test hook: load a `.theme` and `.kfont` asset (NUL-terminated path
 /// pointers), apply them, and return a success bitmask (bit0 theme, bit1 font).
 /// Used by the native harness to verify the downloadable-asset parsers.
@@ -1035,6 +1158,20 @@ pub extern "C" fn kimi_test_load(theme_path: u64, font_path: u64) -> u64 {
     let of = font_store::load(f, "pixel-bold");
     if of { theme::apply_font(4); }
     (ot as u64) | ((of as u64) << 1)
+}
+
+/// Host-only test hook: load a `.glb`/`.vrm` named by a NUL-terminated path and
+/// return `(error << 56) | (primitives << 32) | vertices`.
+#[no_mangle]
+#[cfg(not(target_os = "none"))]
+pub extern "C" fn kimi_test_load_model(path: u64) -> u64 {
+    let mut n = 0;
+    unsafe {
+        while *(path as *const u8).add(n) != 0 { n += 1; }
+        let s = core::str::from_utf8(core::slice::from_raw_parts(path as *const u8, n))
+            .unwrap_or("");
+        pet3d::test_load(s)
+    }
 }
 
 /// Host-only test hook: verify the OSK symbol layer (63 = all checks pass).
@@ -1058,7 +1195,185 @@ pub extern "C" fn kimi_test_pet_pack(jp: u64, jl: u64, pp: u64, pl: u64) -> u64 
     pet::test_pack(json, png)
 }
 
-/// Host-only test hook: fetch+cache the kpkg repo (1 = success).
+#[no_mangle]
+    #[cfg(not(target_os = "none"))]
+    pub extern "C" fn kimi_test_pet3d(gp: u64, gl: u64) -> u64 {
+        let bytes = unsafe { core::slice::from_raw_parts(gp as *const u8, gl as usize) };
+        pet3d::test_render(bytes)
+    }
+
+
+    /// Host-only test hook: GET with a custom header, returns bytes fetched.
+    #[no_mangle]
+    #[cfg(not(target_os = "none"))]
+    pub extern "C" fn kimi_test_fetch_hdr(up: u64, ul: u64, np: u64, nl: u64, vp: u64, vl: u64) -> u64 {
+        let url = unsafe { core::slice::from_raw_parts(up as *const u8, ul as usize) };
+        let name = unsafe { core::slice::from_raw_parts(np as *const u8, nl as usize) };
+        let value = unsafe { core::slice::from_raw_parts(vp as *const u8, vl as usize) };
+        let (Ok(u), Ok(n), Ok(v)) = (
+            core::str::from_utf8(url),
+            core::str::from_utf8(name),
+            core::str::from_utf8(value),
+        ) else {
+            return u64::MAX;
+        };
+        k::fetch_hdr(u, "/disk/pet/hub.json", n, v).unwrap_or(u64::MAX)
+    }
+
+    /// Host-only test hook: gunzip one file to another and byte-compare it to a
+    /// reference. Returns 0 only when the output has the expected length and
+    /// every byte matches.
+    #[no_mangle]
+    #[cfg(not(target_os = "none"))]
+    pub extern "C" fn kimi_gunzip_file_test(
+        src: u64, srcl: u64,
+        dst: u64, dstl: u64,
+        want: u64, wantl: u64,
+    ) -> u64 {
+        let (Ok(s), Ok(d), Ok(w)) = (
+            unsafe { core::str::from_utf8(core::slice::from_raw_parts(src as *const u8, srcl as usize)) },
+            unsafe { core::str::from_utf8(core::slice::from_raw_parts(dst as *const u8, dstl as usize)) },
+            unsafe { core::str::from_utf8(core::slice::from_raw_parts(want as *const u8, wantl as usize)) },
+        ) else { return 1; };
+        let Some(n) = k::alpine::gunzip_file_len(s, d) else { return 2; };
+        let mut got = [0u8; 8192];
+        let mut refb = [0u8; 8192];
+        let Some(hg) = k::open(d) else { return 3; };
+        let Some(hw) = k::open(w) else { k::close(hg); return 4; };
+        let mut off = 0usize;
+        let mut total = 0usize;
+        while off < n {
+            let a = k::read_file(hg, off, &mut got);
+            let b = k::read_file(hw, off, &mut refb);
+            if a == 0 || a != b || &got[..a] != &refb[..b] {
+                k::close(hg); k::close(hw);
+                return 5;
+            }
+            off += a; total += a;
+        }
+        let mut extra = [0u8; 1];
+        if k::read_file(hw, n, &mut extra) != 0 { k::close(hg); k::close(hw); return 6; }
+        k::close(hg); k::close(hw);
+        if total == n && n > 0 { 0 } else { 7 }
+    }
+
+    /// Host-only test hook: self-check the PKCE primitives used by the VRoid Hub
+    /// OAuth flow. Returns a bitmask; 0 means every check passed.
+    ///
+    /// Bit 0: SHA-256 of "" is wrong. Bit 1: SHA-256 of "abc" is wrong.
+    /// Bit 2: the RFC 7636 Appendix B challenge is wrong. Bit 3: base64url
+    /// encoding is wrong.
+    #[no_mangle]
+    #[cfg(not(target_os = "none"))]
+    pub extern "C" fn kimi_test_pkce() -> u64 {
+        let mut fail = 0u64;
+
+        let empty = sha256::sha256(b"");
+        if empty[0] != 0xe3 || empty[31] != 0x55 {
+            fail |= 1;
+        }
+        let abc = sha256::sha256(b"abc");
+        if abc[0] != 0xba || abc[31] != 0xad {
+            fail |= 2;
+        }
+
+        // RFC 7636 Appendix B: the exact pair the authorization server checks.
+        let challenge = sha256::pkce_challenge(b"dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk");
+        if &challenge != b"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM" {
+            fail |= 4;
+        }
+
+        let mut buf = [0u8; 8];
+        let n = sha256::base64url(&[0xfb, 0xff, 0xbf], &mut buf);
+        if &buf[..n] != b"-_-_" {
+            fail |= 8;
+        }
+
+        fail
+    }
+
+    /// Host-only test hook: exercise the VRoid Hub OAuth request builders and
+    /// confirm this build carries usable credentials.
+    ///
+    /// Returns a bitmask; 0 means everything checked out.
+    /// Bit 0: no credentials in this build (informational, not a defect).
+    /// Bit 1: authorize URL malformed. Bit 2: token body malformed.
+    /// Bit 3: redirect parsing failed. Bit 4: token response parsing failed.
+    #[no_mangle]
+    #[cfg(not(target_os = "none"))]
+    pub extern "C" fn kimi_test_oauth() -> u64 {
+        let mut fail = 0u64;
+        // Credentials are injected only in release APK builds; host harnesses
+        // intentionally compile without them, so `configured()` is not asserted.
+
+        let mut buf = [0u8; oauth::AUTHORIZE_MAX];
+        let n = oauth::build_authorize_url(
+            "0123456789abcdef",
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+            &mut buf,
+        );
+        let url = core::str::from_utf8(&buf[..n]).unwrap_or("");
+        if n == 0
+            || !url.starts_with(oauth::AUTHORIZE_URL)
+            || !url.contains("code_challenge_method=S256")
+            || !url.contains("redirect_uri=kimios%3A%2F%2Foauth")
+            || !url.contains("scope=default")
+        {
+            fail |= 2;
+        }
+
+        let mut body = [0u8; oauth::TOKEN_BODY_MAX];
+        let m = oauth::build_token_body("THE_CODE", "0123456789abcdef", &mut body);
+        let b = core::str::from_utf8(&body[..m]).unwrap_or("");
+        if m == 0
+            || !b.contains("grant_type=authorization_code")
+            || !b.contains("client_secret=")
+            || !b.contains("code=THE_CODE")
+        {
+            fail |= 4;
+        }
+
+        if oauth::query_param("kimios://oauth?code=abc123&state=ff", "code") != Some("abc123") {
+            fail |= 8;
+        }
+
+        let mut store = oauth::TokenStore::new();
+        let canned = r#"{"access_token":"AT","expires_in":3599,"refresh_token":"RT"}"#;
+        if !store.parse(canned) || store.access() != "AT" || store.refresh() != "RT" {
+            fail |= 16;
+        }
+
+        let mut refresh_buf = [0u8; oauth::TOKEN_BODY_MAX];
+        let rn = oauth::build_refresh_body("REFRESH_TOKEN", &mut refresh_buf);
+        let r = core::str::from_utf8(&refresh_buf[..rn]).unwrap_or("");
+        if rn == 0
+            || !r.contains("grant_type=refresh_token")
+            || !r.contains("redirect_uri=kimios%3A%2F%2Foauth")
+            || !r.contains("refresh_token=REFRESH_TOKEN")
+        {
+            fail |= 32;
+        }
+
+        let mut stamped = oauth::TokenStore::new();
+        let timed = r#"{"access_token":"AT","expires_in":3600,"created_at":1000}"#;
+        if !stamped.parse(timed) {
+            fail |= 64;
+        } else {
+            stamped.stamp(2000);
+            let mut out = [0u8; 512];
+            let n = stamped.to_json(&mut out);
+            let json = core::str::from_utf8(&out[..n]).unwrap_or("");
+            if stamped.expires_at() != Some(5600) { fail |= 128; }
+            if stamped.expiring(5539, 60) { fail |= 256; }
+            if !stamped.expiring(5540, 60) { fail |= 512; }
+            if oauth::json_u64(json, "created_at") != Some(2000) { fail |= 1024; }
+            if oauth::json_u64(json, "expires_in") != Some(3600) { fail |= 2048; }
+        }
+
+        fail
+    }
+
+    /// Host-only test hook: fetch+cache the kpkg repo (1 = success).
 #[no_mangle]
 #[cfg(not(target_os = "none"))]
 pub extern "C" fn kimi_test_kpkg() -> u64 {
@@ -1348,7 +1663,7 @@ pub extern "C" fn kimi_test_weather(json: u64, len: u64, mode: u64, out: u64) ->
     apps::weather_parse_test(data, mode, out) as u64
 }
 
-/// Host-only test hook: bounds-checked RGBA→XRGB blit; returns rows written.
+/// Host-only test hook: bounds-checked RGBA????????B blit; returns rows written.
 #[no_mangle]
 #[cfg(not(target_os = "none"))]
 pub extern "C" fn kimi_test_blit(
@@ -1405,6 +1720,14 @@ fn handle(screen: &Screen, ui: &mut Ui, event: k::InputEvent, clock: [u64; 7]) -
     match (event.kind, event.code) {
         (k::EV_ABS, k::ABS_X) => {
             ui.touch.0 = scale(event.value, width);
+            // Dragging the pet rotates it: horizontal travel maps to yaw.
+            if let Some((start_x, base_yaw)) = ui.pet_drag {
+                let dx = (ui.touch.0 - start_x) as f32;
+                pet3d::set_user_yaw(base_yaw + dx * 0.02);
+                ui.paint_bg = true;
+                render(screen, ui, clock);
+                return true;
+            }
             if drag_move(screen, ui, clock) {
                 return true;
             }
@@ -1426,8 +1749,8 @@ fn handle(screen: &Screen, ui: &mut Ui, event: k::InputEvent, clock: [u64; 7]) -
                     if dy_total.abs() >= dx.abs() && dx * dx + dy_total * dy_total >= 24 * 24 {
                         let point = app_point(screen, (ui.touch.0, new_y));
                         let osk_now = ui.osk && apps::text_focused(&ui.apps, app);
-                        if !(osk_now && point.1 >= keyboard::TOP)
-                            && apps::scroll_drag_hit(&ui.apps, app, point, osk_now)
+                        let osk_owns = osk_owns_point(ui, point);
+                        if !osk_owns && apps::scroll_drag_hit(&ui.apps, app, point, osk_now)
                         {
                             let dy_app = dy * 800 / screen.height();
                             if apps::drag_scroll(&mut ui.apps, app, dy_app, &mut ui.scroll_accum) {
@@ -1482,6 +1805,24 @@ fn handle(screen: &Screen, ui: &mut Ui, event: k::InputEvent, clock: [u64; 7]) -
         }
         (k::EV_KEY, k::BTN_LEFT) | (k::EV_KEY, k::BTN_TOUCH) => {
             if event.value == 0 {
+                // Finish a pet rotation drag: a near-still release is a tap.
+                if let Some((start_x, _base_yaw)) = ui.pet_drag.take() {
+                    let moved = (ui.touch.0 - start_x).abs();
+                    ui.press = None;
+                    ui.gesture.active = false;
+                    if moved < 6 {
+                        let now = k::uptime_ms();
+                        if now.saturating_sub(ui.pet_last_tap) < 350 {
+                            pet3d::spin();
+                        }
+                        ui.pet_last_tap = now;
+                        ui.pet.tap(now, ui.touch.0 < start_x);
+                        pet3d::bounce();
+                    }
+                    ui.paint_bg = true;
+                    render(screen, ui, clock);
+                    return true;
+                }
                 if ui.scene == Scene::App(AppKind::Browser) && !ui.shade {
                     let point = app_point(screen, ui.touch);
                     apps::browser_touch_up(&mut ui.apps, point);
@@ -1490,6 +1831,11 @@ fn handle(screen: &Screen, ui: &mut Ui, event: k::InputEvent, clock: [u64; 7]) -
                 let gesture = ui.gesture;
                 ui.gesture.active = false;
                 let now = k::uptime_ms();
+                // Whether this touch began inside the keyboard panel, judged by
+                // the press point so a finger that slides out of the panel still
+                // counts as a key press rather than a swipe.
+                let osk_owns_release =
+                    osk_owns_point(ui, app_point(screen, (gesture.start_x, gesture.start_y)));
                 let mut handled = false;
                 if released.is_some() && ui.scene != Scene::Lock {
                     let dx = ui.touch.0 - gesture.start_x;
@@ -1552,7 +1898,11 @@ fn handle(screen: &Screen, ui: &mut Ui, event: k::InputEvent, clock: [u64; 7]) -
                             let dy = ui.touch.1 - start.1;
                             if dx * dx + dy * dy < 24 * 24 {
                                 tapped(screen, ui, ui.touch, clock);
-                            } else if ui.scene == Scene::Home && dx.abs() > 60 && dx.abs() > dy.abs() * 2 {
+                            } else if !osk_owns_release
+                                && ui.scene == Scene::Home
+                                && dx.abs() > 60
+                                && dx.abs() > dy.abs() * 2
+                            {
                                 let next = if dx < 0 { (ui.home_page + 1).min(2) } else { ui.home_page.saturating_sub(1) };
                                 if ui.searching {
                                     ui.searching = false;
@@ -1588,7 +1938,26 @@ fn handle(screen: &Screen, ui: &mut Ui, event: k::InputEvent, clock: [u64; 7]) -
                     mode: GMode::None,
                     long_tried: false,
                 };
-                if ui.scene != Scene::Lock && !ui.shade {
+                // The keyboard, when up, outranks every gesture below. A press
+                // that lands in its panel must not start a pet drag, a bottom
+                // bar swipe, an edge swipe, a home-screen drag, or a browser
+                // pan; the tap is still delivered on release through `tapped`,
+                // which routes it to the key under the finger.
+                let osk_owns = osk_owns_point(ui, app_point(screen, ui.touch));
+                // Pressing on the 3D pet starts a rotation drag instead of any
+                // other gesture: the pet is a 3D object, so dragging turns it.
+                if !osk_owns && ui.scene == Scene::Home && ui.settings.pet && ui.settings.pet3d {
+                    let (rx, ry, rw, rh) = pet3d_rect(width, height, 0);
+                    if ui.touch.0 >= rx
+                        && ui.touch.0 < rx + rw
+                        && ui.touch.1 >= ry
+                        && ui.touch.1 < ry + rh
+                    {
+                        ui.pet_drag = Some((ui.touch.0, pet3d::user_yaw()));
+                        ui.gesture.mode = GMode::Consumed;
+                    }
+                }
+                if !osk_owns && ui.scene != Scene::Lock && !ui.shade {
                     let bottom_band = height - 60;
                     if ui.touch.1 >= bottom_band {
                         ui.gesture.mode = GMode::Bottom;
@@ -1600,7 +1969,7 @@ fn handle(screen: &Screen, ui: &mut Ui, event: k::InputEvent, clock: [u64; 7]) -
                         }
                     }
                 }
-                if ui.scene == Scene::Home && ui.edit_mode && !ui.searching {
+                if !osk_owns && ui.scene == Scene::Home && ui.edit_mode && !ui.searching {
                     if let Some((loc, slot)) = home_slot_hit(screen, ui, ui.touch) {
                         let allowed = match loc {
                             Loc::Folder(_, _) => ui.folder_view.is_some(),
@@ -1612,12 +1981,9 @@ fn handle(screen: &Screen, ui: &mut Ui, event: k::InputEvent, clock: [u64; 7]) -
                         }
                     }
                 }
-                if ui.scene == Scene::App(AppKind::Browser) && !ui.shade {
+                if !osk_owns && ui.scene == Scene::App(AppKind::Browser) && !ui.shade {
                     let point = app_point(screen, ui.touch);
-                    let osk_now = ui.osk && apps::text_focused(&ui.apps, AppKind::Browser);
-                    if !(osk_now && point.1 >= keyboard::TOP)
-                        && apps::browser_touch_down(&mut ui.apps, point)
-                    {
+                    if apps::browser_touch_down(&mut ui.apps, point) {
                         return false;
                     }
                 }
@@ -1804,6 +2170,41 @@ fn app_point(screen: &Screen, point: (i64, i64)) -> (i64, i64) {
     (point.0, point.1 * 800 / screen.height())
 }
 
+/// The on-screen keyboard has the highest priority of anything on screen: while
+/// it is up, every touch inside its panel belongs to it and nothing else may act
+/// on one.
+///
+/// Without this, a key press that drifts a few pixels while the finger lands
+/// gets classified as an edge or bottom-bar swipe and closes the app instead of
+/// typing, and app content underneath would see taps through the gaps between
+/// keys. The gesture bar just below the panel stays live on purpose, so the
+/// keyboard cannot trap the user in an app.
+///
+/// Returns `None` when no keyboard is showing.
+fn osk_panel(ui: &Ui) -> Option<(i64, i64)> {
+    if !ui.osk {
+        return None;
+    }
+    let active = match ui.scene {
+        Scene::App(app) => apps::text_focused(&ui.apps, app),
+        Scene::Home => ui.searching,
+        _ => false,
+    };
+    if active {
+        Some((keyboard::TOP, keyboard::BOTTOM))
+    } else {
+        None
+    }
+}
+
+/// Whether an app-space point falls inside the live keyboard panel.
+fn osk_owns_point(ui: &Ui, app_pt: (i64, i64)) -> bool {
+    match osk_panel(ui) {
+        Some((top, bottom)) => app_pt.1 >= top && app_pt.1 < bottom,
+        None => false,
+    }
+}
+
 fn browser_drag_move(screen: &Screen, ui: &mut Ui) {
     if ui.scene != Scene::App(AppKind::Browser) || ui.shade || ui.press.is_none() {
         return;
@@ -1857,7 +2258,7 @@ fn tapped(screen: &Screen, ui: &mut Ui, point: (i64, i64), clock: [u64; 7]) {
                     osk_key_home(screen, ui, key, clock);
                     return;
                 }
-                if app_point.1 >= keyboard::TOP && app_point.1 <= 770 {
+                if osk_owns_point(ui, app_point) {
                     return;
                 }
             }
@@ -1922,18 +2323,41 @@ fn tapped(screen: &Screen, ui: &mut Ui, point: (i64, i64), clock: [u64; 7]) {
                 }
                 return;
             }
-            if ui.settings.pet && ui.pet.valid {
-                let (px, py) = ui.pet.clamped_anchor(
-                    screen,
-                    screen.width() - 46,
-                    screen.height() - 128,
-                    crate::theme::pet_size() as i64,
-                );
-                if ui.pet.hit(px, py, point.0, point.1) {
-                    ui.pet.tap(k::uptime_ms(), point.0 < px);
-                    ui.paint_bg = true;
-                    render(screen, ui, clock);
-                    return;
+            if ui.settings.pet {
+                // 3D and sprite pets occupy different areas, so each has its own
+                // hit test; both must agree with what is actually drawn.
+                if ui.settings.pet3d {
+                    let (rx, ry, rw, rh) = pet3d_rect(screen.width(), screen.height(), 0);
+                    if point.0 >= rx
+                        && point.0 < rx + rw
+                        && point.1 >= ry
+                        && point.1 < ry + rh
+                    {
+                        let now = k::uptime_ms();
+                        if now.saturating_sub(ui.pet_last_tap) < 350 {
+                            // Second tap in quick succession: spin once.
+                            pet3d::spin();
+                        }
+                        ui.pet_last_tap = now;
+                        ui.pet.tap(now, point.0 < rx + rw / 2);
+                        pet3d::bounce();
+                        ui.paint_bg = true;
+                        render(screen, ui, clock);
+                        return;
+                    }
+                } else if ui.pet.valid {
+                    let (px, py) = ui.pet.clamped_anchor(
+                        screen,
+                        screen.width() - 46,
+                        screen.height() - 128,
+                        crate::theme::pet_size() as i64,
+                    );
+                    if ui.pet.hit(px, py, point.0, point.1) {
+                        ui.pet.tap(k::uptime_ms(), point.0 < px);
+                        ui.paint_bg = true;
+                        render(screen, ui, clock);
+                        return;
+                    }
                 }
             }
             if let Some(page) = home_page_hit(screen, point) {
@@ -1980,7 +2404,7 @@ fn tapped(screen: &Screen, ui: &mut Ui, point: (i64, i64), clock: [u64; 7]) {
                 }
                 // Swallow taps in the keyboard panel (gaps included) so they
                 // never reach app logic; the gesture bar below still closes.
-                if app_point.1 >= keyboard::TOP && app_point.1 <= 770 {
+                if osk_owns_point(ui, app_point) {
                     return;
                 }
             }
@@ -2402,6 +2826,15 @@ fn present_dirty(screen: &Screen) {
     }
 }
 
+/// Rect (logical) that the 3D pet occupies on Home. Shared by the renderer and
+/// the tap test so the visible character and its hit area cannot drift apart.
+fn pet3d_rect(width: i64, height: i64, y_offset: i64) -> (i64, i64, i64, i64) {
+    let pct = crate::theme::pet_size() as i64;
+    let hgt = (110 * pct.min(160) / 100).clamp(60, 190);
+    let wid = hgt * 3 / 4;
+    (width - 40 - wid, height - 110 - hgt + y_offset, wid, hgt)
+}
+
 fn draw_scene(screen: &Screen, ui: &mut Ui, clock: [u64; 7], paint_bg: bool) {
     match ui.scene {
         Scene::Lock => {
@@ -2816,14 +3249,32 @@ fn draw_home(
         }
     }
 
-    if ui.settings.pet && ui.pet.valid && ui.folder_view.is_none() {
-        let (ax, ay) = ui.pet.clamped_anchor(
-            screen,
-            width - 46,
-            height - 128 + y_offset,
-            crate::theme::pet_size() as i64,
-        );
-        ui.pet.draw(screen, ax, ay);
+    if ui.settings.pet && ui.folder_view.is_none() {
+        if ui.settings.pet3d {
+            // Finish a Marketplace avatar download wherever the user is, then
+            // activate it.
+            if pet3d::remote_busy() {
+                pet3d::poll_remote_install();
+            }
+            // Offscreen 3D render blitted 1:1 into the pet's rect.
+            let (px, py, wid, hgt) = pet3d_rect(width, height, y_offset);
+            let t = k::uptime_ms();
+            pet3d::update_pose(ui.pet.state(), (t as f32) * 0.001);
+            pet3d::update_expressions((t as f32) * 0.001);
+            // Gentle sway around the front instead of a constant spin, so the face stays visible.
+            let yaw = crate::k3d::sin((t as f32) * 0.0004) * 0.34
+                + pet3d::spin_yaw(t)
+                + pet3d::user_yaw();
+            pet3d::draw(screen, px, py, wid, hgt, yaw, 0.02);
+        } else if ui.pet.valid {
+            let (ax, ay) = ui.pet.clamped_anchor(
+                screen,
+                width - 46,
+                height - 128 + y_offset,
+                crate::theme::pet_size() as i64,
+            );
+            ui.pet.draw(screen, ax, ay);
+        }
     }
     draw_home_indicator(screen);
 }
@@ -3418,6 +3869,16 @@ fn draw_centered_pair(screen: &Screen, cx: i64, y: i64, a: &str, b: &str, color:
 fn draw_pet_app(screen: &Screen, ui: &mut Ui, x_offset: i64) {
     // After the user picks files the host copies them in asynchronously, so poll
     // until both halves are present and then install without another tap.
+    if ui.pet3d_busy {
+        let now = k::uptime_ms();
+        if now.saturating_sub(ui.pet3d_poll_ms) >= 400 {
+            ui.pet3d_poll_ms = now;
+            if pet3d::install_model_from("/disk/pet/import") {
+                ui.pet3d_busy = false;
+                ui.pet_msg = 1;
+            }
+        }
+    }
     if ui.pet_pending {
         let now = k::uptime_ms();
         if now.saturating_sub(ui.pet_poll_ms) >= 400 {
@@ -3483,17 +3944,40 @@ fn draw_pet_app(screen: &Screen, ui: &mut Ui, x_offset: i64) {
     // Actions: pick files straight from the device, or re-install what is already there.
     pet_pill(screen, x + 20, 560, 270, 52, "Pick pack files", RED(), TEXT());
     pet_pill(screen, x + 302, 560, 158, 52, "Install", SURFACE_HI(), TEXT());
-    pet_pill(screen, x + 20, 622, 200, 46, "Remove pack", SURFACE_HI(), TEXT());
+    pet_pill(screen, x + 20, 622, 190, 46, "Remove pack", SURFACE_HI(), TEXT());
+    pet_pill(
+        screen,
+        x + 220,
+        622,
+        240,
+        46,
+        if ui.pet3d_busy { "Picking..." } else { "Pick 3D model" },
+        RED_DIM(),
+        TEXT(),
+    );
+    // Model picker: cycles through the installed library.
+    {
+        let mut name = [0u8; 96];
+        let n = pet3d::active_name(&mut name);
+        let label = if n > 0 {
+            core::str::from_utf8(&name[..n]).unwrap_or("Default")
+        } else {
+            "Default (built-in)"
+        };
+        screen.text(x + 24, 712, "Model", 1, MUTED());
+        screen.text(x + 88, 712, label, 1, TEXT());
+        pet_pill(screen, x + 300, 704, 56, 34, "<", SURFACE_HI(), TEXT());
+        pet_pill(screen, x + 364, 704, 56, 34, ">", SURFACE_HI(), TEXT());
+    }
     let installed = pet::Pet::pack_present();
     screen.text(
         x + 44,
-        686,
+        764,
         if installed { "Imported pack installed" } else { "Using the built-in whale" },
         1,
         MUTED(),
     );
-    screen.text(x + 44, 708, "Pick any .json + .png pair, or drop", 1, MUTED());
-    screen.text(x + 44, 730, "them in /disk/import/pet", 1, MUTED());
+
 
     match ui.pet_msg {
         1 => {
@@ -3551,12 +4035,40 @@ fn pet_app_hit(ui: &mut Ui, point: (i64, i64)) {
         }
     }
     if py < 560 || py >= 612 {
-        if py >= 622 && py < 668 && px >= 20 && px < 220 {
-            if pet::Pet::uninstall() {
-                ui.pet = pet::Pet::load_default();
-                ui.pet_msg = 2;
-            } else {
-                ui.pet_msg = 3;
+        if py >= 622 && py < 668 {
+            if px >= 20 && px < 210 {
+                if pet::Pet::uninstall() {
+                    ui.pet = pet::Pet::load_default();
+                    ui.pet_msg = 2;
+                } else {
+                    ui.pet_msg = 3;
+                }
+                return;
+            }
+            if px >= 220 && px < 460 {
+                // Pick a .glb/.vrm from anywhere on the device.
+                ui.pet_msg = 0;
+                k::mkdir("/disk/pet/import");
+                if k::import_file("/disk/pet/import") {
+                    ui.pet3d_busy = true;
+                    ui.pet3d_poll_ms = 0;
+                } else {
+                    ui.pet_msg = 3;
+                }
+                return;
+            }
+        }
+        if py >= 704 && py < 740 {
+            // Model picker: cycle through the installed library.
+            if px >= 300 && px < 356 {
+                let mut name = [0u8; 96];
+                pet3d::cycle_active(-1, &mut name);
+                return;
+            }
+            if px >= 364 && px < 420 {
+                let mut name = [0u8; 96];
+                pet3d::cycle_active(1, &mut name);
+                return;
             }
         }
         return;

@@ -460,8 +460,8 @@ fn in_web_content(point: (i64, i64)) -> bool {
     point.0 >= WEB_X0 && point.0 < WEB_X1 && point.1 >= WEB_Y0 && point.1 < WEB_Y1
 }
 
-/// Bounds-checked RGBA→XRGB blit of a sw×sh source into the back buffer at
-/// (dx,dy); clips to max_w×max_h. Returns the number of rows written.
+/// Bounds-checked RGBA??豏B blit of a sw?sh source into the back buffer at
+/// (dx,dy); clips to max_w?max_h. Returns the number of rows written.
 pub fn blit_rgba_to_xrgb(
     src: *const u8,
     sw: i64,
@@ -984,6 +984,153 @@ fn push_str(dst: &mut [u8], used: &mut usize, src: &[u8]) {
     let take = src.len().min(dst.len() - *used);
     dst[*used..*used + take].copy_from_slice(&src[..take]);
     *used += take;
+}
+
+fn push_int(dst: &mut [u8], used: &mut usize, mut v: usize) {
+    let mut digits = [0u8; 8];
+    let mut n = 0usize;
+    if v == 0 {
+        push_str(dst, used, b"0");
+        return;
+    }
+    while v > 0 && n < digits.len() {
+        digits[n] = b'0' + (v % 10) as u8;
+        v /= 10;
+        n += 1;
+    }
+    while n > 0 {
+        n -= 1;
+        push_str(dst, used, &digits[n..n + 1]);
+    }
+}
+
+/// One-shot guard: parse the Hub disk cache the first time the Avatars tab is
+/// drawn, so a relaunch shows the list instantly instead of an empty page.
+static HUB_CACHE_TRIED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// One-shot guard: fetch the remote avatar catalog the first time the Avatars
+/// tab is opened in a session.
+static CATALOG_TRIED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Rows visible at once in the Avatars list.
+const AV_ROWS: i64 = 6;
+/// Vertical pitch of one Avatars row and the height of its rounded box. These
+/// follow the same two-line rhythm as the Store tab so the two tabs read alike.
+const AV_PITCH: i64 = 72;
+const AV_ROW_H: i64 = 64;
+/// y of the first Avatars row, directly under the Hub session bar.
+const AV_TOP: i64 = 244;
+/// y of the paging row under the list (Up / More / Down + count). It follows the
+/// number of rows that actually fit, so the controls stay above the keyboard.
+fn av_ctrl_y(osk: bool) -> i64 {
+    AV_TOP + av_rows(osk) * AV_PITCH + 6
+}
+
+/// Rows that fit above the on-screen keyboard, if it is open.
+fn av_rows(osk: bool) -> i64 {
+    if osk {
+        2
+    } else {
+        AV_ROWS
+    }
+}
+
+/// One Avatars row: rounded box, a scale-2 name and a scale-1 subtitle. The
+/// whole row is the tap target, so no per-row button is needed.
+fn av_row(screen: &Screen, y: i64, name: &str, sub: &str, sub_color: u32) {
+    screen.round_rect(20, y, 440, AV_ROW_H, 16, SURFACE());
+    let shown = if name.is_empty() { "(untitled)" } else { name };
+    // Truncate on a UTF-8 boundary: Hub names are mostly Japanese, and slicing
+    // mid-sequence would drop the whole label.
+    let mut cut = shown.len().min(26);
+    while cut > 0 && !shown.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    screen.text(36, y + 8, &shown[..cut], 2, TEXT());
+    if !sub.is_empty() {
+        screen.text(36, y + 38, sub, 1, sub_color);
+    }
+}
+
+/// Paging controls under the Avatars list. `more` adds the Hub paging button.
+fn av_controls(screen: &Screen, y: i64, more: bool, count_text: &str) {
+    button(screen, 20, y, 72, 36, "Up", SURFACE_HI(), TEXT());
+    if more {
+        button(screen, 104, y, 104, 36, "More", RED_DIM(), TEXT());
+    }
+    button(screen, 220, y, 72, 36, "Down", SURFACE_HI(), TEXT());
+    let w = Screen::text_width(count_text, 1);
+    screen.text(448 - w, y + 12, count_text, 1, MUTED());
+}
+
+/// Case-insensitive substring match, used by the Avatars search field.
+fn av_matches(name: &str, query: &[u8]) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    let hay = name.as_bytes();
+    if query.len() > hay.len() {
+        return false;
+    }
+    let lower = |b: u8| -> u8 {
+        if b.is_ascii_uppercase() {
+            b + 32
+        } else {
+            b
+        }
+    };
+    for start in 0..=(hay.len() - query.len()) {
+        let mut ok = true;
+        for k in 0..query.len() {
+            if lower(hay[start + k]) != lower(query[k]) {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            return true;
+        }
+    }
+    false
+}
+
+/// How many catalog entries match the current query.
+fn av_match_count(query: &[u8]) -> usize {
+    let n = crate::pet3d::remote_count();
+    let mut c = 0usize;
+    for i in 0..n {
+        if let Some((name, _)) = crate::pet3d::remote_entry(i) {
+            if av_matches(name, query) {
+                c += 1;
+            }
+        }
+    }
+    c
+}
+
+/// Catalog index of the `row`-th entry matching `query`, skipping `scroll`.
+fn av_entry_at(query: &[u8], scroll: usize, row: i64) -> Option<usize> {
+    let n = crate::pet3d::remote_count();
+    let mut matched = 0usize;
+    let mut shown = 0i64;
+    for i in 0..n {
+        let (name, _) = crate::pet3d::remote_entry(i)?;
+        if !av_matches(name, query) {
+            continue;
+        }
+        if matched < scroll {
+            matched += 1;
+            continue;
+        }
+        if shown == row {
+            return Some(i);
+        }
+        matched += 1;
+        shown += 1;
+    }
+    None
 }
 
 fn coord_x10k(value: f64) -> i64 {
@@ -3041,7 +3188,7 @@ pub fn text_focused(apps: &Apps, app: AppKind) -> bool {
         AppKind::OpenCode => true,
         AppKind::Browser => apps.browser.editing,
         AppKind::Files => apps.files.editor.is_some() || apps.files.prompt != 0,
-        AppKind::Market => apps.market.searching,
+        AppKind::Market => apps.market.searching || apps.market.av_searching,
         _ => false,
     }
 }
@@ -3061,9 +3208,11 @@ pub fn field_hit(apps: &Apps, app: AppKind, point: (i64, i64), _osk: bool) -> bo
             (apps.files.editor.is_some() && point.1 >= 160 && point.1 <= 614)
                 || (apps.files.prompt != 0 && point.1 >= 300 && point.1 <= 480)
         }
-        AppKind::Market => {
-            apps.market.searching && point.0 >= 20 && point.0 < 320 && point.1 >= 150 && point.1 <= 186
-        }
+        AppKind::Market => match apps.market.tab {
+            2 => apps.market.searching && point.0 >= 20 && point.0 < 300 && point.1 >= 150 && point.1 <= 186,
+            3 => apps.market.av_searching && point.0 >= 20 && point.0 < 244 && point.1 >= 150 && point.1 <= 186,
+            _ => false,
+        },
         _ => false,
     }
 }
@@ -3247,7 +3396,7 @@ pub fn tap(screen: &Screen, apps: &mut Apps, app: AppKind, point: (i64, i64), os
         AppKind::Browser => browser_tap(apps, point, osk),
         AppKind::Apk => apk_tap(apps, point),
         AppKind::Dvm => dvm_tap(apps, point),
-        AppKind::Market => market_tap(screen, apps, point),
+        AppKind::Market => market_tap(screen, apps, point, osk),
         AppKind::Monitor => monitor_tap(apps, point),
         AppKind::Plugins => plugins_tap(screen, apps, point),
         AppKind::AiStudio => ai_tap(apps, point),
@@ -3713,7 +3862,7 @@ pub fn draw(screen: &Screen, apps: &mut Apps, app: AppKind, clock: [u64; 7], osk
         AppKind::Browser => draw_browser(screen, &mut apps.browser, osk),
         AppKind::Apk => draw_apk(screen, &apps.apk),
         AppKind::Dvm => draw_dvm(screen, &apps.dvm),
-        AppKind::Market => draw_market(screen, &apps.market, osk),
+        AppKind::Market => draw_market(screen, &mut apps.market, osk),
         AppKind::Monitor => draw_monitor(screen, &mut apps.monitor),
         AppKind::Plugins => draw_plugins(screen, &apps.plugins),
         AppKind::AiStudio => draw_ai(screen, &apps.ai, osk),
@@ -5123,7 +5272,7 @@ fn draw_apk(screen: &Screen, apk: &ApkApp) {
             screen.text(150, 664, "methods", 1, MUTED());
             screen.text(210, 664, slice_str(&num_buf(info.dex_methods)), 1, TEXT());
         }
-        screen.text(20, 700, "inspection only — tap to go back", 1, MUTED());
+        screen.text(20, 700, "inspection only ??tap to go back", 1, MUTED());
         return;
     }
 
@@ -5881,6 +6030,17 @@ pub struct Market {
     run_title_len: usize,
     store: [StoreRow; 320],
     store_count: usize,
+    /// Avatars tab: search query, focus, and scroll offset.
+    av_search: [u8; 24],
+    av_search_len: usize,
+    av_searching: bool,
+    av_scroll: usize,
+    toast: [u8; 72],
+    toast_len: usize,
+    toast_is_error: bool,
+    toast_until_ms: u64,
+    seen_dl_error: u32,
+    seen_dl_done: bool,
 }
 
 const EMPTY_ITEM: MarketItem = MarketItem {
@@ -5941,6 +6101,16 @@ impl Market {
             run_title_len: 0,
             store: [EMPTY_STORE; 320],
             store_count: 0,
+            av_search: [0; 24],
+            av_search_len: 0,
+            av_searching: false,
+            av_scroll: 0,
+            toast: [0; 72],
+            toast_len: 0,
+            toast_is_error: false,
+            toast_until_ms: 0,
+            seen_dl_error: 0,
+            seen_dl_done: false,
         };
         m.set_status("Themes, fonts & the plugin store (Alpine / npm)");
         m
@@ -5950,6 +6120,40 @@ impl Market {
         let b = s.as_bytes();
         self.status_len = b.len().min(64);
         self.status[..self.status_len].copy_from_slice(&b[..self.status_len]);
+    }
+
+    fn set_toast(&mut self, is_error: bool, s: &str) {
+        let b = s.as_bytes();
+        self.toast_len = b.len().min(self.toast.len());
+        self.toast[..self.toast_len].copy_from_slice(&b[..self.toast_len]);
+        self.toast_is_error = is_error;
+        self.toast_until_ms = k::uptime_ms() + 3500;
+    }
+
+    fn sync_download_status(&mut self) {
+        use crate::vroid_dl::Phase;
+        match crate::vroid_dl::phase() {
+            Phase::Failed => {
+                let code = crate::vroid_dl::error_code();
+                if code != self.seen_dl_error {
+                    self.seen_dl_error = code;
+                    let mut text = [0u8; 72];
+                    let n = crate::vroid_dl::status_text(&mut text);
+                    self.set_toast(true, slice_str(&text[..n]));
+                }
+            }
+            Phase::Done => {
+                if !self.seen_dl_done {
+                    self.seen_dl_done = true;
+                    self.set_toast(false, "Download complete - avatar activated");
+                }
+            }
+            Phase::Idle => {
+                self.seen_dl_error = 0;
+                self.seen_dl_done = false;
+            }
+            _ => {}
+        }
     }
 
     fn push(&mut self, name: &str, desc: &str, kind: u8, source: u8, index: usize, installed: bool) {
@@ -6000,7 +6204,7 @@ impl Market {
         if self.tab == 2 {
             self.rebuild_store();
         }
-        for t in 0..3 {
+        for t in 0..4 {
             let n = self.tab_count(t);
             if self.scroll[t] + 6 > n { self.scroll[t] = n.saturating_sub(6); }
         }
@@ -6507,7 +6711,7 @@ fn item_active(it: &MarketItem) -> bool {
     }
 }
 
-fn market_tap(screen: &Screen, apps: &mut Apps, point: (i64, i64)) {
+fn market_tap(screen: &Screen, apps: &mut Apps, point: (i64, i64), osk: bool) {
     let m = &mut apps.market;
     // Output panel: only "Back" dismisses it.
     if m.run_show {
@@ -6532,7 +6736,7 @@ fn market_tap(screen: &Screen, apps: &mut Apps, point: (i64, i64)) {
         return;
     }
     if point.1 >= 100 && point.1 <= 142 {
-        let tab = ((point.0 - 20) / 112).clamp(0, 2) as usize;
+        let tab = ((point.0 - 20) / 100).clamp(0, 3) as usize;
         if tab != m.tab {
             m.tab = tab;
             m.searching = false;
@@ -6541,10 +6745,45 @@ fn market_tap(screen: &Screen, apps: &mut Apps, point: (i64, i64)) {
             if tab == 2 {
                 m.rebuild_store();
             }
+            // Pull the avatar catalog once, the first time the tab is opened, so
+            // the list is not empty on a fresh install.
+            if tab == 3
+                && crate::pet3d::remote_count() == 0
+                && !crate::pet3d::remote_busy()
+                && !CATALOG_TRIED.swap(true, core::sync::atomic::Ordering::Relaxed)
+            {
+                let _ = crate::pet3d::fetch_catalog();
+                m.av_scroll = 0;
+            }
         }
         return;
     }
     if point.1 >= 150 && point.1 <= 186 {
+        if m.tab == 3 {
+            // Search field, or load a catalog source.
+            if point.0 < 244 {
+                m.av_searching = true;
+                return;
+            }
+            if point.0 >= 252 && point.0 < 348 {
+                if crate::hub::load_first_page() {
+                    m.set_status("VRoid Hub catalog loaded");
+                    m.av_scroll = 0;
+                } else {
+                    m.set_status("Hub fetch failed");
+                }
+                return;
+            }
+            if point.0 >= 356 {
+                if crate::pet3d::fetch_catalog() {
+                    m.set_status("Avatar catalog updated");
+                    m.av_scroll = 0;
+                } else {
+                    m.set_status("Catalog fetch failed");
+                }
+            }
+            return;
+        }
         if m.tab == 2 {
             if point.0 >= 20 && point.0 < 300 {
                 m.searching = true;
@@ -6570,7 +6809,13 @@ fn market_tap(screen: &Screen, apps: &mut Apps, point: (i64, i64)) {
             return;
         }
     }
-    if point.1 >= 760 {
+    // Toast strip (all tabs): tapping it acknowledges and clears the notice.
+    if point.1 >= 732 && point.1 < 768 && m.toast_len > 0 {
+        m.toast_len = 0;
+        crate::vroid_dl::acknowledge();
+        return;
+    }
+    if point.1 >= 760 && m.tab != 3 {
         if point.0 < 160 {
             m.scroll[m.tab] = m.scroll[m.tab].saturating_sub(1);
         } else if point.0 > 320 {
@@ -6579,9 +6824,118 @@ fn market_tap(screen: &Screen, apps: &mut Apps, point: (i64, i64)) {
         }
         return;
     }
-    if point.1 >= 196 && point.0 >= 20 && point.0 < 460 {
+    if point.1 >= 204 && point.0 >= 20 && point.0 < 460 {
         let row = ((point.1 - 196) / 96) as usize;
         if row >= 6 { return; }
+        if m.tab == 3 {
+            // VRoid Hub session bar sits above the list.
+            if point.1 < AV_TOP && point.0 >= 330 {
+                if crate::oauthflow::signed_in() {
+                    crate::oauthflow::sign_out();
+                    m.set_toast(false, "Signed out of VRoid Hub");
+                } else if crate::oauthflow::status() == crate::oauthflow::Status::Waiting {
+                    crate::oauthflow::sign_out();
+                    m.set_toast(false, "Sign-in cancelled");
+                } else if crate::oauthflow::begin() {
+                    m.set_toast(false, "Approve in the browser, then return");
+                } else {
+                    m.set_toast(true, "Cannot start sign-in");
+                }
+                return;
+            }
+            let hub_n = crate::hub::count();
+            let ctrl_y = av_ctrl_y(osk);
+            if point.1 >= ctrl_y && point.1 < ctrl_y + 44 {
+                let more = hub_n > 0 && point.0 >= 104 && point.0 < 208;
+                if more {
+                    if crate::hub::load_next_page() {
+                        m.set_status("Loaded more");
+                    } else {
+                        m.set_status("No more pages");
+                    }
+                    return;
+                }
+                let total = if hub_n > 0 {
+                    hub_n
+                } else {
+                    av_match_count(&m.av_search[..m.av_search_len])
+                };
+                if point.0 < 100 {
+                    m.av_scroll = m.av_scroll.saturating_sub(AV_ROWS as usize);
+                } else if point.0 >= 220 {
+                    let max = total.saturating_sub(AV_ROWS as usize);
+                    if m.av_scroll < max {
+                        m.av_scroll = (m.av_scroll + AV_ROWS as usize).min(max);
+                    }
+                }
+                return;
+            }
+            if point.1 < AV_TOP {
+                return;
+            }
+            let row3 = (point.1 - AV_TOP) / AV_PITCH;
+            if row3 >= av_rows(osk) {
+                return;
+            }
+            if hub_n > 0 {
+                if let Some((_name, dl, _)) = crate::hub::entry(m.av_scroll + row3 as usize) {
+                    if !dl {
+                        m.set_toast(true, "Creator disabled download");
+                    } else if crate::vroid_dl::busy() {
+                        m.set_toast(true, "A download is already running");
+                    } else if !crate::oauthflow::signed_in() {
+                        m.set_toast(true, "Downloadable - sign in first");
+                    } else {
+                        let ix = m.av_scroll + row3 as usize;
+                        let id = crate::hub::entry_id(ix).unwrap_or("");
+                        let name = crate::hub::entry(ix).map(|e| e.0).unwrap_or("model");
+                        if crate::vroid_dl::begin(id, name) {
+                            m.set_toast(false, "Requesting download...");
+                        } else {
+                            m.set_toast(true, "Could not start download");
+                        }
+                    }
+                }
+                return;
+            }
+            if crate::pet3d::remote_count() > 0 {
+                let mut query = [0u8; 24];
+                let qn = m.av_search_len.min(query.len());
+                query[..qn].copy_from_slice(&m.av_search[..qn]);
+                let entry = av_entry_at(&query[..qn], m.av_scroll, row3);
+                if let Some(i) = entry {
+                    if crate::pet3d::remote_installed(i) {
+                        m.set_status("Already installed");
+                    } else if crate::pet3d::start_remote_install(i) {
+                        m.set_status("Downloading...");
+                    } else {
+                        m.set_status("Download failed");
+                    }
+                }
+                return;
+            }
+            let mut buf = [0u8; 512];
+            let n = crate::pet3d::list_models(crate::pet3d::CATALOG_DIR, &mut buf);
+            let mut off = 0usize;
+            let mut idx = 0usize;
+            while off < n {
+                let rest = &buf[off..n];
+                let len = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+                if idx as i64 == row3 {
+                    if let Ok(name) = core::str::from_utf8(&rest[..len]) {
+                        if crate::pet3d::install_catalog_model(name) {
+                            m.set_status("Installed - open Pet to use it");
+                        } else {
+                            m.set_status("Install failed");
+                        }
+                    }
+                    return;
+                }
+                off += len + 1;
+                idx += 1;
+            }
+            return;
+        }
         if m.tab == 2 {
             let pos = m.scroll[2] + row;
             if pos < m.store_count {
@@ -6598,6 +6952,37 @@ fn market_tap(screen: &Screen, apps: &mut Apps, point: (i64, i64)) {
 
 fn market_key(apps: &mut Apps, code: u16, shift: bool) -> bool {
     let m = &mut apps.market;
+    if m.tab == 3 {
+        // Avatars search field.
+        if !m.av_searching {
+            return false;
+        }
+        match key_event(code, shift) {
+            Some((0, true)) => {
+                m.av_search_len = m.av_search_len.saturating_sub(1);
+                m.av_scroll = 0;
+                true
+            }
+            Some((b'\n', _)) => {
+                m.av_searching = false;
+                true
+            }
+            Some((byte, _)) => {
+                if m.av_search_len < m.av_search.len() {
+                    m.av_search[m.av_search_len] = byte;
+                    m.av_search_len += 1;
+                }
+                m.av_scroll = 0;
+                true
+            }
+            None => false,
+        }
+    } else {
+        market_key_store(m, code, shift)
+    }
+}
+
+fn market_key_store(m: &mut Market, code: u16, shift: bool) -> bool {
     if m.tab != 2 || !m.searching {
         return false;
     }
@@ -6625,7 +7010,18 @@ fn market_key(apps: &mut Apps, code: u16, shift: bool) -> bool {
     }
 }
 
-fn draw_market(screen: &Screen, m: &Market, osk: bool) {
+fn draw_toast(screen: &Screen, m: &Market) {
+    if m.toast_len == 0
+        || k::uptime_ms() >= m.toast_until_ms
+    {
+        return;
+    }
+    screen.round_rect(20, 732, 440, 34, 17, if m.toast_is_error { RED_DIM() } else { SURFACE_HI() });
+    screen.text(32, 740, slice_str(&m.toast[..m.toast_len]), 1, TEXT());
+}
+
+fn draw_market(screen: &Screen, m: &mut Market, osk: bool) {
+    m.sync_download_status();
     let width = screen.width();
     screen.fill(0, 93, width, screen.height() - 93, BLACK());
 
@@ -6657,13 +7053,24 @@ fn draw_market(screen: &Screen, m: &Market, osk: bool) {
         if m.run_len == 0 {
             screen.text_centered(width / 2, 380, "Working...", 2, MUTED());
         }
+        draw_toast(screen, m);
         return;
     }
 
-    let tabs = ["Themes", "Fonts", "Store"];
-    for t in 0..3 {
-        let x = 20 + t as i64 * 112;
-        let w = 108;
+    m.sync_download_status();
+
+    // Populate the Hub list from its on-disk cache the first time the tab is
+    // drawn, so a relaunch shows models immediately instead of an empty list.
+    if m.tab == 3 && crate::hub::count() == 0
+        && !HUB_CACHE_TRIED.swap(true, core::sync::atomic::Ordering::Relaxed)
+    {
+        let _ = crate::hub::load_cached();
+    }
+
+    let tabs = ["Themes", "Fonts", "Store", "Avatars"];
+    for t in 0..4 {
+        let x = 20 + t as i64 * 100;
+        let w = 96;
         let active = m.tab == t;
         screen.round_rect(x, 100, w, 42, 21, if active { RED_DIM() } else { SURFACE() });
         screen.text_centered(x + w / 2, 110, tabs[t], 2, if active { TEXT() } else { MUTED() });
@@ -6688,9 +7095,262 @@ fn draw_market(screen: &Screen, m: &Market, osk: bool) {
     } else {
         let status_shown = m.status_len.min(32);
         screen.text(24, 162, slice_str(&m.status[..status_shown]), 1, MUTED());
-        button(screen, 200, 150, 120, 36, "Import", RED_DIM(), TEXT());
-        button(screen, 330, 150, 126, 36, "Refresh", SURFACE_HI(), TEXT());
+        if m.tab == 3 {
+            // Search field plus catalog sources. Typography matches the buttons
+            // beside it (scale 2) so the header row reads as one unit.
+            screen.round_rect(20, 150, 224, 36, 18, if m.av_searching { SURFACE_HI() } else { SURFACE() });
+            let label = if m.av_search_len > 0 {
+                slice_str(&m.av_search[..m.av_search_len])
+            } else {
+                "Search avatars..."
+            };
+            let mut shown = label.len().min(16);
+            while shown > 0 && !label.is_char_boundary(shown) {
+                shown -= 1;
+            }
+            while shown > 0 && Screen::text_width(&label[..shown], 2) > 188 {
+                shown -= 1;
+            }
+            screen.text(
+                36,
+                158,
+                &label[..shown],
+                2,
+                if m.av_search_len > 0 { TEXT() } else { MUTED() },
+            );
+            button(screen, 252, 150, 96, 36, "Hub", RED_DIM(), TEXT());
+            button(screen, 356, 150, 96, 36, "Refresh", SURFACE_HI(), TEXT());
+        } else {
+            button(screen, 200, 150, 120, 36, "Import", RED_DIM(), TEXT());
+            button(screen, 330, 150, 126, 36, "Refresh", SURFACE_HI(), TEXT());
+        }
     }
+
+    if m.tab == 3 {
+        // Avatars: remote catalog (real 3rd-party VRMs) with a bundled fallback.
+        let _ = crate::pet3d::poll_remote_install();
+        let remote_n = crate::pet3d::remote_count();
+        let rows = av_rows(osk);
+        let ctrl_y = av_ctrl_y(osk);
+
+        // VRoid Hub session. A download licence needs a signed-in user, not an
+        // API key, so this bar gates the whole Hub list below it.
+        let session = crate::oauthflow::status();
+        let signed = session == crate::oauthflow::Status::SignedIn;
+        let action = match session {
+            crate::oauthflow::Status::Unconfigured => "",
+            crate::oauthflow::Status::SignedOut => "Sign in",
+            crate::oauthflow::Status::Waiting => "Cancel",
+            crate::oauthflow::Status::SignedIn => "Sign out",
+            crate::oauthflow::Status::Failed => "Retry",
+        };
+        // One status bar: while a download is in flight it replaces the session
+        // label, with its progress drawn along the bottom edge of the same pill,
+        // so the list below keeps a constant top edge.
+        let dl_phase = crate::vroid_dl::phase();
+        let dl_active = crate::vroid_dl::busy()
+            || dl_phase == crate::vroid_dl::Phase::Done
+            || dl_phase == crate::vroid_dl::Phase::Failed;
+        let mut head_buf = [0u8; 72];
+        let (hn, head_color) = if dl_active {
+            let n = crate::vroid_dl::status_text(&mut head_buf);
+            let color = if dl_phase == crate::vroid_dl::Phase::Failed {
+                RED()
+            } else {
+                TEXT()
+            };
+            (n, color)
+        } else {
+            (
+                crate::oauthflow::session_label(&mut head_buf),
+                if signed { GREEN() } else { MUTED() },
+            )
+        };
+        screen.round_rect(20, 196, 440, 40, 12, SURFACE());
+        screen.text(28, 206, slice_str(&head_buf[..hn]), 1, head_color);
+        if !action.is_empty() {
+            let fill = if signed { SURFACE_HI() } else { RED_DIM() };
+            button(screen, 338, 200, 110, 32, action, fill, TEXT());
+        }
+        if dl_active {
+            let mut p = [0u64; 2];
+            if crate::vroid_dl::progress(&mut p) {
+                let pct = if p[1] > 0 { p[0] * 100 / p[1] } else { 0 };
+                let w = 440 * pct.min(100) as i64 / 100;
+                screen.round_rect(20, 231, 440, 4, 2, SURFACE_HI());
+                if w > 0 {
+                    screen.round_rect(20, 231, w, 4, 2, RED());
+                }
+            }
+        }
+
+        // When the Hub catalog has been loaded it takes precedence: it is the
+        // real VRoid Hub listing, filtered here because the API ignores search.
+        let hub_n = crate::hub::count();
+        if hub_n > 0 {
+            let mut shown = 0i64;
+            let mut idx = 0usize;
+            for i in 0..hub_n {
+                let Some((name, downloadable, tris)) = crate::hub::entry(i) else {
+                    continue;
+                };
+                if !av_matches(name, &m.av_search[..m.av_search_len]) {
+                    continue;
+                }
+                if idx < m.av_scroll {
+                    idx += 1;
+                    continue;
+                }
+                if shown >= rows {
+                    break;
+                }
+                let y = AV_TOP + shown * AV_PITCH;
+                let mut sub = [0u8; 28];
+                let mut sn = 0usize;
+                push_str(&mut sub, &mut sn, if downloadable { b"Downloadable" } else { b"View only" });
+                if tris > 0 {
+                    push_str(&mut sub, &mut sn, b"  ");
+                    push_int(&mut sub, &mut sn, tris as usize);
+                    push_str(&mut sub, &mut sn, b" tris");
+                }
+                av_row(
+                    screen,
+                    y,
+                    name,
+                    slice_str(&sub[..sn]),
+                    if downloadable { GREEN() } else { MUTED() },
+                );
+                idx += 1;
+                shown += 1;
+            }
+            if shown == 0 {
+                screen.text_centered(width / 2, AV_TOP + 60, "No matches", 2, MUTED());
+            }
+            let mut cnt = [0u8; 40];
+            let mut cn = 0usize;
+            push_str(&mut cnt, &mut cn, b"Hub ");
+            push_int(&mut cnt, &mut cn, hub_n);
+            av_controls(screen, ctrl_y, true, slice_str(&cnt[..cn]));
+            draw_toast(screen, m);
+            return;
+        }
+
+        // Download progress for whichever entry is in flight.
+        if crate::pet3d::remote_busy() {
+            if let Some((done, total)) = crate::pet3d::remote_progress() {
+                let pct = if total > 0 { done * 100 / total } else { 0 };
+                let mut txt = [0u8; 40];
+                let mut n = 0usize;
+                for &b in b"Downloading " {
+                    txt[n] = b;
+                    n += 1;
+                }
+                let mut v = pct.min(999);
+                let mut digits = [0u8; 4];
+                let mut dn = 0usize;
+                if v == 0 {
+                    digits[0] = b'0';
+                    dn = 1;
+                }
+                while v > 0 {
+                    digits[dn] = b'0' + (v % 10) as u8;
+                    v /= 10;
+                    dn += 1;
+                }
+                while dn > 0 {
+                    dn -= 1;
+                    txt[n] = digits[dn];
+                    n += 1;
+                }
+                txt[n] = b'%';
+                n += 1;
+                screen.text(24, 744, slice_str(&txt[..n]), 1, RED());
+            }
+        }
+
+        if remote_n > 0 {
+            // Filter by the search query (case-insensitive substring), then show
+            // a window of the matches so the whole catalog is reachable.
+            let mut matched = 0usize;
+            let mut shown = 0i64;
+            for i in 0..remote_n {
+                let Some((name, _url)) = crate::pet3d::remote_entry(i) else {
+                    continue;
+                };
+                if !av_matches(name, &m.av_search[..m.av_search_len]) {
+                    continue;
+                }
+                if matched < m.av_scroll {
+                    matched += 1;
+                    continue;
+                }
+                if shown >= rows {
+                    break;
+                }
+                let y = AV_TOP + shown * AV_PITCH;
+                let installed = crate::pet3d::remote_installed(i);
+                av_row(
+                    screen,
+                    y,
+                    name,
+                    if installed { "Installed" } else { "Tap to install" },
+                    if installed { GREEN() } else { MUTED() },
+                );
+                matched += 1;
+                shown += 1;
+            }
+            if shown == 0 {
+                screen.text_centered(
+                    width / 2,
+                    AV_TOP + 60,
+                    if m.av_search_len > 0 { "No matches" } else { "No avatars" },
+                    2,
+                    MUTED(),
+                );
+            }
+            // Result count and scroll affordances.
+            let total = av_match_count(&m.av_search[..m.av_search_len]);
+            let mut cnt = [0u8; 24];
+            let mut cn = 0usize;
+            push_int(&mut cnt, &mut cn, (m.av_scroll + 1).min(total));
+            push_str(&mut cnt, &mut cn, b" / ");
+            push_int(&mut cnt, &mut cn, total);
+            av_controls(screen, ctrl_y, false, slice_str(&cnt[..cn]));
+            draw_toast(screen, m);
+            return;
+        }
+
+        let mut buf = [0u8; 512];
+        let n = crate::pet3d::list_models(crate::pet3d::CATALOG_DIR, &mut buf);
+        let mut off = 0usize;
+        let mut idx = 0i64;
+        while off < n && idx < rows {
+            let rest = &buf[off..n];
+            let len = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+            if len > 0 {
+                if let Ok(name) = core::str::from_utf8(&rest[..len]) {
+                    let y = AV_TOP + idx * AV_PITCH;
+                    let installed = crate::pet3d::is_installed(name);
+                    av_row(
+                        screen,
+                        y,
+                        name,
+                        if installed { "Installed" } else { "Tap to install" },
+                        if installed { GREEN() } else { MUTED() },
+                    );
+                }
+            }
+            off += len + 1;
+            idx += 1;
+        }
+        if n == 0 {
+            screen.text_centered(width / 2, 300, "No model catalog", 2, MUTED());
+        }
+        draw_toast(screen, m);
+        return;
+    }
+
+    draw_toast(screen, m);
 
     let max_y = if osk { 452 } else { 760 };
     let mut row = 0i64;
@@ -6826,7 +7486,13 @@ pub fn test_state(apps: &Apps, app: AppKind) -> u64 {
         AppKind::Files => apps.files.preview.map_or(0, |i| i as u64 + 1),
         AppKind::Monitor => apps.monitor.selected.unwrap_or(0),
         AppKind::Plugins => apps.plugins.selected.map_or(0, |i| i as u64 + 1),
-        AppKind::Market => crate::theme::active_theme() as u64 + 1,
+        AppKind::Market => {
+            let m = &apps.market;
+            (m.tab as u64)
+                | ((m.searching as u64) << 8)
+                | ((m.av_searching as u64) << 9)
+                | ((m.av_search_len as u64) << 16)
+        }
         AppKind::Music => apps.music.track as u64 + 1,
         AppKind::Browser => apps.browser.touch_active as u64,
         _ => 0,
@@ -7053,6 +7719,9 @@ pub fn test_seed(apps: &mut Apps, app: AppKind) {
         }
         AppKind::Market => {
             let m = &mut apps.market;
+            m.tab = 3;
+            m.av_searching = false;
+            m.av_search_len = 0;
             m.count = 12;
             for i in 0..12 {
                 let n = seed_label(b"theme", i, &mut buf);

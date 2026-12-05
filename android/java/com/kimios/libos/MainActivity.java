@@ -49,6 +49,9 @@ public class MainActivity extends Activity
         new Thread(new Runnable() {
             @Override public void run() { Toolbox.ensure(MainActivity.this); }
         }, "kimi-toolbox").start();
+        new Thread(new Runnable() {
+            @Override public void run() { Models.ensure(MainActivity.this); }
+        }, "kimi-models").start();
         maybeRunGuest(getIntent());
     }
 
@@ -90,8 +93,25 @@ public class MainActivity extends Activity
             }, "kimi-open").start();
             return;
         }
-        if (intent.getStringExtra("sys") != null) {
+        if (intent.getStringExtra("oauthcap") != null) {
             new Thread(new Runnable() {
+                @Override public void run() {
+                    int r = KimiBridge.nativeOAuthCapture();
+                    android.util.Log.i("KimiOS-guest", "oauth capture start=" + r);
+                }
+            }, "kimi-oauth").start();
+            return;
+        }
+        if (intent.getStringExtra("vroiddl") != null) {
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    int r = KimiBridge.nativeVroidDownload();
+                    android.util.Log.i("KimiOS-guest", "vroid download start=" + r);
+                }
+            }, "kimi-vroiddl").start();
+            return;
+        }
+        if (intent.getStringExtra("sys") != null) {            new Thread(new Runnable() {
                 @Override public void run() { KimiBridge.nativeSysTest(); }
             }, "kimi-sys").start();
             return;

@@ -131,6 +131,11 @@ A Nothing-OS × Material-3 phone shell, all software-rendered in Rust at
   live and persist; more download from a [`market/`](market/README.md) repo
   (`.theme` palettes, `.kfont` bitmap fonts). The whole UI recolours/re-types at
   runtime via a global palette + selectable font.
+- **Desktop pet**, in two modes: a sprite character from a `.json` + `.png` pack,
+  or a **runtime 3D character** rendered by a `no_std` software rasteriser with
+  skeletal animation, morph-target expressions and spring-driven secondary motion
+  ([docs/pet-avatars.md](docs/pet-avatars.md)). Its **Avatars** tab installs real
+  `.vrm` models over HTTPS; the Pet app switches between everything installed.
 - A shared command interpreter (`libkimi::shell`) used by both the CLI and the
   in-GUI Terminal: `ls cat write rm mkdir rmdir mv stat df net dns fetch date
   time sleep uptime ps kpkg apk dvm …`.
@@ -227,6 +232,14 @@ Full per-phase history: **[docs/phases.md](docs/phases.md)**.
   execution is the remaining port. Everything compiled-in (GUI, apps, shell) runs
   ahead-of-time at native speed. APKs are inspected (not executed); DEX runs on
   the built-in mini-Dalvik, exactly as on bare metal.
+- **Runtime 3D on the CPU** — the pet renders through a software rasteriser with
+  a streaming glTF/VRM loader (sparse accessors, morph targets, 4-weight skinning,
+  any-size PNG decode) in a `no_std`, no-allocator userland, verified on the
+  emulator, real hardware and a host harness. Limits are documented rather than
+  hidden: **files with multiple skins are not supported yet** (VRoid exports often
+  split face/body/hair into three), and Draco/meshopt geometry, JPEG textures and
+  authored animations are not parsed — see
+  [docs/pet-avatars.md](docs/pet-avatars.md#4-which-models-work).
 - **Bare metal on real silicon** (Redmi Note 11, `spes`) is blocked: locked
   bootloader, boot chain not dumped/verified. QEMU `virt` is the working kernel
   target. See [docs/hardware.md](docs/hardware.md).
@@ -246,7 +259,10 @@ Full per-phase history: **[docs/phases.md](docs/phases.md)**.
 - [docs/phases.md](docs/phases.md) — detailed write-up of every phase (Ph1–Ph52).
 - [ROADMAP.md](ROADMAP.md) — milestone checklist across the three modes.
 - [docs/graphics-architecture.md](docs/graphics-architecture.md) — display
-  backends, VirtIO-GPU status, benchmarks.
+  backends, VirtIO-GPU status, benchmarks, and the software 3D renderer.
+- [docs/pet-avatars.md](docs/pet-avatars.md) — the desktop pet: 3D pipeline, model
+  library layout, the Marketplace avatar catalog, converter, and which models
+  actually work.
 - [docs/android-feasibility.md](docs/android-feasibility.md) — why APK
   compatibility was abandoned; the mini-Dalvik scope shipped.
 - [docs/hardware.md](docs/hardware.md) — Redmi Note 11 (spes) hardware profile.

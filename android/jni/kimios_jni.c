@@ -5,10 +5,13 @@
 // syscall routes here (kimi_host_syscall) instead of trapping to EL1. Display
 // uses ANativeWindow (CPU framebuffer from the SurfaceView), input comes from
 // UIKit-style touches via JNI, FS is the app sandbox, net is BSD sockets.
-// No QEMU — native ARM64. Mirrors ios/app/Sources/KimiHost.swift + KimiFS/KimiNet.
+// No QEMU ??native ARM64. Mirrors ios/app/Sources/KimiHost.swift + KimiFS/KimiNet.
 
 #include <jni.h>
+// NEON is ARM-only; the same source builds for x86_64 in the emulator variant.
+#if defined(__aarch64__)
 #include <arm_neon.h>
+#endif
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
 #include <android/log.h>
@@ -23,6 +26,12 @@
 #include <errno.h>
 #include <time.h>
 #include <sys/stat.h>
+
+// The Rust staticlib's compiler_builtins carries a debug-info reference to the
+// panic personality even with panic=abort. Android's dynamic loader refuses to
+// dlopen a library with any unresolved symbol, so define it here (it is never
+// called: the userland aborts rather than unwinding).
+void rust_eh_personality(void) {}
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <sys/socket.h>
@@ -60,7 +69,8 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
 // (attached via AttachCurrentThread) resolves against the SYSTEM classloader
 // and cannot see app classes, so every GUI-thread JNI call must use these.
 static jclass g_bridge;
-static jmethodID g_fetch_async_mid, g_fetch_progress_mid, g_fetch_auth_mid;
+static jmethodID g_fetch_async_mid, g_fetch_progress_mid, g_fetch_auth_mid, g_fetch_hdr_mid, g_fetch_post_mid;
+static jmethodID g_fetch_ex_mid;
 static jmethodID g_fetch_mid, g_local_time_mid, g_location_mid, g_open_url_mid,
                  g_audio_mid, g_audio_query_mid, g_import_mid,
                  g_sysinfo_mid, g_proclist_mid;
@@ -322,8 +332,10 @@ static void blit_to_window(void) {
         uint32_t *d = dst + (size_t)y * buf.stride;
         const uint32_t *s = front + (size_t)y * FB_W;
         int x = 0;
+#if defined(__aarch64__)
         for (; x + 4 <= w; x += 4)
             vst1q_u32(d + x, vshrq_n_u32(vrev32q_u8(vld1q_u32(s + x)), 8));
+#endif
         for (; x < w; x++) d[x] = __builtin_bswap32(s[x]) >> 8;
     }
     ANativeWindow_unlockAndPost(window);
@@ -647,6 +659,165 @@ static uint64_t fs_fetch_auth(const char *url, const char *dest, const char *bea
     return result;
 }
 
+// SYS 61: GET with one extra request header (e.g. VRoid Hub's X-Api-Version).
+static uint64_t fs_fetch_hdr(uint64_t up, uint64_t ul, uint64_t dp, uint64_t dl,
+                             uint64_t np, uint64_t nl, uint64_t vp, uint64_t vl) {
+    char url[1024], dest[512], name[128], value[256];
+    str_arg(up, ul, url, sizeof url);
+    str_arg(dp, dl, dest, sizeof dest);
+    str_arg(np, nl, name, sizeof name);
+    str_arg(vp, vl, value, sizeof value);
+    if (strncmp(dest, "/disk/", 6)) return ERROR;
+    const char *rel = dest + 6;
+    if (!safe_rel(rel)) return ERROR;
+    char p[512]; disk_path(rel, p, sizeof p);
+    if (!g_bridge || !g_fetch_hdr_mid) return ERROR;
+    int attached = 0; JNIEnv *env = gui_env(&attached);
+    if (!env) return ERROR;
+    uint64_t result = ERROR;
+    jstring ju = (*env)->NewStringUTF(env, url);
+    jstring jd = (*env)->NewStringUTF(env, p);
+    jstring jn = (*env)->NewStringUTF(env, name);
+    jstring jv = (*env)->NewStringUTF(env, value);
+    if (!(*env)->ExceptionCheck(env)) {
+        jlong n = (*env)->CallStaticLongMethod(env, g_bridge, g_fetch_hdr_mid, ju, jd, jn, jv);
+        if (!(*env)->ExceptionCheck(env) && n >= 0) result = (uint64_t)n;
+    }
+    if (ju) (*env)->DeleteLocalRef(env, ju);
+    if (jd) (*env)->DeleteLocalRef(env, jd);
+    if (jn) (*env)->DeleteLocalRef(env, jn);
+    if (jv) (*env)->DeleteLocalRef(env, jv);
+    gui_done(env, attached);
+    return result;
+}
+
+// SYS 62: POST a form body to a URL with one extra request header.
+// Used by the VRoid Hub OAuth token exchange, which is a POST with a
+// form-encoded body and a mandatory X-Api-Version header.
+static uint64_t fs_fetch_post(uint64_t up, uint64_t ul, uint64_t dp, uint64_t dl,
+                              uint64_t bp, uint64_t bl, uint64_t cp, uint64_t cl,
+                              uint64_t np, uint64_t nl, uint64_t vp, uint64_t vl) {
+    char url[1024], dest[512], content_type[128], name[128], value[256];
+    str_arg(up, ul, url, sizeof url);
+    str_arg(dp, dl, dest, sizeof dest);
+    str_arg(cp, cl, content_type, sizeof content_type);
+    str_arg(np, nl, name, sizeof name);
+    str_arg(vp, vl, value, sizeof value);
+    if (strncmp(dest, "/disk/", 6)) return ERROR;
+    const char *rel = dest + 6;
+    if (!safe_rel(rel)) return ERROR;
+    char p[512]; disk_path(rel, p, sizeof p);
+    if (!g_bridge || !g_fetch_post_mid) return ERROR;
+    if (bl > (uint64_t)(64 * 1024)) return ERROR; // token bodies are tiny
+    int attached = 0; JNIEnv *env = gui_env(&attached);
+    if (!env) return ERROR;
+    uint64_t result = ERROR;
+    jstring ju = (*env)->NewStringUTF(env, url);
+    jstring jd = (*env)->NewStringUTF(env, p);
+    jstring jc = (*env)->NewStringUTF(env, content_type);
+    jstring jn = (*env)->NewStringUTF(env, name);
+    jstring jv = (*env)->NewStringUTF(env, value);
+    // The body can legitimately contain '&' and '=' but never a NUL, so a
+    // bounded copy into a local buffer is safe.
+    char body[4096];
+    uint64_t blen = bl < sizeof body ? bl : sizeof body - 1;
+    memcpy(body, (const void *)bp, blen);
+    body[blen] = 0;
+    jstring jb = (*env)->NewStringUTF(env, body);
+    if (!(*env)->ExceptionCheck(env)) {
+        jlong n = (*env)->CallStaticLongMethod(env, g_bridge, g_fetch_post_mid,
+                                               ju, jd, jb, jc, jn, jv);
+        if (!(*env)->ExceptionCheck(env) && n >= 0) result = (uint64_t)n;
+    }
+    if (ju) (*env)->DeleteLocalRef(env, ju);
+    if (jd) (*env)->DeleteLocalRef(env, jd);
+    if (jb) (*env)->DeleteLocalRef(env, jb);
+    if (jc) (*env)->DeleteLocalRef(env, jc);
+    if (jn) (*env)->DeleteLocalRef(env, jn);
+    if (jv) (*env)->DeleteLocalRef(env, jv);
+    gui_done(env, attached);
+    return result;
+}
+
+// SYS 63: general HTTP(S) request: method, body, four headers, redirect policy,
+// response-header capture. The license POST needs Authorization +
+// X-Api-Version + Content-Type simultaneously; the redirect needs to be
+// stopped so the bearer token is not leaked to the CDN.
+struct fetch_ex_req {
+    uint64_t mp, ml, up, ul, dp, dl, bp, bl;
+    uint64_t n0p, n0l, v0p, v0l, n1p, n1l, v1p, v1l;
+    uint64_t n2p, n2l, v2p, v2l, n3p, n3l, v3p, v3l;
+    uint64_t follow, hp, hl;
+};
+static uint64_t fs_fetch_ex(uint64_t a0, uint64_t, uint64_t) {
+    struct fetch_ex_req *rq = (struct fetch_ex_req *)(uintptr_t)a0;
+    char method[16], url[1024], dest[512], body[65536];
+    char name[4][128], value[4][512], headers_out[512];
+    str_arg(rq->mp, rq->ml, method, sizeof method);
+    str_arg(rq->up, rq->ul, url, sizeof url);
+    str_arg(rq->dp, rq->dl, dest, sizeof dest);
+    if (strncmp(dest, "/disk/", 6)) return ERROR;
+    const char *rel = dest + 6;
+    if (!safe_rel(rel)) return ERROR;
+    char p[512]; disk_path(rel, p, sizeof p);
+    if (rq->bl > sizeof body - 1) return ERROR;
+    memcpy(body, (const void *)(uintptr_t)rq->bp, rq->bl);
+    body[rq->bl] = 0;
+    for (int i = 0; i < 4; i++) {
+        const uint64_t *q = (const uint64_t *)rq;
+        uint64_t np = q[8 + i * 4], nl = q[9 + i * 4];
+        uint64_t vp = q[10 + i * 4], vl = q[11 + i * 4];
+        if (!nl) { name[i][0] = value[i][0] = 0; continue; }
+        str_arg(np, nl, name[i], sizeof name[i]);
+        str_arg(vp, vl, value[i], sizeof value[i]);
+    }
+    if (rq->hl && str_arg(rq->hp, rq->hl, headers_out, sizeof headers_out)) {
+        if (strncmp(headers_out, "/disk/", 6)) return ERROR;
+        if (!safe_rel(headers_out + 6)) return ERROR;
+        char hp[512]; disk_path(headers_out + 6, hp, sizeof hp);
+        snprintf(headers_out, sizeof headers_out, "%s", hp);
+    } else headers_out[0] = 0;
+    if (!g_bridge || !g_fetch_ex_mid) return ERROR;
+    int attached = 0; JNIEnv *env = gui_env(&attached);
+    if (!env) return ERROR;
+    uint64_t result = ERROR;
+    jstring jm = (*env)->NewStringUTF(env, method);
+    jstring ju = (*env)->NewStringUTF(env, url);
+    jstring jd = (*env)->NewStringUTF(env, p);
+    jstring jb = (*env)->NewStringUTF(env, body);
+    // GUI thread has the system classloader: derive String's class from an
+    // existing jstring instead of calling FindClass("java/lang/String").
+    jclass strcls = ju ? (jclass)(*env)->GetObjectClass(env, ju) : NULL;
+    jobjectArray jn = strcls ? (*env)->NewObjectArray(env, 4, strcls, NULL) : NULL;
+    jobjectArray jv = strcls ? (*env)->NewObjectArray(env, 4, strcls, NULL) : NULL;
+    jstring ho = (*env)->NewStringUTF(env, headers_out);
+    for (int i = 0; i < 4; i++) {
+        jstring jni = (*env)->NewStringUTF(env, name[i]);
+        jstring jvi = (*env)->NewStringUTF(env, value[i]);
+        if (jn) (*env)->SetObjectArrayElement(env, jn, i, jni);
+        if (jv) (*env)->SetObjectArrayElement(env, jv, i, jvi);
+        if (jni) (*env)->DeleteLocalRef(env, jni);
+        if (jvi) (*env)->DeleteLocalRef(env, jvi);
+    }
+    if (!(*env)->ExceptionCheck(env)) {
+        jlongArray arr = (jlongArray)(*env)->CallStaticObjectMethod(env, g_bridge, g_fetch_ex_mid,
+                jm, ju, jd, jb, jn, jv, (jboolean)(rq->follow ? JNI_TRUE : JNI_FALSE), ho);
+        if (!(*env)->ExceptionCheck(env) && arr && (*env)->GetArrayLength(env, arr) >= 2) {
+            jlong *e = (*env)->GetLongArrayElements(env, arr, NULL);
+            if (e && e[0] >= 0 && e[1] >= 0) result = (uint64_t)e[1];
+            if (e) (*env)->ReleaseLongArrayElements(env, arr, e, JNI_ABORT);
+        }
+        if (arr) (*env)->DeleteLocalRef(env, arr);
+    }
+    (*env)->DeleteLocalRef(env, jm); (*env)->DeleteLocalRef(env, ju);
+    (*env)->DeleteLocalRef(env, jd); (*env)->DeleteLocalRef(env, jb);
+    (*env)->DeleteLocalRef(env, jn); (*env)->DeleteLocalRef(env, jv);
+    (*env)->DeleteLocalRef(env, ho);
+    if (strcls) (*env)->DeleteLocalRef(env, strcls);
+    gui_done(env, attached);
+    return result;
+}
+
 // SYS_RUN_PATH: execute an absolute /disk/... program via the guest loader.
 // argv = [abspath, arg] (arg omitted when empty); same sysroot env as
 // SYS_LINUX_RUN. Returns the guest exit code, ERROR when spawn fails.
@@ -846,7 +1017,7 @@ static uint64_t fs_copy(const char *src, const char *dst) {
     if (r == ERROR) unlink(dp);
     return r;
 }
-static uint64_t fs_rename(const char *o, const char *n) { if (strncmp(o, "/disk/", 6) || strncmp(n, "/disk/", 6)) return ERROR; char op[512], np[512]; disk_path(o + 6, op, sizeof op); disk_path(n + 6, np, sizeof np); if (!file_exists(op) || file_exists(np)) return ERROR; return rename(op, np) == 0 ? 0 : ERROR; }
+static uint64_t fs_rename(const char *o, const char *n) { if (strncmp(o, "/disk/", 6) || strncmp(n, "/disk/", 6)) return ERROR; char op[512], np[512]; disk_path(o + 6, op, sizeof op); disk_path(n + 6, np, sizeof np); if (!file_exists(op)) return ERROR; if (file_exists(np) && unlink(np) != 0) return ERROR; return rename(op, np) == 0 ? 0 : ERROR; }
 static uint64_t disk_file_count(void) { uint64_t n = 0; DIR *d = opendir(diskRoot); if (d) { struct dirent *e; while ((e = readdir(d))) if (e->d_name[0] != '.') n++; closedir(d); } return n; }
 
 // ===================== net =====================
@@ -927,7 +1098,7 @@ static uint64_t proc_spawn(uint64_t a1) {
         if (!file_exists(exe)) snprintf(exe, sizeof exe, "%s/bin/%s", sysroot, b0);
         if (!file_exists(exe)) snprintf(exe, sizeof exe, "%s/usr/local/bin/%s", sysroot, b0);
         if (!file_exists(exe)) {
-            // Bare name that is a busybox applet (top/vi/ls/…): run it via the
+            // Bare name that is a busybox applet (top/vi/ls/??: run it via the
             // real busybox binary, avoiding the broken absolute symlinks.
             if (!file_exists(bb)) return ERROR;
             snprintf(exe, sizeof exe, "%s", bb);
@@ -1241,6 +1412,18 @@ uint64_t kimi_host_syscall(uint64_t n, uint64_t a0, uint64_t a1, uint64_t a2, ui
         }
     case 7: case 9: case 35: case 10: case 24: case 38: return ERROR;
     case 60: return call_str_out(g_ui_read_mid, (char *)a0, a1); // SYS_UI_READ
+    case 61: { // SYS_FETCH_HDR: GET with one extra header
+        struct fetch_hdr_req { uint64_t up, ul, dp, dl, np, nl, vp, vl; } *rq = (void *)a0;
+        return fs_fetch_hdr(rq->up, rq->ul, rq->dp, rq->dl, rq->np, rq->nl, rq->vp, rq->vl);
+    }
+    case 62: { // SYS_FETCH_POST: POST a form body with one extra header
+        struct fetch_post_req {
+            uint64_t up, ul, dp, dl, bp, bl, cp, cl, np, nl, vp, vl;
+        } *rq = (void *)a0;
+        return fs_fetch_post(rq->up, rq->ul, rq->dp, rq->dl, rq->bp, rq->bl,
+                             rq->cp, rq->cl, rq->np, rq->nl, rq->vp, rq->vl);
+    }
+    case 63: return fs_fetch_ex(a0, a1, a2); // SYS_FETCH_EX
     default: LOG("unhandled syscall %llu", (unsigned long long)n); return ERROR;
     }
 }
@@ -1266,6 +1449,10 @@ Java_com_kimios_libos_KimiBridge_nativeInit(JNIEnv *env, jclass cls, jstring fil
         g_fetch_mid       = (*env)->GetStaticMethodID(env, g_bridge, "nativeFetchUrl",  "(Ljava/lang/String;Ljava/lang/String;)J");
         g_fetch_async_mid = (*env)->GetStaticMethodID(env, g_bridge, "nativeFetchAsync","(Ljava/lang/String;Ljava/lang/String;)J");
         g_fetch_auth_mid = (*env)->GetStaticMethodID(env, g_bridge, "nativeFetchAuth","(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)J");
+    g_fetch_hdr_mid = (*env)->GetStaticMethodID(env, g_bridge, "nativeFetchHdr","(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)J");
+        g_fetch_post_mid = (*env)->GetStaticMethodID(env, g_bridge, "nativeFetchPost","(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)J");
+        g_fetch_ex_mid = (*env)->GetStaticMethodID(env, g_bridge, "nativeFetchEx",
+            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;ZLjava/lang/String;)[J");
         g_fetch_progress_mid = (*env)->GetStaticMethodID(env, g_bridge, "fetchProgress", "()[J");
         g_local_time_mid  = (*env)->GetStaticMethodID(env, g_bridge, "nativeLocalTime", "()[J");
         g_location_mid    = (*env)->GetStaticMethodID(env, g_bridge, "nativeLocation",   "()[J");
@@ -1413,6 +1600,23 @@ Java_com_kimios_libos_KimiBridge_nativeOpenApp(JNIEnv *env, jclass cls, jint kin
     (void)env; (void)cls;
     kimi_request_app((uint64_t)kind);
     return 0;
+}
+
+// Test/bridge entry for the VRoid Hub OAuth callback capture (intent extra
+// "oauthcap"). Drives a synthetic kimios:// redirect through the WebView.
+extern uint64_t kimi_test_oauth_capture(void);
+JNIEXPORT jint JNICALL
+Java_com_kimios_libos_KimiBridge_nativeOAuthCapture(JNIEnv *env, jclass cls) {
+    (void)env; (void)cls;
+    return (jint)kimi_test_oauth_capture();
+}
+
+// Test/bridge entry for SYS download verification (intent extra "vroiddl").
+extern uint64_t kimi_test_vroid_download(void);
+JNIEXPORT jint JNICALL
+Java_com_kimios_libos_KimiBridge_nativeVroidDownload(JNIEnv *env, jclass cls) {
+    (void)env; (void)cls;
+    return (jint)kimi_test_vroid_download();
 }
 
 // Test/bridge entry for SYS_PLUGIN_API/RUN (intent extras "api"/"plugin").
