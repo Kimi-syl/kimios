@@ -109,6 +109,11 @@ pub const BORDER_COLLAPSE_BIT: u8 = 1 << 4;
 /// kind) }`.
 const HIDE_BASE: i16 = 1000;
 
+/// Second sentinel base for `Unknown` declarations that carry a
+/// `list-style-position` verdict (kind 0 = outside, 1 = inside). Kept far from
+/// [`HIDE_BASE`] so the two decoders cannot overlap.
+const LISTPOS_BASE: i16 = 2000;
+
 /// Hide verdicts.
 const HIDE_OFF: u8 = 0;
 const HIDE_ON: u8 = 1;
@@ -353,7 +358,7 @@ pub fn inline_style_vp(src: &str, out: &mut Style, vw: i32, vh: i32) -> bool {
 fn inline_apply(src: &str, s: &mut Style, parent: &Style, base: &Style, vw: i32, vh: i32) -> bool {
     let mut casc = Cascade::new();
     parse_inline(src.as_bytes(), &mut casc);
-    if !casc.any() && !casc.cursor.set && !casc.pointer.set && !casc.collapse.set {
+    if !casc.any() && !casc.cursor.set && !casc.pointer.set && !casc.collapse.set && !casc.listpos.set {
         return false;
     }
     let base_fs = s.font_size.max(1);
@@ -693,9 +698,23 @@ pub fn compute_ctx(dom: &Dom, sheet: &Sheet, styles: &mut Styles, vw: i32, vh: i
                     while d < nd {
                         let decl = rule.decls[d];
                         if decl.prop == Prop::Unknown {
-                            // A visibility-only declaration carried in the rule.
-                            if let Some((ch, kind)) = hide_decl(decl.val) {
-                                casc.offer_hide(ch, kind, rule.sel.specificity, rule.order);
+                            // A visibility-only or list-position declaration
+                            // carried in the rule.
+                            if let Val::Px(code) = decl.val {
+                                if code >= LISTPOS_BASE {
+                                    casc.offer_key(
+                                        2,
+                                        (code - LISTPOS_BASE) as u8,
+                                        rule.sel.specificity,
+                                        rule.order,
+                                        false,
+                                    );
+                                    d += 1;
+                                    continue;
+                                }
+                                if let Some((ch, kind)) = hide_decl(decl.val) {
+                                    casc.offer_hide(ch, kind, rule.sel.specificity, rule.order);
+                                }
                             }
                         } else {
                             casc.offer(decl.prop, decl.val, rule.sel.specificity, rule.order);
@@ -981,6 +1000,9 @@ struct Cascade {
     /// Winning `border-collapse` declaration (0 = separate, 1 = collapse). It
     /// is materialised as [`BORDER_COLLAPSE_BIT`] in `Style.inset_pct`.
     collapse: KeywordState,
+    /// Winning `list-style-position` declaration (1 = inside, 0 = outside). It
+    /// is materialised as the negative `Style.indent` marker for list items.
+    listpos: KeywordState,
 }
 
 /// Winning `vertical-align`: a signed baseline shift in hundredths of the
@@ -1051,6 +1073,7 @@ impl Cascade {
             cursor: KEYWORD_STATE_EMPTY,
             valign: VALIGN_STATE_EMPTY,
             collapse: KEYWORD_STATE_EMPTY,
+            listpos: KEYWORD_STATE_EMPTY,
         }
     }
 
@@ -1060,8 +1083,10 @@ impl Cascade {
     fn offer_key(&mut self, which: u8, kind: u8, spec: u16, order: u16, important: bool) {
         let cur = if which == 0 {
             self.cursor
-        } else {
+        } else if which == 1 {
             self.pointer
+        } else {
+            self.listpos
         };
         let win = if !cur.set {
             true
@@ -1082,8 +1107,10 @@ impl Cascade {
         };
         if which == 0 {
             self.cursor = st;
-        } else {
+        } else if which == 1 {
             self.pointer = st;
+        } else {
+            self.listpos = st;
         }
     }
 
@@ -1506,29 +1533,16 @@ fn apply_val(s: &mut Style, prop: Prop, val: Val, base_fs: i16, vw: i32, vh: i32
         },
         Prop::ListStyle => match val {
             Val::Kw(k) => {
-                // `list-style-position: inside` rides in bit 7 of the keyword
-                // (layout renders the marker on the item's own line); the low
-                // seven bits stay the type keyword, so the two halves combine
-                // into one cascade slot.
-                let inside = k & 0x80 != 0;
-                let kk = k & 0x7f;
-                // `0x7f` = position-only declaration: keep the inherited type.
-                if kk != 0x7f {
-                    if kk == KW_DECIMAL {
-                        s.list = 2;
-                    } else if kk == KW_DISC || kk == KW_CIRCLE || kk == KW_SQUARE {
-                        s.list = 1;
-                    } else if kk == KW_NONE || kk == KW_INITIAL {
-                        s.list = 0;
-                    }
+                if k == KW_DECIMAL {
+                    s.list = 2;
+                } else if k == KW_DISC || k == KW_CIRCLE || k == KW_SQUARE {
+                    s.list = 1;
+                } else if k == KW_NONE || k == KW_INITIAL {
+                    s.list = 0;
                 }
-                // Negative indent is the "marker inside" sentinel: layout
-                // clamps `indent.max(0)` today, so outside keeps 0.
-                s.indent = if inside { -1 } else { 0 };
             }
             Val::None => {
                 s.list = 0;
-                s.indent = 0;
             }
             _ => {}
         },
@@ -2806,6 +2820,15 @@ fn parse_decls(
                 }
                 ch += 1;
             }
+            // `list-style-position` lives in its own cascade slot, so it needs
+            // its own carrier to reach the rule list.
+            if tmp.listpos.set && n < MAX_DECLS {
+                decls[n] = Decl {
+                    prop: Prop::Unknown,
+                    val: Val::Px(LISTPOS_BASE + tmp.listpos.kind as i16),
+                };
+                n += 1;
+            }
         }
         i = j;
         if i < src.len() && src[i] == b';' {
@@ -3465,6 +3488,12 @@ fn apply_keywords(s: &mut Style, c: &Cascade, parent: &Style, base: &Style) {
             s.inset_pct &= !BORDER_COLLAPSE_BIT;
         }
     }
+    // Marker side for lists: `inside` is a negative indent sentinel that the
+    // list items inherit from their list container.
+    s.indent = if parent.indent < 0 { -1 } else { 0 };
+    if c.listpos.set {
+        s.indent = if c.listpos.kind == 1 { -1 } else { 0 };
+    }
     // Baseline shift for `sup`/`sub` (and author `vertical-align`).
     if c.valign.set {
         s.valign = shift_px(c.valign.val, s.font_size);
@@ -3748,8 +3777,8 @@ fn parse_declaration(name: &[u8], value: &[u8], spec: u16, order: u16, important
         }
         Prop::ListStyle => {
             // `list-style: <type> || <position> || <image>`, any order. The
-            // image is ignored; `inside` is folded into the keyword's bit 7 so
-            // type and position share the one cascade slot.
+            // image is ignored; the type and the marker side are two separate
+            // cascade slots so a later `list-style` does not erase the side.
             let mut typ: Option<u8> = None;
             let mut inside = false;
             let mut pos_seen = false;
@@ -3775,21 +3804,10 @@ fn parse_declaration(name: &[u8], value: &[u8], spec: u16, order: u16, important
                 }
             }
             if let Some(v) = typ {
-                c.offer(
-                    Prop::ListStyle,
-                    Val::Kw(if inside { v | 0x80 } else { v }),
-                    spec,
-                    order,
-                );
-            } else if pos_seen {
-                // Position only (`list-style-position: inside`): keep the
-                // inherited type, change the marker side.
-                c.offer(
-                    Prop::ListStyle,
-                    Val::Kw(if inside { 0x7f | 0x80 } else { 0x7f }),
-                    spec,
-                    order,
-                );
+                c.offer(Prop::ListStyle, Val::Kw(v), spec, order);
+            }
+            if pos_seen {
+                c.offer_key(2, u8::from(inside), spec, order, important);
             }
         }
         Prop::LineHeight => {
