@@ -203,9 +203,9 @@ pub fn draw(
                 if run.is_empty() {
                     continue;
                 }
-                screen.font_text(x, y, run, size, st.color, font);
+                draw_run(screen, x, y, run, size, st.color, font);
                 if st.bold {
-                    screen.font_text(x + 1, y, run, size, st.color, font);
+                    draw_run(screen, x + 1, y, run, size, st.color, font);
                 }
                 if st.underline {
                     let em = if font.em > 0 { font.em as i64 } else { 1 };
@@ -239,7 +239,17 @@ pub fn draw(
                             x1 - x0,
                             y1 - y0,
                         );
-                        draw_image(screen, images, img, dx, dy, dw, dh, clip);
+                        // A circular wrapper (an avatar) clips its image; a
+                        // quiet 8 px card corner must not, so only inherit the
+                        // radius when it rounds at least half the image box.
+                        let radius = image_clip_radius(dom, styles, frag.node) as i64;
+                        if radius > 0 && radius * 2 >= dw.min(dh) {
+                            draw_image_clipped(
+                                screen, images, img, dx, dy, dw, dh, radius, clip,
+                            );
+                        } else {
+                            draw_image(screen, images, img, dx, dy, dw, dh, clip);
+                        }
                     }
                     None => placeholder(screen, x0, y0, x1 - x0, y1 - y0, clip),
                 }
@@ -334,6 +344,57 @@ fn clip_text<'t>(text: &'t str, x: i64, size: i64, max_x: i64) -> &'t str {
         pen += adv;
     }
     text
+}
+
+/// Width of a run in CSS px, matching layout's per-glyph rounding.
+fn run_width(text: &str, size: i64) -> i64 {
+    let mut w = 0i64;
+    for ch in text.chars() {
+        w = w.saturating_add(super::layout::char_px(ch, size as i32) as i64);
+    }
+    w
+}
+
+/// Draw one text run, painting a newline byte as a space advance.
+///
+/// The parser keeps newlines in text nodes so `white-space: pre-line` can
+/// break on them; a line's frag text can still contain one where the
+/// collapsing path left it, and it must advance like a space instead of
+/// drawing a missing glyph.
+fn draw_run(
+    screen: &crate::draw::Screen,
+    mut x: i64,
+    y: i64,
+    text: &str,
+    size: i64,
+    color: u32,
+    font: &crate::font_data::Font,
+) {
+    if !text.as_bytes().contains(&b'\n') {
+        screen.font_text(x, y, text, size, color, font);
+        return;
+    }
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i <= bytes.len() {
+        let at_end = i == bytes.len();
+        if at_end || bytes[i] == b'\n' {
+            if i > start {
+                if let Some(seg) = text.get(start..i) {
+                    screen.font_text(x, y, seg, size, color, font);
+                    x = x.saturating_add(run_width(seg, size));
+                }
+            }
+            if !at_end {
+                x = x.saturating_add(super::layout::char_px(' ', size as i32) as i64);
+            }
+            i = i.saturating_add(1);
+            start = i;
+            continue;
+        }
+        i = i.saturating_add(1);
+    }
 }
 
 /// Draw the bullet / number of a list item.
@@ -762,6 +823,60 @@ fn draw_image(
         img.h as i64,
         clip,
     );
+}
+
+/// Draw a decoded image clipped to a rounded box, which is what a browser
+/// does for `border-radius` plus `overflow: hidden` (an avatar, a rounded
+/// thumbnail). `Screen::image_rounded` paints the corners with a one pixel
+/// alpha ramp; the radius is clamped to half the box, so a radius of half the
+/// box - what `border-radius: 50%` means - is a circle.
+fn draw_image_clipped(
+    screen: &crate::draw::Screen,
+    images: &ImageStore,
+    img: &Image,
+    dx: i64,
+    dy: i64,
+    dw: i64,
+    dh: i64,
+    radius: i64,
+    clip: [i64; 4],
+) {
+    if img.w <= 0 || img.h <= 0 || dw <= 0 || dh <= 0 {
+        return;
+    }
+    let pixels = img.w as i64 * img.h as i64;
+    let off = img.off as usize;
+    if pixels <= 0 || off >= images.px.len() || pixels as usize > images.px.len() - off {
+        return;
+    }
+    let src = &images.px[off..];
+    screen.image_rounded(
+        dx,
+        dy,
+        dw,
+        dh,
+        src,
+        img.w as i64,
+        img.h as i64,
+        radius,
+        clip,
+    );
+}
+
+/// Corner radius an image inherits from its own box or from the nearest
+/// ancestor that clips it (`border-radius` + `overflow: hidden` wrappers).
+fn image_clip_radius(dom: &Dom, styles: &Styles, node: u16) -> i32 {
+    let mut id = node;
+    let mut guard = 0usize;
+    while id != super::NIL && guard < 32 {
+        guard += 1;
+        let st = styles.get(id);
+        if st.radius > 0 {
+            return st.radius as i32;
+        }
+        id = dom.node(id).parent;
+    }
+    0
 }
 
 /// Empty image box: a flat panel with a one pixel outline.

@@ -254,8 +254,13 @@ impl<'a> Parser<'a> {
                 if let Some((m, used)) = decode_entity(raw, j, &mut tmp) {
                     if pending_space {
                         pending_space = false;
-                        if n > 0 || !at_line_start {
-                            n = self.put_byte(start, n, b' ');
+                        // A newline kept from an earlier run already separates
+                        // the words: do not leave a second space byte behind
+                        // (it would break the text run into extra fragments).
+                        if n == 0 || !is_space_byte(self.dom.text.buf[start + n - 1]) {
+                            if n > 0 || !at_line_start {
+                                n = self.put_byte(start, n, b' ');
+                            }
                         }
                     }
                     let mut k = 0usize;
@@ -286,8 +291,10 @@ impl<'a> Parser<'a> {
             }
             if pending_space {
                 pending_space = false;
-                if n > 0 || !at_line_start {
-                    n = self.put_byte(start, n, b' ');
+                if n == 0 || !is_space_byte(self.dom.text.buf[start + n - 1]) {
+                    if n > 0 || !at_line_start {
+                        n = self.put_byte(start, n, b' ');
+                    }
                 }
             }
             if b < 0x80 {

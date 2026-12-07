@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html>
+<head>
+<title>List style position</title>
+<style>
+  body { background: #ffffff; color: #111111; font-size: 14px; margin: 10px; }
+  h3 { font-size: 15px; margin: 12px 0 4px 0; }
+  ul { margin: 4px 0 12px 0; padding-left: 24px; }
+  ul.outside { list-style-position: outside; }
+  ul.inside { list-style-position: inside; }
+  ul.inside-none { list-style: none; list-style-position: inside; }
+  ol { list-style: decimal inside; margin: 4px 0 12px 0; padding-left: 24px; }
+</style>
+</head>
+<body>
+<h3>outside</h3>
+<ul class="outside"><li>first item wraps over two lines of text to show the marker side</li><li>second</li></ul>
+<h3>inside</h3>
+<ul class="inside"><li>first item wraps over two lines of text to show the marker side</li><li>second</li></ul>
+<h3>none + inside</h3>
+<ul class="inside-none"><li>no marker at all</li><li>second</li></ul>
+<h3>ordered inside</h3>
+<ol><li>one</li><li>two</li></ol>
+</body>
+</html>

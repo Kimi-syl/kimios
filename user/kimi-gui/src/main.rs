@@ -1985,6 +1985,55 @@ pub extern "C" fn kimi_test_browser_field(
     flags
 }
 
+/// Scroll offset of the element named by an in-page fragment, after rendering
+/// `html`. Returns `(scroll_y + 1)` so 0 can mean "no such anchor", with the
+/// fragment-check bitfield in the high half of the low 32 bits: bit 32 = the
+/// anchor existed, bit 33 = the offset was accepted by the scroll clamp.
+#[no_mangle]
+pub extern "C" fn kimi_test_anchor_scroll(html: u64, len: u64, name: u64, namelen: u64) -> u64 {
+    if html == 0 || namelen == 0 {
+        return 0;
+    }
+    let bytes = unsafe { core::slice::from_raw_parts(html as *const u8, len as usize) };
+    let name = unsafe { core::slice::from_raw_parts(name as *const u8, namelen as usize) };
+    {
+        let eng = crate::web::engine::engine();
+        eng.render_document(bytes, "file:///disk/preview.html", 440, 504);
+    }
+    let eng = crate::web::engine::engine();
+    match eng.anchor_y(name) {
+        None => 0,
+        Some(y) => {
+            let mut bits = (y.max(0) as u64) + 1;
+            bits |= 1u64 << 32;
+            if eng.scroll_to_anchor(name) {
+                bits |= 1u64 << 33;
+            }
+            bits | ((eng.vp.scroll_y.max(0) as u64) << 40)
+        }
+    }
+}
+
+/// Does a fragment-only href resolve back to the document it lives in?
+/// Returns 1 when `#target` resolves to `base` unchanged (the fragment belongs
+/// to the current document, so it must not become a second fetch), 2 when it
+/// resolves to something else, and 0 when the resolution failed.
+#[no_mangle]
+pub extern "C" fn kimi_test_anchor_href() -> u64 {
+    let base = "https://en.wikipedia.org/wiki/Virtual_reality";
+    let href = "#History";
+    let mut out = [0u8; 512];
+    let n = crate::web::engine::resolve_url(base.as_bytes(), href.as_bytes(), &mut out);
+    if n == 0 {
+        return 0;
+    }
+    if &out[..n] == base.as_bytes() {
+        1
+    } else {
+        2
+    }
+}
+
 /// Numbers describing the last page rendered by `kimi_test_render_page`:
 /// `(decoded_images << 32) | (frags << 16) | image_frags_with_pixels`.
 #[no_mangle]

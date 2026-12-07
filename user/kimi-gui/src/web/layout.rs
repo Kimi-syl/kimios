@@ -97,11 +97,26 @@
 //!   boxes against scrolling is the painter's job, not layout's.
 //! * `position: relative` keeps its space and its in-flow position: it is not
 //!   offset by `top`/`left` yet, and there is no scroll-driven re-layout.
+//! * `max-width` accepts px and percentages (`max_width_pct` resolves against
+//!   the containing block width); `max-height` clamps the content height after
+//!   the children are laid out (px, or a percentage of a definite containing
+//!   block height) and clips what overflows.
+//! * `float: left/right` is a bounded float: one float at a time. A floated box
+//!   is taken out of the flow, placed at the left/right edge of the next line
+//!   with its shrink-to-fit width (CSS width/percent, else max-content, tables
+//!   from their column widths), and it narrows the lines of the following
+//!   inline content and the boxes of following block children until its bottom
+//!   edge is passed; after that the full width resumes. Floats are not stacked
+//!   side by side and there is no `clear` (the property is not modelled).
+//! * An `<img>` with no size attribute and no CSS size is laid out at the
+//!   decoded bitmap's intrinsic size (`ImageStore`, matched by the tail of the
+//!   URL) instead of a 200x150 placeholder; a bitmap ratio replaces the 4:3
+//!   placeholder ratio whenever one axis is known.
 
 use super::{
-    Align, Display, Dom, Frag, FragKind, FragList, Rect, Str, Style, Styles, Tag, WhiteSpace,
-    CTL_BUTTON, CTL_CHECKBOX, CTL_CHECKED, CTL_HIDDEN, CTL_RADIO, CTL_RESET, CTL_SUBMIT,
-    CTL_TEXTAREA, MAX_FRAGS, MAX_NODES, NIL,
+    Align, Display, Dom, Frag, FragKind, FragList, ImageStore, Rect, Str, Style, Styles, Tag,
+    WhiteSpace, CTL_BUTTON, CTL_CHECKBOX, CTL_CHECKED, CTL_HIDDEN, CTL_RADIO, CTL_RESET,
+    CTL_SUBMIT, CTL_TEXTAREA, MAX_FRAGS, MAX_NODES, NIL,
 };
 
 /// Inline runs kept for one line box; a line with more runs is broken early.
@@ -118,6 +133,8 @@ const MAX_TROWS: usize = 64;
 const MAX_TCOLS: usize = 16;
 /// Cap for a measured width, so hostile markup cannot overflow the sums.
 const SIZE_CAP: i32 = 4096;
+/// The same cap in the 1/64 px units `Measure` accumulates.
+const MEASURE_CAP: i64 = SIZE_CAP as i64 * 64;
 /// Nested blocks the column sizing looks into before falling back to a share
 /// of the table width.
 const MAX_SIZE_DEPTH: u8 = 3;
@@ -128,6 +145,31 @@ const MAX_OUT: usize = 16;
 /// `auto`, exactly like a browser resolving `height: 100%` inside a box whose
 /// height comes from its content.
 const CB_H_INDEFINITE: i32 = -1;
+
+/// Gap kept between a float's border box and the lines that wrap beside it.
+const FLOAT_GAP: i32 = 6;
+
+/// The float currently narrowing a block's content box. Simplified: one float
+/// at a time, and only for the block (and its descendants) being laid out.
+#[derive(Clone, Copy)]
+struct FloatBox {
+    side: u8,
+    /// Left edge of the float's border box.
+    x: i32,
+    /// Border-box width of the float.
+    w: i32,
+    /// Document y of the float's bottom edge.
+    bottom: i32,
+}
+
+impl FloatBox {
+    const NONE: FloatBox = FloatBox {
+        side: 0,
+        x: 0,
+        w: 0,
+        bottom: 0,
+    };
+}
 
 // ---------------------------------------------------------------------------
 // Text measurement
@@ -611,15 +653,6 @@ impl Line {
             last_space: false,
         }
     }
-
-    fn reset(&mut self) {
-        self.pen = self.x;
-        self.last = self.x;
-        self.h = 0;
-        self.n = 0;
-        self.any = false;
-        self.last_space = false;
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -758,6 +791,101 @@ impl<'a> Flow<'a> {
                 .min(self.base_right);
             self.line.right = rx;
         }
+    }
+
+    /// Place one float at the left/right edge of the next line and make it
+    /// narrow the lines that follow it (one float at a time). Returns false
+    /// when nothing was placed because the box did not fit or the depth limit
+    /// was hit.
+    fn place_float(&mut self, node: u16, depth: u8, icb_w: i32, cb_h: i32) -> bool {
+        if depth > MAX_DEPTH || self.full() {
+            return false;
+        }
+        let st = self.styles.get(node);
+        let side = st.float;
+        if side != 1 && side != 2 {
+            return false;
+        }
+        // A float starts on a fresh line.
+        self.commit_word();
+        if self.line.any {
+            self.emit_line();
+        }
+        let avail = (self.base_right - self.base_x).max(1);
+        let edge = st.padding.l.max(0) as i32
+            + st.padding.r.max(0) as i32
+            + st.border.l.max(0) as i32
+            + st.border.r.max(0) as i32;
+        let ml = st.margin.l.max(0) as i32;
+        let mr = st.margin.r.max(0) as i32;
+        let mut fw = if st.width > 0 {
+            st.width as i32
+        } else if st.width_pct > 0 {
+            avail.saturating_mul(st.width_pct.min(100) as i32) / 100
+        } else {
+            0
+        };
+        if fw <= 0 {
+            if self.dom.node(node).tag == Tag::Table {
+                let mut cols = [0i32; MAX_TCOLS];
+                let nc = table_columns(
+                    self.dom,
+                    self.styles,
+                    node,
+                    (avail - ml - mr).max(1),
+                    &mut cols,
+                );
+                let mut sum = 0i32;
+                for c in 0..nc {
+                    sum = sum.saturating_add(cols[c]);
+                }
+                fw = sum.saturating_add(edge);
+            } else {
+                let mut m = Measure::new();
+                measure_box(self.dom, self.styles, node, depth + 1, 0, &mut m);
+                let (cmax, _cmin) = m.finish();
+                fw = cmax.saturating_add(edge);
+            }
+        }
+        if st.max_width > 0 {
+            fw = fw.min(st.max_width as i32);
+        }
+        if st.max_width_pct > 0 {
+            fw = fw.min(avail.saturating_mul(st.max_width_pct.min(100) as i32) / 100);
+        }
+        if fw <= 0 {
+            fw = avail / 3;
+        }
+        fw = fw.clamp(1, (avail - ml - mr).max(1));
+        let fx = if side == 2 {
+            (self.base_right - mr - fw).max(self.base_x)
+        } else {
+            self.base_x.saturating_add(ml)
+        };
+        let fy = self.y;
+        let fh = layout_block(
+            self.dom,
+            self.styles,
+            self.images,
+            &mut *self.frags,
+            node,
+            fx,
+            fy,
+            fw,
+            depth + 1,
+            0,
+            0,
+            0,
+            icb_w,
+            cb_h,
+            FloatBox::NONE,
+        );
+        self.float_side = side;
+        self.float_x = fx;
+        self.float_w = fw;
+        self.float_bottom = fy.saturating_add(fh);
+        self.begin_line();
+        true
     }
 
     fn full(&self) -> bool {
@@ -908,7 +1036,7 @@ impl<'a> Flow<'a> {
     /// Paint the current line (if any) and move to the next one.
     fn emit_line(&mut self) {
         if !self.line.any {
-            self.line.reset();
+            self.begin_line();
             return;
         }
         let mut n = self.line.n;
@@ -1044,7 +1172,7 @@ impl<'a> Flow<'a> {
         }
         self.emitted = true;
         self.y = self.y.saturating_add(h);
-        self.line.reset();
+        self.begin_line();
         self.last_ch = ' ';
     }
 
@@ -1064,7 +1192,7 @@ impl<'a> Flow<'a> {
             self.text_frag(rect, node, Str::EMPTY, true);
             self.emitted = true;
             self.y = self.y.saturating_add(h);
-            self.line.reset();
+            self.begin_line();
             self.last_ch = ' ';
         }
     }
@@ -1083,7 +1211,7 @@ impl<'a> Flow<'a> {
         if self.line.any {
             self.emit_line();
         } else {
-            self.line.reset();
+            self.begin_line();
         }
         if !self.emitted && self.frags.count == self.started {
             let rect = Rect {
@@ -1133,6 +1261,29 @@ impl<'a> Flow<'a> {
             }
             return;
         }
+        if st.white == WhiteSpace::PreLine {
+            // `white-space: pre-line`: runs of spaces and tabs collapse like
+            // normal text, but every newline in the source forces a break.
+            if ch == '\n' {
+                self.hard_break(lh, node);
+                return;
+            }
+            if ch == '\r' {
+                return;
+            }
+            if ch == '\t' {
+                let empty = !self.line.any && self.word.n == 0;
+                if empty || self.line.last_space {
+                    return;
+                }
+                self.commit_word();
+                self.push_space(node, start, end, adv, lh);
+                self.line.last_space = true;
+                self.last_ch = ' ';
+                return;
+            }
+            // Other characters take the normal inline path below.
+        }
         if super::is_space(ch) {
             // Collapse runs of whitespace and drop it at the start of a line.
             // "Start of line" means nothing was committed AND no word is
@@ -1142,7 +1293,9 @@ impl<'a> Flow<'a> {
                 return;
             }
             self.commit_word();
-            self.push_space(node, start, end, adv, lh);
+            // A collapsed newline advances like a space, not like a missing
+            // glyph (`char_px('\n')` would give size/2).
+            self.push_space(node, start, end, char_px(' ', size), lh);
             self.line.last_space = true;
             self.last_ch = ' ';
             return;
@@ -1192,7 +1345,7 @@ impl<'a> Flow<'a> {
             self.commit_word();
         }
         if self.word.n == 0 {
-            self.word.wrap = st.white == WhiteSpace::Normal;
+            self.word.wrap = st.white != WhiteSpace::NoWrap;
             self.word.w = 0;
             self.word.lh = 0;
         }
@@ -1264,6 +1417,11 @@ impl<'a> Flow<'a> {
         } else {
             750
         };
+        // The decoded bitmap's own size, when there is one: it is the
+        // intrinsic size an unsized image is laid out at (an avatar stays
+        // small instead of becoming a 200x150 placeholder) and its aspect is
+        // used whenever only one axis is specified.
+        let intrinsic = intrinsic_size(self.dom, self.images, node);
         let mut iw = if st.width > 0 {
             st.width as i32
         } else if st.width_pct > 0 {
@@ -1273,6 +1431,8 @@ impl<'a> Flow<'a> {
             aw
         } else if zero_w {
             0
+        } else if let Some((nw, _nh)) = intrinsic {
+            nw
         } else {
             200
         };
@@ -1282,6 +1442,19 @@ impl<'a> Flow<'a> {
             ah
         } else if zero_h {
             0
+        } else if st.width > 0 || st.width_pct > 0 {
+            if let Some((nw, nh)) = intrinsic {
+                if nw > 0 {
+                    (((iw as i64) * (nh as i64)) / (nw as i64)).max(1) as i32
+                } else {
+                    (((iw as i64) * (ratio as i64)) / 1000).max(1) as i32
+                }
+            } else {
+                (((iw as i64) * (ratio as i64)) / 1000).max(1) as i32
+            }
+        } else if let Some((nw, nh)) = intrinsic {
+            let _ = nw;
+            nh
         } else {
             (((iw as i64) * (ratio as i64)) / 1000) as i32
         };
@@ -1291,14 +1464,29 @@ impl<'a> Flow<'a> {
         if ih <= 0 && !zero_h {
             ih = (((iw as i64) * (ratio as i64)) / 1000).max(1) as i32;
         }
-        if (st.width > 0 || st.width_pct > 0) && st.height <= 0 {
-            ih = (((iw as i64) * (ratio as i64)) / 1000).max(1) as i32;
-        } else if st.height > 0 && st.width <= 0 && st.width_pct <= 0 {
-            iw = (((ih as i64) * 1000) / (ratio.max(1) as i64)).max(1) as i32;
+        if st.height > 0 && st.width <= 0 && st.width_pct <= 0 {
+            if let Some((nw, nh)) = intrinsic {
+                if nh > 0 {
+                    iw = (((ih as i64) * (nw as i64)) / (nh as i64)).max(1) as i32;
+                }
+            } else {
+                iw = (((ih as i64) * 1000) / (ratio.max(1) as i64)).max(1) as i32;
+            }
         }
         if st.max_width > 0 && iw > st.max_width as i32 {
             ih = (((ih as i64) * (st.max_width as i64)) / (iw.max(1) as i64)).max(1) as i32;
             iw = st.max_width as i32;
+        }
+        if st.max_height > 0 && ih > st.max_height as i32 {
+            iw = (((iw as i64) * (st.max_height as i64)) / (ih.max(1) as i64)).max(1) as i32;
+            ih = st.max_height as i32;
+        }
+        if st.max_width_pct > 0 {
+            let cap = ((avail.saturating_mul(st.max_width_pct.min(100) as i32)) / 100).max(1);
+            if iw > cap {
+                ih = (((ih as i64) * (cap as i64)) / (iw.max(1) as i64)).max(1) as i32;
+                iw = cap;
+            }
         }
         if iw > avail {
             ih = ((ih as i64 * avail as i64) / iw as i64).max(1) as i32;
@@ -1308,7 +1496,7 @@ impl<'a> Flow<'a> {
         self.word.n = 0;
         self.word.w = iw;
         self.word.lh = ih.max(1);
-        self.word.wrap = st.white == WhiteSpace::Normal;
+        self.word.wrap = st.white != WhiteSpace::NoWrap;
         self.word.chunks[0] = Chunk {
             node,
             bg: NIL,
@@ -1362,6 +1550,47 @@ impl<'a> Flow<'a> {
 // ---------------------------------------------------------------------------
 
 /// Nearest inline ancestor of `node` that paints a background, or `NIL`.
+/// Intrinsic size of a decoded image, in CSS px: the `<img>` node's `src`
+/// matched against an `ImageStore` entry. The engine stores the resolved URL,
+/// the DOM keeps the raw one, so the match compares the tail of both strings
+/// (they share the file name and usually the whole tail). `None` when the
+/// image was not decoded (the box then falls back to the 4:3 placeholder).
+fn intrinsic_size(dom: &Dom, images: &ImageStore, node: u16) -> Option<(i32, i32)> {
+    let src = dom.text.bytes(dom.node(node).src);
+    if src.is_empty() || images.count == 0 {
+        return None;
+    }
+    let mut i = 0usize;
+    while i < images.count && i < images.items.len() {
+        let img = &images.items[i];
+        if img.w > 0 && img.h > 0 {
+            let key = dom.text.bytes(img.key);
+            if url_tail_eq(src, key) {
+                return Some((img.w, img.h));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// True when the two URL byte strings share a non-trivial tail (`src` and the
+/// resolved key may differ in the scheme/host part only).
+fn url_tail_eq(a: &[u8], b: &[u8]) -> bool {
+    let n = a.len().min(b.len());
+    if n < 4 {
+        return a == b;
+    }
+    let mut i = 0usize;
+    while i < n {
+        if a[a.len() - 1 - i] != b[b.len() - 1 - i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 fn inline_bg(dom: &Dom, styles: &Styles, node: u16) -> u16 {
     let mut n = dom.node(node).parent;
     let mut guard = 0u8;
@@ -1492,6 +1721,12 @@ fn feed_inline(flow: &mut Flow, node: u16, depth: u8, icb_w: i32, cb_h: i32) {
         flow.hard_break(lh, node);
         return;
     }
+    // A floated element leaves the inline flow and narrows the lines after it
+    // (covers `<img style="float:right">` and floated spans alike).
+    if st.float != 0 {
+        flow.place_float(node, depth.saturating_add(1), icb_w, cb_h);
+        return;
+    }
     if n.tag == Tag::Img {
         flow.push_image(node);
         return;
@@ -1547,9 +1782,16 @@ fn feed_inline(flow: &mut Flow, node: u16, depth: u8, icb_w: i32, cb_h: i32) {
         }
         let bx = flow.line.pen.max(flow.line.x).saturating_add(ml);
         let by = flow.y;
+        let fbox = FloatBox {
+            side: flow.float_side,
+            x: flow.float_x,
+            w: flow.float_w,
+            bottom: flow.float_bottom,
+        };
         let bh = layout_block(
-            dom,
-            styles,
+            flow.dom,
+            flow.styles,
+            flow.images,
             flow.frags,
             node,
             bx,
@@ -1561,6 +1803,7 @@ fn feed_inline(flow: &mut Flow, node: u16, depth: u8, icb_w: i32, cb_h: i32) {
             0,
             icb_w,
             cb_h,
+            fbox,
         );
         flow.line.pen = bx.saturating_add(box_w).saturating_add(mr);
         flow.line.last = flow.line.pen;
@@ -1582,8 +1825,28 @@ fn feed_inline(flow: &mut Flow, node: u16, depth: u8, icb_w: i32, cb_h: i32) {
         let bx = flow.line.x.saturating_add(ml);
         let by = flow.y.saturating_add(mt);
         flow.y = by;
+        let fbox = FloatBox {
+            side: flow.float_side,
+            x: flow.float_x,
+            w: flow.float_w,
+            bottom: flow.float_bottom,
+        };
         let bh = layout_block(
-            dom, styles, flow.frags, node, bx, by, bw, depth + 1, 0, 0, 0, icb_w, cb_h,
+            flow.dom,
+            flow.styles,
+            flow.images,
+            flow.frags,
+            node,
+            bx,
+            by,
+            bw,
+            depth + 1,
+            0,
+            0,
+            0,
+            icb_w,
+            cb_h,
+            fbox,
         );
         flow.y = by.saturating_add(bh).saturating_add(mb);
         flow.wrap_reset();
@@ -1636,6 +1899,7 @@ impl<'a> Flow<'a> {
 fn layout_children(
     dom: &Dom,
     styles: &Styles,
+    images: &ImageStore,
     frags: &mut FragList,
     parent: u16,
     x: i32,
@@ -1644,6 +1908,7 @@ fn layout_children(
     depth: u8,
     icb_w: i32,
     cb_h: i32,
+    flt: FloatBox,
 ) -> i32 {
     if depth > MAX_DEPTH || parent == NIL || (parent as usize) >= dom.count {
         return y;
@@ -1651,7 +1916,13 @@ fn layout_children(
     let pst = styles.get(parent);
     let width = width.max(1);
     let right = x.saturating_add(width);
-    let mut flow = Flow::new(dom, styles, frags, x, right, y, pst.align);
+    let mut flow = Flow::new(dom, styles, images, frags, x, right, y, pst.align);
+    // A float from the enclosing block narrows this block's lines.
+    flow.float_side = flt.side;
+    flow.float_x = flt.x;
+    flow.float_w = flt.w;
+    flow.float_bottom = flt.bottom;
+    flow.begin_line();
     let numbered = pst.list == 2;
     let parent_pad_l = pst.padding.l.max(0) as i32;
     let mut li_index = 0i32;
@@ -1672,6 +1943,11 @@ fn layout_children(
     let mut out_cw = [0i32; MAX_OUT];
     let mut out_pos = [false; MAX_OUT];
     let mut out_n = 0usize;
+    // The float that currently narrows this block's boxes and lines.
+    let mut float_side = flt.side;
+    let mut float_x = flt.x;
+    let mut float_w = flt.w;
+    let mut float_bottom = flt.bottom;
     let container_y = y;
     while child != NIL && guard < MAX_ITER {
         guard += 1;
@@ -1706,6 +1982,60 @@ fn layout_children(
                 child = next;
                 continue;
             }
+            // Floats also leave the normal flow, but they narrow the lines and
+            // block boxes that follow them. Placing one ends the current line,
+            // because a float starts at the top of the next line box.
+            if !is_text && st.float != 0 {
+                if flow.place_float(child, depth + 1, icb_w, cb_h) {
+                    float_side = flow.float_side;
+                    float_x = flow.float_x;
+                    float_w = flow.float_w;
+                    float_bottom = flow.float_bottom;
+                }
+                child = next;
+                continue;
+            }
+            // Consecutive `display: table-cell` siblings with no row wrapper
+            // form an implicit row, exactly like the cells of a `<tr>`.
+            if !is_text && disp == Display::TableCell {
+                let mut list = [NIL; MAX_TCOLS];
+                let mut n_cells = 0usize;
+                let mut c = child;
+                let mut g = 0usize;
+                while c != NIL && n_cells < MAX_TCOLS && g < MAX_ITER {
+                    g += 1;
+                    let cn = dom.node(c);
+                    if cn.is_text || styles.get(c).display != Display::TableCell {
+                        break;
+                    }
+                    list[n_cells] = c;
+                    n_cells += 1;
+                    c = cn.next;
+                }
+                if n_cells > 0 {
+                    flow.flush();
+                    let mt = st.margin.t.max(0) as i32;
+                    let gap = if saw_block { last_mb.max(mt) } else { mt };
+                    flow.y = flow.y.saturating_add(gap);
+                    let h = layout_cells(
+                        dom,
+                        styles,
+                        images,
+                        flow.frags,
+                        &list[..n_cells],
+                        x,
+                        flow.y,
+                        width,
+                        depth + 1,
+                        icb_w,
+                    );
+                    flow.y = flow.y.saturating_add(h);
+                    last_mb = 0;
+                    saw_block = true;
+                    child = c;
+                    continue;
+                }
+            }
             if is_block(disp) {
                 flow.flush();
                 if flow.full() {
@@ -1715,11 +2045,29 @@ fn layout_children(
                 let mb = st.margin.b.max(0) as i32;
                 let ml = st.margin.l.max(0) as i32;
                 let mr = st.margin.r.max(0) as i32;
+                // A block that starts while a float is still in force sits
+                // beside it instead of running under it.
+                if float_side != 0 && flow.y >= float_bottom {
+                    float_side = 0;
+                }
+                let (bx0, bw0) = if float_side == 1 && flow.y < float_bottom {
+                    let dx = float_x
+                        .saturating_add(float_w)
+                        .saturating_add(FLOAT_GAP)
+                        .saturating_sub(x)
+                        .max(0);
+                    (x.saturating_add(dx), (width - dx).max(1))
+                } else if float_side == 2 && flow.y < float_bottom {
+                    let rx = float_x.saturating_sub(FLOAT_GAP).max(x.saturating_add(1));
+                    (x, (rx - x).max(1))
+                } else {
+                    (x, width)
+                };
                 // Collapse adjacent vertical margins (simple max form).
                 let gap = if saw_block { last_mb.max(mt) } else { mt };
                 flow.y = flow.y.saturating_add(gap);
-                let bw = (width - ml - mr).max(1);
-                let bx = x.saturating_add(ml);
+                let bw = (bw0 - ml - mr).max(1);
+                let bx = bx0.saturating_add(ml);
                 if tag == Tag::Hr {
                     let rect = Rect {
                         x: bx,
@@ -1756,9 +2104,26 @@ fn layout_children(
                         0
                     };
                     let by = flow.y;
-                    let bh = layout_block(
+                    let bh = if disp == Display::TableRow {
+                        // A row written with table display outside a real
+                        // `<table>` (flex/grid headers): cells side by side.
+                        layout_row(
+                            dom,
+                            styles,
+                            images,
+                            flow.frags,
+                            child,
+                            bx,
+                            by,
+                            bw,
+                            depth + 1,
+                            icb_w,
+                        )
+                    } else {
+                        layout_block(
                         dom,
                         styles,
+                        images,
                         flow.frags,
                         child,
                         bx,
@@ -1770,7 +2135,14 @@ fn layout_children(
                         indent_extra,
                         icb_w,
                         cb_h,
-                    );
+                        FloatBox {
+                            side: float_side,
+                            x: float_x,
+                            w: float_w,
+                            bottom: float_bottom,
+                        },
+                    )
+                    };
                     flow.y = by.saturating_add(bh);
                 }
                 last_mb = mb;
@@ -1818,6 +2190,7 @@ fn layout_children(
         let _ = layout_block(
             dom,
             styles,
+            images,
             frags,
             out_nodes[k],
             ox,
@@ -1829,6 +2202,7 @@ fn layout_children(
             0,
             icb_w,
             CB_H_INDEFINITE,
+            FloatBox::NONE,
         );
     }
     let bottom = flow_y;
@@ -1845,6 +2219,7 @@ fn layout_children(
 fn layout_block(
     dom: &Dom,
     styles: &Styles,
+    images: &ImageStore,
     frags: &mut FragList,
     node: u16,
     x: i32,
@@ -1856,6 +2231,7 @@ fn layout_block(
     indent_extra: i32,
     icb_w: i32,
     cb_h: i32,
+    flt: FloatBox,
 ) -> i32 {
     if depth > MAX_DEPTH || (node as usize) >= dom.count {
         return 0;
@@ -1895,6 +2271,10 @@ fn layout_block(
     }
     if st.max_width > 0 {
         used_w = used_w.min(st.max_width as i32);
+    }
+    if st.max_width_pct > 0 {
+        // `max-width: <pct>` resolves against the containing block width.
+        used_w = used_w.min((avail.saturating_mul(st.max_width_pct.min(100) as i32)) / 100);
     }
     // A table without an explicit width shrinks to the width of its columns
     // (`display: table`), so its border box lines up with the cells instead of
@@ -2062,6 +2442,7 @@ fn layout_block(
         content_y.saturating_add(layout_table(
             dom,
             styles,
+            images,
             frags,
             node,
             content_x,
@@ -2074,6 +2455,7 @@ fn layout_block(
         layout_children(
             dom,
             styles,
+            images,
             frags,
             node,
             content_x,
@@ -2082,9 +2464,26 @@ fn layout_block(
             depth + 1,
             icb_w,
             def_h,
+            flt,
         )
     };
     let mut content_h = (body - content_y).max(0);
+    // `max-height` clamps the content height (a definite cap, unlike the
+    // minimum semantics of `height`); a percentage resolves only when the
+    // containing block's height is definite.
+    let mut max_h = 0i32;
+    if st.max_height > 0 {
+        max_h = st.max_height as i32;
+    } else if st.max_height_pct > 0 && cb_h >= 0 {
+        max_h = ((cb_h as i64) * (st.max_height_pct.clamp(0, 100) as i64) / 100) as i32;
+    }
+    if max_h > 0 {
+        let inner = max_h.saturating_sub(bt + bb + pt + pb).max(0);
+        if content_h > inner {
+            content_h = inner;
+            trim_to_box(frags, styles, first_child, y, max_h);
+        }
+    }
     // Out-of-flow boxes take an explicit `height` as the EXACT border-box
     // height (a browser clips their content to the box, and `height` includes
     // padding and border); in-flow boxes keep treating it as a minimum so the
@@ -2164,11 +2563,20 @@ fn table_rows(dom: &Dom, node: u16, rows: &mut [u16; MAX_TROWS]) -> usize {
 /// finished line (the cell's max-content width), `word` the current
 /// unbreakable run and `min_w` the widest finished run (the cell's min-content
 /// width). Every width is capped at `SIZE_CAP`.
+/// Width accumulator for max-content/min-content measurement, in 1/64 px.
+///
+/// The line breaker compares a word against the remaining room using
+/// `text_width_px`, which sums the exact `adv_64` advances and rounds once per
+/// word. Measuring here with the already-rounded per-character advance
+/// (`char_px`) could come out a pixel short, and a shrink-to-fit box then
+/// wrapped text it had just been sized to hold (`Filled pill` in a chip). The
+/// 1/64 units keep both paths on the same numbers; `finish` rounds up, so a
+/// measured box is never narrower than what the breaker puts in it.
 struct Measure {
-    line: i32,
-    max_w: i32,
-    min_w: i32,
-    word: i32,
+    line: i64,
+    max_w: i64,
+    min_w: i64,
+    word: i64,
 }
 
 impl Measure {
@@ -2201,8 +2609,24 @@ impl Measure {
     fn finish(mut self) -> (i32, i32) {
         self.break_word();
         self.break_line();
-        (self.max_w, self.min_w)
+        (px_from_64(self.max_w), px_from_64(self.min_w))
     }
+
+    /// Add `px` whole pixels to the current line and word.
+    fn add_px(&mut self, px: i32) {
+        let v = (px.max(0) as i64).saturating_mul(64);
+        self.line = self.line.saturating_add(v).min(MEASURE_CAP);
+        self.word = self.word.saturating_add(v).min(MEASURE_CAP);
+    }
+}
+
+/// Rounded-up whole pixels for a 1/64 px width.
+fn px_from_64(v: i64) -> i32 {
+    if v <= 0 {
+        return 0;
+    }
+    let px = (v.saturating_add(63)) / 64;
+    px.min(SIZE_CAP as i64) as i32
 }
 
 /// Size reserved for an `<img>` box, mirroring `Flow::push_image` before the
@@ -2262,11 +2686,14 @@ fn measure_leaf(dom: &Dom, styles: &Styles, node: u16, m: &mut Measure) {
             i += adv;
             if matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0c') {
                 m.break_word();
-                m.line = m.line.saturating_add(char_px(' ', size)).min(SIZE_CAP);
+                m.line = m
+                    .line
+                    .saturating_add(adv_64(' ', size))
+                    .min(MEASURE_CAP);
             } else {
-                let w = char_px(ch, size);
-                m.line = m.line.saturating_add(w).min(SIZE_CAP);
-                m.word = m.word.saturating_add(w).min(SIZE_CAP);
+                let w = adv_64(ch, size);
+                m.line = m.line.saturating_add(w).min(MEASURE_CAP);
+                m.word = m.word.saturating_add(w).min(MEASURE_CAP);
             }
         }
         return;
@@ -2278,15 +2705,13 @@ fn measure_leaf(dom: &Dom, styles: &Styles, node: u16, m: &mut Measure) {
     }
     if n.tag == Tag::Img {
         let (iw, _ih) = image_box_size(dom, styles, node);
-        m.line = m.line.saturating_add(iw).min(SIZE_CAP);
-        m.word = m.word.saturating_add(iw).min(SIZE_CAP);
+        m.add_px(iw);
         return;
     }
     if n.ctl != 0 {
         // A control is atomic like an image (plus its gap).
         let (cw, _ch) = control_size(dom, styles, node, SIZE_CAP);
-        m.line = m.line.saturating_add(cw.saturating_add(CONTROL_GAP)).min(SIZE_CAP);
-        m.word = m.word.saturating_add(cw).min(SIZE_CAP);
+        m.add_px(cw.saturating_add(CONTROL_GAP));
     }
 }
 
@@ -2355,11 +2780,16 @@ fn measure_box(
             m.break_word();
             m.break_line();
             let cst = styles.get(child);
-            let cedge = cst.padding.l.max(0) as i32
-                + cst.padding.r.max(0) as i32
-                + cst.border.l.max(0) as i32
-                + cst.border.r.max(0) as i32;
-            let mut nmax = if cst.width > 0 { cst.width as i32 } else { 0 };
+            let cedge = (cst.padding.l.max(0) as i64
+                + cst.padding.r.max(0) as i64
+                + cst.border.l.max(0) as i64
+                + cst.border.r.max(0) as i64)
+                * 64;
+            let mut nmax = if cst.width > 0 {
+                cst.width as i64 * 64
+            } else {
+                0
+            };
             let mut nmin = nmax;
             if block_depth < MAX_SIZE_DEPTH {
                 let mut nm = Measure::new();
@@ -2372,15 +2802,17 @@ fn measure_box(
                     &mut nm,
                 );
                 let (content_max, content_min) = nm.finish();
-                if content_max > nmax {
-                    nmax = content_max;
+                let cmax64 = (content_max.max(0) as i64).saturating_mul(64);
+                let cmin64 = (content_min.max(0) as i64).saturating_mul(64);
+                if cmax64 > nmax {
+                    nmax = cmax64;
                 }
-                if content_min > nmin {
-                    nmin = content_min;
+                if cmin64 > nmin {
+                    nmin = cmin64;
                 }
             }
-            let nmax = nmax.saturating_add(cedge);
-            let nmin = nmin.saturating_add(cedge);
+            let nmax = nmax.saturating_add(cedge).min(MEASURE_CAP);
+            let nmin = nmin.saturating_add(cedge).min(MEASURE_CAP);
             if nmax > m.max_w {
                 m.max_w = nmax;
             }
@@ -2674,6 +3106,7 @@ fn table_columns(
 fn layout_table(
     dom: &Dom,
     styles: &Styles,
+    images: &ImageStore,
     frags: &mut FragList,
     node: u16,
     x: i32,
@@ -2737,6 +3170,7 @@ fn layout_table(
                 let h = layout_block(
                     dom,
                     styles,
+                    images,
                     frags,
                     cell,
                     cx,
@@ -2748,6 +3182,7 @@ fn layout_table(
                     0,
                     icb_w,
                     CB_H_INDEFINITE,
+                    FloatBox::NONE,
                 );
                 if h > row_h {
                     row_h = h;
@@ -2780,6 +3215,163 @@ fn layout_table(
         r += 1;
     }
     (cy - y).max(0)
+}
+
+// ---------------------------------------------------------------------------
+// Table rows outside a `<table>`
+// ---------------------------------------------------------------------------
+
+/// Lay out one `display: table-row` box: its cells side by side, each
+/// stretched to the tallest cell. Rows written with table display outside a
+/// real `<table>` (flex/grid headers) end up here instead of stacking.
+fn layout_row(
+    dom: &Dom,
+    styles: &Styles,
+    images: &ImageStore,
+    frags: &mut FragList,
+    row: u16,
+    x: i32,
+    y: i32,
+    width: i32,
+    depth: u8,
+    icb_w: i32,
+) -> i32 {
+    if depth > MAX_DEPTH || (row as usize) >= dom.count {
+        return 0;
+    }
+    let mut cells = [NIL; MAX_TCOLS];
+    let mut ncells = 0usize;
+    let mut child = dom.node(row).first;
+    let mut guard = 0usize;
+    while child != NIL && ncells < MAX_TCOLS && guard < MAX_ITER {
+        guard += 1;
+        let cn = dom.node(child);
+        if !cn.is_text
+            && (is_cell_tag(cn.tag) || styles.get(child).display == Display::TableCell)
+        {
+            cells[ncells] = child;
+            ncells += 1;
+        }
+        child = cn.next;
+    }
+    if ncells == 0 {
+        return 0;
+    }
+    layout_cells(dom, styles, images, frags, &cells[..ncells], x, y, width, depth, icb_w)
+}
+
+/// Lay out a run of table cells side by side, stretching every cell box to the
+/// row height. Shared by `layout_row` and by the implicit rows that
+/// consecutive `display: table-cell` siblings form without a row wrapper.
+fn layout_cells(
+    dom: &Dom,
+    styles: &Styles,
+    images: &ImageStore,
+    frags: &mut FragList,
+    cells: &[u16],
+    x: i32,
+    y: i32,
+    width: i32,
+    depth: u8,
+    icb_w: i32,
+) -> i32 {
+    let ncells = cells.len().min(MAX_TCOLS);
+    if ncells == 0 {
+        return 0;
+    }
+    let avail = width.max(1);
+    // Column widths: max-content, shrunk proportionally when the row does not
+    // fit, never narrower than min-content.
+    let mut want = [0i32; MAX_TCOLS];
+    let mut floor = [0i32; MAX_TCOLS];
+    let mut total_w = 0i32;
+    let mut total_f = 0i32;
+    let mut k = 0usize;
+    while k < ncells {
+        let (hi, lo) = cell_widths(dom, styles, cells[k]);
+        let explicit = cell_explicit_w(styles, cells[k]);
+        let cw = if explicit > 0 { explicit } else { hi }
+            .max(lo)
+            .clamp(8, 4096);
+        want[k] = cw;
+        floor[k] = lo.clamp(8, cw);
+        total_w = total_w.saturating_add(cw);
+        total_f = total_f.saturating_add(floor[k]);
+        k += 1;
+    }
+    let mut col_w = [0i32; MAX_TCOLS];
+    if total_w <= avail {
+        k = 0;
+        while k < ncells {
+            col_w[k] = want[k];
+            k += 1;
+        }
+    } else if total_f >= avail {
+        k = 0;
+        while k < ncells {
+            let w = ((floor[k] as i64 * avail as i64) / total_f.max(1) as i64) as i32;
+            col_w[k] = w.max(1);
+            k += 1;
+        }
+    } else {
+        let room = avail.saturating_sub(total_f);
+        let extra = total_w.saturating_sub(total_f).max(1);
+        k = 0;
+        while k < ncells {
+            let share = ((want[k].saturating_sub(floor[k]) as i64 * room as i64) / extra as i64) as i32;
+            col_w[k] = floor[k].saturating_add(share).max(1);
+            k += 1;
+        }
+    }
+    // Lay the cells out, then stretch every cell box to the row height.
+    let mut starts = [0usize; MAX_TCOLS];
+    let mut ends = [0usize; MAX_TCOLS];
+    let mut row_h = 0i32;
+    let mut cx = x;
+    k = 0;
+    while k < ncells {
+        let cw = col_w[k].max(1);
+        let start = frags.count;
+        let h = layout_block(
+            dom,
+            styles,
+            images,
+            frags,
+            cells[k],
+            cx,
+            y,
+            cw,
+            depth + 1,
+            0,
+            0,
+            0,
+            icb_w,
+            CB_H_INDEFINITE,
+            FloatBox::NONE,
+        );
+        if h > row_h {
+            row_h = h;
+        }
+        starts[k] = start;
+        ends[k] = frags.count;
+        cx = cx.saturating_add(cw);
+        k += 1;
+    }
+    k = 0;
+    while k < ncells {
+        let target = cells[k];
+        let end = ends[k].min(frags.count);
+        let mut i = starts[k];
+        while i < end {
+            let f = &mut frags.items[i];
+            if f.node == target && (f.kind == FragKind::Bg || f.kind == FragKind::Border) {
+                f.rect.h = row_h;
+            }
+            i += 1;
+        }
+        k += 1;
+    }
+    row_h
 }
 
 // ---------------------------------------------------------------------------
@@ -2819,7 +3411,11 @@ fn first_content(dom: &Dom) -> u16 {
 }
 
 /// Lay out `dom` into `frags` for a viewport `width` CSS px wide.
-pub fn build(dom: &Dom, styles: &Styles, width: i32, frags: &mut FragList) {
+///
+/// `images` is used only to learn the intrinsic size of an `<img>` that has no
+/// size attribute and no CSS size; pass an empty store and such images fall
+/// back to the 4:3 placeholder box.
+pub fn build(dom: &Dom, styles: &Styles, images: &ImageStore, width: i32, frags: &mut FragList) {
     frags.clear();
     if dom.count == 0 || dom.root == NIL || (dom.root as usize) >= dom.count {
         frags.height = 0;
@@ -2850,12 +3446,26 @@ pub fn build(dom: &Dom, styles: &Styles, width: i32, frags: &mut FragList) {
     // percentages against it fall back to auto.
     let icb_w = w;
     let bottom = if dom.node(start).is_text {
-        layout_children(dom, styles, frags, start, 0, 0, w, 0, icb_w, CB_H_INDEFINITE)
+        layout_children(
+            dom,
+            styles,
+            images,
+            frags,
+            start,
+            0,
+            0,
+            w,
+            0,
+            icb_w,
+            CB_H_INDEFINITE,
+            FloatBox::NONE,
+        )
     } else if is_block(st.display) {
         let sw = (w - ml - mr).max(1);
         let h = layout_block(
             dom,
             styles,
+            images,
             frags,
             start,
             ml,
@@ -2867,12 +3477,26 @@ pub fn build(dom: &Dom, styles: &Styles, width: i32, frags: &mut FragList) {
             0,
             icb_w,
             CB_H_INDEFINITE,
+            FloatBox::NONE,
         );
         mt.saturating_add(h).saturating_add(mb)
     } else if st.display == Display::None {
         0
     } else {
-        layout_children(dom, styles, frags, start, 0, 0, w, 0, icb_w, CB_H_INDEFINITE)
+        layout_children(
+            dom,
+            styles,
+            images,
+            frags,
+            start,
+            0,
+            0,
+            w,
+            0,
+            icb_w,
+            CB_H_INDEFINITE,
+            FloatBox::NONE,
+        )
     };
     frags.height = bottom.max(0);
 }

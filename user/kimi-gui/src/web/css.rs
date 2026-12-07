@@ -95,8 +95,18 @@ const HIDE_OFFSET: usize = 3;
 const HIDE_INDENT: usize = 4;
 const HIDE_CLIP: usize = 5;
 
-/// Hide declarations ride inside rule `Decl`s as
-/// `Decl { prop: Prop::Unknown, val: Val::Px(HIDE_BASE + ch * 4 + kind) }`.
+/// `border-collapse: collapse` marker stored in `Style.inset_pct` bit 4. All
+/// inset consumers mask the per-side bits 0..3 (`inset_pct & (1 << side)`), so
+/// this bit is invisible to layout while still being a cascadeable flag. The
+/// user agent default is `collapse` (the pragmatic choice: it is what almost
+/// every real sheet asks for, and it keeps the single-pixel grid the engine
+/// has always painted); `border-collapse: separate` clears the bit and cells
+/// keep both border boxes.
+pub const BORDER_COLLAPSE_BIT: u8 = 1 << 4;
+
+/// Base of the hide-channel encoding: hide declarations ride inside rule
+/// `Decl`s as `Decl { prop: Prop::Unknown, val: Val::Px(HIDE_BASE + ch * 4 +
+/// kind) }`.
 const HIDE_BASE: i16 = 1000;
 
 /// Hide verdicts.
@@ -343,7 +353,7 @@ pub fn inline_style_vp(src: &str, out: &mut Style, vw: i32, vh: i32) -> bool {
 fn inline_apply(src: &str, s: &mut Style, parent: &Style, base: &Style, vw: i32, vh: i32) -> bool {
     let mut casc = Cascade::new();
     parse_inline(src.as_bytes(), &mut casc);
-    if !casc.any() && !casc.cursor.set && !casc.pointer.set {
+    if !casc.any() && !casc.cursor.set && !casc.pointer.set && !casc.collapse.set {
         return false;
     }
     let base_fs = s.font_size.max(1);
@@ -484,7 +494,9 @@ pub fn default_style(tag: Tag, parent: Style) -> Style {
             // (0) also clears the item's own list type instead of forcing a
             // disc onto every item.
             s.list = parent.list;
-            s.indent = 0;
+            // Negative indent is the `list-style-position: inside` sentinel on
+            // the list container (layout draws the marker on the item line).
+            s.indent = if parent.indent < 0 { -1 } else { 0 };
         }
         Tag::Pre => {
             s.margin = Edges {
@@ -521,6 +533,9 @@ pub fn default_style(tag: Tag, parent: Style) -> Style {
         Tag::Table | Tag::Thead | Tag::Tbody | Tag::Tfoot => {
             // Block container: layout groups a table's children by tag.
             s.display = Display::Block;
+            // Border collapsing is the user agent default here (see
+            // `BORDER_COLLAPSE_BIT`); `border-collapse: separate` clears it.
+            s.inset_pct |= BORDER_COLLAPSE_BIT;
         }
         Tag::Tr => {
             // A row is its own block container; cells sit side by side inside
@@ -748,11 +763,17 @@ pub fn compute_ctx(dom: &Dom, sheet: &Sheet, styles: &mut Styles, vw: i32, vh: i
                 }
                 // Border collapse: adjacent cells keep their own border boxes,
                 // so each shared edge would paint in two adjacent pixel
-                // columns (a 2 px mesh). When a cell carries a full frame,
-                // drop the edges shared with the following cell/row and let
-                // the neighbour's left/top draw that line once. Partial-border
-                // tables (row separators only) are left untouched.
-                if s.border.t > 0 && s.border.r > 0 && s.border.b > 0 && s.border.l > 0 {
+                // columns (a 2 px mesh). When the table asks for collapsing
+                // (the UA default; `border-collapse: separate` opts out) and
+                // the cell carries a full frame, drop the edges shared with
+                // the following cell/row and let the neighbour's left/top draw
+                // that line once. Partial-border tables are left untouched.
+                if s.border.t > 0
+                    && s.border.r > 0
+                    && s.border.b > 0
+                    && s.border.l > 0
+                    && ancestor_collapses(dom, styles, id)
+                {
                     if has_next_cell(dom, id) {
                         s.border.r = 0;
                     }
@@ -872,6 +893,23 @@ fn is_hidden_tag(tag: Tag) -> bool {
     )
 }
 
+/// True when the nearest `table` ancestor asks for collapsed borders. The flag
+/// lives in `Style.inset_pct` bit 4 (see [`BORDER_COLLAPSE_BIT`]); tables default
+/// to collapsing and `border-collapse: separate` clears the bit. Without a
+/// table ancestor there is nothing to collapse, so report `true` (no-op).
+fn ancestor_collapses(dom: &Dom, styles: &Styles, id: u16) -> bool {
+    let mut p = dom.node(id).parent;
+    let mut guard = 0usize;
+    while p != NIL && (p as usize) < dom.count && guard < 64 {
+        if dom.node(p).tag == Tag::Table {
+            return styles.get(p).inset_pct & BORDER_COLLAPSE_BIT != 0;
+        }
+        p = dom.node(p).parent;
+        guard += 1;
+    }
+    true
+}
+
 /// True when `id` has a `td`/`th` sibling that follows it in the same row.
 fn has_next_cell(dom: &Dom, id: u16) -> bool {
     let mut n = dom.node(id).next;
@@ -940,6 +978,9 @@ struct Cascade {
     cursor: KeywordState,
     /// Winning `vertical-align` declaration (`Style::valign`).
     valign: ValignState,
+    /// Winning `border-collapse` declaration (0 = separate, 1 = collapse). It
+    /// is materialised as [`BORDER_COLLAPSE_BIT`] in `Style.inset_pct`.
+    collapse: KeywordState,
 }
 
 /// Winning `vertical-align`: a signed baseline shift in hundredths of the
@@ -1009,6 +1050,7 @@ impl Cascade {
             pointer: KEYWORD_STATE_EMPTY,
             cursor: KEYWORD_STATE_EMPTY,
             valign: VALIGN_STATE_EMPTY,
+            collapse: KEYWORD_STATE_EMPTY,
         }
     }
 
@@ -1063,6 +1105,29 @@ impl Cascade {
         self.valign = ValignState {
             set: true,
             val,
+            spec,
+            ord: order,
+            important,
+        };
+    }
+
+    /// Offer a `border-collapse` declaration. Same precedence as
+    /// [`Cascade::offer_key`]. `kind` is 1 for `collapse` and 0 for `separate`.
+    fn offer_collapse(&mut self, kind: u8, spec: u16, order: u16, important: bool) {
+        let cur = self.collapse;
+        let win = if !cur.set {
+            true
+        } else if important != cur.important {
+            important
+        } else {
+            spec > cur.spec || (spec == cur.spec && order >= cur.ord)
+        };
+        if !win {
+            return;
+        }
+        self.collapse = KeywordState {
+            set: true,
+            kind,
             spec,
             ord: order,
             important,
@@ -1332,8 +1397,12 @@ fn apply_val(s: &mut Style, prop: Prop, val: Val, base_fs: i16, vw: i32, vh: i32
         },
         Prop::WhiteSpace => match val {
             Val::Kw(k) => {
-                if k == KW_PRE || k == KW_PRE_WRAP || k == KW_PRE_LINE {
+                if k == KW_PRE || k == KW_PRE_WRAP {
                     s.white = WhiteSpace::Pre;
+                } else if k == KW_PRE_LINE {
+                    // pre-line keeps newlines but collapses spaces; layout has a
+                    // dedicated mode for it (wraps and breaks on \n only).
+                    s.white = WhiteSpace::PreLine;
                 } else if k == KW_NOWRAP {
                     s.white = WhiteSpace::NoWrap;
                 } else if k == KW_NORMAL || k == KW_INITIAL {
@@ -1437,15 +1506,30 @@ fn apply_val(s: &mut Style, prop: Prop, val: Val, base_fs: i16, vw: i32, vh: i32
         },
         Prop::ListStyle => match val {
             Val::Kw(k) => {
-                if k == KW_DECIMAL {
-                    s.list = 2;
-                } else if k == KW_DISC || k == KW_CIRCLE || k == KW_SQUARE {
-                    s.list = 1;
-                } else if k == KW_NONE || k == KW_INITIAL {
-                    s.list = 0;
+                // `list-style-position: inside` rides in bit 7 of the keyword
+                // (layout renders the marker on the item's own line); the low
+                // seven bits stay the type keyword, so the two halves combine
+                // into one cascade slot.
+                let inside = k & 0x80 != 0;
+                let kk = k & 0x7f;
+                // `0x7f` = position-only declaration: keep the inherited type.
+                if kk != 0x7f {
+                    if kk == KW_DECIMAL {
+                        s.list = 2;
+                    } else if kk == KW_DISC || kk == KW_CIRCLE || kk == KW_SQUARE {
+                        s.list = 1;
+                    } else if kk == KW_NONE || kk == KW_INITIAL {
+                        s.list = 0;
+                    }
                 }
+                // Negative indent is the "marker inside" sentinel: layout
+                // clamps `indent.max(0)` today, so outside keeps 0.
+                s.indent = if inside { -1 } else { 0 };
             }
-            Val::None => s.list = 0,
+            Val::None => {
+                s.list = 0;
+                s.indent = 0;
+            }
             _ => {}
         },
         // A percentage size has to stay a percentage: layout resolves it
@@ -3309,7 +3393,11 @@ fn copy_prop(dst: &mut Style, p: Prop, src: &Style) {
         Prop::BorderRadius => dst.radius = src.radius,
         Prop::LineHeight => dst.line_height = src.line_height,
         Prop::WhiteSpace => dst.white = src.white,
-        Prop::ListStyle => dst.list = src.list,
+        Prop::ListStyle => {
+            dst.list = src.list;
+            // Carries the negative "inside" sentinel as well.
+            dst.indent = src.indent;
+        }
         Prop::Width => {
             dst.width = src.width;
             dst.width_pct = src.width_pct;
@@ -3365,6 +3453,17 @@ fn apply_keywords(s: &mut Style, c: &Cascade, parent: &Style, base: &Style) {
     }
     if c.cursor.set {
         s.cursor = c.cursor.kind;
+    }
+    // `border-collapse` is carried in `Style.inset_pct` bit 4 (the per-side
+    // percentage bits are 0..3). The UA default is set for `table` in
+    // `default_style`; an author declaration wins here and an inline one wins
+    // again because `inline_apply` calls this function afterwards.
+    if c.collapse.set {
+        if c.collapse.kind == 1 {
+            s.inset_pct |= BORDER_COLLAPSE_BIT;
+        } else {
+            s.inset_pct &= !BORDER_COLLAPSE_BIT;
+        }
     }
     // Baseline shift for `sup`/`sub` (and author `vertical-align`).
     if c.valign.set {
@@ -3532,6 +3631,17 @@ fn parse_declaration(name: &[u8], value: &[u8], spec: u16, order: u16, important
         }
         return;
     }
+    // `border-collapse` has no `Prop` slot: the flag rides
+    // [`BORDER_COLLAPSE_BIT`] in `Style.inset_pct`. Cells read the nearest
+    // `table` ancestor's bit to decide whether shared edges are painted once.
+    if name.eq_ignore_ascii_case(b"border-collapse") {
+        if vt.eq_ignore_ascii_case(b"collapse") {
+            c.offer_collapse(1, spec, order, important);
+        } else if vt.eq_ignore_ascii_case(b"separate") {
+            c.offer_collapse(0, spec, order, important);
+        }
+        return;
+    }
     // Visibility-only declarations have no `Prop` slot: track them separately
     // and keep the rule's (specificity, order) for the real cascade.
     if let Some((ch, kind)) = parse_hide(name, value) {
@@ -3638,7 +3748,11 @@ fn parse_declaration(name: &[u8], value: &[u8], spec: u16, order: u16, important
         }
         Prop::ListStyle => {
             // `list-style: <type> || <position> || <image>`, any order. The
-            // image and position are ignored; `none` clears the marker.
+            // image is ignored; `inside` is folded into the keyword's bit 7 so
+            // type and position share the one cascade slot.
+            let mut typ: Option<u8> = None;
+            let mut inside = false;
+            let mut pos_seen = false;
             let mut i = 0usize;
             while let Some((s, e, next)) = next_token(value, i) {
                 i = next;
@@ -3646,10 +3760,36 @@ fn parse_declaration(name: &[u8], value: &[u8], spec: u16, order: u16, important
                 if starts_ci(tok, b"url(") {
                     continue;
                 }
-                if let Some(v) = list_type_kw(tok) {
-                    c.offer(Prop::ListStyle, Val::Kw(v), spec, order);
-                    return;
+                if tok.eq_ignore_ascii_case(b"inside") {
+                    inside = true;
+                    pos_seen = true;
+                    continue;
                 }
+                if tok.eq_ignore_ascii_case(b"outside") {
+                    inside = false;
+                    pos_seen = true;
+                    continue;
+                }
+                if typ.is_none() {
+                    typ = list_type_kw(tok);
+                }
+            }
+            if let Some(v) = typ {
+                c.offer(
+                    Prop::ListStyle,
+                    Val::Kw(if inside { v | 0x80 } else { v }),
+                    spec,
+                    order,
+                );
+            } else if pos_seen {
+                // Position only (`list-style-position: inside`): keep the
+                // inherited type, change the marker side.
+                c.offer(
+                    Prop::ListStyle,
+                    Val::Kw(if inside { 0x7f | 0x80 } else { 0x7f }),
+                    spec,
+                    order,
+                );
             }
         }
         Prop::LineHeight => {

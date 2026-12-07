@@ -699,6 +699,9 @@ pub enum WhiteSpace {
     Normal,
     Pre,
     NoWrap,
+    /// pre-line: collapse runs of spaces and tabs, but keep \n as a
+    /// forced line break.
+    PreLine,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]

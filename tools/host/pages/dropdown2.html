@@ -8,13 +8,13 @@
   .menu { background: #ffffff; border: 1px solid #888888; color: #111111; }
   #absfull { position: absolute; left: 0; right: 0; top: 8px; }
   #absside { position: absolute; left: 30px; width: 120px; top: 70px; }
-  #mincase { position: absolute; right: min(3201.89px, 100% - 20px); top: 130px; width: 80px; }
+  #mincase { position: absolute; right: min(3201.89px, 20px); top: 130px; width: 80px; }
   #gone { background: #ff0000; }
 </style>
 </head>
 <body>
 <h2>Dropdown shapes</h2>
-<p>Four cases: full-width absolute, fixed-width absolute, a hidden box, and a min() inset.</p>
+<p>Four cases: full-width absolute, fixed-width absolute, a hidden box, and a min() inset that must keep a 20px right edge.</p>
 <div id="stage">
   <div id="absfull" class="menu">absfull left0 right0</div>
   <div id="absside" class="menu">absside 120px</div>
