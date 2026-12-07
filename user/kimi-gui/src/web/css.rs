@@ -414,6 +414,17 @@ pub fn default_style(tag: Tag, parent: Style) -> Style {
             // made unstyled headers dark-on-dark and illegible.
             s.padding = Edges::all(2);
         }
+        // Controls are inline-level boxes so they flow with the text around
+        // them; a small side margin keeps adjacent controls from touching.
+        Tag::Input | Tag::Select | Tag::Textarea | Tag::Button => {
+            s.display = Display::Inline;
+            s.margin = Edges {
+                t: 0,
+                r: 2,
+                b: 0,
+                l: 2,
+            };
+        }
         Tag::Br => s.display = Display::Inline,
         Tag::Svg => s.display = Display::None,
         _ => {}

@@ -42,10 +42,14 @@ if ($rustRc -ne 0) { Write-Host "RUST BUILD FAILED - aborting (refusing to link 
 Write-Host "[2/6] link libkimios.so (JNI + ELF loader + Win32 shim)"
 $lib = "$repo\user\target\x86_64-linux-android\release\libkimi_gui.a"
 $win32 = Get-ChildItem "$AD\jni\win32" -Filter *.c -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }
+# Remove the previous .so first: otherwise a failed link silently repackages the
+# old native library and the APK looks "built" while running stale code.
+if (Test-Path "$t\libkimios.so") { Remove-Item "$t\libkimios.so" -Force }
 & "$ndk\bin\x86_64-linux-android26-clang.cmd" -shared -fPIC -O2 -o "$t\libkimios.so" `
   "$AD\jni\kimios_jni.c" "$AD\jni\kimi_elf.c" "$AD\jni\kimi_win32.c" @win32 $lib `
   -L "$ndk\sysroot\usr\lib\x86_64-linux-android\26" -landroid -llog 2>&1 | Select-String 'error' | Select-Object -First 8
-if (-not (Test-Path "$t\libkimios.so")) { Write-Host "NATIVE LINK FAILED"; exit 1 }
+$linkRc = $LASTEXITCODE
+if ($linkRc -ne 0 -or -not (Test-Path "$t\libkimios.so")) { Write-Host "NATIVE LINK FAILED (clang exit $linkRc)"; exit 1 }
 
 Write-Host "[3/6] javac + d8"
 if (Test-Path "$out\classes") { Remove-Item "$out\classes" -Recurse -Force }

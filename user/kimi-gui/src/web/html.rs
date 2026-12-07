@@ -18,7 +18,10 @@
 //! Document -> Html -> Head/Body, and returns `true` when the document has a
 //! body element.
 
-use super::{Display, Dom, Node, Str, Tag, NIL, TEXT_CAP};
+use super::{
+    Display, Dom, Node, Str, Tag, CTL_BUTTON, CTL_CHECKBOX, CTL_HIDDEN, CTL_PASSWORD, CTL_RADIO,
+    CTL_RESET, CTL_SELECT, CTL_SUBMIT, CTL_TEXT, CTL_TEXTAREA, NIL, TEXT_CAP,
+};
 
 /// Deepest element nesting the tree builder keeps. Elements deeper than this
 /// are dropped and their children attach to the nearest kept ancestor.
@@ -91,6 +94,9 @@ pub fn parse(dom: &mut Dom, src: &[u8]) -> bool {
     };
     p.enter_head();
     p.run();
+    // Raw text content is only complete once the tree is built, so the
+    // initial values of textarea/select are filled in here.
+    p.finish_controls();
     // A document always has at least html/head/body, so an element exists
     // unless the arena refused the very first allocations (handled above).
     true
@@ -538,6 +544,7 @@ impl<'a> Parser<'a> {
         }
         self.dom.append(parent, id);
         self.apply_attrs(id, attrs);
+        self.apply_control(id, tag);
         if void || self_closing {
             return;
         }
@@ -752,7 +759,26 @@ impl<'a> Parser<'a> {
                     }
                 }
                 A_CHECKED => {
+                    // Presence counts for checkboxes, radios and `option`s;
+                    // the attribute value (`checked="false"`) is ignored.
                     self.dom.nodes[id as usize].checked = true;
+                }
+                A_SELECTED => {
+                    if self.dom.nodes[id as usize].tag == Tag::Option {
+                        self.dom.nodes[id as usize].checked = true;
+                    }
+                }
+                A_ACTION => {
+                    if self.dom.nodes[id as usize].tag == Tag::Form {
+                        let v = self.intern_value(vs, ve);
+                        self.dom.nodes[id as usize].href = v;
+                    }
+                }
+                A_METHOD => {
+                    if self.dom.nodes[id as usize].tag == Tag::Form {
+                        self.dom.nodes[id as usize].method =
+                            u8::from(src[vs..ve].eq_ignore_ascii_case(b"post"));
+                    }
                 }
                 A_BGCOLOR => {
                     if let Some(c) = parse_color(&src[vs..ve]) {
@@ -802,6 +828,173 @@ impl<'a> Parser<'a> {
                 _ => {}
             }
         }
+    }
+
+    /// Give a freshly opened control its kind code so layout/paint can draw it.
+    fn apply_control(&mut self, id: u16, tag: Tag) {
+        match tag {
+            Tag::Input => {
+                let kind = self.dom.nodes[id as usize].kind;
+                let ctl = {
+                    let b = self.dom.bytes(kind);
+                    input_ctl(b)
+                };
+                self.dom.nodes[id as usize].ctl = ctl;
+            }
+            Tag::Button => {
+                let kind = self.dom.nodes[id as usize].kind;
+                let ctl = {
+                    let b = self.dom.bytes(kind);
+                    button_ctl(b)
+                };
+                self.dom.nodes[id as usize].ctl = ctl;
+            }
+            Tag::Textarea => self.dom.nodes[id as usize].ctl = CTL_TEXTAREA as u8,
+            Tag::Select => self.dom.nodes[id as usize].ctl = CTL_SELECT as u8,
+            _ => {}
+        }
+    }
+
+    /// Post-pass over the finished tree: initial values that depend on child
+    /// text or on option order (`textarea`, `select`).
+    fn finish_controls(&mut self) {
+        let count = self.dom.count;
+        let mut i = 0usize;
+        while i < count {
+            match self.dom.nodes[i].tag {
+                Tag::Textarea => {
+                    let v = self.collect_text(i as u16);
+                    self.dom.nodes[i].value = v;
+                }
+                Tag::Select => {
+                    let mut first: u16 = NIL;
+                    let mut sel: u16 = NIL;
+                    let mut j = i + 1;
+                    while j < count {
+                        if self.dom.nodes[j].tag == Tag::Option
+                            && self.descends_from(j as u16, i as u16)
+                        {
+                            if first == NIL {
+                                first = j as u16;
+                            }
+                            if sel == NIL && self.dom.nodes[j].checked {
+                                sel = j as u16;
+                            }
+                        }
+                        j += 1;
+                    }
+                    let pick = if sel != NIL { sel } else { first };
+                    if pick != NIL {
+                        // `value` is what a form submits, `text` is the
+                        // visible label shown in the closed control. They
+                        // differ when the option has a value attribute.
+                        let stored = self.dom.nodes[pick as usize].value;
+                        let label = self.collect_text(pick);
+                        let v = if stored.len > 0 {
+                            stored
+                        } else {
+                            label
+                        };
+                        let n = &mut self.dom.nodes[i];
+                        n.value = v;
+                        n.text = label;
+                    } else {
+                        // Truncated/empty select: clear both so no stale
+                        // arena slice is ever handed to layout or submit.
+                        let n = &mut self.dom.nodes[i];
+                        n.value = Str::EMPTY;
+                        n.text = Str::EMPTY;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+
+    /// Intern the concatenated text of the descendants of `id` (the initial
+    /// value of a `textarea` or of an `option` without a value attribute).
+    /// A single newline directly after the opening tag is dropped, as HTML
+    /// does for textarea/listing/pre content.
+    fn collect_text(&mut self, id: u16) -> Str {
+        let idx = id as usize;
+        if idx >= self.dom.count {
+            return Str::EMPTY;
+        }
+        // Fast path: a single text child already lives in the arena.
+        let first = self.dom.nodes[idx].first;
+        if first != NIL && (first as usize) < self.dom.count {
+            let f = &self.dom.nodes[first as usize];
+            if f.is_text && f.next == NIL {
+                let mut s = f.text;
+                let off = s.off as usize;
+                if s.len > 0
+                    && off < self.dom.text.len
+                    && self.dom.text.buf[off] == b'\n'
+                {
+                    s.off = s.off.saturating_add(1);
+                    s.len -= 1;
+                }
+                return s;
+            }
+        }
+        let start = self.dom.text.len;
+        if start >= TEXT_CAP {
+            return Str::EMPTY;
+        }
+        let mut j = idx + 1;
+        while j < self.dom.count {
+            let (is_text, off, len) = {
+                let n = &self.dom.nodes[j];
+                (n.is_text, n.text.off as usize, n.text.len as usize)
+            };
+            if is_text && len > 0 && self.descends_from(j as u16, id) {
+                let mut k = 0usize;
+                while k < len {
+                    let at = self.dom.text.len;
+                    if at >= TEXT_CAP {
+                        break;
+                    }
+                    let b = self.dom.text.buf[off + k];
+                    self.dom.text.buf[at] = b;
+                    self.dom.text.len = at + 1;
+                    k += 1;
+                }
+            }
+            j += 1;
+        }
+        if self.dom.text.len <= start {
+            return Str::EMPTY;
+        }
+        let mut from = start;
+        if self.dom.text.buf[from] == b'\n' {
+            from += 1;
+        }
+        Str {
+            off: from as u32,
+            len: (self.dom.text.len - from) as u32,
+        }
+    }
+
+    /// True when `node` is a strict descendant of `anc` (parent-chain walk).
+    fn descends_from(&self, node: u16, anc: u16) -> bool {
+        let mut cur = node;
+        let mut guard = 0u32;
+        while cur != NIL && guard < 256 {
+            guard += 1;
+            if (cur as usize) >= self.dom.count {
+                return false;
+            }
+            let p = self.dom.nodes[cur as usize].parent;
+            if p == anc {
+                return true;
+            }
+            if p == NIL {
+                return false;
+            }
+            cur = p;
+        }
+        false
     }
 
     fn intern_value(&mut self, s: usize, e: usize) -> Str {
@@ -1020,6 +1213,43 @@ const A_BORDER: u32 = 1 << 15;
 const A_CELLPAD: u32 = 1 << 16;
 const A_CELLSPACE: u32 = 1 << 17;
 const A_REL: u32 = 1 << 18;
+const A_ACTION: u32 = 1 << 19;
+const A_METHOD: u32 = 1 << 20;
+const A_SELECTED: u32 = 1 << 21;
+
+/// Map an `<input type>` token to the `CTL_*` code layout/paint expects.
+fn input_ctl(kind: &[u8]) -> u8 {
+    if kind.eq_ignore_ascii_case(b"password") {
+        CTL_PASSWORD as u8
+    } else if kind.eq_ignore_ascii_case(b"submit") {
+        CTL_SUBMIT as u8
+    } else if kind.eq_ignore_ascii_case(b"button") {
+        CTL_BUTTON as u8
+    } else if kind.eq_ignore_ascii_case(b"checkbox") {
+        CTL_CHECKBOX as u8
+    } else if kind.eq_ignore_ascii_case(b"radio") {
+        CTL_RADIO as u8
+    } else if kind.eq_ignore_ascii_case(b"reset") {
+        CTL_RESET as u8
+    } else if kind.eq_ignore_ascii_case(b"hidden") {
+        CTL_HIDDEN as u8
+    } else {
+        // file/image/search/tel/url/email/number/date and every unknown type
+        // fall back to a plain text field: the engine has no pickers.
+        CTL_TEXT as u8
+    }
+}
+
+/// Map a `<button type>` token to its `CTL_*` code (missing/unknown = submit).
+fn button_ctl(kind: &[u8]) -> u8 {
+    if kind.eq_ignore_ascii_case(b"button") {
+        CTL_BUTTON as u8
+    } else if kind.eq_ignore_ascii_case(b"reset") {
+        CTL_RESET as u8
+    } else {
+        CTL_SUBMIT as u8
+    }
+}
 
 fn attr_bit(name: &[u8]) -> u32 {
     match name.len() {
@@ -1074,6 +1304,10 @@ fn attr_bit(name: &[u8]) -> u32 {
                 A_HEIGHT
             } else if name.eq_ignore_ascii_case(b"border") {
                 A_BORDER
+            } else if name.eq_ignore_ascii_case(b"action") {
+                A_ACTION
+            } else if name.eq_ignore_ascii_case(b"method") {
+                A_METHOD
             } else {
                 0
             }
@@ -1083,6 +1317,13 @@ fn attr_bit(name: &[u8]) -> u32 {
                 A_CHECKED
             } else if name.eq_ignore_ascii_case(b"bgcolor") {
                 A_BGCOLOR
+            } else {
+                0
+            }
+        }
+        8 => {
+            if name.eq_ignore_ascii_case(b"selected") {
+                A_SELECTED
             } else {
                 0
             }

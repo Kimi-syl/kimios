@@ -21,6 +21,10 @@
 //! * `Hr`     - a thin rule in the middle of the box.
 //! * `Marker` - `frag.img` carries the marker: 0 = disc (drawn as a filled
 //!   circle), n > 0 = decimal number `n.` right aligned in the marker box.
+//! * `Field`  - a form control. `frag.img` low byte is the `CTL_*` kind plus
+//!   `CTL_CHECKED`; `frag.text` is the value or the button label. The whole
+//!   control (box, border, label, tick) is drawn here, clipped to the control
+//!   box and to the content rect.
 //!
 //! `font_text` coordinates are CSS (logical) px; the Screen maps them itself.
 
@@ -224,6 +228,21 @@ pub fn draw(
             FragKind::Marker => {
                 draw_marker(screen, &st, &frag, ox, oy, &clip, font);
             }
+            FragKind::Field => {
+                let mut text = dom.text.str(frag.text);
+                if frag.img & 0xff == super::CTL_SELECT && frag.node != super::NIL {
+                    // A select shows the selected option's label, which the DOM
+                    // keeps in the element's text (its value stays the value
+                    // that is submitted). Fall back to the value when the
+                    // parser has no label for it.
+                    let label = dom.str(dom.node(frag.node).text);
+                    if !label.is_empty() {
+                        text = label;
+                    }
+                }
+                let (x0, y0, x1, y1) = bounds(&frag, ox, oy);
+                draw_field(screen, text, frag.img, x0, y0, x1, y1, clip);
+            }
         }
     }
 }
@@ -353,6 +372,279 @@ fn text_px(text: &str, size: i64) -> i64 {
         w += super::layout::char_px(ch, size as i32) as i64;
     }
     w
+}
+
+// Control look (fixed theme colours: form controls have no author hooks).
+const FIELD_BG: u32 = 0x00f7_f7f4;
+const FIELD_BORDER: u32 = 0x0080_838a;
+const FIELD_TEXT: u32 = 0x0016_181c;
+const BTN_BG: u32 = 0x00d8_d9dd;
+const BTN_BORDER: u32 = 0x0088_8b92;
+const FIELD_MARK: u32 = 0x0014_3b_8f;
+/// Control labels are drawn at `Screen::text` scale 1 (an 11 px font).
+const FIELD_SCALE: i64 = 1;
+const FIELD_PX: i64 = 11;
+/// Line advance inside a `<textarea>`.
+const FIELD_LINE_H: i64 = 14;
+
+/// Draw a form control: the painter owns the whole box.
+///
+/// `kind` is the `CTL_*` value in the low byte of `frag.img`; the
+/// `CTL_CHECKED` bit marks a checked box / radio. An unknown or zero kind is
+/// drawn as a plain text field.
+fn draw_field(
+    screen: &crate::draw::Screen,
+    text: &str,
+    key: u16,
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+    clip: [i64; 4],
+) {
+    let kind = key & 0xff;
+    let checked = key & super::CTL_CHECKED != 0;
+    if culled(x0, y0, x1, y1, &clip) {
+        return;
+    }
+    let w = (x1 - x0).max(0);
+    let h = (y1 - y0).max(0);
+    match kind {
+        super::CTL_CHECKBOX | super::CTL_RADIO => {
+            // Square box, one edge long, at the top left of the fragment.
+            let side = w.min(h).max(0);
+            if side <= 0 {
+                return;
+            }
+            let bx1 = x0 + side;
+            let by1 = y0 + side;
+            fill_rect(screen, x0, y0, side, side, clip, FIELD_BG, 255);
+            field_border(screen, x0, y0, bx1, by1, clip, FIELD_BORDER);
+            if !checked {
+                return;
+            }
+            // Marks use `Screen::line`, which has no clip argument, so they are
+            // only drawn when the whole box is inside the content rect.
+            if x0 < clip[0] || y0 < clip[1] || bx1 > clip[2] || by1 > clip[3] {
+                return;
+            }
+            if kind == super::CTL_CHECKBOX {
+                let cx = x0 + side / 2;
+                let cy = y0 + side / 2;
+                screen.line(cx - 3, cy, cx - 1, cy + 2, 2, FIELD_MARK);
+                screen.line(cx - 1, cy + 2, cx + 3, cy - 3, 2, FIELD_MARK);
+            } else {
+                let d = (side.min(13) - 6).max(3);
+                fill_rect(
+                    screen,
+                    x0 + (side - d) / 2,
+                    y0 + (side - d) / 2,
+                    d,
+                    d,
+                    clip,
+                    FIELD_MARK,
+                    255,
+                );
+            }
+        }
+        super::CTL_SUBMIT | super::CTL_RESET | super::CTL_BUTTON => {
+            if w <= 0 || h <= 0 {
+                return;
+            }
+            fill_rect(screen, x0, y0, w, h, clip, BTN_BG, 255);
+            field_border(screen, x0, y0, x1, y1, clip, BTN_BORDER);
+            let label = if text.is_empty() {
+                match kind {
+                    super::CTL_SUBMIT => "Submit",
+                    super::CTL_RESET => "Reset",
+                    _ => "Button",
+                }
+            } else {
+                text
+            };
+            let ty = y0 + (h - FIELD_PX) / 2;
+            if ty < clip[1] || ty + FIELD_PX > clip[3] {
+                return;
+            }
+            let shown = trim_to_width(label, (w - 6).max(0), FIELD_PX);
+            if shown.is_empty() {
+                return;
+            }
+            let cx = x0 + w / 2;
+            let half = text_px(shown, FIELD_PX) / 2;
+            if cx - half >= clip[0] && cx + half <= clip[2] {
+                screen.text_centered(cx, ty, shown, FIELD_SCALE, FIELD_TEXT);
+            }
+        }
+        _ => {
+            // Text field, password, select, textarea and anything unknown: a
+            // sunken input box with its value clipped to the box.
+            if w <= 0 || h <= 0 {
+                return;
+            }
+            fill_rect(screen, x0, y0, w, h, clip, FIELD_BG, 255);
+            field_border(screen, x0, y0, x1, y1, clip, FIELD_BORDER);
+            // Inset the value like a browser does: a few px from the border,
+            // optically centred vertically (the em box sits a little below the
+            // middle so ascenders and descenders have the same room).
+            let ty = y0 + ((h - FIELD_PX + 1) / 2).max(0);
+            let tx = x0 + 5;
+            let max_x = (x1 - 5).min(clip[2]);
+            if tx >= max_x || ty < clip[1] || ty + FIELD_PX > clip[3] {
+                return;
+            }
+            if kind == super::CTL_TEXTAREA {
+                let room = (h - 6).max(0);
+                let lines = (room / FIELD_LINE_H).max(1) as usize;
+                draw_wrapped(
+                    screen,
+                    text,
+                    tx,
+                    y0 + 3,
+                    (x1 - 5 - tx).max(1),
+                    lines.min(3),
+                    FIELD_LINE_H,
+                    FIELD_TEXT,
+                    clip,
+                );
+                return;
+            }
+            if kind == super::CTL_PASSWORD {
+                // One asterisk per character: never show the value itself.
+                let mut buf = [b'*'; 64];
+                let mut n = 0usize;
+                for _ in text.chars() {
+                    if n >= buf.len() {
+                        break;
+                    }
+                    n += 1;
+                }
+                if let Ok(s) = core::str::from_utf8(&buf[..n]) {
+                    let run = clip_text(s, tx, FIELD_PX, max_x);
+                    if !run.is_empty() {
+                        screen.text(tx, ty, run, FIELD_SCALE, FIELD_TEXT);
+                    }
+                }
+            } else {
+                let run = clip_text(text, tx, FIELD_PX, max_x);
+                if !run.is_empty() {
+                    screen.text(tx, ty, run, FIELD_SCALE, FIELD_TEXT);
+                }
+            }
+            if kind == super::CTL_SELECT {
+                // Small down caret at the right edge of the box.
+                let cx = x1 - 10;
+                let cy = y0 + h / 2;
+                if cx - 1 >= clip[0] && cx + 7 <= clip[2] && cy - 2 >= clip[1] && cy + 3 <= clip[3]
+                {
+                    screen.line(cx, cy - 1, cx + 3, cy + 2, 1, FIELD_TEXT);
+                    screen.line(cx + 3, cy + 2, cx + 6, cy - 1, 1, FIELD_TEXT);
+                }
+            }
+        }
+    }
+}
+
+/// One pixel border around `(x0, y0)-(x1, y1)`, clipped to the content rect.
+fn field_border(
+    screen: &crate::draw::Screen,
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+    clip: [i64; 4],
+    color: u32,
+) {
+    let w = x1 - x0;
+    let h = y1 - y0;
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    fill_rect(screen, x0, y0, w, 1, clip, color, 255);
+    fill_rect(screen, x0, y1 - 1, w, 1, clip, color, 255);
+    fill_rect(screen, x0, y0, 1, h, clip, color, 255);
+    fill_rect(screen, x1 - 1, y0, 1, h, clip, color, 255);
+}
+
+/// Longest prefix of `text` whose measured width fits in `max_w`.
+fn trim_to_width<'t>(text: &'t str, max_w: i64, size: i64) -> &'t str {
+    if max_w <= 0 {
+        return "";
+    }
+    let mut pen = 0i64;
+    for (idx, ch) in text.char_indices() {
+        let adv = super::layout::char_px(ch, size as i32) as i64;
+        if pen + adv > max_w {
+            return &text[..idx];
+        }
+        pen += adv;
+    }
+    text
+}
+
+/// Draw at most `max_lines` wrapped lines of `text`, breaking on spaces.
+fn draw_wrapped(
+    screen: &crate::draw::Screen,
+    text: &str,
+    x: i64,
+    y: i64,
+    max_w: i64,
+    max_lines: usize,
+    line_h: i64,
+    color: u32,
+    clip: [i64; 4],
+) {
+    if max_w <= 0 || max_lines == 0 {
+        return;
+    }
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    let mut line = 0usize;
+    while start < text.len() && line < max_lines {
+        let mut pen = 0i64;
+        let mut end = text.len();
+        let mut last_break = usize::MAX;
+        // A newline in the value is a hard break (a `<textarea>` keeps them).
+        let mut hard = false;
+        for (idx, ch) in text[start..].char_indices() {
+            if ch == '\n' {
+                end = start + idx;
+                hard = true;
+                break;
+            }
+            let adv = super::layout::char_px(ch, FIELD_PX as i32) as i64;
+            if pen + adv > max_w {
+                end = start + idx;
+                break;
+            }
+            pen += adv;
+            if ch == ' ' {
+                last_break = start + idx + 1;
+            }
+        }
+        if !hard && end < text.len() && last_break != usize::MAX && last_break > start {
+            end = last_break;
+        }
+        if end <= start && !hard {
+            break;
+        }
+        let ly = y + (line as i64) * line_h;
+        if ly >= clip[1] && ly + FIELD_PX <= clip[3] && end > start {
+            let piece = &text[start..end];
+            let run = clip_text(piece, x, FIELD_PX, clip[2]);
+            if !run.is_empty() {
+                screen.text(x, ly, run, FIELD_SCALE, color);
+            }
+        }
+        line += 1;
+        start = end;
+        if hard && start < text.len() {
+            start += 1;
+        }
+        while start < bytes.len() && bytes[start] == b' ' {
+            start += 1;
+        }
+    }
 }
 
 /// Format `value` as a decimal list marker: digits followed by a dot.

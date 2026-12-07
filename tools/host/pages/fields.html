@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html>
+<head><title>fields</title>
+<style>
+body { margin: 8px; font-size: 16px; background: #d8d8d8; color: #16181c }
+h2 { font-size: 18px; margin: 10px 0 6px 0 }
+form { margin: 0 0 10px 0 }
+label { margin-right: 6px }
+.row { margin: 6px 0 }
+</style>
+</head>
+<body>
+<h2>Form controls</h2>
+<form method="post" action="/search">
+  <div class="row"><label>User</label><input type="text" name="user" value="kimi">
+    <label>Pass</label><input type="password" name="pw" value="secret">
+    <input type="hidden" name="h" value="x"></div>
+  <div class="row"><input type="text" name="q" value="a longer value in the field" size="20">
+    text after the field</div>
+  <div class="row"><input type="checkbox" name="a" checked> accept
+    <input type="checkbox" name="b"> later
+    <input type="radio" name="r" value="1" checked> one
+    <input type="radio" name="r" value="2"> two</div>
+  <div class="row"><select name="s"><option value="x">First choice</option><option value="y" selected>Second</option></select>
+    <textarea name="t" rows="3" cols="20">three
+lines
+of text</textarea></div>
+  <div class="row"><input type="submit" value="Go">
+    <input type="submit">
+    <input type="reset">
+    <button type="button">Plain</button></div>
+</form>
+<p>After the form, a paragraph with a <input type="text" name="inline" value="mid"> control inside a sentence.</p>
+</body>
+</html>

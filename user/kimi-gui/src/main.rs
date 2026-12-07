@@ -1822,6 +1822,79 @@ pub extern "C" fn kimi_test_anchor_bits() -> u64 {
     bits | ((eng.sheet.count as u64) << 8) | (found << 24)
 }
 
+/// Host harness for form submission: load `html` as if it lived at `base`,
+/// focus its first text field, type `text`, then activate submit. Returns 0
+/// when the engine ends up at `want`; otherwise a bitfield (1 = load or focus
+/// failed, 2 = typing rejected, 4 = submit failed, 8 = URL mismatch, with the
+/// actual URL length in bits 32+).
+#[no_mangle]
+pub extern "C" fn kimi_test_form_submit(
+    html: u64,
+    len: u64,
+    base: u64,
+    baselen: u64,
+    text: u64,
+    textlen: u64,
+    want: u64,
+    wantlen: u64,
+    out: u64,
+    cap: u64,
+) -> u64 {
+    let bytes = unsafe { core::slice::from_raw_parts(html as *const u8, len as usize) };
+    let base = unsafe { core::slice::from_raw_parts(base as *const u8, baselen as usize) };
+    let text = unsafe { core::slice::from_raw_parts(text as *const u8, textlen as usize) };
+    let want = unsafe { core::slice::from_raw_parts(want as *const u8, wantlen as usize) };
+    let (Ok(base), Ok(text), Ok(want)) = (
+        core::str::from_utf8(base),
+        core::str::from_utf8(text),
+        core::str::from_utf8(want),
+    ) else {
+        return 1;
+    };
+    let eng = crate::web::engine::engine();
+    if !eng.load_bytes(bytes, base, 440, 504) {
+        return 1;
+    }
+    let mut node = crate::web::NIL;
+    let mut i = 0usize;
+    while i < eng.frags.count {
+        let frag = &eng.frags.items[i];
+        if frag.kind == crate::web::FragKind::Field {
+            let kind = eng.control_kind(frag.node) & 0xff;
+            if kind == crate::web::CTL_TEXT || kind == crate::web::CTL_PASSWORD {
+                node = frag.node;
+                break;
+            }
+        }
+        i += 1;
+    }
+    if node == crate::web::NIL || eng.activate_field(node, 440, 504) != 1 {
+        return 1;
+    }
+    if !eng.type_text(text) {
+        return 2;
+    }
+    if !eng.submit_form(node, 440, 504) {
+        let msg = eng.status_str();
+        let m = msg.as_bytes();
+        let n = m.len().min(cap as usize);
+        unsafe {
+            core::ptr::copy_nonoverlapping(m.as_ptr(), out as *mut u8, n);
+        }
+        return 4;
+    }
+    let got = eng.url_str();
+    if got.as_bytes() != want.as_bytes() {
+        let m = got.as_bytes();
+        let n = m.len().min(cap as usize);
+        unsafe {
+            core::ptr::copy_nonoverlapping(m.as_ptr(), out as *mut u8, n);
+        }
+        return 8 | ((got.len().min(0xffff) as u64) << 32);
+    }
+    0
+}
+
 /// Numbers describing the last page rendered by `kimi_test_render_page`:
 /// `(decoded_images << 32) | (frags << 16) | image_frags_with_pixels`.
 #[no_mangle]

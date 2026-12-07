@@ -1,0 +1,17 @@
+<html><head><title>Forms</title><style>body{margin:10px;background:#ffffff;color:#222222}h2{margin:0 0 6px}input,select,textarea{font-size:13px}</style></head>
+<body>
+<h2>Forms</h2>
+<form action="/search" method="get" id="search">
+<p>Search: <input type="text" name="q" value="rust browser"> <input type="submit" value="Go"></p>
+</form>
+<form action="/login" method="post" id="login">
+<p>Login: <input type="text" name="user" value="kimi"> <input type="password" name="pass" value="secret"></p>
+<p><input type="checkbox" name="remember" checked> Remember me <input type="submit" value="Sign in"></p>
+</form>
+<p>Plan: <input type="radio" name="plan" value="free"> Free <input type="radio" name="plan" value="pro" checked> Pro <input type="radio" name="plan" value="max"> Max</p>
+<p>Size: <select name="size"><option value="s">Small</option><option value="m" selected>Medium</option><option value="l">Large</option></select></p>
+<p>Notes:</p>
+<textarea name="notes" rows="3">first line
+second line</textarea>
+<p><button type="button">Plain button</button> <button>Default submit</button></p>
+</body></html>

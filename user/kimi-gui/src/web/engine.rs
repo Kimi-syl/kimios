@@ -8,8 +8,8 @@
 //! Implemented by the Lead.
 
 use super::{
-    css, html, image, layout, paint, Dom, FragKind, FragList, ImageStore, Rect, Sheet, Str, Styles,
-    Tag, Viewport, IMG_HIDDEN, NIL,
+    cookies, css, html, image, layout, paint, Dom, FragKind, FragList, ImageStore, Rect, Sheet, Str,
+    Styles, Tag, Viewport, IMG_HIDDEN, NIL,
 };
 use crate::draw::Screen;
 use libkimi as k;
@@ -38,6 +38,8 @@ pub struct Engine {
     pub status_len: usize,
     /// Counters for the host harness (image pipeline diagnostics).
     pub dbg: [u32; 8],
+    /// Form control that owns the keyboard, `NIL` when nothing is focused.
+    pub focus: u16,
 }
 
 impl Engine {
@@ -62,6 +64,7 @@ impl Engine {
         status: [0u8; 96],
         status_len: 0,
         dbg: [0; 8],
+        focus: NIL,
     };
 
     /// Run HTML, CSS and layout for the current viewport.
@@ -127,7 +130,7 @@ impl Engine {
                 let buf = css_buf();
                 let got = if let Some(local) = local_path(target) {
                     read_local(local, buf)
-                } else if k::fetch_ex("GET", target, CSS_TMP, "", &[], true, "").is_some() {
+                } else if self.fetch(target, CSS_TMP) {
                     read_local(CSS_TMP, buf)
                 } else {
                     0
@@ -269,6 +272,243 @@ impl Engine {
         self.status_len = n;
     }
 
+    /// Re-run layout after the DOM changed (typing, toggling a checkbox).
+    fn refresh_layout(&mut self) {
+        let (w, h) = (self.vp.width, self.vp.height);
+        self.relayout(w, h);
+    }
+
+    /// Control kind (a `CTL_*` value plus `CTL_CHECKED`) of a node, or 0.
+    pub fn control_kind(&self, node: u16) -> u16 {
+        if node == NIL || node as usize >= self.dom.count {
+            return 0;
+        }
+        let nd = self.dom.node(node);
+        if nd.ctl == 0 {
+            return 0;
+        }
+        let mut k = nd.ctl as u16;
+        if nd.checked {
+            k |= super::CTL_CHECKED;
+        }
+        k
+    }
+
+    /// Node of the form control under a point in document coordinates.
+    pub fn field_at(&self, x: i32, y: i32) -> u16 {
+        let mut i = 0usize;
+        while i < self.frags.count {
+            let f = &self.frags.items[i];
+            if f.kind == FragKind::Field {
+                let r = f.rect;
+                if x >= r.x && x < r.right() && y >= r.y && y < r.bottom() {
+                    return f.node;
+                }
+            }
+            i += 1;
+        }
+        NIL
+    }
+
+    /// What a tap on a control does. The app decides whether to raise the
+    /// keyboard; submission happens here because it needs the DOM.
+    pub fn activate_field(&mut self, node: u16, width: i32, height: i32) -> u8 {
+        let kind = self.control_kind(node);
+        if kind == 0 {
+            return 0;
+        }
+        match kind & 0xff {
+            super::CTL_TEXT | super::CTL_PASSWORD | super::CTL_TEXTAREA => {
+                self.focus = node;
+                1
+            }
+            super::CTL_CHECKBOX | super::CTL_RADIO => {
+                let now = !self.dom.node(node).checked;
+                if now && (kind & 0xff) == super::CTL_RADIO {
+                    // Radios clear their siblings in the same group.
+                    let name = self.dom.node(node).name;
+                    let mut other = 0u16;
+                    while other < self.dom.count as u16 {
+                        let nd = self.dom.node(other);
+                        if nd.ctl == self.dom.node(node).ctl && nd.name == name && other != node {
+                            self.dom.node_mut(other).checked = false;
+                        }
+                        other += 1;
+                    }
+                }
+                self.dom.node_mut(node).checked = now;
+                self.refresh_layout();
+                3
+            }
+            super::CTL_SUBMIT | super::CTL_BUTTON | super::CTL_RESET => {
+                if (kind & 0xff) == super::CTL_RESET {
+                    self.reset_form(node);
+                    self.refresh_layout();
+                    return 3;
+                }
+                if self.submit_form(node, width, height) {
+                    2
+                } else {
+                    3
+                }
+            }
+            _ => 0,
+        }
+    }
+
+    /// Append typed text to the focused control.
+    pub fn type_text(&mut self, text: &str) -> bool {
+        if self.focus == NIL || text.is_empty() {
+            return false;
+        }
+        let mut buf = [0u8; 512];
+        let cur = self.dom.str(self.dom.node(self.focus).value);
+        let mut n = cur.len().min(buf.len());
+        buf[..n].copy_from_slice(&cur.as_bytes()[..n]);
+        for b in text.bytes() {
+            if n + 1 < buf.len() {
+                buf[n] = b;
+                n += 1;
+            }
+        }
+        let value = self.dom.text.intern(&buf[..n]);
+        self.dom.node_mut(self.focus).value = value;
+        self.refresh_layout();
+        true
+    }
+
+    /// Delete one byte from the focused control.
+    pub fn backspace(&mut self) -> bool {
+        if self.focus == NIL {
+            return false;
+        }
+        let mut buf = [0u8; 512];
+        let cur = self.dom.str(self.dom.node(self.focus).value);
+        let mut n = cur.len().min(buf.len());
+        buf[..n].copy_from_slice(&cur.as_bytes()[..n]);
+        if n > 0 {
+            n -= 1;
+            // Do not leave half a UTF-8 sequence behind.
+            while n > 0 && core::str::from_utf8(&buf[..n]).is_err() {
+                n -= 1;
+            }
+        }
+        let value = self.dom.text.intern(&buf[..n]);
+        self.dom.node_mut(self.focus).value = value;
+        self.refresh_layout();
+        true
+    }
+
+    pub fn clear_focus(&mut self) {
+        self.focus = NIL;
+    }
+
+    fn reset_form(&mut self, node: u16) {
+        let form = self.form_of(node);
+        let root = if form == NIL { self.dom.root } else { form };
+        let mut n = root;
+        while n != NIL {
+            let nd = self.dom.node(n);
+            if nd.ctl != 0 && n != form {
+                let empty = self.dom.text.intern(b"");
+                self.dom.node_mut(n).value = empty;
+                self.dom.node_mut(n).checked = false;
+            }
+            n = self.dom.next_in_tree(n);
+        }
+    }
+
+    /// Nearest `<form>` ancestor, or `NIL`.
+    fn form_of(&self, node: u16) -> u16 {
+        let mut n = node;
+        while n != NIL {
+            if self.dom.node(n).tag == Tag::Form {
+                return n;
+            }
+            n = self.dom.node(n).parent;
+        }
+        NIL
+    }
+
+    /// Percent-encode form data (space becomes `+`, everything outside the
+    /// RFC 3986 unreserved set becomes `%XX`).
+    fn encode_pairs(&self, form: u16, node: u16, buf: &mut [u8; 1024]) -> usize {
+        let mut n = 0usize;
+        let root = if form == NIL { node } else { form };
+        let mut walk = root;
+        while walk != NIL && n + 8 < buf.len() {
+            let nd = self.dom.node(walk);
+            if walk != root && nd.ctl != 0 && nd.ctl != super::CTL_SUBMIT as u8
+                && nd.ctl != super::CTL_RESET as u8 && nd.ctl != super::CTL_BUTTON as u8
+                && nd.ctl != super::CTL_HIDDEN as u8
+                && (nd.ctl != super::CTL_CHECKBOX as u8 || nd.checked)
+                && (nd.ctl != super::CTL_RADIO as u8 || nd.checked)
+                && !nd.name.is_empty()
+            {
+                let name = self.dom.str(nd.name);
+                let value = self.dom.str(nd.value);
+                if n > 0 {
+                    buf[n] = b'&';
+                    n += 1;
+                }
+                n += encode_form(name, &mut buf[n..]);
+                buf[n] = b'=';
+                n += 1;
+                n += encode_form(value, &mut buf[n..]);
+            }
+            walk = self.dom.next_in_tree(walk);
+        }
+        n
+    }
+
+    /// Submit the form that owns `node` (GET appends to the URL, POST sends a
+    /// body) and load the answer. Returns false when nothing was submitted.
+    pub fn submit_form(&mut self, node: u16, width: i32, height: i32) -> bool {
+        let form = self.form_of(node);
+        let mut data = [0u8; 1024];
+        let dn = self.encode_pairs(form, node, &mut data);
+        let action_str = if form != NIL { self.dom.str(self.dom.node(form).href) } else { "" };
+        let method = if form != NIL { self.dom.node(form).method } else { 0 };
+        let mut target = [0u8; 512];
+        let tlen = if action_str.is_empty() {
+            let n = self.url_len;
+            target[..n].copy_from_slice(&self.url[..n]);
+            n
+        } else {
+            let href = if form != NIL { self.dom.node(form).href } else { Str::EMPTY };
+            self.resolve(href, &mut target)
+        };
+        if tlen == 0 {
+            return false;
+        }
+        // Drop any query/fragment already present in the action.
+        let mut t = 0usize;
+        while t < tlen && target[t] != b'?' && target[t] != b'#' {
+            t += 1;
+        }
+        let mut url = [0u8; 768];
+        url[..t].copy_from_slice(&target[..t]);
+        let mut ulen = t;
+        let body = core::str::from_utf8(&data[..dn]).unwrap_or("");
+        let ok = if method == 1 {
+            self.set_status("Submitting...");
+            let u = core::str::from_utf8(&url[..ulen]).unwrap_or("");
+            self.post_form(u, body, width, height)
+        } else {
+            if dn > 0 && ulen + 1 + dn < url.len() {
+                url[ulen] = b'?';
+                ulen += 1;
+                url[ulen..ulen + dn].copy_from_slice(&data[..dn]);
+                ulen += dn;
+            }
+            let u = core::str::from_utf8(&url[..ulen]).unwrap_or("");
+            self.set_status("Submitting...");
+            self.load(u, width, height)
+        };
+        self.focus = NIL;
+        ok
+    }
+
     pub fn status_str(&self) -> &str {
         core::str::from_utf8(&self.status[..self.status_len]).unwrap_or("")
     }
@@ -294,7 +534,7 @@ impl Engine {
             read_local(path, buf)
         } else {
             let _ = k::mkdir("/disk/tmp");
-            if k::fetch_ex("GET", target, PAGE_TMP, "", &[], true, "").is_none() {
+            if !self.fetch(target, PAGE_TMP) {
                 self.set_status("Could not fetch the page");
                 return false;
             }
@@ -312,6 +552,57 @@ impl Engine {
         self.load_images();
         self.ok = true;
         true
+    }
+
+    /// Fetch `target` into `dest` with the cookie jar applied.
+    ///
+    /// Anything the server sets is folded back into the jar, so a session that
+    /// survives a reload keeps working.
+    fn fetch(&mut self, target: &str, dest: &str) -> bool {
+        let mut ck = [0u8; 512];
+        let cn = cookies::header(target, &mut ck);
+        let cookie = core::str::from_utf8(&ck[..cn]).unwrap_or("");
+        let pairs: [(&str, &str); 1] = [("Cookie", cookie)];
+        let headers: &[(&str, &str)] = if cn > 0 { &pairs } else { &[] };
+        let ok = k::fetch_ex("GET", target, dest, "", headers, true, HDR_TMP).is_some();
+        self.absorb_cookies(target);
+        ok
+    }
+
+    fn absorb_cookies(&mut self, target: &str) {
+        let mut hb = [0u8; 2048];
+        let hn = read_local(HDR_TMP, &mut hb);
+        if hn > 0 {
+            cookies::store_from(target, &hb[..hn]);
+        }
+    }
+
+    /// Form submission: POST `body` (already URL encoded) and load the answer.
+    pub fn post_form(&mut self, target: &str, body: &str, width: i32, height: i32) -> bool {
+        let mut ck = [0u8; 512];
+        let cn = cookies::header(target, &mut ck);
+        let cookie = core::str::from_utf8(&ck[..cn]).unwrap_or("");
+        let pairs: [(&str, &str); 2] = [
+            ("Content-Type", "application/x-www-form-urlencoded"),
+            ("Cookie", cookie),
+        ];
+        let headers: &[(&str, &str)] = if cn > 0 { &pairs[..] } else { &pairs[..1] };
+        let _ = k::mkdir("/disk/tmp");
+        if k::fetch_ex("POST", target, PAGE_TMP, body, headers, true, HDR_TMP).is_none() {
+            self.set_status("Could not submit the form");
+            return false;
+        }
+        self.absorb_cookies(target);
+        let buf = page_buf();
+        let got = read_local(PAGE_TMP, buf);
+        if got == 0 {
+            self.set_status("Empty response");
+            return false;
+        }
+        self.load_html(&buf[..got], target, width, height);
+        self.load_images();
+        self.ok = self.dom.count > 0;
+        self.ok
     }
 
     /// Load a document that is already in memory (used by tests and
@@ -374,7 +665,7 @@ impl Engine {
                             read_local(local, buf)
                         } else {
                             let name = img_tmp_name(nkeys);
-                            if k::fetch_ex("GET", target, name, "", &[], true, "").is_some() {
+                            if self.fetch(target, name) {
                                 read_local(name, buf)
                             } else {
                                 0
@@ -444,6 +735,38 @@ fn css_buf() -> &'static mut [u8] {
     unsafe { &mut *core::ptr::addr_of_mut!(CSS_BUF) }
 }
 
+/// Percent-encode one form field for `application/x-www-form-urlencoded`.
+///
+/// Spaces become `+` (the HTML form convention) and everything outside the
+/// RFC 3986 unreserved set becomes `%XX`, which is what servers expect.
+fn encode_form(src: &str, out: &mut [u8]) -> usize {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut n = 0usize;
+    for b in src.bytes() {
+        if n + 3 > out.len() {
+            break;
+        }
+        let plain = b.is_ascii_alphanumeric()
+            || b == b'-'
+            || b == b'_'
+            || b == b'.'
+            || b == b'~';
+        if plain {
+            out[n] = b;
+            n += 1;
+        } else if b == b' ' {
+            out[n] = b'+';
+            n += 1;
+        } else {
+            out[n] = b'%';
+            out[n + 1] = HEX[(b >> 4) as usize];
+            out[n + 2] = HEX[(b & 0x0f) as usize];
+            n += 3;
+        }
+    }
+    n
+}
+
 /// Does `haystack` contain `needle` as a whole lower-case-ish token?
 fn contains_word_ci(haystack: &str, needle: &str) -> bool {
     let h = haystack.as_bytes();
@@ -469,6 +792,8 @@ fn contains_word_ci(haystack: &str, needle: &str) -> bool {
 
 /// Where downloaded stylesheets land (one file, reused).
 const CSS_TMP: &str = "/disk/tmp/web_style.css";
+/// Response headers of the last request, used to harvest `Set-Cookie`.
+const HDR_TMP: &str = "/disk/tmp/web_hdrs.txt";
 
 /// `<link rel=stylesheet>` hrefs plus the node they belong to.
 const MAX_SHEETS: usize = 6;
@@ -536,6 +861,10 @@ pub fn read_local(path: &str, buf: &mut [u8]) -> usize {
 
 /// Path of a local document if `url` names one, else None.
 pub fn local_path(url: &str) -> Option<&str> {
+    // A query or fragment belongs to the page, not to the file name: form
+    // submission appends `?q=...` to local URLs as well.
+    let cut = url.find(['?', '#']).unwrap_or(url.len());
+    let url = &url[..cut];
     if let Some(rest) = url.strip_prefix("file://") {
         if rest.starts_with('/') {
             return Some(rest);

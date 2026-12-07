@@ -14,5 +14,11 @@ rsync -a --delete \
 cd "$DST" || exit 1
 KIMIOS_VROID_CLIENT_ID=abcdef KIMIOS_VROID_CLIENT_SECRET=123456 \
   cargo build --release -p kimi-gui --lib --target aarch64-unknown-linux-gnu > "$OUT" 2>&1
-echo "cargo rc=$?" >> "$OUT"
+RC=$?
+echo "cargo rc=$RC" >> "$OUT"
+if [ "$RC" -eq 0 ]; then
+  LIB="$DST/target/aarch64-unknown-linux-gnu/release/libkimi_gui.a"
+  cp "$LIB" "$HOME/libkimi_gui.a"
+  echo "copied $(stat -c %s "$HOME/libkimi_gui.a") bytes to \$HOME/libkimi_gui.a"
+fi
 tail -3 "$OUT"

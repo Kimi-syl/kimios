@@ -92,5 +92,13 @@ if [ -f "$HERE/harness_decoration.c" ]; then
     # reported one: underline=0 means the cascade worked.
 fi
 
+# Form controls: focus, type, submit, and the resulting URL.
+if [ -f "$HERE/harness_forms.c" ] && [ -f "$HERE/pages/form_submit.html" ]; then
+    $CC -o "$HOME/harness-out/forms" "$HERE/harness_forms.c" "$FS" "$STUB" "$LIB" \
+        -lpthread -lm -static || { echo "LINK FAILED: forms"; fail=1; }
+    echo "--- forms"
+    qemu-aarch64-static "$HOME/harness-out/forms" "$HERE/pages/form_submit.html" "$ROOT" || fail=1
+fi
+
 echo "HARNESS_EXIT=$fail"
 exit $fail

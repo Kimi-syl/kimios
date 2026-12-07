@@ -323,6 +323,8 @@ pub struct Browser {
     pending: bool,
     pending_ms: u64,
     pending_push: bool,
+    /// A page form control owns the keyboard instead of the address bar.
+    field_focus: bool,
 }
 
 impl Browser {
@@ -352,6 +354,7 @@ impl Browser {
             pending: false,
             pending_ms: 0,
             pending_push: false,
+            field_focus: false,
         };
         browser.set_url(BROWSER_HOME);
         browser
@@ -609,6 +612,34 @@ impl Browser {
         engine.vp.scroll_y = self.scroll_px as i32;
     }
 
+    /// The engine navigated on its own (form submit, in-page action): adopt the
+    /// new URL, title and height, and start at the top of the page.
+    fn after_page_change(&mut self) {
+        self.field_focus = false;
+        self.editing = false;
+        self.scroll_px = 0;
+        let mut copy = [0u8; 128];
+        let mut n = 0usize;
+        let ok;
+        {
+            let engine = crate::web::engine::engine();
+            ok = engine.ok;
+            engine.vp.scroll_y = 0;
+            let len = engine.url_len.min(copy.len());
+            copy[..len].copy_from_slice(&engine.url[..len]);
+            n = len;
+        }
+        if n > 0 {
+            if let Ok(text) = core::str::from_utf8(&copy[..n]) {
+                self.set_url(text);
+                self.push_history(text);
+            }
+        }
+        self.web_ok = ok;
+        self.set_status(if ok { "Loaded" } else { "Could not load the page" });
+        self.sync_engine();
+    }
+
     fn scroll_rows(&mut self, rows: i64) {
         let delta = rows * BROWSER_ROW as i64;
         self.set_scroll_px(self.scroll_px + delta);
@@ -757,19 +788,52 @@ pub fn browser_touch_up(apps: &mut Apps, point: (i64, i64)) {
     }
     let rect = browser.content();
     let mut target = [0u8; 512];
-    let len = {
+    let mut field = crate::web::NIL;
+    let mut len = 0usize;
+    {
         let engine = crate::web::engine::engine();
-        match engine.link_at(rect, point.0 as i32, point.1 as i32) {
-            Some(href) => engine.resolve(href, &mut target),
-            None => 0,
+        // A form control wins over a link: tapping inside a button or a text
+        // field must not follow the surrounding anchor.
+        let dx = point.0 as i32 - rect.x;
+        let dy = point.1 as i32 - rect.y + engine.vp.scroll_y;
+        field = engine.field_at(dx, dy);
+    }
+    if field != crate::web::NIL {
+        let action = {
+            let engine = crate::web::engine::engine();
+            engine.activate_field(field, rect.w, rect.h)
+        };
+        match action {
+            1 => {
+                // Text field: raise the keyboard and route typing to the page.
+                browser.field_focus = true;
+                browser.editing = true;
+                return;
+            }
+            2 => {
+                browser.field_focus = false;
+                browser.after_page_change();
+                return;
+            }
+            _ => {
+                browser.field_focus = false;
+                return;
+            }
         }
-    };
+    }
+    {
+        let engine = crate::web::engine::engine();
+        if let Some(href) = engine.link_at(rect, point.0 as i32, point.1 as i32) {
+            len = engine.resolve(href, &mut target);
+        }
+    }
     if len == 0 {
         return;
     }
     let mut url = [0u8; 512];
     url[..len].copy_from_slice(&target[..len]);
     if let Ok(text) = core::str::from_utf8(&url[..len]) {
+        browser.field_focus = false;
         browser.load_url(text, true);
     }
 }
@@ -3657,7 +3721,31 @@ pub fn key(apps: &mut Apps, app: AppKind, code: u16, shift: bool) -> bool {
             }
         }
         AppKind::Browser => {
-            if !apps.browser.editing {
+            if apps.browser.field_focus {
+                // Typing goes into the page's form control, not the address.
+                match key_event(code, shift) {
+                    Some((0, true)) => {
+                        crate::web::engine::engine().backspace();
+                        true
+                    }
+                    Some((b'\n', _)) => {
+                        let rect = apps.browser.content();
+                        let engine = crate::web::engine::engine();
+                        engine.submit_form(engine.focus, rect.w, rect.h);
+                        apps.browser.after_page_change();
+                        true
+                    }
+                    Some((byte, _)) => {
+                        let mut one = [0u8; 1];
+                        one[0] = byte;
+                        if let Ok(text) = core::str::from_utf8(&one) {
+                            crate::web::engine::engine().type_text(text);
+                        }
+                        true
+                    }
+                    None => false,
+                }
+            } else if !apps.browser.editing {
                 match code {
                     103 => {
                         apps.browser.scroll_rows(-5);

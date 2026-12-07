@@ -19,6 +19,7 @@
 //! This module owns every shared type. `html`, `css`, `layout`, `paint` and
 //! `image` implement the stage functions and must not re-declare these types.
 
+pub mod cookies;
 pub mod css;
 pub mod engine;
 pub mod html;
@@ -451,6 +452,11 @@ pub struct Node {
     pub hint_pad: u8,
     pub hint_space: u8,
     pub hint_border: u8,
+    /// Form control kind for `input`/`button`/`select`/`textarea`
+    /// (`0` = not a control, otherwise a `CTL_*` value).
+    pub ctl: u8,
+    /// `<form method>`: 0 = GET, 1 = POST. `href` holds the form action.
+    pub method: u8,
 }
 
 /// `Node::flags`: `bgcolor` / `<font color>` / `border` were present.
@@ -491,6 +497,8 @@ impl Node {
         hint_pad: 0,
         hint_space: 0,
         hint_border: 0,
+        ctl: 0,
+        method: 0,
     };
 
     pub fn is_element(&self) -> bool {
@@ -1022,7 +1030,27 @@ pub enum FragKind {
     Hr,
     /// A list bullet or number, drawn just left of the content box.
     Marker,
+    /// A form control: text field, button, checkbox, radio or select.
+    ///
+    /// `Frag.img` carries the control kind in its low byte (see `CTL_*`) plus
+    /// `CTL_CHECKED` when a checkbox or radio is on, and `Frag.text` holds the
+    /// value to display (or the button label).
+    Field,
 }
+
+/// `Frag.img` low byte values for `FragKind::Field`.
+pub const CTL_TEXT: u16 = 1;
+pub const CTL_PASSWORD: u16 = 2;
+pub const CTL_SUBMIT: u16 = 3;
+pub const CTL_BUTTON: u16 = 4;
+pub const CTL_CHECKBOX: u16 = 5;
+pub const CTL_RADIO: u16 = 6;
+pub const CTL_SELECT: u16 = 7;
+pub const CTL_RESET: u16 = 8;
+pub const CTL_TEXTAREA: u16 = 9;
+pub const CTL_HIDDEN: u16 = 10;
+/// Bit set in `Frag.img` when a checkbox or radio is checked.
+pub const CTL_CHECKED: u16 = 1 << 8;
 
 #[derive(Clone, Copy)]
 pub struct Frag {

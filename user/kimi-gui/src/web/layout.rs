@@ -31,6 +31,10 @@
 //! * `Hr` = a 1 px rule, rect is the rule's box.
 //! * `Marker`: `node` is the list item, `img` encodes the marker: 0 = disc,
 //!   n > 0 = decimal number n. (The painter formats it into a stack buffer.)
+//! * `Field` = a form control, one frag per control element and no other frag
+//!   for it (no Bg/Border: the painter draws the whole box). `img` holds the
+//!   `CTL_*` kind in its low byte plus `CTL_CHECKED` when the control is on,
+//!   `text` is the string to display (`value`, or the button's text content).
 //! * `line_start` = true on the first fragment of a line.
 //!
 //! Simplifications (v1):
@@ -68,10 +72,15 @@
 //!   not wrap; `nowrap` collapses but never wraps.
 //! * Line boxes are at least 1.4 em tall (`line_h`) so ascenders, descenders and
 //!   underlines of neighbouring lines never touch.
+//! * Form controls are inline-level atomic boxes (`Field`) that advance by their
+//!   box width plus a 4 px gap, wrap like a word and never paint an underline.
+//!   A button label is measured at the painter's 11 px label size; a hidden
+//!   input keeps a zero-size fragment.
 
 use super::{
     Align, Display, Dom, Frag, FragKind, FragList, Rect, Str, Style, Styles, Tag, WhiteSpace,
-    MAX_FRAGS, MAX_NODES, NIL,
+    CTL_BUTTON, CTL_CHECKBOX, CTL_CHECKED, CTL_HIDDEN, CTL_RADIO, CTL_RESET, CTL_SUBMIT,
+    CTL_TEXTAREA, MAX_FRAGS, MAX_NODES, NIL,
 };
 
 /// Inline runs kept for one line box; a line with more runs is broken early.
@@ -211,6 +220,135 @@ fn line_h(st: &Style) -> i32 {
 fn pct_h(size: i32, pct: i32) -> i32 {
     let num = size.saturating_mul(pct).saturating_add(99);
     (num / 100).max(1)
+}
+
+// Control metrics (CSS px). A control is one atomic box in the inline flow.
+/// Gap between a control box and the content that follows it.
+const CONTROL_GAP: i32 = 4;
+/// Height of a single-line text field, password field and `<select>`.
+const CONTROL_TEXT_H: i32 = 22;
+/// Default width of a text field when no CSS width or attribute is set.
+const CONTROL_TEXT_W: i32 = 160;
+/// Default size of a `<textarea>`.
+const CONTROL_TA_W: i32 = 200;
+const CONTROL_TA_H: i32 = 48;
+/// Height of a button (`submit` / `reset` / `button`).
+const CONTROL_BTN_H: i32 = 24;
+/// Edge length of a checkbox / radio box.
+const CONTROL_BOX: i32 = 13;
+/// The painter draws control labels with `Screen::text` at scale 1, which is an
+/// 11 px font; labels are measured with the same size so box and text agree.
+const CONTROL_LABEL_PX: i32 = 11;
+
+/// First text node inside `node`, used as the label of a `<button>`.
+fn control_label(dom: &Dom, node: u16) -> Str {
+    let mut c = dom.node(node).first;
+    let mut guard = 0usize;
+    while c != NIL && guard < 64 {
+        guard += 1;
+        if (c as usize) >= dom.count {
+            break;
+        }
+        let n = dom.node(c);
+        if n.is_text {
+            return n.text;
+        }
+        if n.first != NIL {
+            c = n.first;
+            continue;
+        }
+        c = n.next;
+    }
+    Str::EMPTY
+}
+
+/// Width of an arena string at the control label size.
+fn label_px(dom: &Dom, text: Str) -> i32 {
+    let bytes = dom.text.bytes(text);
+    let mut w = 0i32;
+    let mut i = 0usize;
+    let mut guard = 0usize;
+    while i < bytes.len() && guard < 200 {
+        guard += 1;
+        let (ch, step) = decode_utf8(bytes, i);
+        i += step;
+        w = w.saturating_add(char_px(ch, CONTROL_LABEL_PX));
+    }
+    w
+}
+
+/// String a control displays: its `value`, else its text content (a `<button>`
+/// label). Controls with neither keep `Str::EMPTY`; the painter then draws the
+/// "Submit" / "Reset" / "Button" defaults.
+fn control_text(dom: &Dom, node: u16) -> Str {
+    let n = dom.node(node);
+    if n.value.len > 0 {
+        return n.value;
+    }
+    control_label(dom, node)
+}
+
+/// Border-box size of the control on `node`; the width is clamped to `avail`.
+fn control_size(dom: &Dom, styles: &Styles, node: u16, avail: i32) -> (i32, i32) {
+    let n = dom.node(node);
+    let st = styles.get(node);
+    if n.ctl as u16 == CTL_HIDDEN {
+        return (0, 0);
+    }
+    let ctl = n.ctl as u16;
+    let (w, h) = match ctl {
+        CTL_CHECKBOX | CTL_RADIO => (CONTROL_BOX, CONTROL_BOX),
+        CTL_SUBMIT | CTL_RESET | CTL_BUTTON => {
+            let label = control_text(dom, node);
+            let tw = label_px(dom, label);
+            (tw.saturating_add(16).max(48), CONTROL_BTN_H)
+        }
+        CTL_TEXTAREA => {
+            let w = if st.width > 0 {
+                st.width as i32
+            } else if n.width > 0 {
+                n.width as i32
+            } else {
+                CONTROL_TA_W
+            };
+            let h = if st.height > 0 {
+                st.height as i32
+            } else if n.height > 0 {
+                n.height as i32
+            } else {
+                CONTROL_TA_H
+            };
+            (w, h)
+        }
+        _ => {
+            let w = if st.width > 0 {
+                st.width as i32
+            } else if n.width > 0 {
+                n.width as i32
+            } else {
+                CONTROL_TEXT_W
+            };
+            (w, CONTROL_TEXT_H)
+        }
+    };
+    (w.clamp(1, avail.max(1)), h.max(1))
+}
+
+/// One `FragKind::Field` fragment for the control on `node`.
+fn field_frag(dom: &Dom, node: u16, rect: Rect, line_start: bool) -> Frag {
+    let n = dom.node(node);
+    let mut key = n.ctl as u16;
+    if n.checked {
+        key |= CTL_CHECKED;
+    }
+    Frag {
+        rect,
+        kind: FragKind::Field,
+        node,
+        text: control_text(dom, node),
+        img: key,
+        line_start,
+    }
 }
 
 /// True for displays the block flow stacks vertically.
@@ -568,6 +706,38 @@ impl<'a> Flow<'a> {
         while i < n && !self.full() {
             let r = self.line.runs[i];
             if r.img {
+                if self.dom.node(r.node).ctl != 0 {
+                    // Form control: one Field frag, box width without the gap.
+                    let kind = self.dom.node(r.node).ctl as u16;
+                    let rect_w = if kind == CTL_HIDDEN {
+                        0
+                    } else {
+                        r.w.saturating_sub(CONTROL_GAP).max(0)
+                    };
+                    let rect_h = r.lh.max(0);
+                    // Checkboxes and radios sit centred on the line; the larger
+                    // boxes sit on its baseline (bottom edge).
+                    let top = if kind == CTL_CHECKBOX || kind == CTL_RADIO {
+                        y.saturating_add((h - rect_h).max(0) / 2)
+                    } else {
+                        y.saturating_add((h - rect_h).max(0))
+                    };
+                    let frag = field_frag(
+                        self.dom,
+                        r.node,
+                        Rect {
+                            x: r.x.saturating_add(off),
+                            y: top,
+                            w: rect_w,
+                            h: rect_h,
+                        },
+                        first,
+                    );
+                    self.push(frag);
+                    first = false;
+                    i += 1;
+                    continue;
+                }
                 self.push(Frag {
                     rect: Rect {
                         x: r.x.saturating_add(off),
@@ -874,6 +1044,40 @@ impl<'a> Flow<'a> {
         self.word.n = 1;
         self.commit_word();
     }
+
+    /// Place a form control in the inline flow: one atomic box that wraps like a
+    /// word and advances by its box width plus the standard gap.
+    fn push_control(&mut self, node: u16) {
+        if self.full() {
+            return;
+        }
+        self.commit_word();
+        let avail = (self.line.right - self.line.x).max(1);
+        let (w, h) = control_size(self.dom, self.styles, node, avail);
+        let ctl = self.dom.node(node).ctl as u16;
+        // A hidden input is a zero-size fragment and does not move the pen.
+        let gap = if ctl == CTL_HIDDEN { 0 } else { CONTROL_GAP };
+        let run_w = w.saturating_add(gap);
+        self.line.last_space = false;
+        self.word.n = 0;
+        self.word.w = run_w;
+        self.word.lh = h;
+        self.word.wrap = true;
+        self.word.chunks[0] = Chunk {
+            node,
+            bg: NIL,
+            start: 0,
+            end: 0,
+            w: run_w,
+            lh: h,
+            img: true,
+        };
+        self.word.n = 1;
+        self.commit_word();
+        self.last_ch = ' ';
+        self.last_box = NIL;
+        self.word_box = NIL;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -998,6 +1202,12 @@ fn feed_inline(flow: &mut Flow, node: u16, depth: u8) {
     let styles = flow.styles;
     let st = styles.get(node);
     if st.display == Display::None {
+        return;
+    }
+    if n.ctl != 0 {
+        // One painted box: the label is the value / text content, so the
+        // children are not laid out as text as well.
+        flow.push_control(node);
         return;
     }
     if n.tag == Tag::Br {
@@ -1197,6 +1407,15 @@ fn layout_block(
 ) -> i32 {
     if depth > MAX_DEPTH || (node as usize) >= dom.count {
         return 0;
+    }
+    if dom.node(node).ctl != 0 {
+        // A control is one painted box even when author CSS makes it a block:
+        // no background/border fragments of its own, no children.
+        let (w, h) = control_size(dom, styles, node, width.max(1));
+        if frags.count < MAX_FRAGS {
+            frags.push(field_frag(dom, node, Rect { x, y, w, h }, true));
+        }
+        return h.max(1);
     }
     let st = styles.get(node);
     let bt = st.border.t.max(0) as i32;
@@ -1565,6 +1784,13 @@ fn measure_leaf(dom: &Dom, styles: &Styles, node: u16, m: &mut Measure) {
         let (iw, _ih) = image_box_size(dom, styles, node);
         m.line = m.line.saturating_add(iw).min(SIZE_CAP);
         m.word = m.word.saturating_add(iw).min(SIZE_CAP);
+        return;
+    }
+    if n.ctl != 0 {
+        // A control is atomic like an image (plus its gap).
+        let (cw, _ch) = control_size(dom, styles, node, SIZE_CAP);
+        m.line = m.line.saturating_add(cw.saturating_add(CONTROL_GAP)).min(SIZE_CAP);
+        m.word = m.word.saturating_add(cw).min(SIZE_CAP);
     }
 }
 
@@ -1622,7 +1848,7 @@ fn measure_box(
         guard += 1;
         let next = dom.node(child).next;
         let cn = *dom.node(child);
-        if cn.is_text || cn.tag == Tag::Br || cn.tag == Tag::Img {
+        if cn.is_text || cn.tag == Tag::Br || cn.tag == Tag::Img || cn.ctl != 0 {
             measure_leaf(dom, styles, child, m);
         } else if is_block(styles.get(child).display) {
             // A block child occupies its own line inside the cell, so its
