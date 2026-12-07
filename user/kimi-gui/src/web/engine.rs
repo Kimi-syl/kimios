@@ -88,7 +88,7 @@ impl Engine {
             self.vp.width,
             self.vp.height,
         );
-        layout::build(&self.dom, &self.styles, self.vp.width, &mut self.frags);
+        layout::build(&self.dom, &self.styles, &self.images, self.vp.width, &mut self.frags);
         if self.frags.height > MAX_DOC_HEIGHT {
             self.frags.height = MAX_DOC_HEIGHT;
         }
@@ -138,12 +138,42 @@ impl Engine {
             self.vp.width,
             self.vp.height,
         );
-        layout::build(&self.dom, &self.styles, self.vp.width, &mut self.frags);
+        layout::build(&self.dom, &self.styles, &self.images, self.vp.width, &mut self.frags);
         if self.frags.height > MAX_DOC_HEIGHT {
             self.frags.height = MAX_DOC_HEIGHT;
         }
         imap_apply(&mut self.frags);
         self.clamp_scroll();
+    }
+
+    /// Layout again without re-running the cascade.
+    ///
+    /// Used when nothing about the styles changed but the boxes did: a picture
+    /// acquired its intrinsic size, and `<img>` without width/height attributes
+    /// can only be sized once the decoder has looked at it.
+    fn relayout_boxes(&mut self) {
+        layout::build(&self.dom, &self.styles, &self.images, self.vp.width, &mut self.frags);
+        if self.frags.height > MAX_DOC_HEIGHT {
+            self.frags.height = MAX_DOC_HEIGHT;
+        }
+        // The rebuilt fragments started out with no image keys; put back the
+        // ones the map remembers instead of downloading everything again.
+        imap_apply(&mut self.frags);
+        self.clamp_scroll();
+    }
+
+    /// Re-lay-out if pictures arrived since the last pass and the queue is
+    /// quiet.  Returns true when a repaint is needed.
+    ///
+    /// One reflow for the whole page, not one per picture: a Wikipedia article
+    /// carries a dozen images and each pass walks the entire box tree.
+    pub fn settle(&mut self) -> bool {
+        if !relayout_dirty() || !sheets_done() || queue_pos() < queue_len() || queue_busy() {
+            return false;
+        }
+        set_relayout_dirty(false);
+        self.relayout_boxes();
+        true
     }
 
     /// Advance the stylesheet queue by one step.
@@ -245,7 +275,7 @@ impl Engine {
         }
         self.vp.width = width;
         self.vp.height = height;
-        layout::build(&self.dom, &self.styles, width, &mut self.frags);
+        layout::build(&self.dom, &self.styles, &self.images, width, &mut self.frags);
         if self.frags.height > MAX_DOC_HEIGHT {
             self.frags.height = MAX_DOC_HEIGHT;
         }
@@ -326,6 +356,80 @@ impl Engine {
     /// Text of a node as a UTF-8 string.
     pub fn node_text(&self, id: u16) -> &str {
         self.dom.str(self.dom.node(id).text)
+    }
+
+    /// Vertical scroll offset that brings the element named by an in-page
+    /// fragment to the top of the viewport.
+    ///
+    /// A block element usually owns no fragment of its own (the fragments
+    /// belong to the text runs inside it), so the search walks the subtree and
+    /// takes the topmost fragment found there.
+    pub fn anchor_y(&self, name: &[u8]) -> Option<i64> {
+        if name.is_empty() {
+            return None;
+        }
+        let mut node = 0u16;
+        let mut steps = 0usize;
+        let mut target = NIL;
+        while node != NIL && steps < self.dom.count + 1 {
+            steps += 1;
+            let nd = self.dom.node(node);
+            if !nd.is_text {
+                if !nd.id.is_empty() && self.dom.str(nd.id).as_bytes() == name {
+                    target = node;
+                    break;
+                }
+                if nd.tag == Tag::A
+                    && !nd.name.is_empty()
+                    && self.dom.str(nd.name).as_bytes() == name
+                {
+                    target = node;
+                    break;
+                }
+            }
+            node = self.dom.next_in_tree(node);
+        }
+        if target == NIL {
+            return None;
+        }
+        let mut best: Option<i64> = None;
+        let mut i = 0usize;
+        while i < self.frags.count && i < self.frags.items.len() {
+            let node = self.frags.items[i].node;
+            if node != NIL && self.in_subtree(node, target) {
+                let y = self.frags.items[i].rect.y as i64;
+                best = Some(match best {
+                    None => y,
+                    Some(prev) => prev.min(y),
+                });
+            }
+            i += 1;
+        }
+        best
+    }
+
+    /// True when `node` is `ancestor` or descends from it.
+    fn in_subtree(&self, node: u16, ancestor: u16) -> bool {
+        let mut cur = node;
+        let mut steps = 0usize;
+        while cur != NIL && cur != ancestor && steps < self.dom.count + 1 {
+            steps += 1;
+            cur = self.dom.node(cur).parent;
+        }
+        cur == ancestor
+    }
+
+    /// Scroll so the `#name` fragment is at the top of the page view.
+    /// `Some(true)` means the anchor existed and was honoured.
+    pub fn scroll_to_anchor(&mut self, name: &[u8]) -> bool {
+        match self.anchor_y(name) {
+            None => false,
+            Some(y) => {
+                self.vp.scroll_y = y.max(0) as i32;
+                self.clamp_scroll();
+                true
+            }
+        }
     }
 
     /// Resolve `href` (possibly relative) against `base`.
@@ -740,6 +844,7 @@ impl Engine {
                             if let Some(key) = image::decode(&buf[..got], &mut self.images) {
                                 attach_key(&mut self.frags, node, key);
                                 imap_add(node, key);
+                                set_relayout_dirty(true);
                                 self.dbg[0] += 1;
                             }
                         }
@@ -751,6 +856,12 @@ impl Engine {
             node = self.dom.next_in_tree(node);
         }
         self.dbg[7] = self.dbg[0];
+        // Local pictures are already decoded, so their boxes are known now;
+        // remote ones settle later through settle().
+        if relayout_dirty() {
+            set_relayout_dirty(false);
+            self.relayout_boxes();
+        }
         self.step_styles();
         self.step_images();
     }
@@ -786,6 +897,7 @@ impl Engine {
                         if let Some(key) = image::decode(&buf[..got], &mut self.images) {
                             attach_key(&mut self.frags, node, key);
                             imap_add(node, key);
+                            set_relayout_dirty(true);
                             self.dbg[0] += 1;
                             self.dbg[7] += 1;
                         }
@@ -887,6 +999,19 @@ fn sheets_done() -> bool {
 // A restyle rebuilds every fragment, which drops the image keys.  The map
 // remembers which picture belongs to which `<img>` node so they can be put
 // back without downloading anything again.
+
+/// Set when a picture arrived after layout, so the boxes need one more pass.
+static mut RELAYOUT_DIRTY: bool = false;
+
+fn relayout_dirty() -> bool {
+    unsafe { *core::ptr::addr_of!(RELAYOUT_DIRTY) }
+}
+
+fn set_relayout_dirty(dirty: bool) {
+    unsafe {
+        *core::ptr::addr_of_mut!(RELAYOUT_DIRTY) = dirty;
+    }
+}
 
 const IMG_MAP_MAX: usize = crate::web::MAX_IMAGES;
 static mut IMG_MAP: [(u16, u16); IMG_MAP_MAX] = [(0, 0); IMG_MAP_MAX];
@@ -1273,6 +1398,14 @@ pub fn resolve_url(base: &[u8], href: &[u8], out: &mut [u8; 512]) -> usize {
     if starts_with_ci(href, b"http://") || starts_with_ci(href, b"https://") {
         let n = href.len().min(out.len());
         out[..n].copy_from_slice(&href[..n]);
+        return n;
+    }
+    // A fragment-only href names a place in the current document, so it
+    // belongs to the current document: resolving it against the base URL would
+    // turn it into a second fetch of the very same page.
+    if href[0] == b'#' {
+        let n = base.len().min(out.len());
+        out[..n].copy_from_slice(&base[..n]);
         return n;
     }
     if href.starts_with(b"//") {

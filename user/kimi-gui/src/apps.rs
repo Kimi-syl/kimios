@@ -519,11 +519,16 @@ impl Browser {
     /// Advance the asynchronous page fetch. Returns true when the UI needs a
     /// repaint.
     pub fn poll(&mut self) -> bool {
+        // Pictures that arrived after the first layout get one reflow so
+        // attribute-less <img> boxes match their real size.
         // Pictures keep arriving after the page is up; each call starts or
         // finishes at most one download so the UI never stalls on an image.
         let eng = crate::web::engine::engine();
         let mut dirty = eng.step_styles().unwrap_or(false);
         dirty |= eng.step_images();
+        // A picture that arrived after layout may have changed the box around
+        // it, so the page gets one more layout pass once the queue is quiet.
+        dirty |= eng.settle();
         if !self.pending {
             return dirty;
         }
@@ -959,6 +964,27 @@ pub fn browser_touch_up(apps: &mut Apps, point: (i64, i64)) {
     {
         let engine = crate::web::engine::engine();
         if let Some(href) = engine.link_at(rect, point.0 as i32, point.1 as i32) {
+            // Copy the fragment out: the string borrows the document, and the
+            // scroll below needs the engine mutably.
+            let mut frag = [0u8; 64];
+            let mut frag_len = 0usize;
+            {
+                let raw = engine.dom.str(href).as_bytes();
+                if raw.len() > 1 && raw[0] == b'#' {
+                    frag_len = (raw.len() - 1).min(frag.len());
+                    frag[..frag_len].copy_from_slice(&raw[1..1 + frag_len]);
+                }
+            }
+            if frag_len > 0 {
+                // A same-page link: jump to the named element. Reloading the
+                // page here would throw away the reader's scroll position and
+                // cost a needless request.
+                if engine.scroll_to_anchor(&frag[..frag_len]) {
+                    browser.scroll_px = engine.vp.scroll_y as i64;
+                    browser.sync_engine();
+                }
+                return;
+            }
             len = engine.resolve(href, &mut target);
         }
     }
