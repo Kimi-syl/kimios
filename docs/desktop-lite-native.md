@@ -627,3 +627,21 @@ a non-PIE guest tries to map exactly there, which the loader correctly refuses
 | `tools/prepare_sysroot.py` | musl `resolv.conf` shim + CA bundle (still aarch64-only, see §8) |
 | `ios/host-harness/harness_apkg.c` | host `apkg` harness; `SYS_SYMLINK`; `build_sysroot.sh` |
 | `src/elf.rs`, `src/linux.rs` | QEMU-path loader/ABI (the port source; unchanged here) |
+
+## Running a Linux binary
+
+| How | What to type |
+| --- | --- |
+| KimiOS shell | `alpine usr/bin/hello [args]` or just `hello` when it is on the sysroot PATH |
+| Shell, resolved | `node`, `npm`, `python3` are looked up in the Alpine sysroot like any other command |
+| Android intent (automation) | `adb shell am start -n com.kimios.libos/.MainActivity --es linux usr/bin/hello --es arg "one two"` |
+
+The intent path runs the request on a background thread and logs
+`linux_run <path> exit=<code>`; the shell path streams the guest's stdout back
+into the Terminal.
+
+Two device-level caveats are worth knowing. The x86_64 loader refuses an aarch64
+image with `kimi-elf: cannot run <path>: guest ELF is aarch64, but this build can
+only run x86_64 Linux binaries`. And on Android, glibc's `pthread_create` dies
+because the seccomp policy traps `clone3` — a program that needs threads should
+be an Alpine/musl build, which uses `clone`.

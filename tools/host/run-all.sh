@@ -92,7 +92,16 @@ if [ -f "$HERE/harness_decoration.c" ]; then
     # reported one: underline=0 means the cascade worked.
 fi
 
+# In-page anchors: "#section" must scroll the document, not refetch it.
+if [ -f "$HERE/harness_anchor.c" ] && [ -f "$HERE/pages/anchor.html" ]; then
+    $CC -o "$HOME/harness-out/anchor" "$HERE/harness_anchor.c" "$FS" "$STUB" "$LIB" \
+        -lpthread -lm -static || { echo "LINK FAILED: anchor"; fail=1; }
+    echo "--- anchor"
+    qemu-aarch64-static "$HOME/harness-out/anchor" "$HERE/pages/anchor.html" || fail=1
+fi
+
 # Form controls: focus, type, submit, and the resulting URL.
+
 if [ -f "$HERE/harness_forms.c" ] && [ -f "$HERE/pages/form_submit.html" ]; then
     $CC -o "$HOME/harness-out/forms" "$HERE/harness_forms.c" "$FS" "$STUB" "$LIB" \
         -lpthread -lm -static || { echo "LINK FAILED: forms"; fail=1; }

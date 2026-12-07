@@ -18,6 +18,27 @@ Not a security boundary. Guest code executes in-process with the app's
 privileges. The pointer validation described below catches accidental bad
 pointers and malformed images; it does not stop hostile code.
 
+## Running a Windows program
+
+Three ways in, all of which end in the same `kimi_win32_run` call:
+
+| How | What to type |
+| --- | --- |
+| KimiOS shell (Terminal app, `kimi>`) | `win32 app.exe [args]` or `wine app.exe` |
+| Shell, by name | `hello.exe two words` — any command ending in `.exe` is routed to the Win32 loader |
+| Android intent (automation) | `adb shell am start -n com.kimios.libos/.MainActivity --es w32 /data/user/0/com.kimios.libos/files/disk/apps/hello.exe --es wargs "one two" --es dest files/disk/tmp/win32_out.txt` |
+
+The shell resolves a bare name against `/disk/apps/`, `/disk/`, and the Alpine
+sysroot's `/usr/bin`; an absolute `/disk/...` path is used as it stands. Program
+output arrives in `/disk/tmp/win32_out.txt` (the `dest` extra or `WIN32_OUT`
+constant), which the shell then prints; a negative exit code is a
+`KIMI_W32_ERR_*` loader error, so `[win32 error 8]` means "the guest crashed"
+rather than "the program returned 8".
+
+Staging a binary: `adb push app.exe /data/local/tmp/` then
+`adb shell "run-as com.kimios.libos cp /data/local/tmp/app.exe files/disk/apps/"`
+— the app's own `files/` directory is the only place it may read from.
+
 ## Layout
 
 | File | Role |
@@ -139,8 +160,16 @@ expects.
 
 * Stack: 1 MiB + one guard page; the guard page is `PROT_NONE` so a runaway
   guest gets a clean fault instead of corrupting host memory. The initial stack
-  pointer is 16-byte aligned with a zero return address, so entry returns into a
-  fault rather than into garbage.
+  pointer is 16-byte aligned, has a zero return address at the entry `%rsp` and
+  keeps 0x100 bytes of headroom below `StackBase`. The headroom is not optional:
+  a Windows x64 callee owns the 32-byte shadow space above its caller's return
+  address, so the first instructions of `main` (Windows 10 `sort.exe` does it at
+  `+0x114a`) store into `8/10h/18h/20h(%rsp)` of the frame they were called
+  with. Starting the guest flush against the top of the mapping makes those
+  stores fault where the page above the stack is unmapped (bionic, where they
+  recorded as `Segmentation fault at 0x<stack top>`, `pc` inside the guest's
+  CRT prologue) and silently corrupt the neighbouring mapping where something
+  happens to be mapped there (glibc).
 * TEB at `%gs:0` with the x64 layout the CRT reads: `ExceptionList` (0),
   `StackBase` 0x08, `StackLimit` 0x10, `Self` 0x30, `ClientId` pid/tid at
   0x40/0x48, `ThreadLocalStoragePointer` 0x58, `PEB` 0x60, `LastErrorValue` 0x68,
@@ -193,6 +222,16 @@ floating point varargs (they are duplicated in the integer slot).
 
 The same window is what a guest's own `va_list` points at, so
 `vprintf`/`vsnprintf` shims can forward it directly.
+
+Guest code is entered by an inline asm `call` in `call_guest`
+(`win32_process.c`), so the asm names every register the Windows ABI treats as
+volatile as clobbered: `rax` (the result), `rcx`, `rdx`, `rsi`, `rdi`,
+`r8`-`r11`, `xmm0`-`xmm15` and the flags. Leaving them out is not a style
+issue: the compiler kept the `kimi_w32_ctx *` live in `rcx` across the call,
+so the first guest that returned from its entry point instead of calling
+`ExitProcess` made the layer write through whatever the guest had left in
+`rcx` (`Segmentation fault at 0xee5`, `pc` in `kimi_process_enter`). Guests
+that `exit()` are invisible to this because they longjmp out of `call_guest`.
 
 ## kernel32 shims
 
