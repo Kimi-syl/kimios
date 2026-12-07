@@ -3332,6 +3332,34 @@ fn draw_home(
         screen.round_rect(122, music_y + screen.sy(76), (width - 190) * progress / 1000, 4, 2, RED());
     }
 
+    if ui.settings.pet && ui.folder_view.is_none() {
+        if ui.settings.pet3d {
+            // Finish a Marketplace avatar download wherever the user is, then
+            // activate it.
+            if pet3d::remote_busy() {
+                pet3d::poll_remote_install();
+            }
+            // Offscreen 3D render blitted 1:1 into the pet's rect.
+            let (px, py, wid, hgt) = pet3d_rect(width, height, y_offset);
+            let t = k::uptime_ms();
+            pet3d::update_pose(ui.pet.state(), (t as f32) * 0.001);
+            pet3d::update_expressions((t as f32) * 0.001);
+            // Gentle sway around the front instead of a constant spin, so the face stays visible.
+            let yaw = crate::k3d::sin((t as f32) * 0.0004) * 0.34
+                + pet3d::spin_yaw(t)
+                + pet3d::user_yaw();
+            pet3d::draw(screen, px, py, wid, hgt, yaw, 0.02);
+        } else if ui.pet.valid {
+            let (ax, ay) = ui.pet.clamped_anchor(
+                screen,
+                width - 46,
+                height - 128 + y_offset,
+                crate::theme::pet_size() as i64,
+            );
+            ui.pet.draw(screen, ax, ay);
+        }
+    }
+
     // App grid (persisted layout, edit-mode jiggle + drag).
     let (_, _, icon) = grid_metrics(height);
     let jiggle = if ui.edit_mode { ((k::uptime_ms() / 140) % 2) as i64 * 2 - 1 } else { 0 };
@@ -3421,33 +3449,6 @@ fn draw_home(
         }
     }
 
-    if ui.settings.pet && ui.folder_view.is_none() {
-        if ui.settings.pet3d {
-            // Finish a Marketplace avatar download wherever the user is, then
-            // activate it.
-            if pet3d::remote_busy() {
-                pet3d::poll_remote_install();
-            }
-            // Offscreen 3D render blitted 1:1 into the pet's rect.
-            let (px, py, wid, hgt) = pet3d_rect(width, height, y_offset);
-            let t = k::uptime_ms();
-            pet3d::update_pose(ui.pet.state(), (t as f32) * 0.001);
-            pet3d::update_expressions((t as f32) * 0.001);
-            // Gentle sway around the front instead of a constant spin, so the face stays visible.
-            let yaw = crate::k3d::sin((t as f32) * 0.0004) * 0.34
-                + pet3d::spin_yaw(t)
-                + pet3d::user_yaw();
-            pet3d::draw(screen, px, py, wid, hgt, yaw, 0.02);
-        } else if ui.pet.valid {
-            let (ax, ay) = ui.pet.clamped_anchor(
-                screen,
-                width - 46,
-                height - 128 + y_offset,
-                crate::theme::pet_size() as i64,
-            );
-            ui.pet.draw(screen, ax, ay);
-        }
-    }
     draw_home_indicator(screen);
 }
 
