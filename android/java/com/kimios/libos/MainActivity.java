@@ -125,6 +125,23 @@ public class MainActivity extends Activity
             }, "kimi-kpkg").start();
             return;
         }
+        final String w32exe = intent.getStringExtra("w32");
+        if (w32exe != null) {
+            final String w32args = intent.getStringExtra("arg");
+            final String w32out = intent.getStringExtra("dest");
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    String exe = w32exe.startsWith("/") ? w32exe
+                            : new java.io.File(getFilesDir(), "disk/" + w32exe).getAbsolutePath();
+                    String out = w32out == null ? "tmp/win32_out.txt" : w32out;
+                    String outPath = out.startsWith("/") ? out
+                            : new java.io.File(getFilesDir(), "disk/" + out).getAbsolutePath();
+                    int code = KimiWin32.run(exe, w32args == null ? "" : w32args, outPath);
+                    android.util.Log.i("KimiOS-guest", "win32_run " + exe + " exit=" + code);
+                }
+            }, "kimi-win32").start();
+            return;
+        }
         final String inst = intent.getStringExtra("install");
         if (inst != null) {
             final String dest = intent.getStringExtra("dest");

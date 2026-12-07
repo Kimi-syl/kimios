@@ -19,6 +19,8 @@
 /disk256.img
 /ios/host-harness/elftest/out/
 tools/__pycache__/
+tools/imagedec/target/
+tools/host/out/
 
 # iOS iSH dependency build artifacts (rebuilt by ios/deps/*.sh)
 ios/deps/ish/
@@ -27,3 +29,4 @@ ios/deps/rootfs/
 
 # OAuth client credentials for the VRoid Hub application. Never commit these.
 /.oauth-credentials.json
+tools/imagedec/fixtures/*.rgba

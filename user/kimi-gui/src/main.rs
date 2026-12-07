@@ -23,6 +23,7 @@ mod oauthflow;
 mod pet3d;
 mod sha256;
 mod vroid_dl;
+mod web;
 
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -865,6 +866,7 @@ fn gui_run() -> ! {
             ui.last_hub_poll_ms = now;
             dirty |= oauthflow::refresh_if_needed();
             dirty |= vroid_dl::poll();
+            dirty |= ui.apps.browser.poll();
         }
 
         if ui.scene == Scene::App(AppKind::Clock) {
@@ -1712,6 +1714,119 @@ pub extern "C" fn kimi_test_scroll(app: u64, events: u64, n: u64, out: u64) -> u
     out[2] = ui.osk as u64;
     out[3] = ui.scroll_accum as u64;
     apps::test_scroll(&ui.apps, kind)
+}
+
+/// Decode one image file with the browser engine's decoders.
+/// Returns `(w << 32) | (h << 16) | decoded_pixels_nonzero`, or 0 on failure.
+#[no_mangle]
+pub extern "C" fn kimi_test_image(path: u64) -> u64 {
+    let mut n = 0usize;
+    unsafe {
+        while *(path as *const u8).add(n) != 0 {
+            n += 1;
+        }
+    }
+    let Ok(p) = (unsafe {
+        core::str::from_utf8(core::slice::from_raw_parts(path as *const u8, n))
+    }) else {
+        return 0;
+    };
+    // `k::stat` yields (kind, size): kind 1 = file, 2 = directory.
+    let Some((kind, size)) = k::stat(p) else { return 0 };
+    if kind != 1 {
+        return 0;
+    }
+    let buf = crate::web::engine::image_buf();
+    let cap = buf.len().min(size as usize);
+    if cap == 0 {
+        return 0;
+    }
+    let Some(h) = k::open(p) else { return 0 };
+    let got = k::read_file(h, 0, &mut buf[..cap]);
+    k::close(h);
+    if got == 0 {
+        return 0;
+    }
+    let eng = crate::web::engine::engine();
+    eng.images.clear();
+    let Some(id) = crate::web::image::decode(&buf[..got], &mut eng.images) else {
+        return 0;
+    };
+    let Some(img) = eng.images.get(id) else { return 0 };
+    let (w, hh, off, npx) = (img.w, img.h, img.off, img.px);
+    let mut lit = 0u64;
+    let mut i = 0usize;
+    while i < npx as usize {
+        if eng.images.px[off as usize + i] != 0 {
+            lit += 1;
+        }
+        i += 1;
+    }
+    ((w as u64) << 32) | ((hh as u64) << 16) | (lit.min(0xffff))
+}
+
+/// Numbers describing the last page rendered by `kimi_test_render_page`:
+/// `(decoded_images << 32) | (frags << 16) | image_frags_with_pixels`.
+#[no_mangle]
+pub extern "C" fn kimi_test_page_info() -> u64 {
+    let e = crate::web::engine::engine();
+    let mut with_px = 0u64;
+    let mut i = 0usize;
+    while i < e.frags.count {
+        let f = &e.frags.items[i];
+        if f.kind == crate::web::FragKind::Image && f.img != 0 {
+            with_px += 1;
+        }
+        i += 1;
+    }
+    ((e.images.count as u64) << 32) | ((e.frags.count as u64) << 16) | with_px
+}
+
+/// Image-pipeline counters of the last rendered page, one byte each:
+/// nodes visited / img tags / non-empty src / resolved / local path / decoded.
+#[no_mangle]
+pub extern "C" fn kimi_test_page_dbg() -> u64 {
+    let e = crate::web::engine::engine();
+    let mut v = 0u64;
+    let mut i = 0usize;
+    while i < 8 {
+        let c = e.dbg[i].min(255) as u64;
+        v |= c << (i * 8);
+        i += 1;
+    }
+    v
+}
+
+/// Render one HTML document through the real Browser app and copy the
+/// 480x800 logical framebuffer out as `u32` XRGB pixels. Host render tests
+/// only; returns the number of bytes written (0 when `cap` is too small).
+#[no_mangle]
+pub extern "C" fn kimi_test_render_page(html: u64, len: u64, base: u64, out: u64, cap: u64) -> u64 {
+    static mut PAGE_FB: [u32; (480 * 800) as usize] = [0; (480 * 800) as usize];
+    const W: u64 = 480;
+    const H: u64 = 800;
+    if cap < W * H * 4 || html == 0 {
+        return 0;
+    }
+    let mut blen = 0usize;
+    unsafe {
+        while *(base as *const u8).add(blen) != 0 {
+            blen += 1;
+        }
+    }
+    let base_s = unsafe { core::str::from_utf8(core::slice::from_raw_parts(base as *const u8, blen)) }
+        .unwrap_or("file:///disk/preview.html");
+    let bytes = unsafe { core::slice::from_raw_parts(html as *const u8, len as usize) };
+    let screen = Screen::new(core::ptr::addr_of_mut!(PAGE_FB) as u64, W, H, W * 4);
+    let mut ui = Ui::new(screen.width(), screen.height());
+    ui.scene = Scene::App(AppKind::Browser);
+    apps::test_seed(&mut ui.apps, AppKind::Browser);
+    ui.apps.browser.preview(bytes, base_s);
+    let clock = [0, 2026, 1, 1, 0, 0, 0];
+    render(&screen, &mut ui, clock);
+    let dst = unsafe { core::slice::from_raw_parts_mut(out as *mut u32, (W * H) as usize) };
+    dst.copy_from_slice(unsafe { &*core::ptr::addr_of!(PAGE_FB) });
+    W * H * 4
 }
 
 fn handle(screen: &Screen, ui: &mut Ui, event: k::InputEvent, clock: [u64; 7]) -> bool {

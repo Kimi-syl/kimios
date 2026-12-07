@@ -598,6 +598,69 @@ static uint64_t fs_linux_run(uint64_t a0) {
     rq->out_len = olen; rq->code = (uint64_t)code;
     return (uint64_t)code;
 }
+// SYS 64: run a Win32 PE32+ image with the kernel32/msvcrt shim layer.
+// Request: { exe_ptr, exe_len, args_ptr, args_len, out_ptr, out_len, code }.
+// `exe` is a /disk path or a sysroot-relative name; `out` is a /disk file that
+// receives the guest's stdout+stderr. `code` gets the guest exit status (or a
+// negative KIMI_W32_ERR_* value).
+struct win32_run_req {
+    uint64_t exe_ptr, exe_len, args_ptr, args_len, out_ptr, out_len, code;
+};
+
+extern int kimi_win32_run(const char *exe, int argc, char **argv, FILE *out, char *err,
+                          size_t errlen);
+extern int kimi_split_cmdline(const char *args, char ***argv_out, int *argc_out);
+extern void kimi_free_argv(char **argv, int argc);
+
+static uint64_t fs_win32_run(uint64_t a0) {
+    struct win32_run_req *rq = (struct win32_run_req *)a0;
+    char exe[512], arg[4096], out[512];
+    str_arg(rq->exe_ptr, rq->exe_len, exe, sizeof exe);
+    str_arg(rq->args_ptr, rq->args_len, arg, sizeof arg);
+    str_arg(rq->out_ptr, rq->out_len, out, sizeof out);
+    if (!exe[0]) return ERROR;
+    char path[600];
+    if (!strncmp(exe, "/disk/", 6)) {
+        const char *rel = exe + 6;
+        if (!*rel || !safe_rel(rel)) return ERROR;
+        disk_path(rel, path, sizeof path);
+    } else if (exe[0] == '/') {
+        // Absolute path that is already on the device filesystem (e.g. the
+        // app's own files dir passed in by MainActivity).
+        snprintf(path, sizeof path, "%s", exe);
+    } else {
+        snprintf(path, sizeof path, "%s/alpine/root/%s", diskRoot, exe);
+    }
+    char outpath[600] = "";
+    FILE *fp = NULL;
+    if (out[0]) {
+        if (!strncmp(out, "/disk/", 6)) {
+            if (!safe_rel(out + 6)) return ERROR;
+            disk_path(out + 6, outpath, sizeof outpath);
+        } else if (out[0] == '/') {
+            snprintf(outpath, sizeof outpath, "%s", out);
+        } else {
+            return ERROR;
+        }
+        fp = fopen(outpath, "wb");
+        if (!fp) return ERROR;
+    } else {
+        fp = fopen("/dev/null", "wb");
+        if (!fp) return ERROR;
+    }
+    char **argv = NULL;
+    int argc = 0;
+    if (arg[0]) kimi_split_cmdline(arg, &argv, &argc);
+    char err[512];
+    err[0] = 0;
+    int rc = kimi_win32_run(path, argc, argv, fp, err, sizeof err);
+    fclose(fp);
+    kimi_free_argv(argv, argc);
+    rq->code = (uint64_t)(int64_t)rc;
+    if (rc < 0) LOG("win32_run %s -> %d (%s)", path, rc, err);
+    return 0;
+}
+
 // SYS 57: start async download to /disk/<dest> (progress via SYS 58).
 static uint64_t fs_fetch_async(const char *url, const char *dest) {
     if (strncmp(dest, "/disk/", 6)) return ERROR;
@@ -605,6 +668,7 @@ static uint64_t fs_fetch_async(const char *url, const char *dest) {
     if (!safe_rel(rel)) return ERROR;
     char p[512]; disk_path(rel, p, sizeof p);
     if (!g_bridge || !g_fetch_async_mid) return ERROR;
+    LOG("fetchAsync url='%s' dest='%s'", url, p);
     int attached = 0; JNIEnv *env = gui_env(&attached);
     if (!env) return ERROR;
     jstring ju = (*env)->NewStringUTF(env, url);
@@ -1424,6 +1488,7 @@ uint64_t kimi_host_syscall(uint64_t n, uint64_t a0, uint64_t a1, uint64_t a2, ui
                              rq->cp, rq->cl, rq->np, rq->nl, rq->vp, rq->vl);
     }
     case 63: return fs_fetch_ex(a0, a1, a2); // SYS_FETCH_EX
+    case 64: return fs_win32_run(a0);        // SYS_WIN32_RUN
     default: LOG("unhandled syscall %llu", (unsigned long long)n); return ERROR;
     }
 }

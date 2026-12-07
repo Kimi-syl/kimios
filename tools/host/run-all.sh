@@ -1,0 +1,81 @@
+#!/bin/bash
+# Link and run every host harness in this directory under qemu.
+#
+#   tools/host/run-all.sh [render-page.html] [render-out.ppm]
+#
+# Requires: tools/host/build-host-lib.sh to have produced $HOME/libkimi_gui.a,
+# aarch64-linux-gnu-gcc with the fedora sysroot, and qemu-aarch64-static.
+set -u
+export HOME=${HOME:-/home/kimi}
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+LIB=$HOME/libkimi_gui.a
+SYSROOT=/usr/aarch64-redhat-linux/sys-root/fc44
+CC="aarch64-linux-gnu-gcc --sysroot=$SYSROOT -fno-link-libatomic -O2"
+STUB=$HERE/rust_eh_stub.c
+FS=$HERE/kimi_host_fs.c
+PAGE=${1:-$HERE/pages/page_test.html}
+OUT=${2:-$HERE/out/page_test.ppm}
+ROOT=${3:-$HERE/kimiroot}
+
+[ -f "$LIB" ] || { echo "MISSING $LIB (run build-host-lib.sh)"; exit 2; }
+[ -f "$STUB" ] || { echo 'void rust_eh_personality(void) {}' > "$STUB"; }
+
+fail=0
+mkdir -p "$HOME/harness-out" "$ROOT" "$(dirname "$OUT")"
+
+# Harnesses that need the syscall bridge (they may still touch /disk).
+for name in oauth_checks; do
+    src=$HERE/harness_$name.c
+    [ -f "$src" ] || continue
+    $CC -o "$HOME/harness-out/$name" "$src" "$FS" "$STUB" "$LIB" -lpthread -lm -static || {
+        echo "LINK FAILED: $name"; fail=1; continue; }
+    echo "--- $name"
+    qemu-aarch64-static "$HOME/harness-out/$name" || fail=1
+done
+
+# Harnesses that bring their own filesystem bridge.
+for name in gunzip_file model_load; do
+    src=$HERE/harness_$name.c
+    [ -f "$src" ] || continue
+    $CC -o "$HOME/harness-out/$name" "$src" "$STUB" "$LIB" -lpthread -lm -static || {
+        echo "LINK FAILED: $name"; fail=1; continue; }
+    echo "--- $name"
+    qemu-aarch64-static "$HOME/harness-out/$name" || fail=1
+done
+
+# Harnesses that read /disk through the shared bridge.
+for name in ui_scroll; do
+    src=$HERE/harness_$name.c
+    [ -f "$src" ] || continue
+    $CC -o "$HOME/harness-out/$name" "$src" "$FS" "$STUB" "$LIB" -lpthread -lm -static || {
+        echo "LINK FAILED: $name"; fail=1; continue; }
+    echo "--- $name"
+    qemu-aarch64-static "$HOME/harness-out/$name" || fail=1
+done
+
+# Image decoder checks (needs the generated fixtures).
+if [ -f "$HERE/harness_image.c" ]; then
+    $CC -o "$HOME/harness-out/image" "$HERE/harness_image.c" "$FS" "$STUB" "$LIB" \
+        -lpthread -lm -static || { echo "LINK FAILED: image"; fail=1; }
+    echo "--- image"
+    qemu-aarch64-static "$HOME/harness-out/image" "$ROOT" \
+        img1.png img2.jpg img3.png img4.gif || fail=1
+    # A missing file must be rejected (the harness exits non-zero).
+    if qemu-aarch64-static "$HOME/harness-out/image" "$ROOT" nope.png >/dev/null 2>&1; then
+        echo "FAIL: nope.png was accepted"; fail=1
+    else
+        echo "nope.png rejected as expected"
+    fi
+fi
+
+# Page render (the browser engine end to end).
+if [ -f "$HERE/harness_page_render.c" ] && [ -f "$PAGE" ]; then
+    $CC -o "$HOME/harness-out/render" "$HERE/harness_page_render.c" "$FS" "$STUB" "$LIB" \
+        -lpthread -lm -static || { echo "LINK FAILED: render"; fail=1; }
+    echo "--- render $PAGE"
+    qemu-aarch64-static "$HOME/harness-out/render" "$PAGE" "$OUT" "$ROOT" || fail=1
+fi
+
+echo "HARNESS_EXIT=$fail"
+exit $fail

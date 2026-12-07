@@ -283,46 +283,46 @@ pub struct Terminal {
     tui: bool,
 }
 
-const BROWSER_WIDTH: usize = 50;
-const BROWSER_LINES: usize = 90;
-const BROWSER_BODY: usize = 8000;
-
 const WEB_X0: i64 = 20;
 const WEB_Y0: i64 = 196;
 const WEB_X1: i64 = 460;
 const WEB_Y1: i64 = 700;
+/// Height of one scroll row. The shared drag/keyboard helpers work in rows;
+/// the page itself scrolls in pixels and stays in sync with this.
+const BROWSER_ROW: usize = 14;
+const BROWSER_ROWS_VISIBLE: usize = 34;
+const BROWSER_HISTORY: usize = 8;
+const BROWSER_HOME: &str = "example.com";
+/// URL handed to the browser at launch (`kimi <url>`-style deep link).
+const WEB_BOOT: &str = "/disk/web_boot.txt";
 
 pub struct Browser {
     url: [u8; 128],
     url_len: usize,
     editing: bool,
-    lines: [[u8; BROWSER_WIDTH]; BROWSER_LINES],
-    line_len: [u8; BROWSER_LINES],
-    line_count: usize,
+    /// Scroll position in rows of `BROWSER_ROW` px (mirror of `scroll_px`).
     scroll: usize,
-    status: [u8; 64],
+    scroll_px: i64,
+    status: [u8; 96],
     status_len: usize,
     title: [u8; 64],
     title_len: usize,
-    web_ok: bool,
-    web_started: bool,
     loaded: bool,
-    last_seq: u64,
-    last_force_ms: u64,
-    fbw: i64,
-    fbh: i64,
-    stride: i64,
-    rx: i64,
-    ry: i64,
-    rw: i64,
-    rh: i64,
-    page_url: [u8; 256],
-    page_url_len: usize,
-    page_title: [u8; 96],
-    page_title_len: usize,
+    web_ok: bool,
     can_back: bool,
     can_fwd: bool,
     touch_active: bool,
+    line_count: usize,
+    hist: [[u8; 128]; BROWSER_HISTORY],
+    hist_len: [u8; BROWSER_HISTORY],
+    hist_at: usize,
+    hist_count: usize,
+    drag_y: i64,
+    drag_total: i64,
+    /// An asynchronous page fetch is in flight.
+    pending: bool,
+    pending_ms: u64,
+    pending_push: bool,
 }
 
 impl Browser {
@@ -331,38 +331,36 @@ impl Browser {
             url: [0u8; 128],
             url_len: 0,
             editing: true,
-            lines: [[0u8; BROWSER_WIDTH]; BROWSER_LINES],
-            line_len: [0u8; BROWSER_LINES],
-            line_count: 0,
             scroll: 0,
-            status: [0u8; 64],
+            scroll_px: 0,
+            status: [0u8; 96],
             status_len: 0,
             title: [0u8; 64],
             title_len: 0,
-            web_ok: false,
-            web_started: false,
             loaded: false,
-            last_seq: 0,
-            last_force_ms: 0,
-            fbw: 0,
-            fbh: 0,
-            stride: 0,
-            rx: 0,
-            ry: 0,
-            rw: 0,
-            rh: 0,
-            page_url: [0u8; 256],
-            page_url_len: 0,
-            page_title: [0u8; 96],
-            page_title_len: 0,
+            web_ok: false,
             can_back: false,
             can_fwd: false,
             touch_active: false,
+            line_count: 0,
+            hist: [[0u8; 128]; BROWSER_HISTORY],
+            hist_len: [0u8; BROWSER_HISTORY],
+            hist_at: 0,
+            hist_count: 0,
+            drag_y: 0,
+            drag_total: 0,
+            pending: false,
+            pending_ms: 0,
+            pending_push: false,
         };
-        let default = b"example.com";
-        browser.url[..default.len()].copy_from_slice(default);
-        browser.url_len = default.len();
+        browser.set_url(BROWSER_HOME);
         browser
+    }
+
+    fn set_url(&mut self, url: &str) {
+        let n = url.len().min(self.url.len());
+        self.url[..n].copy_from_slice(&url.as_bytes()[..n]);
+        self.url_len = n;
     }
 
     fn set_status(&mut self, text: &str) {
@@ -371,88 +369,280 @@ impl Browser {
         self.status_len = length;
     }
 
-    fn init_web(&mut self) {
-        if self.web_started {
-            return;
-        }
-        self.web_started = true;
-        let Some((w, h, stride, _)) = k::fb_info() else {
-            return;
-        };
-        self.fbw = w as i64;
-        self.fbh = h as i64;
-        self.stride = (stride / 4) as i64;
-        self.rx = WEB_X0 * self.fbw / 480;
-        self.ry = WEB_Y0 * self.fbh / 800;
-        self.rw = WEB_X1 * self.fbw / 480 - self.rx;
-        self.rh = WEB_Y1 * self.fbh / 800 - self.ry;
-        if self.rw <= 0 || self.rh <= 0 || self.stride < self.fbw {
-            return;
-        }
-        self.web_ok = k::web_init(self.rw as u32, self.rh as u32);
-    }
-
     fn open(&mut self) {
-        self.init_web();
-        if self.web_ok {
-            k::web_resume();
-            self.editing = false;
-            if !self.loaded {
-                self.loaded = true;
-                if !k::web_load("https://example.com") {
-                    self.web_ok = false;
+        self.editing = false;
+        if self.loaded {
+            return;
+        }
+        self.loaded = true;
+        // A page handed to the OS at launch: `/disk/web_boot.txt` holds its URL.
+        // `k::stat` yields (kind, size): kind 1 = file, 2 = directory.
+        if let Some((kind, size)) = k::stat(WEB_BOOT) {
+            let size = if kind == 1 { size as usize } else { 0 };
+            if size > 0 && size < 512 {
+                let mut buf = [0u8; 512];
+                if let Some(handle) = k::open(WEB_BOOT) {
+                    let got = k::read_file(handle, 0, &mut buf[..size]);
+                    k::close(handle);
+                    let _ = k::unlink(WEB_BOOT);
+                    if let Ok(text) = core::str::from_utf8(&buf[..got]) {
+                        let target = text.trim();
+                        if !target.is_empty() {
+                            let mut copy = [0u8; 512];
+                            let n = target.len().min(copy.len());
+                            copy[..n].copy_from_slice(&target.as_bytes()[..n]);
+                            let again = core::str::from_utf8(&copy[..n]).unwrap_or("");
+                            if !again.is_empty() {
+                                self.load_url(again, true);
+                                return;
+                            }
+                        }
+                    }
                 }
             }
         }
-        if !self.web_ok {
-            self.editing = self.line_count == 0;
+        self.set_status("Type an address, then GO");
+    }
+
+    fn content(&self) -> crate::web::Rect {
+        crate::web::Rect {
+            x: WEB_X0 as i32,
+            y: WEB_Y0 as i32,
+            w: (WEB_X1 - WEB_X0) as i32,
+            h: (WEB_Y1 - WEB_Y0) as i32,
         }
     }
 
-    fn sync_meta(&mut self) {
-        if !self.web_ok {
+    /// Fetch and render `url`, then record it in the history.
+    ///
+    /// Local files render synchronously (a disk read is microseconds); network
+    /// pages are fetched asynchronously and rendered by `poll` so a slow site
+    /// cannot freeze the UI.
+    fn load_url(&mut self, url: &str, push_history: bool) {
+        self.set_status("Loading...");
+        self.scroll = 0;
+        self.scroll_px = 0;
+        let mut norm = [0u8; 512];
+        let n = crate::web::engine::normalize_url(url, &mut norm);
+        if n == 0 {
+            self.set_status("Enter an address");
             return;
         }
-        self.page_url_len = k::web_url(&mut self.page_url).min(self.page_url.len());
-        self.page_title_len = k::web_title(&mut self.page_title).min(self.page_title.len());
-        self.can_back = k::web_can_back();
-        self.can_fwd = k::web_can_forward();
+        let Ok(target) = core::str::from_utf8(&norm[..n]) else {
+            self.set_status("Enter an address");
+            return;
+        };
+        self.set_url(&target[..target.len().min(self.url.len())]);
+        if crate::web::engine::is_local(target) {
+            self.load_local(target, push_history);
+            return;
+        }
+        let dest = crate::web::engine::PAGE_TMP;
+        if !k::fetch_async(target, dest) {
+            self.set_status("Could not start the request");
+            return;
+        }
+        self.pending = true;
+        self.pending_ms = k::uptime_ms();
+        self.pending_push = push_history;
     }
 
-    fn local_point(&self, point: (i64, i64)) -> (u32, u32) {
-        let x = point.0 * self.fbw / 480 - self.rx;
-        let y = point.1 * self.fbh / 800 - self.ry;
-        (
-            x.clamp(0, self.rw - 1) as u32,
-            y.clamp(0, self.rh - 1) as u32,
-        )
+    /// Render a `/disk/...` or `file://` document without a network round trip.
+    fn load_local(&mut self, url: &str, push_history: bool) {
+        let rect = self.content();
+        let ok = crate::web::engine::engine().load(url, rect.w, rect.h);
+        self.web_ok = ok;
+        if !ok {
+            let text = crate::web::engine::engine().status_str();
+            self.set_status(text);
+            return;
+        }
+        if push_history {
+            self.push_history(url);
+        }
+        self.history_changed();
     }
 
-    fn blit(&self, bottom_app: i64) -> i64 {
-        if !self.web_ok {
-            return 0;
+    /// Advance the asynchronous page fetch. Returns true when the UI needs a
+    /// repaint.
+    pub fn poll(&mut self) -> bool {
+        if !self.pending {
+            return false;
         }
-        let Some(src) = k::web_buf() else {
-            return 0;
-        };
-        let Some(dst) = k::fb_back() else {
-            return 0;
-        };
-        let mut h = self.rh;
-        if bottom_app < WEB_Y1 {
-            h = (bottom_app * self.fbh / 800 - self.ry).clamp(0, self.rh);
+        let mut progress = [0u64; 3];
+        if !k::fetch_progress(&mut progress) {
+            return false;
         }
-        blit_rgba_to_xrgb(
-            src,
-            self.rw,
-            h,
-            dst as *mut u32,
-            self.stride,
-            self.rx,
-            self.ry,
-            self.fbw,
-            self.fbh,
-        )
+        match progress[2] {
+            2 => {
+                self.pending = false;
+                let mut buf = crate::web::engine::page_buf();
+                let got = crate::web::engine::read_local(crate::web::engine::PAGE_TMP, buf);
+                if got == 0 {
+                    self.set_status("Could not read the page");
+                    return true;
+                }
+                let rect = self.content();
+                let mut url = [0u8; 128];
+                let n = self.url_len.min(url.len());
+                url[..n].copy_from_slice(&self.url[..n]);
+                let target = core::str::from_utf8(&url[..n]).unwrap_or("");
+                let ok =
+                    crate::web::engine::engine().render_document(&buf[..got], target, rect.w, rect.h);
+                self.web_ok = ok;
+                if !ok {
+                    self.set_status("Could not parse the page");
+                    return true;
+                }
+                if self.pending_push {
+                    self.push_history(target);
+                }
+                self.history_changed();
+                true
+            }
+            3 => {
+                self.pending = false;
+                self.set_status("Could not load the page");
+                true
+            }
+            _ => {
+                if k::uptime_ms().saturating_sub(self.pending_ms) > 60_000 {
+                    self.pending = false;
+                    self.set_status("Timed out - check the connection");
+                    return true;
+                }
+                false
+            }
+        }
+    }
+
+    /// Common post-navigation bookkeeping (history flags, title, scrollbar).
+    fn history_changed(&mut self) {
+        self.sync_engine();
+        let title = crate::web::engine::engine().title_str();
+        self.set_status(title);
+        self.loaded = true;
+    }
+
+    /// Render a document that is already in memory. Used by the host render
+    /// harness and by the built-in start page, never by ordinary navigation.
+    pub fn preview(&mut self, bytes: &[u8], base: &str) {
+        let rect = self.content();
+        self.loaded = true;
+        self.editing = false;
+        self.scroll = 0;
+        self.scroll_px = 0;
+        let ok = crate::web::engine::engine().render_document(bytes, base, rect.w, rect.h);
+        self.web_ok = ok;
+        if !ok {
+            self.set_status("Could not parse the page");
+            return;
+        }
+        self.set_url(base);
+        self.push_history(base);
+        self.sync_engine();
+        let title = crate::web::engine::engine().title_str();
+        let n = title.len().min(self.status.len());
+        self.status[..n].copy_from_slice(&title.as_bytes()[..n]);
+        self.status_len = n;
+    }
+
+    fn push_history(&mut self, url: &str) {
+        let n = url.len().min(128);
+        if self.hist_count < BROWSER_HISTORY {
+            self.hist[self.hist_count][..n].copy_from_slice(&url.as_bytes()[..n]);
+            self.hist_len[self.hist_count] = n as u8;
+            self.hist_count += 1;
+            self.hist_at = self.hist_count - 1;
+        } else {
+            let mut i = 1usize;
+            while i < BROWSER_HISTORY {
+                self.hist[i - 1] = self.hist[i];
+                self.hist_len[i - 1] = self.hist_len[i];
+                i += 1;
+            }
+            self.hist[BROWSER_HISTORY - 1][..n].copy_from_slice(&url.as_bytes()[..n]);
+            self.hist_len[BROWSER_HISTORY - 1] = n as u8;
+            self.hist_at = BROWSER_HISTORY - 1;
+        }
+    }
+
+    /// Pull page-derived state (document height, title) out of the engine.
+    fn sync_engine(&mut self) {
+        let engine = crate::web::engine::engine();
+        self.web_ok = engine.ok;
+        self.can_back = self.hist_at > 0;
+        self.can_fwd = self.hist_at + 1 < self.hist_count;
+        let title = engine.title_str();
+        let n = title.len().min(self.title.len());
+        self.title[..n].copy_from_slice(&title.as_bytes()[..n]);
+        self.title_len = n;
+        let height = engine.frags.height.max(0) as usize;
+        self.line_count = height / BROWSER_ROW + 1;
+        let max = engine.max_scroll() as i64;
+        if self.scroll_px > max {
+            self.scroll_px = max;
+        }
+        if self.scroll_px < 0 {
+            self.scroll_px = 0;
+        }
+        self.scroll = (self.scroll_px / BROWSER_ROW as i64) as usize;
+        engine.vp.scroll_y = self.scroll_px as i32;
+    }
+
+    fn set_scroll_px(&mut self, px: i64) {
+        let engine = crate::web::engine::engine();
+        let max = engine.max_scroll() as i64;
+        self.scroll_px = px.clamp(0, max);
+        self.scroll = (self.scroll_px / BROWSER_ROW as i64) as usize;
+        engine.vp.scroll_y = self.scroll_px as i32;
+    }
+
+    fn scroll_rows(&mut self, rows: i64) {
+        let delta = rows * BROWSER_ROW as i64;
+        self.set_scroll_px(self.scroll_px + delta);
+    }
+
+    fn back(&mut self) {
+        if self.hist_at == 0 {
+            return;
+        }
+        self.hist_at -= 1;
+        self.load_history();
+    }
+
+    fn forward(&mut self) {
+        if self.hist_at + 1 >= self.hist_count {
+            return;
+        }
+        self.hist_at += 1;
+        self.load_history();
+    }
+
+    fn load_history(&mut self) {
+        let len = self.hist_len[self.hist_at] as usize;
+        let mut url = [0u8; 128];
+        let n = len.min(url.len());
+        url[..n].copy_from_slice(&self.hist[self.hist_at][..n]);
+        if let Ok(text) = core::str::from_utf8(&url[..n]) {
+            let mut copy = [0u8; 128];
+            copy[..n].copy_from_slice(&url[..n]);
+            if let Ok(again) = core::str::from_utf8(&copy[..n]) {
+                let _ = text;
+                self.load_url(again, false);
+            }
+        }
+        self.can_back = self.hist_at > 0;
+        self.can_fwd = self.hist_at + 1 < self.hist_count;
+    }
+
+    fn reload(&mut self) {
+        let mut url = [0u8; 128];
+        let n = self.url_len.min(url.len());
+        url[..n].copy_from_slice(&self.url[..n]);
+        if let Ok(text) = core::str::from_utf8(&url[..n]) {
+            self.load_url(text, false);
+        }
     }
 }
 
@@ -460,8 +650,8 @@ fn in_web_content(point: (i64, i64)) -> bool {
     point.0 >= WEB_X0 && point.0 < WEB_X1 && point.1 >= WEB_Y0 && point.1 < WEB_Y1
 }
 
-/// Bounds-checked RGBA??豏B blit of a sw?sh source into the back buffer at
-/// (dx,dy); clips to max_w?max_h. Returns the number of rows written.
+/// Bounds-checked blit of an `0xRRGGBBAA` source into the back buffer at
+/// (dx,dy); clips to max_w x max_h. Returns the number of rows written.
 pub fn blit_rgba_to_xrgb(
     src: *const u8,
     sw: i64,
@@ -498,73 +688,34 @@ pub fn blit_rgba_to_xrgb(
     h
 }
 
-pub fn browser_pause(apps: &mut Apps) {
-    let browser = &mut apps.browser;
-    if browser.web_ok {
-        if browser.touch_active {
-            k::web_touch(0, 0, 3);
-            browser.touch_active = false;
-        }
-        k::web_pause();
-    }
-}
+pub fn browser_pause(_apps: &mut Apps) {}
 
 pub fn browser_resume(apps: &mut Apps) {
-    if apps.browser.web_ok {
-        k::web_resume();
-    }
+    apps.browser.sync_engine();
 }
 
 pub fn browser_can_back(apps: &Apps) -> bool {
-    apps.browser.web_ok && apps.browser.can_back
+    apps.browser.hist_at > 0
 }
 
 pub fn browser_web_back(apps: &mut Apps) {
-    if apps.browser.web_ok && apps.browser.can_back {
-        k::web_back();
-        apps.browser.set_status("Back");
-    }
+    apps.browser.back();
 }
 
-/// Per-frame WebView pull while the Browser window is visible. Blits a new
-/// stable frame into the content rect and presents it. Returns true on blit.
-pub fn browser_frame(apps: &mut Apps, osk: bool) -> bool {
-    let browser = &mut apps.browser;
-    if !browser.web_ok {
-        return false;
-    }
-    let now = k::uptime_ms();
-    let force = now.saturating_sub(browser.last_force_ms) >= 100;
-    if force {
-        browser.last_force_ms = now;
-    }
-    let seq = k::web_render(force);
-    if seq == 0 || seq & 1 != 0 || seq == browser.last_seq {
-        return false;
-    }
-    browser.last_seq = seq;
-    browser.sync_meta();
-    let bottom = if osk { crate::keyboard::TOP } else { WEB_Y1 };
-    let h = browser.blit(bottom);
-    if h > 0 {
-        k::fb_present(
-            browser.rx as u64,
-            browser.ry as u64,
-            (browser.rx + browser.rw) as u64,
-            (browser.ry + h) as u64,
-        );
-    }
-    true
+/// The engine paints in-process, so there is no per-frame WebView pull.
+pub fn browser_frame(_apps: &mut Apps, _osk: bool) -> bool {
+    false
 }
 
 pub fn browser_touch_down(apps: &mut Apps, point: (i64, i64)) -> bool {
-    let browser = &mut apps.browser;
-    if !browser.web_ok || browser.touch_active || !in_web_content(point) {
+    if !in_web_content(point) {
         return false;
     }
-    let (x, y) = browser.local_point(point);
-    browser.touch_active = k::web_touch(x, y, 0);
-    browser.touch_active
+    let browser = &mut apps.browser;
+    browser.touch_active = true;
+    browser.drag_y = point.1;
+    browser.drag_total = 0;
+    true
 }
 
 pub fn browser_touch_move(apps: &mut Apps, point: (i64, i64)) {
@@ -572,13 +723,14 @@ pub fn browser_touch_move(apps: &mut Apps, point: (i64, i64)) {
     if !browser.touch_active {
         return;
     }
-    let (x, y) = browser.local_point(point);
-    if !in_web_content(point) {
-        browser.touch_active = false;
-        k::web_touch(x, y, 3);
+    let dy = point.1 - browser.drag_y;
+    if dy == 0 {
         return;
     }
-    k::web_touch(x, y, 2);
+    browser.drag_y = point.1;
+    browser.drag_total += dy.abs();
+    let target = browser.scroll_px - dy;
+    browser.set_scroll_px(target);
 }
 
 pub fn browser_touch_up(apps: &mut Apps, point: (i64, i64)) {
@@ -587,8 +739,28 @@ pub fn browser_touch_up(apps: &mut Apps, point: (i64, i64)) {
         return;
     }
     browser.touch_active = false;
-    let (x, y) = browser.local_point(point);
-    k::web_touch(x, y, 1);
+    let dragged = browser.drag_total;
+    browser.drag_total = 0;
+    if dragged > 12 || !in_web_content(point) {
+        return;
+    }
+    let rect = browser.content();
+    let mut target = [0u8; 512];
+    let len = {
+        let engine = crate::web::engine::engine();
+        match engine.link_at(rect, point.0 as i32, point.1 as i32) {
+            Some(href) => engine.resolve(href, &mut target),
+            None => 0,
+        }
+    };
+    if len == 0 {
+        return;
+    }
+    let mut url = [0u8; 512];
+    url[..len].copy_from_slice(&target[..len]);
+    if let Ok(text) = core::str::from_utf8(&url[..len]) {
+        browser.load_url(text, true);
+    }
 }
 
 pub struct ApkApp {
@@ -1755,10 +1927,71 @@ fn terminal_run(apps: &mut Apps) {
     let cnt = k::capture_take(&mut buf);
     k::capture_end();
     if cnt > 0 {
-        t.vt.feed(&buf[..cnt]);
+        // Command output is not going through a tty, so plain "\n" has to be
+        // turned into "\r\n" the way a cooked-mode terminal would, otherwise
+        // every line would start where the previous one ended.
+        let mut out = [0u8; 16384];
+        let mut n = 0usize;
+        let mut prev = 0u8;
+        for &b in &buf[..cnt] {
+            if b == b'\n' && prev != b'\r' {
+                if n + 1 < out.len() {
+                    out[n] = b'\r';
+                    out[n + 1] = b'\n';
+                    n += 2;
+                }
+            } else if n < out.len() {
+                out[n] = b;
+                n += 1;
+            }
+            prev = b;
+        }
+        t.vt.feed(&out[..n]);
     }
     if cnt == 0 || buf[cnt - 1] != b'\n' {
         t.vt.feed(b"\r\n");
+    }
+}
+
+/// One-shot boot command: `/disk/term_boot.txt` holds a single command line that
+/// runs as soon as the Terminal opens, then the file is deleted.  This is how a
+/// script or `adb shell am start --es ...` can drive the shell without typing.
+const TERM_BOOT: &str = "/disk/term_boot.txt";
+
+fn terminal_boot(apps: &mut Apps) {
+    let Some((kind, size)) = k::stat(TERM_BOOT) else { return };
+    if kind != 1 || size == 0 {
+        let _ = k::unlink(TERM_BOOT);
+        return;
+    }
+    let Some(handle) = k::open(TERM_BOOT) else { return };
+    let mut buf = [0u8; 1024];
+    let want = (size as usize).min(buf.len());
+    let n = k::read_file(handle, 0, &mut buf[..want]);
+    k::close(handle);
+    let _ = k::unlink(TERM_BOOT);
+    // Run each line as its own command, at most 12 of them.
+    let mut at = 0usize;
+    let mut ran = 0usize;
+    while at < n && ran < 12 {
+        let start = at;
+        while at < n && buf[at] != b'\n' {
+            at += 1;
+        }
+        let mut end = at;
+        at += 1;
+        while end > start && (buf[end - 1] == b'\r' || buf[end - 1] == b' ' || buf[end - 1] == b'\t') {
+            end -= 1;
+        }
+        let line = &buf[start..end];
+        if line.is_empty() || line[0] == b'#' {
+            continue;
+        }
+        let take = line.len().min(apps.terminal.input.len());
+        apps.terminal.input[..take].copy_from_slice(&line[..take]);
+        apps.terminal.input_len = take;
+        terminal_run(apps);
+        ran += 1;
     }
 }
 
@@ -3016,6 +3249,7 @@ pub fn open(apps: &mut Apps, app: AppKind) {
         AppKind::Plugins => apps.plugins.refresh(),
         AppKind::AiStudio => ai_open(apps),
         AppKind::OpenCode => oc_open(apps),
+        AppKind::Terminal => terminal_boot(apps),
         _ => {}
     }
 }
@@ -3296,13 +3530,11 @@ pub fn key(apps: &mut Apps, app: AppKind, code: u16, shift: bool) -> bool {
             if !apps.browser.editing {
                 match code {
                     103 => {
-                        apps.browser.scroll = apps.browser.scroll.saturating_sub(5);
+                        apps.browser.scroll_rows(-5);
                         true
                     }
                     108 => {
-                        if apps.browser.scroll + 34 < apps.browser.line_count {
-                            apps.browser.scroll += 5;
-                        }
+                        apps.browser.scroll_rows(5);
                         true
                     }
                     _ => false,
@@ -3479,12 +3711,9 @@ pub fn scroll_drag_hit(apps: &Apps, app: AppKind, point: (i64, i64), osk: bool) 
         AppKind::Music => point.1 >= 548 && point.1 < 756,
         AppKind::Notes => apps.notes.editing.is_none() && point.1 >= 160 && point.1 < 720,
         AppKind::Browser => {
-            let browser = &apps.browser;
-            !browser.web_ok
-                && !browser.editing
-                && !browser.touch_active
-                && point.1 >= 196
-                && point.1 < if osk { 410 } else { 700 }
+            // The page scrolls inside its own engine (see browser_touch_move),
+            // so the generic row-drag scroll must not also fire here.
+            false
         }
         _ => false,
     }
@@ -4655,543 +4884,116 @@ fn draw_ai(screen: &Screen, ai: &crate::ai::Ai, osk: bool) {
     crate::chat::draw_body(screen, &ai.chat, 196, max_y, osk, "Start the server, then type below");
 }
 
+fn nav_button(screen: &Screen, x: i64, y: i64, width: i64, height: i64, label: &str, enabled: bool) {
+    let fill = if enabled { SURFACE_HI() } else { SURFACE() };
+    let text = if enabled { TEXT() } else { MUTED() };
+    screen.round_rect(x, y, width, height, 12, fill);
+    screen.text_centered(x + width / 2, y + 10, label, 2, text);
+}
+
 fn browser_tap(apps: &mut Apps, point: (i64, i64), osk: bool) {
     let width = 480i64;
+    let _ = osk;
     if point.0 >= width - 84 && point.0 <= width - 20 && point.1 >= 104 && point.1 <= 148 {
         browser_go(apps);
         return;
     }
     let browser = &mut apps.browser;
     if point.0 >= 20 && point.0 < width - 90 && point.1 >= 104 && point.1 <= 148 {
-        if browser.web_ok && browser.page_url_len > 0 {
-            let n = browser.page_url_len.min(browser.url.len());
-            browser.url[..n].copy_from_slice(&browser.page_url[..n]);
-            browser.url_len = n;
-        }
         browser.editing = true;
         return;
     }
-    if browser.web_ok && point.1 >= 152 && point.1 <= 188 {
+    if point.1 >= 152 && point.1 <= 188 {
         if point.0 >= 20 && point.0 <= 76 {
-            if browser.can_back {
-                k::web_back();
-                browser.set_status("Back");
-            }
+            browser.back();
             return;
         }
         if point.0 >= 84 && point.0 <= 140 {
-            if browser.can_fwd {
-                k::web_forward();
-                browser.set_status("Forward");
-            }
+            browser.forward();
             return;
         }
         if point.0 >= 148 && point.0 <= 204 {
-            k::web_reload();
-            browser.set_status("Reloading...");
-            return;
-        }
-    }
-    if browser.web_ok && in_web_content(point) {
-        browser.editing = false;
-        return;
-    }
-    let scroll_y = if osk { 410 } else { 700 };
-    if point.1 >= scroll_y && point.1 <= scroll_y + 40 {
-        if point.0 >= width - 110 && point.0 <= width - 66 {
-            browser.scroll = browser.scroll.saturating_sub(5);
-            return;
-        }
-        if point.0 >= width - 60 && point.0 <= width - 16 {
-            if browser.scroll + 34 < browser.line_count {
-                browser.scroll += 5;
-            }
+            browser.reload();
             return;
         }
     }
     browser.editing = false;
+    browser.sync_engine();
 }
 
 fn browser_go(apps: &mut Apps) {
     let browser = &mut apps.browser;
     browser.editing = false;
     if browser.url_len == 0 {
-        browser.set_status("Enter a host");
+        browser.set_status("Enter an address");
         return;
     }
-    let mut full = [0u8; 160];
-    let mut used = 0;
-    let url = &browser.url[..browser.url_len];
-    if !starts_ci(url, b"http://") && !starts_ci(url, b"https://") {
-        push_str(&mut full, &mut used, b"https://");
-    }
-    push_str(&mut full, &mut used, url);
-    if browser.web_ok {
-        browser.loaded = true;
-        if k::web_load(slice_str(&full[..used])) {
-            browser.set_status("Loading...");
-            return;
-        }
-        browser.web_ok = false;
-    }
-    browser_fetch_http(apps);
-}
-
-fn browser_fetch_http(apps: &mut Apps) {
-    let browser = &mut apps.browser;
-    browser.scroll = 0;
-    browser.line_count = 0;
-    browser.title_len = 0;
-    browser.set_status("WebView unavailable - text fetch");
-
-    let mut url_buf = [0u8; 128];
-    let url_len = browser.url_len.min(128);
-    url_buf[..url_len].copy_from_slice(&browser.url[..url_len]);
-    let url = &url_buf[..url_len];
-    let url = if starts_ci(url, b"http://") {
-        &url[7..]
-    } else if starts_ci(url, b"https://") {
-        &url[8..]
+    let mut input = [0u8; 128];
+    let n = browser.url_len.min(input.len());
+    input[..n].copy_from_slice(&browser.url[..n]);
+    if let Ok(text) = core::str::from_utf8(&input[..n]) {
+        browser.load_url(text, true);
     } else {
-        url
-    };
-    let split = url.iter().position(|&b| b == b'/').unwrap_or(url.len());
-    let host = &url[..split];
-    let path = if split < url.len() { &url[split..] } else { &b"/"[..] };
-    if host.is_empty() {
-        browser.set_status("Enter a host");
-        return;
+        browser.set_status("Bad address");
     }
-    let Ok(host_str) = core::str::from_utf8(host) else {
-        browser.set_status("Bad host");
-        return;
-    };
-
-    browser.set_status("Resolving...");
-    k::net_status(5000);
-    let Some(ip) = k::net_resolve(host_str) else {
-        browser.set_status("DNS failed");
-        return;
-    };
-    browser.set_status("Connecting...");
-    let Some(slot) = k::net_tcp_connect(ip, 80, 5000) else {
-        browser.set_status("Connect failed");
-        return;
-    };
-
-    let mut request = [0u8; 320];
-    let mut used = 0usize;
-    for piece in [
-        &b"GET "[..],
-        path,
-        b" HTTP/1.0\r\nHost: ",
-        host,
-        b"\r\nUser-Agent: KimiOS-Browser\r\nConnection: close\r\n\r\n",
-    ] {
-        if used + piece.len() > request.len() {
-            break;
-        }
-        request[used..used + piece.len()].copy_from_slice(piece);
-        used += piece.len();
-    }
-    k::net_tcp_send(slot, &request[..used]);
-    browser.set_status("Downloading...");
-
-    let mut body = [0u8; BROWSER_BODY];
-    let mut body_len = 0usize;
-    loop {
-        let mut chunk = [0u8; 1024];
-        let count = k::net_tcp_recv(slot, &mut chunk, 4000);
-        if count == 0 {
-            break;
-        }
-        let take = count.min(BROWSER_BODY - body_len);
-        body[body_len..body_len + take].copy_from_slice(&chunk[..take]);
-        body_len += take;
-        if body_len >= BROWSER_BODY {
-            break;
-        }
-    }
-    k::net_tcp_close(slot);
-
-    let start = header_end(&body[..body_len]);
-    html_to_lines(&body[start..body_len], browser);
-    if browser.line_count == 0 {
-        browser.set_status("Empty page");
-    } else {
-        browser.set_status("Done");
-    }
-}
-
-fn header_end(data: &[u8]) -> usize {
-    let mut i = 0;
-    while i + 3 < data.len() {
-        if &data[i..i + 4] == b"\r\n\r\n" {
-            return i + 4;
-        }
-        if &data[i..i + 2] == b"\n\n" {
-            return i + 2;
-        }
-        i += 1;
-    }
-    0
-}
-
-fn eq_ci(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_ascii_lowercase() == *y)
-}
-
-fn starts_ci(data: &[u8], prefix: &[u8]) -> bool {
-    data.len() >= prefix.len() && eq_ci(&data[..prefix.len()], prefix)
-}
-
-fn tag_base(tag: &[u8]) -> &[u8] {
-    let mut t = tag;
-    if t.first() == Some(&b'/') {
-        t = &t[1..];
-    }
-    if t.last() == Some(&b'/') {
-        t = &t[..t.len() - 1];
-    }
-    t
-}
-
-fn is_block_tag(tag: &[u8]) -> bool {
-    let t = tag_base(tag);
-    matches!(
-        t,
-        b"p" | b"div" | b"br" | b"li" | b"tr" | b"table" | b"ul" | b"ol"
-            | b"h1" | b"h2" | b"h3" | b"h4" | b"h5" | b"h6"
-            | b"section" | b"article" | b"header" | b"footer" | b"blockquote"
-            | b"pre" | b"hr" | b"head" | b"body" | b"html" | b"main" | b"nav"
-    )
-}
-
-fn decode_entity(entity: &[u8]) -> Option<u8> {
-    match entity {
-        b"amp" => Some(b'&'),
-        b"lt" => Some(b'<'),
-        b"gt" => Some(b'>'),
-        b"quot" => Some(b'"'),
-        b"apos" => Some(b'\''),
-        b"nbsp" => Some(b' '),
-        _ => {
-            if let Some(rest) = entity.strip_prefix(b"#") {
-                let (digits, radix) = if let Some(hex) = rest.strip_prefix(b"x") {
-                    (hex, 16)
-                } else {
-                    (rest, 10)
-                };
-                let mut value = 0u32;
-                for &d in digits {
-                    let digit = match d {
-                        b'0'..=b'9' => (d - b'0') as u32,
-                        b'a'..=b'f' => (d - b'a' + 10) as u32,
-                        b'A'..=b'F' => (d - b'A' + 10) as u32,
-                        _ => return None,
-                    };
-                    value = value * radix + digit;
-                    if value > 0x10FFFF {
-                        return None;
-                    }
-                }
-                if value < 128 {
-                    Some(value as u8)
-                } else {
-                    Some(b'?')
-                }
-            } else {
-                None
-            }
-        }
-    }
-}
-
-struct LineWriter<'a> {
-    browser: &'a mut Browser,
-    current: [u8; BROWSER_WIDTH],
-    length: usize,
-    pending_space: bool,
-}
-
-impl<'a> LineWriter<'a> {
-    fn new(browser: &'a mut Browser) -> Self {
-        Self { browser, current: [0u8; BROWSER_WIDTH], length: 0, pending_space: false }
-    }
-
-    fn flush(&mut self) {
-        if self.length > 0 && self.browser.line_count < BROWSER_LINES {
-            let index = self.browser.line_count;
-            self.browser.lines[index][..self.length].copy_from_slice(&self.current[..self.length]);
-            self.browser.line_len[index] = self.length as u8;
-            self.browser.line_count += 1;
-        }
-        self.length = 0;
-    }
-
-    fn newline(&mut self) {
-        if self.length > 0 {
-            self.flush();
-        } else if self.browser.line_count > 0
-            && self.browser.line_len[self.browser.line_count - 1] > 0
-            && self.browser.line_count < BROWSER_LINES
-        {
-            self.browser.line_len[self.browser.line_count] = 0;
-            self.browser.line_count += 1;
-        }
-        self.pending_space = false;
-    }
-
-    fn put(&mut self, byte: u8) {
-        if byte == b' ' || byte == b'\t' || byte == b'\n' || byte == b'\r' {
-            self.pending_space = true;
-            return;
-        }
-        if byte < 0x20 {
-            return;
-        }
-        if self.pending_space && self.length > 0 {
-            if self.length + 1 >= BROWSER_WIDTH {
-                self.flush();
-            } else {
-                self.current[self.length] = b' ';
-                self.length += 1;
-            }
-            self.pending_space = false;
-        }
-        if self.length >= BROWSER_WIDTH {
-            self.flush();
-        }
-        if self.length < BROWSER_WIDTH {
-            self.current[self.length] = byte;
-            self.length += 1;
-        }
-    }
-}
-
-fn html_to_lines(html: &[u8], browser: &mut Browser) {
-    let mut title_buf = [0u8; 64];
-    let mut title_len = 0usize;
-    let mut writer = LineWriter::new(browser);
-    let mut i = 0usize;
-    let n = html.len();
-    let mut in_tag = false;
-    let mut in_script = false;
-    let mut in_style = false;
-    let mut in_comment = false;
-    let mut in_title = false;
-    let mut in_entity = false;
-    let mut attr_started = false;
-    let mut tag = [0u8; 24];
-    let mut tag_len = 0usize;
-    let mut entity = [0u8; 12];
-    let mut entity_len = 0usize;
-
-    while i < n {
-        let c = html[i];
-        if in_comment {
-            if c == b'-' && starts_ci(&html[i..], b"-->") {
-                in_comment = false;
-                i += 3;
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-        if in_script {
-            if c == b'<' && starts_ci(&html[i..], b"</script") {
-                in_script = false;
-                i += 8;
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-        if in_style {
-            if c == b'<' && starts_ci(&html[i..], b"</style") {
-                in_style = false;
-                i += 7;
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-        if in_entity {
-            if c == b';' {
-                if let Some(decoded) = decode_entity(&entity[..entity_len]) {
-                    if in_title {
-                        if title_len < title_buf.len() {
-                            title_buf[title_len] = decoded;
-                            title_len += 1;
-                        }
-                    } else {
-                        writer.put(decoded);
-                    }
-                }
-                in_entity = false;
-                entity_len = 0;
-                i += 1;
-                continue;
-            }
-            if entity_len < entity.len() && (c.is_ascii_alphanumeric() || c == b'#') {
-                entity[entity_len] = c;
-                entity_len += 1;
-                i += 1;
-                continue;
-            }
-            in_entity = false;
-            entity_len = 0;
-            writer.put(b'&');
-        }
-        if in_tag {
-            if c == b'>' {
-                in_tag = false;
-                let t = &tag[..tag_len];
-                if eq_ci(t, b"script") {
-                    in_script = true;
-                } else if eq_ci(t, b"style") {
-                    in_style = true;
-                } else if eq_ci(t, b"title") {
-                    in_title = true;
-                } else if eq_ci(t, b"/title") {
-                    in_title = false;
-                } else if is_block_tag(t) {
-                    writer.newline();
-                }
-                tag_len = 0;
-                i += 1;
-                continue;
-            }
-            if c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' {
-                attr_started = true;
-            } else if !attr_started && tag_len < tag.len() {
-                tag[tag_len] = c.to_ascii_lowercase();
-                tag_len += 1;
-            }
-            i += 1;
-            continue;
-        }
-        if c == b'<' {
-            if starts_ci(&html[i..], b"<!--") {
-                in_comment = true;
-                i += 4;
-                continue;
-            }
-            in_tag = true;
-            tag_len = 0;
-            attr_started = false;
-            i += 1;
-            continue;
-        }
-        if c == b'&' {
-            in_entity = true;
-            entity_len = 0;
-            i += 1;
-            continue;
-        }
-        if in_title {
-            if title_len < title_buf.len() && c >= 0x20 {
-                title_buf[title_len] = c;
-                title_len += 1;
-            }
-            i += 1;
-            continue;
-        }
-        writer.put(c);
-        i += 1;
-    }
-    writer.flush();
-    browser.title[..title_len].copy_from_slice(&title_buf[..title_len]);
-    browser.title_len = title_len;
-}
-
-fn nav_button(screen: &Screen, x: i64, y: i64, w: i64, h: i64, label: &str, enabled: bool) {
-    let (bg, fg) = if enabled { (SURFACE_HI(), TEXT()) } else { (SURFACE(), MUTED()) };
-    screen.round_rect(x, y, w, h, h / 2, bg);
-    screen.text_centered(x + w / 2, y + h / 2 - 8, label, 2, fg);
 }
 
 fn draw_browser(screen: &Screen, browser: &mut Browser, osk: bool) {
     let width = screen.width();
     screen.fill(0, 93, width, screen.height() - 93, BLACK());
+    browser.sync_engine();
 
-    if browser.web_ok {
-        browser.sync_meta();
-    }
-
+    // Address bar.
     screen.round_rect(20, 104, width - 110, 44, 22, SURFACE_HI());
-    if browser.editing {
-        if browser.url_len == 0 {
-            screen.text(36, 118, "enter address", 1, 0x0050_505a);
-        } else {
-            let shown = browser.url_len.min(40);
-            screen.text(36, 118, slice_str(&browser.url[..shown]), 1, TEXT());
-        }
-    } else if browser.web_ok && browser.page_url_len > 0 {
-        let shown = browser.page_url_len.min(44);
-        screen.text(36, 118, slice_str(&browser.page_url[..shown]), 1, MUTED());
+    let shown = if browser.editing {
+        browser.url_len.min(36)
     } else if browser.url_len > 0 {
-        let shown = browser.url_len.min(40);
-        screen.text(36, 118, slice_str(&browser.url[..shown]), 1, MUTED());
+        browser.url_len.min(36)
     } else {
-        screen.text(36, 118, "enter address", 1, 0x0050_505a);
+        0
+    };
+    if shown == 0 {
+        screen.text(36, 116, "enter address", 2, 0x0050_505a);
+    } else {
+        screen.text(36, 116, slice_str(&browser.url[..shown]), 2, if browser.editing { TEXT() } else { MUTED() });
     }
     screen.round_rect(width - 84, 104, 64, 44, 22, RED());
     screen.text_centered(width - 52, 116, "GO", 2, TEXT());
 
-    if browser.web_ok {
-        nav_button(screen, 20, 152, 56, 36, "<", browser.can_back);
-        nav_button(screen, 84, 152, 56, 36, ">", browser.can_fwd);
-        nav_button(screen, 148, 152, 56, 36, "R", true);
-        let title = slice_str(&browser.page_title[..browser.page_title_len]);
-        let shown = title.len().min(28);
-        screen.text(216, 162, &title[..shown], 1, TEXT());
-    } else if browser.title_len > 0 {
-        let shown = browser.title_len.min(44);
-        screen.text(20, 162, slice_str(&browser.title[..shown]), 2, TEXT());
-    }
+    // Navigation row.
+    nav_button(screen, 20, 152, 56, 36, "<", browser.can_back);
+    nav_button(screen, 84, 152, 56, 36, ">", browser.can_fwd);
+    nav_button(screen, 148, 152, 56, 36, "R", true);
+    let title = slice_str(&browser.title[..browser.title_len]);
+    let tn = title.len().min(22);
+    screen.text(216, 164, &title[..tn], 1, TEXT());
 
+    // Page content.
+    let rect = browser.content();
     if browser.web_ok {
         screen.fill(19, 195, 442, 1, OUTLINE());
         screen.fill(19, 700, 442, 1, OUTLINE());
         screen.fill(19, 195, 1, 506, OUTLINE());
         screen.fill(460, 195, 1, 506, OUTLINE());
-        let seq = k::web_render(false);
-        if seq != 0 && seq & 1 == 0 {
-            browser.last_seq = seq;
-        }
-        if browser.last_seq != 0 {
-            let bottom = if osk { crate::keyboard::TOP } else { WEB_Y1 };
-            browser.blit(bottom);
-        } else {
-            screen.text_centered(width / 2, 380, "Loading...", 2, MUTED());
+        crate::web::engine::engine().draw(screen, rect);
+        let max = crate::web::engine::engine().max_scroll() as i64;
+        if max > 0 {
+            let track = rect.h as i64 - 8;
+            let bar = (track * rect.h as i64 / (rect.h as i64 + max)).clamp(18, track);
+            let pos = (track - bar) * browser.scroll_px / max;
+            screen.round_rect(WEB_X1 - 6, WEB_Y0 + 4 + pos, 4, bar, 2, 0x0040_4048);
         }
     } else {
-        let mut y = 196i64;
-        let visible_lines = if osk { 15 } else { 34 };
-        let end = (browser.scroll + visible_lines).min(browser.line_count);
-        for index in browser.scroll..end {
-            let length = browser.line_len[index] as usize;
-            screen.text(20, y, slice_str(&browser.lines[index][..length]), 1, TEXT());
-            y += 14;
-        }
-        if browser.line_count == 0 {
-            screen.text_centered(width / 2, 380, "Type a host and press GO", 2, MUTED());
-            if !osk {
-                screen.text_centered(width / 2, 416, "Text mode - no host WebView", 1, 0x0050_505a);
-            }
-        }
+        screen.text_centered(width / 2, 380, "Nothing loaded", 2, MUTED());
+        screen.text_centered(width / 2, 412, "Type an address and press GO", 1, 0x0050_505a);
     }
 
-    let scroll_y = if osk { 410 } else { 700 };
-    if !browser.web_ok {
-        screen.round_rect(width - 110, scroll_y, 44, 40, 12, SURFACE_HI());
-        screen.text_centered(width - 88, scroll_y + 10, "up", 1, TEXT());
-        screen.round_rect(width - 60, scroll_y, 44, 40, 12, SURFACE_HI());
-        screen.text_centered(width - 38, scroll_y + 10, "dn", 1, TEXT());
-    }
-    if !osk {
-        screen.text(20, scroll_y + 12, slice_str(&browser.status[..browser.status_len]), 1, MUTED());
+    // Status strip.
+    let status_y = if osk { 452 } else { 706 };
+    if status_y + 18 <= screen.height() {
+        let status = slice_str(&browser.status[..browser.status_len]);
+        let sn = status.len().min(56);
+        screen.text(20, status_y, &status[..sn], 1, MUTED());
     }
 }
 
@@ -7739,11 +7541,6 @@ pub fn test_seed(apps: &mut Apps, app: AppKind) {
             let browser = &mut apps.browser;
             browser.line_count = 90;
             browser.editing = false;
-            for i in 0..90 {
-                let n = seed_label(b"line", i, &mut buf);
-                browser.lines[i][..n].copy_from_slice(&buf[..n]);
-                browser.line_len[i] = n as u8;
-            }
         }
         _ => {}
     }

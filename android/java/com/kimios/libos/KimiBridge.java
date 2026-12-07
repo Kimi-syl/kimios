@@ -286,7 +286,7 @@ public final class KimiBridge {
                     out.close(); in.close(); c.disconnect();
                     dlState = 2;
                 } catch (Throwable e) {
-                    android.util.Log.e("KimiOS", "asyncFetch: " + e);
+                    android.util.Log.e("KimiOS", "asyncFetch[" + u + "]: " + e);
                     dlState = 3;
                 }
             }

@@ -1,0 +1,2295 @@
+//! Image decoding for the browser: PNG, GIF, baseline JPEG and BMP.
+//!
+//! Contract:
+//! `image::decode(bytes, store) -> Option<u16>` returns an index into
+//! `store.items` whose `w`/`h` are the intrinsic size and whose pixels live in
+//! `store.px[off .. off + px]` as `0xRRGGBBAA` (premultiplied is NOT required;
+//! paint blends with straight alpha).
+//!
+//! `image::format(bytes) -> Format` sniffs the container so the engine can skip
+//! unsupported payloads early. Decoders must tolerate truncated input, reject
+//! absurd dimensions (`> 4096` either side, or more than `MAX_IMG_PX` total),
+//! and never read out of bounds.
+//!
+//! On failure `decode` restores `store.used` / `store.count` so a failed image
+//! never leaves a half-decoded entry behind.
+//!
+//! Supported:
+//! - PNG: colour types 0/2/3/4/6, bit depth 1/2/4/8/16, filters 0-4, PLTE,
+//!   tRNS (palette alpha and colour-key), Adam7 interlace, any number of IDAT
+//!   chunks, optional/missing IEND. 16-bit samples keep the high byte.
+//! - GIF87a/89a: LZW, global/local colour tables, Graphics Control extension
+//!   transparency, interlace. Only the first frame is decoded (v1 behaviour).
+//! - Baseline JPEG: SOF0/SOF1, 8-bit, 1 or 3 components, sampling factors up to
+//!   4x4 (4:4:4, 4:2:0, 4:2:2, ...), integer IDCT, restart intervals, both
+//!   Huffman table classes. Progressive and arithmetic-coded JPEG are not
+//!   supported and return `None`, as do multi-scan (non-interleaved) baseline
+//!   files and 4-component (CMYK) files.
+//! - BMP: "BM", BITMAPINFO header, 24/32 bpp, BI_RGB uncompressed, bottom-up
+//!   or top-down.
+//!
+//! Everything lives in fixed static scratch (no heap, no allocator, no floats)
+//! and every read is bounds checked.
+
+use super::{ImageStore, MAX_IMG_PX};
+
+/// Largest accepted width or height in pixels.
+const MAX_DIM: usize = 4096;
+/// Deflate history window.
+const WIN: usize = 32768;
+/// Widest raw PNG scanline: 4096 px * 4 samples * 2 bytes per sample.
+const ROW_MAX: usize = MAX_DIM * 8;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    Unknown,
+    Png,
+    Gif,
+    Jpeg,
+    Webp,
+    Svg,
+    Bmp,
+}
+
+/// Sniff the image container from its first bytes.
+pub fn format(bytes: &[u8]) -> Format {
+    if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
+        return Format::Png;
+    }
+    if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
+        return Format::Gif;
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xff && bytes[1] == 0xd8 && bytes[2] == 0xff {
+        return Format::Jpeg;
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Format::Webp;
+    }
+    if bytes.len() >= 18 && &bytes[..2] == b"BM" {
+        return Format::Bmp;
+    }
+    let mut i = 0;
+    while i < bytes.len() && i < 64 && (bytes[i] == b' ' || bytes[i] == b'\n' || bytes[i] == b'\r' || bytes[i] == b'\t') {
+        i += 1;
+    }
+    if bytes.len() > i + 5 && bytes[i..].starts_with(b"<svg") {
+        return Format::Svg;
+    }
+    Format::Unknown
+}
+
+/// Decode `bytes` into `store`, returning the new image id.
+pub fn decode(data: &[u8], store: &mut ImageStore) -> Option<u16> {
+    let used0 = store.used;
+    let count0 = store.count;
+    let r = match format(data) {
+        Format::Png => png_decode(data, store),
+        Format::Gif => gif_decode(data, store),
+        Format::Jpeg => jpeg_decode(data, store),
+        Format::Bmp => bmp_decode(data, store),
+        _ => None,
+    };
+    if r.is_none() {
+        store.used = used0;
+        store.count = count0;
+    }
+    r
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn rgba(r: u8, g: u8, b: u8, a: u8) -> u32 {
+    ((r as u32) << 24) | ((g as u32) << 16) | ((b as u32) << 8) | (a as u32)
+}
+
+#[inline]
+fn be16(d: &[u8], p: usize) -> u16 {
+    ((d[p] as u16) << 8) | (d[p + 1] as u16)
+}
+
+#[inline]
+fn be32(d: &[u8], p: usize) -> u32 {
+    ((d[p] as u32) << 24) | ((d[p + 1] as u32) << 16) | ((d[p + 2] as u32) << 8) | (d[p + 3] as u32)
+}
+
+#[inline]
+fn le16(d: &[u8], p: usize) -> u16 {
+    (d[p] as u16) | ((d[p + 1] as u16) << 8)
+}
+
+#[inline]
+fn le32(d: &[u8], p: usize) -> u32 {
+    (d[p] as u32) | ((d[p + 1] as u32) << 8) | ((d[p + 2] as u32) << 16) | ((d[p + 3] as u32) << 24)
+}
+
+/// Both side limits and the shared pixel-arena budget.
+fn dims_ok(w: usize, h: usize) -> bool {
+    w > 0 && h > 0 && w <= MAX_DIM && h <= MAX_DIM && w * h <= MAX_IMG_PX
+}
+
+/// Bounds-checked forward reader.
+struct Rd<'a> {
+    d: &'a [u8],
+    p: usize,
+}
+
+impl<'a> Rd<'a> {
+    fn new(d: &'a [u8], p: usize) -> Self {
+        Rd { d, p }
+    }
+
+    fn u8(&mut self) -> Option<u8> {
+        if self.p >= self.d.len() {
+            return None;
+        }
+        let v = self.d[self.p];
+        self.p += 1;
+        Some(v)
+    }
+
+    fn u16(&mut self) -> Option<u16> {
+        if self.p + 2 > self.d.len() {
+            return None;
+        }
+        let v = be16(self.d, self.p);
+        self.p += 2;
+        Some(v)
+    }
+
+    /// Little-endian 16-bit read (GIF framing).
+    fn u16le(&mut self) -> Option<u16> {
+        if self.p + 2 > self.d.len() {
+            return None;
+        }
+        let v = le16(self.d, self.p);
+        self.p += 2;
+        Some(v)
+    }
+
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let end = self.p.checked_add(n)?;
+        if end > self.d.len() {
+            return None;
+        }
+        let s = &self.d[self.p..end];
+        self.p = end;
+        Some(s)
+    }
+
+    fn skip(&mut self, n: usize) -> Option<()> {
+        self.take(n).map(|_| ())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Static scratch (single-threaded browser decode path)
+// ---------------------------------------------------------------------------
+
+struct Scratch {
+    win: [u8; WIN],
+    prev: [u8; ROW_MAX],
+    cur: [u8; ROW_MAX],
+}
+
+struct ScratchCell(core::cell::UnsafeCell<Scratch>);
+
+// SAFETY: the browser decodes images on one thread and never re-enters decode.
+unsafe impl Sync for ScratchCell {}
+
+static SCRATCH: ScratchCell = ScratchCell(core::cell::UnsafeCell::new(Scratch {
+    win: [0u8; WIN],
+    prev: [0u8; ROW_MAX],
+    cur: [0u8; ROW_MAX],
+}));
+
+fn scratch() -> &'static mut Scratch {
+    // SAFETY: see the Sync impl above; `scratch()` is only called once per decode.
+    unsafe { &mut *SCRATCH.0.get() }
+}
+
+// ---------------------------------------------------------------------------
+// PNG
+// ---------------------------------------------------------------------------
+
+const PNG_SIG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+
+// Adam7 pass geometry: start offsets and steps.
+const PX0: [usize; 7] = [0, 4, 0, 2, 0, 1, 0];
+const PY0: [usize; 7] = [0, 0, 4, 0, 2, 0, 1];
+const PDX: [usize; 7] = [8, 8, 4, 4, 2, 2, 1];
+const PDY: [usize; 7] = [8, 8, 8, 4, 4, 2, 2];
+
+#[derive(Clone, Copy)]
+struct PngHdr {
+    w: usize,
+    h: usize,
+    depth: u8,
+    ctype: u8,
+    interlace: bool,
+}
+
+fn png_channels(ctype: u8) -> Option<usize> {
+    Some(match ctype {
+        0 => 1,
+        2 => 3,
+        3 => 1,
+        4 => 2,
+        6 => 4,
+        _ => return None,
+    })
+}
+
+fn png_hdr(b: &[u8]) -> Option<PngHdr> {
+    if b.len() < 13 {
+        return None;
+    }
+    let w = be32(b, 0) as usize;
+    let h = be32(b, 4) as usize;
+    let depth = b[8];
+    let ctype = b[9];
+    if b[10] != 0 || b[11] != 0 || b[12] > 1 {
+        return None;
+    }
+    if !dims_ok(w, h) {
+        return None;
+    }
+    let ok = match ctype {
+        0 => matches!(depth, 1 | 2 | 4 | 8 | 16),
+        2 | 4 | 6 => depth == 8 || depth == 16,
+        3 => matches!(depth, 1 | 2 | 4 | 8),
+        _ => false,
+    };
+    if !ok {
+        return None;
+    }
+    Some(PngHdr { w, h, depth, ctype, interlace: b[12] == 1 })
+}
+
+fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let p = a as i32 + b as i32 - c as i32;
+    let pa = (p - a as i32).abs();
+    let pb = (p - b as i32).abs();
+    let pc = (p - c as i32).abs();
+    if pa <= pb && pa <= pc {
+        a
+    } else if pb <= pc {
+        b
+    } else {
+        c
+    }
+}
+
+fn scale_grey(v: u8, depth: u8) -> u8 {
+    match depth {
+        1 => v.wrapping_mul(255),
+        2 => v.wrapping_mul(85),
+        4 => v.wrapping_mul(17),
+        _ => v,
+    }
+}
+
+/// Byte source over consecutive IDAT chunks, walking chunk framing as needed.
+struct IdatSrc<'a> {
+    d: &'a [u8],
+    p: usize,
+    end: usize,
+    done: bool,
+}
+
+impl<'a> IdatSrc<'a> {
+    fn new(d: &'a [u8], at: usize, len: usize) -> Self {
+        let end = match at.checked_add(len) {
+            Some(e) if e <= d.len() => e,
+            _ => d.len(),
+        };
+        IdatSrc { d, p: at, end, done: false }
+    }
+
+    fn byte(&mut self) -> Option<u8> {
+        loop {
+            if self.p < self.end {
+                let b = self.d[self.p];
+                self.p += 1;
+                return Some(b);
+            }
+            if self.done {
+                return None;
+            }
+            // Skip this chunk's CRC, then read the next chunk header.
+            let mut q = self.end + 4;
+            if q + 8 > self.d.len() {
+                self.done = true;
+                return None;
+            }
+            let n = be32(self.d, q) as usize;
+            if &self.d[q + 4..q + 8] != b"IDAT" {
+                self.done = true;
+                return None;
+            }
+            q += 8;
+            let e = match q.checked_add(n) {
+                Some(e) => e,
+                None => {
+                    self.done = true;
+                    return None;
+                }
+            };
+            self.p = q;
+            self.end = if e > self.d.len() { self.d.len() } else { e };
+            if self.p >= self.end {
+                self.done = true;
+                return None;
+            }
+        }
+    }
+}
+
+/// LSB-first bit reader over the IDAT stream.
+struct Bits<'a, 'b> {
+    src: &'a mut IdatSrc<'b>,
+    buf: u32,
+    n: u32,
+}
+
+impl<'a, 'b> Bits<'a, 'b> {
+    fn need(&mut self, n: u32) -> Option<u32> {
+        while self.n < n {
+            let b = self.src.byte()?;
+            self.buf |= (b as u32) << self.n;
+            self.n += 8;
+        }
+        let v = self.buf & ((1u32 << n) - 1);
+        self.buf >>= n;
+        self.n -= n;
+        Some(v)
+    }
+
+    /// Drop buffered bits up to the next byte boundary (whole bytes are kept).
+    fn align(&mut self) {
+        let drop = self.n % 8;
+        self.buf >>= drop;
+        self.n -= drop;
+    }
+}
+
+/// PNG row assembly: unfilters rows and emits RGBA pixels into the arena.
+struct PngSink<'a> {
+    scr: &'a mut Scratch,
+    px: &'a mut [u32],
+    pal: &'a [u8; 768],
+    pal_n: usize,
+    trns: &'a [u8; 256],
+    trns_n: usize,
+    key: [u16; 3],
+    has_key: bool,
+    w: usize,
+    h: usize,
+    depth: u8,
+    ctype: u8,
+    channels: usize,
+    bpp: usize,
+    interlace: bool,
+    npass: usize,
+    pass: usize,
+    pw: usize,
+    ph: usize,
+    x0: usize,
+    y0: usize,
+    dx: usize,
+    dy: usize,
+    row_bytes: usize,
+    row_len: usize,
+    row_pos: usize,
+    row_idx: usize,
+    have_prev: bool,
+    win_pos: usize,
+    adler_a: u32,
+    adler_b: u32,
+    out_bytes: usize,
+    max_out: usize,
+    done: bool,
+}
+
+impl<'a> PngSink<'a> {
+    fn new(
+        scr: &'a mut Scratch,
+        px: &'a mut [u32],
+        pal: &'a [u8; 768],
+        pal_n: usize,
+        trns: &'a [u8; 256],
+        trns_n: usize,
+        key: [u16; 3],
+        has_key: bool,
+        hd: PngHdr,
+    ) -> Self {
+        let channels = png_channels(hd.ctype).unwrap_or(1);
+        let bits = channels * hd.depth as usize;
+        let bpp = if bits >= 8 { bits / 8 } else { 1 };
+        let mut s = PngSink {
+            scr,
+            px,
+            pal,
+            pal_n,
+            trns,
+            trns_n,
+            key,
+            has_key,
+            w: hd.w,
+            h: hd.h,
+            depth: hd.depth,
+            ctype: hd.ctype,
+            channels,
+            bpp,
+            interlace: hd.interlace,
+            npass: if hd.interlace { 7 } else { 1 },
+            pass: 0,
+            pw: 0,
+            ph: 0,
+            x0: 0,
+            y0: 0,
+            dx: 1,
+            dy: 1,
+            row_bytes: 0,
+            row_len: 1,
+            row_pos: 0,
+            row_idx: 0,
+            have_prev: false,
+            win_pos: 0,
+            adler_a: 1,
+            adler_b: 0,
+            out_bytes: 0,
+            max_out: hd.w * hd.h * 8 + 65536,
+            done: false,
+        };
+        if !s.start_pass(0) {
+            s.done = true;
+        }
+        s
+    }
+
+    /// Position on the next non-empty pass; returns false when all are done.
+    fn start_pass(&mut self, mut p: usize) -> bool {
+        while p < self.npass {
+            let (x0, y0, dx, dy) = if self.interlace {
+                (PX0[p], PY0[p], PDX[p], PDY[p])
+            } else {
+                (0, 0, 1, 1)
+            };
+            let pw = if self.w > x0 { (self.w - x0 + dx - 1) / dx } else { 0 };
+            let ph = if self.h > y0 { (self.h - y0 + dy - 1) / dy } else { 0 };
+            if pw > 0 && ph > 0 {
+                let rb = (pw * self.channels * self.depth as usize + 7) / 8;
+                if rb + 1 > ROW_MAX {
+                    return false;
+                }
+                self.pass = p;
+                self.pw = pw;
+                self.ph = ph;
+                self.x0 = x0;
+                self.y0 = y0;
+                self.dx = dx;
+                self.dy = dy;
+                self.row_bytes = rb;
+                self.row_len = rb + 1;
+                self.row_pos = 0;
+                self.row_idx = 0;
+                self.have_prev = false;
+                return true;
+            }
+            p += 1;
+        }
+        false
+    }
+
+    fn adler(&self) -> u32 {
+        (self.adler_b << 16) | self.adler_a
+    }
+
+    fn write(&mut self, b: u8) -> bool {
+        self.adler_a += b as u32;
+        if self.adler_a >= 65521 {
+            self.adler_a -= 65521;
+        }
+        self.adler_b += self.adler_a;
+        if self.adler_b >= 65521 {
+            self.adler_b -= 65521;
+        }
+        self.out_bytes += 1;
+        if self.out_bytes > self.max_out {
+            return false;
+        }
+        if self.done {
+            return true;
+        }
+        self.scr.win[self.win_pos & (WIN - 1)] = b;
+        self.win_pos += 1;
+        self.scr.cur[self.row_pos] = b;
+        self.row_pos += 1;
+        if self.row_pos >= self.row_len {
+            return self.end_row();
+        }
+        true
+    }
+
+    fn copy_match(&mut self, dist: usize, len: usize) -> bool {
+        if dist == 0 || dist > WIN || dist > self.win_pos {
+            return false;
+        }
+        for _ in 0..len {
+            let idx = (self.win_pos - dist) & (WIN - 1);
+            let b = self.scr.win[idx];
+            if !self.write(b) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn end_row(&mut self) -> bool {
+        let rb = self.row_bytes;
+        let bpp = self.bpp;
+        let ft = self.scr.cur[0];
+        if ft > 4 {
+            return false;
+        }
+        let mut i = 0;
+        while i < rb {
+            let raw = self.scr.cur[1 + i];
+            let left = if i >= bpp { self.scr.cur[1 + i - bpp] } else { 0 };
+            let up = if self.have_prev { self.scr.prev[i] } else { 0 };
+            let ul = if self.have_prev && i >= bpp { self.scr.prev[i - bpp] } else { 0 };
+            let v = match ft {
+                0 => raw,
+                1 => raw.wrapping_add(left),
+                2 => raw.wrapping_add(up),
+                3 => raw.wrapping_add((((left as u32) + (up as u32)) >> 1) as u8),
+                _ => raw.wrapping_add(paeth(left, up, ul)),
+            };
+            self.scr.cur[1 + i] = v;
+            i += 1;
+        }
+        if !self.emit_row() {
+            return false;
+        }
+        i = 0;
+        while i < rb {
+            self.scr.prev[i] = self.scr.cur[1 + i];
+            i += 1;
+        }
+        self.have_prev = true;
+        self.row_idx += 1;
+        self.row_pos = 0;
+        if self.row_idx >= self.ph {
+            let nxt = self.pass + 1;
+            if !self.start_pass(nxt) {
+                self.done = true;
+            }
+        }
+        true
+    }
+
+    fn emit_row(&mut self) -> bool {
+        let pw = self.pw;
+        let y = self.y0 + self.row_idx * self.dy;
+        let x0 = self.x0;
+        let dx = self.dx;
+        let depth = self.depth as usize;
+        let ctype = self.ctype;
+        let npx = self.px.len();
+        let mut i = 0;
+        while i < pw {
+            let x = x0 + i * dx;
+            let idx = y * self.w + x;
+            if idx >= npx {
+                return false;
+            }
+            let v = if ctype == 3 {
+                let pi = if depth == 8 {
+                    self.scr.cur[1 + i] as usize
+                } else {
+                    let bit = i * depth;
+                    let byte = self.scr.cur[1 + bit / 8];
+                    let shift = 8 - depth - (bit % 8);
+                    ((byte >> shift) & (((1u16 << depth) - 1) as u8)) as usize
+                };
+                if pi * 3 + 2 >= self.pal_n {
+                    return false;
+                }
+                let a = if pi < self.trns_n { self.trns[pi] } else { 255 };
+                rgba(self.pal[pi * 3], self.pal[pi * 3 + 1], self.pal[pi * 3 + 2], a)
+            } else if ctype == 0 {
+                if depth == 16 {
+                    let o = 1 + i * 2;
+                    let raw = ((self.scr.cur[o] as u16) << 8) | self.scr.cur[o + 1] as u16;
+                    let g = self.scr.cur[o];
+                    let a = if self.has_key && raw == self.key[0] { 0 } else { 255 };
+                    rgba(g, g, g, a)
+                } else if depth == 8 {
+                    let raw = self.scr.cur[1 + i] as u16;
+                    let g = raw as u8;
+                    let a = if self.has_key && raw == self.key[0] { 0 } else { 255 };
+                    rgba(g, g, g, a)
+                } else {
+                    let bit = i * depth;
+                    let byte = self.scr.cur[1 + bit / 8];
+                    let shift = 8 - depth - (bit % 8);
+                    let raw = ((byte >> shift) & (((1u16 << depth) - 1) as u8)) as u16;
+                    let g = scale_grey(raw as u8, self.depth);
+                    let a = if self.has_key && raw == self.key[0] { 0 } else { 255 };
+                    rgba(g, g, g, a)
+                }
+            } else if ctype == 2 {
+                if depth == 8 {
+                    let o = 1 + i * 3;
+                    let r = self.scr.cur[o];
+                    let g = self.scr.cur[o + 1];
+                    let b = self.scr.cur[o + 2];
+                    let a = if self.has_key
+                        && r as u16 == self.key[0]
+                        && g as u16 == self.key[1]
+                        && b as u16 == self.key[2]
+                    {
+                        0
+                    } else {
+                        255
+                    };
+                    rgba(r, g, b, a)
+                } else {
+                    let o = 1 + i * 6;
+                    let rr = ((self.scr.cur[o] as u16) << 8) | self.scr.cur[o + 1] as u16;
+                    let gg = ((self.scr.cur[o + 2] as u16) << 8) | self.scr.cur[o + 3] as u16;
+                    let bb = ((self.scr.cur[o + 4] as u16) << 8) | self.scr.cur[o + 5] as u16;
+                    let a = if self.has_key
+                        && rr == self.key[0]
+                        && gg == self.key[1]
+                        && bb == self.key[2]
+                    {
+                        0
+                    } else {
+                        255
+                    };
+                    rgba(self.scr.cur[o], self.scr.cur[o + 2], self.scr.cur[o + 4], a)
+                }
+            } else if ctype == 4 {
+                if depth == 8 {
+                    let o = 1 + i * 2;
+                    let g = self.scr.cur[o];
+                    rgba(g, g, g, self.scr.cur[o + 1])
+                } else {
+                    let o = 1 + i * 4;
+                    let g = self.scr.cur[o];
+                    rgba(g, g, g, self.scr.cur[o + 2])
+                }
+            } else {
+                if depth == 8 {
+                    let o = 1 + i * 4;
+                    rgba(
+                        self.scr.cur[o],
+                        self.scr.cur[o + 1],
+                        self.scr.cur[o + 2],
+                        self.scr.cur[o + 3],
+                    )
+                } else {
+                    let o = 1 + i * 8;
+                    rgba(
+                        self.scr.cur[o],
+                        self.scr.cur[o + 2],
+                        self.scr.cur[o + 4],
+                        self.scr.cur[o + 6],
+                    )
+                }
+            };
+            self.px[idx] = v;
+            i += 1;
+        }
+        true
+    }
+}
+
+// Deflate tables (RFC 1951).
+const LEN_BASE: [u16; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
+    131, 163, 195, 227, 258,
+];
+const LEN_EXTRA: [u8; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+];
+const DIST_BASE: [u16; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+];
+const DIST_EXTRA: [u8; 30] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
+    13,
+];
+
+struct ZHuff {
+    count: [u16; 16],
+    sym: [u16; 288],
+}
+
+impl ZHuff {
+    fn empty() -> Self {
+        ZHuff { count: [0; 16], sym: [0; 288] }
+    }
+
+    fn build(&mut self, lens: &[u8]) -> bool {
+        for c in self.count.iter_mut() {
+            *c = 0;
+        }
+        if lens.len() > 288 {
+            return false;
+        }
+        for &l in lens {
+            if l > 15 {
+                return false;
+            }
+            if l > 0 {
+                self.count[l as usize] += 1;
+            }
+        }
+        let mut left: i32 = 1;
+        for l in 1..=15 {
+            left <<= 1;
+            left -= self.count[l] as i32;
+            if left < 0 {
+                return false;
+            }
+        }
+        let mut k = 0usize;
+        for l in 1..=15 {
+            for (s, &sl) in lens.iter().enumerate() {
+                if sl as usize == l {
+                    self.sym[k] = s as u16;
+                    k += 1;
+                }
+            }
+        }
+        true
+    }
+
+    fn build_fixed(&mut self) {
+        let mut lens = [0u8; 288];
+        let mut i = 0;
+        while i < 288 {
+            lens[i] = if i < 144 {
+                8
+            } else if i < 256 {
+                9
+            } else if i < 280 {
+                7
+            } else {
+                8
+            };
+            i += 1;
+        }
+        let _ = self.build(&lens);
+    }
+
+    fn build_fixed_dist(&mut self) {
+        let lens = [5u8; 32];
+        let _ = self.build(&lens);
+    }
+}
+
+fn zh_decode(h: &ZHuff, br: &mut Bits) -> Option<u16> {
+    let mut code: i32 = 0;
+    let mut first: i32 = 0;
+    let mut index: i32 = 0;
+    for l in 1..=15 {
+        code |= br.need(1)? as i32;
+        let cnt = h.count[l] as i32;
+        if code - first < cnt {
+            let idx = index + code - first;
+            if idx < 0 || idx as usize >= h.sym.len() {
+                return None;
+            }
+            return Some(h.sym[idx as usize]);
+        }
+        index += cnt;
+        first = (first + cnt) << 1;
+        code <<= 1;
+    }
+    None
+}
+
+fn inflate_stored(br: &mut Bits, sink: &mut PngSink) -> bool {
+    br.align();
+    let len = match br.need(16) {
+        Some(v) => v,
+        None => return false,
+    };
+    let nlen = match br.need(16) {
+        Some(v) => v,
+        None => return false,
+    };
+    if (len ^ 0xffff) != nlen {
+        return false;
+    }
+    let mut left = len;
+    while left > 0 {
+        let b = match br.need(8) {
+            Some(v) => v as u8,
+            None => return false,
+        };
+        if !sink.write(b) {
+            return false;
+        }
+        left -= 1;
+    }
+    true
+}
+
+fn inflate_coded(br: &mut Bits, lit: &ZHuff, dist: &ZHuff, sink: &mut PngSink) -> bool {
+    let mut guard = 0usize;
+    loop {
+        guard += 1;
+        if guard > 1 << 26 {
+            return false;
+        }
+        let sym = match zh_decode(lit, br) {
+            Some(s) => s as usize,
+            None => return false,
+        };
+        if sym < 256 {
+            if !sink.write(sym as u8) {
+                return false;
+            }
+        } else if sym == 256 {
+            return true;
+        } else if sym <= 285 {
+            let li = sym - 257;
+            let len = LEN_BASE[li] as usize
+                + match br.need(LEN_EXTRA[li] as u32) {
+                    Some(v) => v as usize,
+                    None => return false,
+                };
+            let dsym = match zh_decode(dist, br) {
+                Some(s) => s as usize,
+                None => return false,
+            };
+            if dsym > 29 {
+                return false;
+            }
+            let d = DIST_BASE[dsym] as usize
+                + match br.need(DIST_EXTRA[dsym] as u32) {
+                    Some(v) => v as usize,
+                    None => return false,
+                };
+            if !sink.copy_match(d, len) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+}
+
+const CL_ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+
+fn inflate_dynamic(br: &mut Bits, lit: &mut ZHuff, dist: &mut ZHuff) -> bool {
+    let hlit = match br.need(5) {
+        Some(v) => v as usize + 257,
+        None => return false,
+    };
+    let hdist = match br.need(5) {
+        Some(v) => v as usize + 1,
+        None => return false,
+    };
+    let hclen = match br.need(4) {
+        Some(v) => v as usize + 4,
+        None => return false,
+    };
+    if hlit > 286 || hdist > 30 {
+        return false;
+    }
+    let mut clen = [0u8; 19];
+    for i in 0..hclen {
+        clen[CL_ORDER[i]] = match br.need(3) {
+            Some(v) => v as u8,
+            None => return false,
+        };
+    }
+    let mut clh = ZHuff::empty();
+    if !clh.build(&clen) {
+        return false;
+    }
+    let total = hlit + hdist;
+    // Largest legal code-length run: 286 literal/length codes + 30 distance
+    // codes, so the scratch array needs 316 slots.
+    let mut lens = [0u8; 320];
+    let mut k = 0usize;
+    while k < total {
+        let s = match zh_decode(&clh, br) {
+            Some(v) => v as usize,
+            None => return false,
+        };
+        if s < 16 {
+            lens[k] = s as u8;
+            k += 1;
+        } else {
+            let (rep, val) = match s {
+                16 => {
+                    if k == 0 {
+                        return false;
+                    }
+                    let r = match br.need(2) {
+                        Some(v) => v as usize + 3,
+                        None => return false,
+                    };
+                    (r, lens[k - 1])
+                }
+                17 => {
+                    let r = match br.need(3) {
+                        Some(v) => v as usize + 3,
+                        None => return false,
+                    };
+                    (r, 0)
+                }
+                18 => {
+                    let r = match br.need(7) {
+                        Some(v) => v as usize + 11,
+                        None => return false,
+                    };
+                    (r, 0)
+                }
+                _ => return false,
+            };
+            if k + rep > total {
+                return false;
+            }
+            for _ in 0..rep {
+                lens[k] = val;
+                k += 1;
+            }
+        }
+    }
+    if !lit.build(&lens[..hlit]) {
+        return false;
+    }
+    if !dist.build(&lens[hlit..total]) {
+        return false;
+    }
+    true
+}
+
+fn inflate_raw(br: &mut Bits, sink: &mut PngSink) -> bool {
+    let mut fixed_lit = ZHuff::empty();
+    let mut fixed_dist = ZHuff::empty();
+    let mut have_fixed = false;
+    loop {
+        let last = match br.need(1) {
+            Some(v) => v,
+            None => return false,
+        };
+        let btype = match br.need(2) {
+            Some(v) => v,
+            None => return false,
+        };
+        let ok = match btype {
+            0 => inflate_stored(br, sink),
+            1 => {
+                if !have_fixed {
+                    fixed_lit.build_fixed();
+                    fixed_dist.build_fixed_dist();
+                    have_fixed = true;
+                }
+                inflate_coded(br, &fixed_lit, &fixed_dist, sink)
+            }
+            2 => {
+                let mut lit = ZHuff::empty();
+                let mut dist = ZHuff::empty();
+                if !inflate_dynamic(br, &mut lit, &mut dist) {
+                    return false;
+                }
+                inflate_coded(br, &lit, &dist, sink)
+            }
+            _ => false,
+        };
+        if !ok {
+            return false;
+        }
+        if last == 1 {
+            return true;
+        }
+    }
+}
+
+fn png_zlib(src: &mut IdatSrc, sink: &mut PngSink) -> bool {
+    let cmf = match src.byte() {
+        Some(v) => v,
+        None => return false,
+    };
+    let flg = match src.byte() {
+        Some(v) => v,
+        None => return false,
+    };
+    if cmf & 0x0f != 8 {
+        return false;
+    }
+    if ((cmf as u32) * 256 + flg as u32) % 31 != 0 {
+        return false;
+    }
+    if flg & 0x20 != 0 {
+        return false;
+    }
+    let mut br = Bits { src, buf: 0, n: 0 };
+    if !inflate_raw(&mut br, sink) {
+        return false;
+    }
+    br.align();
+    let mut want: u32 = 0;
+    let mut got = true;
+    for _ in 0..4 {
+        match br.need(8) {
+            Some(v) => want = (want << 8) | v,
+            None => {
+                got = false;
+                break;
+            }
+        }
+    }
+    if got && want != sink.adler() {
+        return false;
+    }
+    true
+}
+
+fn png_decode(d: &[u8], store: &mut ImageStore) -> Option<u16> {
+    if d.len() < 8 || &d[..8] != PNG_SIG {
+        return None;
+    }
+    let mut pal = [0u8; 768];
+    let mut pal_n = 0usize;
+    let mut have_plte = false;
+    let mut trns = [0u8; 256];
+    let mut trns_n = 0usize;
+    let mut key = [0u16; 3];
+    let mut has_key = false;
+    let mut hdr: Option<PngHdr> = None;
+    let mut idat_at = 0usize;
+    let mut idat_len = 0usize;
+    let mut saw_idat = false;
+    let mut p = 8usize;
+    loop {
+        if p + 8 > d.len() {
+            break;
+        }
+        let len = be32(d, p) as usize;
+        let ty: [u8; 4] = [d[p + 4], d[p + 5], d[p + 6], d[p + 7]];
+        let body = p + 8;
+        if body.checked_add(len)? > d.len() {
+            return None;
+        }
+        let data = &d[body..body + len];
+        match &ty {
+            b"IHDR" => {
+                if hdr.is_some() {
+                    return None;
+                }
+                hdr = Some(png_hdr(data)?);
+            }
+            b"PLTE" => {
+                if len == 0 || len > 768 || len % 3 != 0 {
+                    return None;
+                }
+                let mut i = 0;
+                while i < len {
+                    pal[i] = data[i];
+                    i += 1;
+                }
+                pal_n = len;
+                have_plte = true;
+            }
+            b"tRNS" => {
+                let hd = hdr?;
+                match hd.ctype {
+                    3 => {
+                        if len > 256 {
+                            return None;
+                        }
+                        let mut i = 0;
+                        while i < len {
+                            trns[i] = data[i];
+                            i += 1;
+                        }
+                        trns_n = len;
+                    }
+                    0 => {
+                        if len < 2 {
+                            return None;
+                        }
+                        key[0] = be16(data, 0);
+                        has_key = true;
+                    }
+                    2 => {
+                        if len < 6 {
+                            return None;
+                        }
+                        key[0] = be16(data, 0);
+                        key[1] = be16(data, 2);
+                        key[2] = be16(data, 4);
+                        has_key = true;
+                    }
+                    _ => {}
+                }
+            }
+            b"IDAT" => {
+                if !saw_idat {
+                    idat_at = body;
+                    idat_len = len;
+                    saw_idat = true;
+                }
+            }
+            b"IEND" => break,
+            _ => {}
+        }
+        p = body + len + 4;
+    }
+    let hd = hdr?;
+    if !saw_idat {
+        return None;
+    }
+    if hd.ctype == 3 && !have_plte {
+        return None;
+    }
+    let n = hd.w * hd.h;
+    let (id, off) = store.alloc(hd.w as i32, hd.h as i32)?;
+    let off = off as usize;
+    let px = &mut store.px[off..off + n];
+    let mut sink = PngSink::new(
+        scratch(),
+        px,
+        &pal,
+        pal_n,
+        &trns,
+        trns_n,
+        key,
+        has_key,
+        hd,
+    );
+    let mut src = IdatSrc::new(d, idat_at, idat_len);
+    if !png_zlib(&mut src, &mut sink) {
+        return None;
+    }
+    if !sink.done {
+        return None;
+    }
+    Some(id)
+}
+
+// ---------------------------------------------------------------------------
+// GIF
+// ---------------------------------------------------------------------------
+
+/// Column/row walker for GIF's 4-pass interlace order.
+struct GifRows {
+    pass: usize,
+    row: usize,
+    h: usize,
+}
+
+impl GifRows {
+    fn new(h: usize) -> Self {
+        GifRows { pass: 0, row: 0, h }
+    }
+
+    fn next(&mut self) -> Option<usize> {
+        const START: [usize; 4] = [0, 4, 2, 1];
+        const STEP: [usize; 4] = [8, 8, 4, 2];
+        while self.pass < 4 {
+            if self.row < self.h {
+                let r = self.row;
+                self.row += STEP[self.pass];
+                return Some(r);
+            }
+            self.pass += 1;
+            if self.pass < 4 {
+                self.row = START[self.pass];
+            }
+        }
+        None
+    }
+}
+
+/// Destination cursor for decoded GIF palette indices.
+struct GifOut<'a> {
+    px: &'a mut [u32],
+    cw: usize,
+    ch: usize,
+    x0: usize,
+    y0: usize,
+    fw: usize,
+    fh: usize,
+    col: usize,
+    interlace: bool,
+    rows: GifRows,
+    row: usize,
+    rows_done: usize,
+}
+
+impl<'a> GifOut<'a> {
+    fn push(&mut self, idx: u8, pal: &[u8], pal_n: usize, transparent: i32) -> bool {
+        if self.rows_done >= self.fh {
+            return true;
+        }
+        let gx = self.x0 + self.col;
+        let gy = self.y0 + self.row;
+        if gx < self.cw && gy < self.ch {
+            let o = gy * self.cw + gx;
+            if o >= self.px.len() {
+                return false;
+            }
+            let pi = idx as usize;
+            if pi * 3 + 2 >= pal_n {
+                return false;
+            }
+            let a = if transparent >= 0 && idx as i32 == transparent { 0 } else { 255 };
+            self.px[o] = rgba(pal[pi * 3], pal[pi * 3 + 1], pal[pi * 3 + 2], a);
+        }
+        self.col += 1;
+        if self.col >= self.fw {
+            self.col = 0;
+            self.rows_done += 1;
+            if self.interlace {
+                self.row = match self.rows.next() {
+                    Some(r) => r,
+                    None => self.fh,
+                };
+            } else {
+                self.row = self.rows_done;
+            }
+        }
+        true
+    }
+}
+
+fn gif_skip_blocks(r: &mut Rd) -> Option<()> {
+    loop {
+        let n = r.u8()? as usize;
+        if n == 0 {
+            return Some(());
+        }
+        r.skip(n)?;
+    }
+}
+
+fn gif_lzw_decode(d: &[u8], at: usize, min: u8, out: &mut GifOut, pal: &[u8], pal_n: usize, transparent: i32) -> bool {
+    if min < 1 || min > 11 {
+        return false;
+    }
+    let clear = 1u16 << min;
+    let end = clear + 1;
+    let mut prefix = [0u16; 4096];
+    let mut suffix = [0u8; 4096];
+    let mut code_size = min as u32 + 1;
+    let mut avail = clear + 2;
+    let mut old: i32 = -1;
+    let mut first_byte: u8 = 0;
+    let mut stack = [0u8; 4096];
+    let mut p = at;
+    let mut sub_end = 0usize;
+    let mut bitbuf: u32 = 0;
+    let mut nbits: u32 = 0;
+
+    // Fetch one raw byte of LZW payload across GIF sub-blocks.
+    macro_rules! raw_byte {
+        () => {{
+            loop {
+                if p < sub_end {
+                    let b = d[p];
+                    p += 1;
+                    break Some(b);
+                }
+                if p >= d.len() {
+                    break None;
+                }
+                let n = d[p] as usize;
+                p += 1;
+                if n == 0 {
+                    break None;
+                }
+                sub_end = p + n;
+                if sub_end > d.len() {
+                    sub_end = d.len();
+                }
+            }
+        }};
+    }
+
+    let mut emitted = 0usize;
+    let max_out = out.fh * out.fw + 64;
+    loop {
+        if emitted > max_out {
+            return false;
+        }
+        while nbits < code_size {
+            let b = match raw_byte!() {
+                Some(v) => v,
+                None => return false,
+            };
+            bitbuf |= (b as u32) << nbits;
+            nbits += 8;
+        }
+        let code = (bitbuf & ((1u32 << code_size) - 1)) as u16;
+        bitbuf >>= code_size;
+        nbits -= code_size;
+        if code == clear {
+            code_size = min as u32 + 1;
+            avail = clear + 2;
+            old = -1;
+            continue;
+        }
+        if code == end {
+            return out.rows_done >= out.fh;
+        }
+        if old < 0 {
+            if code >= clear {
+                return false;
+            }
+            if !out.push(code as u8, pal, pal_n, transparent) {
+                return false;
+            }
+            emitted += 1;
+            first_byte = code as u8;
+            old = code as i32;
+            continue;
+        }
+        let mut c = code as usize;
+        let mut sp = 0usize;
+        if code as usize == avail as usize {
+            stack[sp] = first_byte;
+            sp += 1;
+            c = old as usize;
+        } else if code as usize > avail as usize {
+            return false;
+        }
+        loop {
+            if sp >= stack.len() {
+                return false;
+            }
+            if c < clear as usize {
+                stack[sp] = c as u8;
+                sp += 1;
+                break;
+            }
+            if c >= avail as usize {
+                return false;
+            }
+            stack[sp] = suffix[c];
+            sp += 1;
+            c = prefix[c] as usize;
+        }
+        first_byte = stack[sp - 1];
+        for i in (0..sp).rev() {
+            if !out.push(stack[i], pal, pal_n, transparent) {
+                return false;
+            }
+            emitted += 1;
+        }
+        if avail < 4096 {
+            prefix[avail as usize] = old as u16;
+            suffix[avail as usize] = first_byte;
+            avail += 1;
+            if avail == (1u16 << code_size) && code_size < 12 {
+                code_size += 1;
+            }
+        }
+        old = code as i32;
+        if out.rows_done >= out.fh {
+            return true;
+        }
+    }
+}
+
+fn gif_decode(d: &[u8], store: &mut ImageStore) -> Option<u16> {
+    if d.len() < 13 {
+        return None;
+    }
+    if &d[..6] != b"GIF87a" && &d[..6] != b"GIF89a" {
+        return None;
+    }
+    let mut r = Rd::new(d, 6);
+    let w = r.u16le()? as usize;
+    let h = r.u16le()? as usize;
+    let packed = r.u8()?;
+    let _bg = r.u8()?;
+    let _aspect = r.u8()?;
+    if !dims_ok(w, h) {
+        return None;
+    }
+    let mut pal = [0u8; 768];
+    let mut pal_n = 0usize;
+    if packed & 0x80 != 0 {
+        let n = 1usize << ((packed & 7) + 1);
+        let bytes = r.take(n * 3)?;
+        let mut i = 0;
+        while i < n * 3 {
+            pal[i] = bytes[i];
+            i += 1;
+        }
+        pal_n = n * 3;
+    }
+    let mut transparent: i32 = -1;
+    let mut guard = 0usize;
+    loop {
+        guard += 1;
+        if guard > 4096 {
+            return None;
+        }
+        let b = r.u8()?;
+        match b {
+            0x21 => {
+                let label = r.u8()?;
+                if label == 0xF9 {
+                    // Graphic Control Extension: [0xF9] [size] [packed] [delay
+                    // lo] [delay hi] [transparent index] [0].
+                    let n = r.u8()? as usize;
+                    if n < 4 {
+                        return None;
+                    }
+                    let block = r.take(4)?;
+                    if block[0] & 1 != 0 {
+                        transparent = block[3] as i32;
+                    }
+                    if n > 4 {
+                        r.skip(n - 4)?;
+                    }
+                    gif_skip_blocks(&mut r)?;
+                } else {
+                    gif_skip_blocks(&mut r)?;
+                }
+            }
+            0x2C => {
+                let left = r.u16le()? as usize;
+                let top = r.u16le()? as usize;
+                let fw = r.u16le()? as usize;
+                let fh = r.u16le()? as usize;
+                let ip = r.u8()?;
+                if fw == 0 || fh == 0 || fw > MAX_DIM || fh > MAX_DIM {
+                    return None;
+                }
+                let mut fpal = pal;
+                let mut fpal_n = pal_n;
+                if ip & 0x80 != 0 {
+                    let n = 1usize << ((ip & 7) + 1);
+                    let bytes = r.take(n * 3)?;
+                    let mut i = 0;
+                    while i < n * 3 {
+                        fpal[i] = bytes[i];
+                        i += 1;
+                    }
+                    fpal_n = n * 3;
+                }
+                if fpal_n == 0 {
+                    return None;
+                }
+                let interlace = ip & 0x40 != 0;
+                let min = match r.u8() {
+                    Some(v) => v,
+                    None => return None,
+                };
+                let (id, off) = store.alloc(w as i32, h as i32)?;
+                let off = off as usize;
+                let n = w * h;
+                let px = &mut store.px[off..off + n];
+                for v in px.iter_mut() {
+                    *v = 0;
+                }
+                let mut out = GifOut {
+                    px,
+                    cw: w,
+                    ch: h,
+                    x0: left,
+                    y0: top,
+                    fw,
+                    fh,
+                    col: 0,
+                    interlace,
+                    rows: GifRows::new(fh),
+                    row: 0,
+                    rows_done: 0,
+                };
+                if interlace {
+                    out.row = match out.rows.next() {
+                        Some(v) => v,
+                        None => fh,
+                    };
+                }
+                let at = r.p;
+                if !gif_lzw_decode(d, at, min, &mut out, &fpal, fpal_n, transparent) {
+                    return None;
+                }
+                return Some(id);
+            }
+            0x3B => return None,
+            _ => return None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Baseline JPEG
+// ---------------------------------------------------------------------------
+
+/// Zig-zag position -> natural (raster) coefficient index.
+const ZIGZAG: [usize; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27,
+    20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+];
+
+/// 8x8 IDCT basis: C(u) * cos((2x+1)*u*pi/16), fixed point 2^14.
+const IDCT_A: [i32; 64] = [
+    11585, 11585, 11585, 11585, 11585, 11585, 11585, 11585, 16069, 13623, 9102, 3196, -3196,
+    -9102, -13623, -16069, 15137, 6270, -6270, -15137, -15137, -6270, 6270, 15137, 13623,
+    -3196, -16069, -9102, 9102, 16069, 3196, -13623, 11585, -11585, -11585, 11585, 11585,
+    -11585, -11585, 11585, 9102, -16069, 3196, 13623, -13623, -3196, 16069, -9102, 6270,
+    -15137, 15137, -6270, -6270, 15137, -15137, 6270, 3196, -9102, 13623, -16069, 16069,
+    -13623, 9102, -3196,
+];
+
+#[derive(Clone, Copy)]
+struct JComp {
+    id: u8,
+    h: usize,
+    v: usize,
+    tq: usize,
+    td: usize,
+    ta: usize,
+}
+
+const JCOMP_EMPTY: JComp = JComp { id: 0, h: 1, v: 1, tq: 0, td: 0, ta: 0 };
+
+struct JHuff {
+    mincode: [i32; 17],
+    maxcode: [i32; 17],
+    valptr: [i32; 17],
+    sym: [u8; 256],
+    valid: bool,
+}
+
+impl JHuff {
+    fn empty() -> Self {
+        JHuff {
+            mincode: [-1; 17],
+            maxcode: [-1; 17],
+            valptr: [0; 17],
+            sym: [0; 256],
+            valid: false,
+        }
+    }
+
+    fn build(&mut self, counts: &[u8], syms: &[u8]) -> bool {
+        if counts.len() < 16 {
+            return false;
+        }
+        let mut total = 0usize;
+        for i in 0..16 {
+            total += counts[i] as usize;
+        }
+        if total == 0 || total > 256 || syms.len() < total {
+            return false;
+        }
+        let mut code: i32 = 0;
+        let mut k: usize = 0;
+        for l in 1..=16 {
+            self.valptr[l] = k as i32;
+            self.mincode[l] = code;
+            code += counts[l - 1] as i32;
+            k += counts[l - 1] as usize;
+            self.maxcode[l] = code - 1;
+            code <<= 1;
+        }
+        let mut i = 0;
+        while i < total {
+            self.sym[i] = syms[i];
+            i += 1;
+        }
+        self.valid = true;
+        true
+    }
+}
+
+/// Entropy-coded segment reader with 0xFF00 unstuffing.
+struct Ent<'a> {
+    d: &'a [u8],
+    p: usize,
+    buf: u32,
+    n: u32,
+}
+
+impl<'a> Ent<'a> {
+    fn new(d: &'a [u8], p: usize) -> Self {
+        Ent { d, p, buf: 0, n: 0 }
+    }
+
+    fn next_byte(&mut self) -> Option<u8> {
+        if self.p >= self.d.len() {
+            return None;
+        }
+        let b = self.d[self.p];
+        if b == 0xff {
+            if self.p + 1 >= self.d.len() {
+                return None;
+            }
+            if self.d[self.p + 1] == 0x00 {
+                self.p += 2;
+                return Some(0xff);
+            }
+            // A real marker: leave p on the 0xFF and report end of entropy data.
+            return None;
+        }
+        self.p += 1;
+        Some(b)
+    }
+
+    fn bit(&mut self) -> Option<u32> {
+        if self.n == 0 {
+            let b = self.next_byte()?;
+            self.buf = b as u32;
+            self.n = 8;
+        }
+        self.n -= 1;
+        Some((self.buf >> self.n) & 1)
+    }
+
+    fn receive(&mut self, s: u32) -> Option<i32> {
+        let mut v: i32 = 0;
+        for _ in 0..s {
+            v = (v << 1) | self.bit()? as i32;
+        }
+        Some(v)
+    }
+
+    fn receive_extend(&mut self, s: u32) -> Option<i32> {
+        if s == 0 {
+            return Some(0);
+        }
+        let v = self.receive(s)?;
+        if v < (1 << (s - 1)) {
+            Some(v - (1 << s) + 1)
+        } else {
+            Some(v)
+        }
+    }
+
+    fn align(&mut self) {
+        self.buf = 0;
+        self.n = 0;
+    }
+
+    /// Consume an RSTn marker after a restart interval.
+    fn restart(&mut self) -> bool {
+        if self.p >= self.d.len() || self.d[self.p] != 0xff {
+            return false;
+        }
+        let mut q = self.p + 1;
+        while q < self.d.len() && self.d[q] == 0xff {
+            q += 1;
+        }
+        if q >= self.d.len() {
+            return false;
+        }
+        let m = self.d[q];
+        if m >= 0xd0 && m <= 0xd7 {
+            self.p = q + 1;
+            return true;
+        }
+        false
+    }
+}
+
+fn jh_decode(h: &JHuff, ent: &mut Ent) -> Option<u16> {
+    let mut code: i32 = 0;
+    for l in 1..=16 {
+        code = (code << 1) | ent.bit()? as i32;
+        if code >= h.mincode[l] {
+            if code <= h.maxcode[l] {
+                let idx = (h.valptr[l] + code - h.mincode[l]) as usize;
+                if idx >= 256 {
+                    return None;
+                }
+                return Some(h.sym[idx] as u16);
+            }
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+fn idct(coef: &[i32; 64], out: &mut [u8; 64]) {
+    let mut tmp = [0i64; 64];
+    for u in 0..8 {
+        for y in 0..8 {
+            let mut s: i64 = 0;
+            for v in 0..8 {
+                s += coef[u * 8 + v] as i64 * IDCT_A[v * 8 + y] as i64;
+            }
+            tmp[u * 8 + y] = s;
+        }
+    }
+    for y in 0..8 {
+        for x in 0..8 {
+            let mut s: i64 = 0;
+            for u in 0..8 {
+                s += tmp[u * 8 + x] * IDCT_A[u * 8 + y] as i64;
+            }
+            let v = ((s + (1 << 29)) >> 30) + 128;
+            out[y * 8 + x] = if v < 0 {
+                0
+            } else if v > 255 {
+                255
+            } else {
+                v as u8
+            };
+        }
+    }
+}
+
+fn jpeg_block(
+    ent: &mut Ent,
+    dc: &JHuff,
+    ac: &JHuff,
+    qt: &[u16; 64],
+    pred: &mut i32,
+    out: &mut [u8; 64],
+) -> bool {
+    let mut coef = [0i32; 64];
+    let s = match jh_decode(dc, ent) {
+        Some(v) => v as u32,
+        None => return false,
+    };
+    if s > 16 {
+        return false;
+    }
+    let diff = if s > 0 {
+        match ent.receive_extend(s) {
+            Some(v) => v,
+            None => return false,
+        }
+    } else {
+        0
+    };
+    *pred += diff;
+    coef[0] = *pred * qt[0] as i32;
+    let mut k = 1usize;
+    while k < 64 {
+        let rs = match jh_decode(ac, ent) {
+            Some(v) => v as u32,
+            None => return false,
+        };
+        let r = (rs >> 4) as usize;
+        let sz = rs & 15;
+        if sz == 0 {
+            if r == 15 {
+                k += 16;
+                continue;
+            }
+            break;
+        }
+        k += r;
+        if k > 63 {
+            return false;
+        }
+        let v = match ent.receive_extend(sz) {
+            Some(v) => v,
+            None => return false,
+        };
+        coef[ZIGZAG[k]] = v * qt[ZIGZAG[k]] as i32;
+        k += 1;
+    }
+    idct(&coef, out);
+    true
+}
+
+#[inline]
+fn clip_u8(v: i32) -> u8 {
+    if v < 0 {
+        0
+    } else if v > 255 {
+        255
+    } else {
+        v as u8
+    }
+}
+
+fn ycbcr(y: u8, cb: u8, cr: u8) -> u32 {
+    let y = y as i32;
+    let cb = cb as i32 - 128;
+    let cr = cr as i32 - 128;
+    let r = y + ((91881 * cr + 32768) >> 16);
+    let g = y - ((22554 * cb + 46802 * cr + 32768) >> 16);
+    let b = y + ((116130 * cb + 32768) >> 16);
+    rgba(clip_u8(r), clip_u8(g), clip_u8(b), 255)
+}
+
+struct JpegDec<'a> {
+    d: &'a [u8],
+    qt: [[u16; 64]; 4],
+    qt_ok: [bool; 4],
+    hdc: [JHuff; 4],
+    hac: [JHuff; 4],
+    w: usize,
+    h: usize,
+    ncomp: usize,
+    hmax: usize,
+    vmax: usize,
+    comps: [JComp; 3],
+    rgb: bool,
+    have_frame: bool,
+    dri: usize,
+}
+
+impl<'a> JpegDec<'a> {
+    fn new(d: &'a [u8]) -> Self {
+        JpegDec {
+            d,
+            qt: [[0u16; 64]; 4],
+            qt_ok: [false; 4],
+            hdc: [JHuff::empty(), JHuff::empty(), JHuff::empty(), JHuff::empty()],
+            hac: [JHuff::empty(), JHuff::empty(), JHuff::empty(), JHuff::empty()],
+            w: 0,
+            h: 0,
+            ncomp: 0,
+            hmax: 1,
+            vmax: 1,
+            comps: [JCOMP_EMPTY; 3],
+            rgb: false,
+            have_frame: false,
+            dri: 0,
+        }
+    }
+
+    fn dqt(&mut self, b: &[u8]) -> bool {
+        let mut p = 0usize;
+        while p < b.len() {
+            let pq = b[p] >> 4;
+            let tq = (b[p] & 15) as usize;
+            p += 1;
+            if tq > 3 {
+                return false;
+            }
+            if pq == 0 {
+                if p + 64 > b.len() {
+                    return false;
+                }
+                for i in 0..64 {
+                    self.qt[tq][ZIGZAG[i]] = b[p + i] as u16;
+                }
+                p += 64;
+            } else if pq == 1 {
+                if p + 128 > b.len() {
+                    return false;
+                }
+                for i in 0..64 {
+                    self.qt[tq][ZIGZAG[i]] = be16(b, p + i * 2);
+                }
+                p += 128;
+            } else {
+                return false;
+            }
+            self.qt_ok[tq] = true;
+        }
+        true
+    }
+
+    fn dht(&mut self, b: &[u8]) -> bool {
+        let mut p = 0usize;
+        while p < b.len() {
+            let tc = b[p] >> 4;
+            let th = (b[p] & 15) as usize;
+            p += 1;
+            if tc > 1 || th > 3 || p + 16 > b.len() {
+                return false;
+            }
+            let counts = &b[p..p + 16];
+            p += 16;
+            let mut total = 0usize;
+            for i in 0..16 {
+                total += counts[i] as usize;
+            }
+            if p + total > b.len() {
+                return false;
+            }
+            let syms = &b[p..p + total];
+            p += total;
+            let ok = if tc == 0 {
+                self.hdc[th].build(counts, syms)
+            } else {
+                self.hac[th].build(counts, syms)
+            };
+            if !ok {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn sof(&mut self, b: &[u8]) -> bool {
+        if self.have_frame || b.len() < 6 {
+            return false;
+        }
+        if b[0] != 8 {
+            return false;
+        }
+        let h = be16(b, 1) as usize;
+        let w = be16(b, 3) as usize;
+        let nc = b[5] as usize;
+        if nc != 1 && nc != 3 {
+            return false;
+        }
+        if !dims_ok(w, h) {
+            return false;
+        }
+        if b.len() < 6 + nc * 3 {
+            return false;
+        }
+        let mut comps = [JCOMP_EMPTY; 3];
+        let mut hmax = 1usize;
+        let mut vmax = 1usize;
+        for i in 0..nc {
+            let o = 6 + i * 3;
+            let id = b[o];
+            let hv = b[o + 1];
+            let ch = (hv >> 4) as usize;
+            let cv = (hv & 15) as usize;
+            let tq = b[o + 2] as usize;
+            if ch < 1 || ch > 4 || cv < 1 || cv > 4 || tq > 3 {
+                return false;
+            }
+            if ch > hmax {
+                hmax = ch;
+            }
+            if cv > vmax {
+                vmax = cv;
+            }
+            comps[i] = JComp { id, h: ch, v: cv, tq, td: 0, ta: 0 };
+        }
+        for i in 0..nc {
+            if hmax % comps[i].h != 0 || vmax % comps[i].v != 0 {
+                return false;
+            }
+        }
+        let mut rgb = false;
+        if nc == 3 && comps[0].id == b'R' && comps[1].id == b'G' && comps[2].id == b'B' {
+            rgb = true;
+        }
+        self.w = w;
+        self.h = h;
+        self.ncomp = nc;
+        self.hmax = hmax;
+        self.vmax = vmax;
+        self.comps = comps;
+        self.rgb = rgb;
+        self.have_frame = true;
+        true
+    }
+
+    fn dri(&mut self, b: &[u8]) -> bool {
+        if b.len() < 2 {
+            return false;
+        }
+        self.dri = be16(b, 0) as usize;
+        true
+    }
+
+    /// Parse SOS; returns (entropy offset, scan component order).
+    fn sos(&mut self, b: &[u8], start: usize) -> Option<([usize; 3], usize)> {
+        if !self.have_frame || b.len() < 1 {
+            return None;
+        }
+        let ns = b[0] as usize;
+        if ns != self.ncomp || ns > 3 {
+            return None;
+        }
+        if b.len() < 1 + ns * 2 + 3 {
+            return None;
+        }
+        let mut order = [0usize; 3];
+        for i in 0..ns {
+            let id = b[1 + i * 2];
+            let sel = b[2 + i * 2];
+            let mut found = None;
+            for j in 0..self.ncomp {
+                if self.comps[j].id == id {
+                    found = Some(j);
+                    break;
+                }
+            }
+            let ci = found?;
+            order[i] = ci;
+            self.comps[ci].td = (sel >> 4) as usize;
+            self.comps[ci].ta = (sel & 15) as usize;
+            if self.comps[ci].td > 3 || self.comps[ci].ta > 3 {
+                return None;
+            }
+        }
+        let o = 1 + ns * 2;
+        if b[o] != 0 || b[o + 1] != 63 || b[o + 2] != 0 {
+            return None;
+        }
+        Some((order, start))
+    }
+
+    fn scan(&self, start: usize, order: &[usize; 3], px: &mut [u32]) -> bool {
+        let w = self.w;
+        let h = self.h;
+        let hmax = self.hmax;
+        let vmax = self.vmax;
+        let mw = 8 * hmax;
+        let mh = 8 * vmax;
+        let mcux = (w + mw - 1) / mw;
+        let mcuy = (h + mh - 1) / mh;
+        let mut ent = Ent::new(self.d, start);
+        let mut preds = [0i32; 3];
+        let mut blocks = [[[0u8; 64]; 16]; 3];
+        let mut mcu = 0usize;
+        for my in 0..mcuy {
+            for mx in 0..mcux {
+                if self.dri > 0 && mcu > 0 && mcu % self.dri == 0 {
+                    ent.align();
+                    if !ent.restart() {
+                        return false;
+                    }
+                    preds = [0i32; 3];
+                }
+                for k in 0..self.ncomp {
+                    let ci = order[k];
+                    let c = self.comps[ci];
+                    if !self.qt_ok[c.tq] || !self.hdc[c.td].valid || !self.hac[c.ta].valid {
+                        return false;
+                    }
+                    for by in 0..c.v {
+                        for bx in 0..c.h {
+                            let bi = by * c.h + bx;
+                            if bi >= 16 {
+                                return false;
+                            }
+                            if !jpeg_block(
+                                &mut ent,
+                                &self.hdc[c.td],
+                                &self.hac[c.ta],
+                                &self.qt[c.tq],
+                                &mut preds[ci],
+                                &mut blocks[ci][bi],
+                            ) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                for py in 0..mh {
+                    let y = my * mh + py;
+                    if y >= h {
+                        continue;
+                    }
+                    for px_ in 0..mw {
+                        let x = mx * mw + px_;
+                        if x >= w {
+                            continue;
+                        }
+                        let mut s = [0u8; 3];
+                        for ci in 0..self.ncomp {
+                            let c = self.comps[ci];
+                            let sx = px_ * c.h / hmax;
+                            let sy = py * c.v / vmax;
+                            let bi = (sy / 8) * c.h + sx / 8;
+                            if bi >= 16 {
+                                return false;
+                            }
+                            s[ci] = blocks[ci][bi][(sy % 8) * 8 + (sx % 8)];
+                        }
+                        let v = if self.ncomp == 1 {
+                            rgba(s[0], s[0], s[0], 255)
+                        } else if self.rgb {
+                            rgba(s[0], s[1], s[2], 255)
+                        } else {
+                            ycbcr(s[0], s[1], s[2])
+                        };
+                        px[y * w + x] = v;
+                    }
+                }
+                mcu += 1;
+            }
+        }
+        true
+    }
+}
+
+fn jpeg_marker(d: &[u8], p: &mut usize) -> Option<u8> {
+    while *p < d.len() {
+        if d[*p] == 0xff {
+            let mut q = *p + 1;
+            while q < d.len() && d[q] == 0xff {
+                q += 1;
+            }
+            if q >= d.len() {
+                return None;
+            }
+            let m = d[q];
+            *p = q + 1;
+            if m == 0 {
+                continue;
+            }
+            return Some(m);
+        }
+        *p += 1;
+    }
+    None
+}
+
+fn jpeg_seg<'a>(d: &'a [u8], p: &mut usize) -> Option<&'a [u8]> {
+    if *p + 2 > d.len() {
+        return None;
+    }
+    let len = ((d[*p] as usize) << 8) | d[*p + 1] as usize;
+    if len < 2 || *p + len > d.len() {
+        return None;
+    }
+    let body = &d[*p + 2..*p + len];
+    *p += len;
+    Some(body)
+}
+
+fn jpeg_decode(d: &[u8], store: &mut ImageStore) -> Option<u16> {
+    if d.len() < 4 || d[0] != 0xff || d[1] != 0xd8 {
+        return None;
+    }
+    let mut jd = JpegDec::new(d);
+    let mut p = 2usize;
+    loop {
+        let m = jpeg_marker(d, &mut p)?;
+        match m {
+            0xd8 | 0x01 | 0xd0..=0xd7 => {}
+            0xd9 => return None,
+            0xdb => {
+                let b = jpeg_seg(d, &mut p)?;
+                if !jd.dqt(b) {
+                    return None;
+                }
+            }
+            0xc0 | 0xc1 => {
+                let b = jpeg_seg(d, &mut p)?;
+                if !jd.sof(b) {
+                    return None;
+                }
+            }
+            // Progressive, lossless, hierarchical and arithmetic frames.
+            0xc2 | 0xc3 | 0xc5 | 0xc6 | 0xc7 | 0xc9 | 0xca | 0xcb | 0xcd | 0xce | 0xcf => {
+                return None
+            }
+            0xc4 => {
+                let b = jpeg_seg(d, &mut p)?;
+                if !jd.dht(b) {
+                    return None;
+                }
+            }
+            0xdd => {
+                let b = jpeg_seg(d, &mut p)?;
+                if !jd.dri(b) {
+                    return None;
+                }
+            }
+            0xda => {
+                let b = jpeg_seg(d, &mut p)?;
+                let start = p;
+                let (order, _) = jd.sos(b, start)?;
+                if !jd.have_frame {
+                    return None;
+                }
+                let n = jd.w * jd.h;
+                let (id, off) = store.alloc(jd.w as i32, jd.h as i32)?;
+                let off = off as usize;
+                let px = &mut store.px[off..off + n];
+                if !jd.scan(start, &order, px) {
+                    return None;
+                }
+                return Some(id);
+            }
+            _ => {
+                let _ = jpeg_seg(d, &mut p)?;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BMP
+// ---------------------------------------------------------------------------
+
+fn bmp_decode(d: &[u8], store: &mut ImageStore) -> Option<u16> {
+    if d.len() < 54 || &d[..2] != b"BM" {
+        return None;
+    }
+    let data_off = le32(d, 10) as usize;
+    let hdr_size = le32(d, 14) as usize;
+    if hdr_size < 40 || 14usize.checked_add(hdr_size)? > d.len() {
+        return None;
+    }
+    let w = le32(d, 18) as i32;
+    let h_raw = le32(d, 22) as i32;
+    let bpp = le16(d, 28) as usize;
+    let compression = le32(d, 30);
+    if compression != 0 {
+        return None;
+    }
+    if bpp != 24 && bpp != 32 {
+        return None;
+    }
+    if w <= 0 || h_raw == 0 || h_raw == i32::MIN {
+        return None;
+    }
+    let top_down = h_raw < 0;
+    let w = w as usize;
+    let h = if top_down { (-h_raw) as usize } else { h_raw as usize };
+    if !dims_ok(w, h) {
+        return None;
+    }
+    let stride = (w * bpp / 8 + 3) & !3usize;
+    let need = stride.checked_mul(h)?;
+    if data_off < 14 + hdr_size || data_off.checked_add(need)? > d.len() {
+        return None;
+    }
+    // 32 bpp BMPs often leave the alpha byte at zero; treat an all-zero alpha
+    // channel as opaque rather than a fully transparent image.
+    let mut use_alpha = false;
+    if bpp == 32 {
+        let mut y = 0usize;
+        while y < h && !use_alpha {
+            let row = data_off + y * stride;
+            let mut x = 0usize;
+            while x < w {
+                if d[row + x * 4 + 3] != 0 {
+                    use_alpha = true;
+                    break;
+                }
+                x += 1;
+            }
+            y += 1;
+        }
+    }
+    let n = w * h;
+    let (id, off) = store.alloc(w as i32, h as i32)?;
+    let off = off as usize;
+    let px = &mut store.px[off..off + n];
+    for y in 0..h {
+        let src_y = if top_down { y } else { h - 1 - y };
+        let row = data_off + src_y * stride;
+        for x in 0..w {
+            if bpp == 24 {
+                let o = row + x * 3;
+                px[y * w + x] = rgba(d[o + 2], d[o + 1], d[o], 255);
+            } else {
+                let o = row + x * 4;
+                let a = if use_alpha { d[o + 3] } else { 255 };
+                px[y * w + x] = rgba(d[o + 2], d[o + 1], d[o], a);
+            }
+        }
+    }
+    Some(id)
+}

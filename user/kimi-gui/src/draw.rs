@@ -324,6 +324,95 @@ impl Screen {
         }
     }
 
+    /// Blit a `0xRRGGBBAA` pixel buffer into an arbitrary destination rect
+    /// (nearest neighbour), clipped to a screen-space rect `clip = [x0,y0,x1,y1]`.
+    /// Used by the browser engine to draw images at CSS sizes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn image_scaled(
+        &self,
+        dx: i64,
+        dy: i64,
+        dw: i64,
+        dh: i64,
+        src: &[u32],
+        sw: i64,
+        sh: i64,
+        clip: [i64; 4],
+    ) {
+        if dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0 || src.is_empty() {
+            return;
+        }
+        let x0 = dx.max(clip[0]);
+        let y0 = dy.max(clip[1]);
+        let x1 = (dx + dw).min(clip[2]);
+        let y1 = (dy + dh).min(clip[3]);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let pscale = (self.physical_width / LOGICAL_WIDTH).max(1);
+        let _ = pscale;
+        let px0 = self.map_x(x0).clamp(0, self.physical_width);
+        let py0 = self.map_y(y0).clamp(0, self.physical_height);
+        let px1 = self.map_x(x1).clamp(0, self.physical_width);
+        let py1 = self.map_y(y1).clamp(0, self.physical_height);
+        if px1 <= px0 || py1 <= py0 {
+            return;
+        }
+        self.mark_dirty(px0, py0, px1, py1);
+        let dw_px = (px1 - px0).max(1);
+        let dh_px = (py1 - py0).max(1);
+        let mut py = py0;
+        while py < py1 {
+            let sy = ((py - py0) * sh / dh_px).clamp(0, sh - 1);
+            let mut px = px0;
+            while px < px1 {
+                let sx = ((px - px0) * sw / dw_px).clamp(0, sw - 1);
+                let p = src[(sy * sw + sx) as usize];
+                let a = p & 0xff;
+                if a != 0 {
+                    let color = (p >> 8) & 0x00ff_ffff;
+                    if a >= 250 {
+                        self.phys_fill(px, py, 1, 1, color);
+                    } else {
+                        self.phys_blend(px, py, color, a);
+                    }
+                }
+                px += 1;
+            }
+            py += 1;
+        }
+    }
+
+    /// Fill a rect with `color` (0xRRGGBB) at `alpha` (0..=255) blended over
+    /// whatever is below. Used by the browser painter for translucent CSS
+    /// backgrounds.
+    pub fn fill_alpha(&self, x: i64, y: i64, width: i64, height: i64, color: u32, alpha: u32) {
+        if alpha == 0 || width <= 0 || height <= 0 {
+            return;
+        }
+        if alpha >= 255 {
+            self.fill(x, y, width, height, color);
+            return;
+        }
+        let px0 = self.map_x(x).clamp(0, self.physical_width);
+        let py0 = self.map_y(y).clamp(0, self.physical_height);
+        let px1 = self.map_x(x + width).clamp(0, self.physical_width);
+        let py1 = self.map_y(y + height).clamp(0, self.physical_height);
+        if px0 >= px1 || py0 >= py1 {
+            return;
+        }
+        self.mark_dirty(px0, py0, px1, py1);
+        let mut py = py0;
+        while py < py1 {
+            let mut px = px0;
+            while px < px1 {
+                self.phys_blend(px, py, color, alpha);
+                px += 1;
+            }
+            py += 1;
+        }
+    }
+
     pub fn fill(&self, x: i64, y: i64, width: i64, height: i64, color: u32) {
         self.phys_fill(
             self.map_x(x),

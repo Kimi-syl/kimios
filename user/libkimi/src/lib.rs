@@ -596,6 +596,43 @@ pub fn linux_run(bin: &str, arg: &str, out: &mut [u8]) -> Option<(u64, usize)> {
     }
 }
 
+/// Request block for SYS_WIN32_RUN (run a Windows PE32+ image natively).
+#[repr(C)]
+pub struct Win32RunReq {
+    pub exe_ptr: u64,
+    pub exe_len: u64,
+    pub args_ptr: u64,
+    pub args_len: u64,
+    pub out_ptr: u64,
+    pub out_len: u64,
+    pub code: u64,
+}
+
+/// Run a Windows PE32+ executable with the built-in kernel32/msvcrt layer.
+///
+/// `exe` is a `/disk/...` path (or a sysroot-relative name), `args` is a
+/// Windows-style command line fragment and `out_file` is a `/disk/...` file
+/// that receives the guest's combined stdout/stderr. Returns the guest exit
+/// code, a negative shim error code on a loader failure, or None where the
+/// host has no Win32 layer (bare metal).
+pub fn win32_run(exe: &str, args: &str, out_file: &str) -> Option<i64> {
+    let mut req = Win32RunReq {
+        exe_ptr: exe.as_ptr() as u64,
+        exe_len: exe.len() as u64,
+        args_ptr: args.as_ptr() as u64,
+        args_len: args.len() as u64,
+        out_ptr: out_file.as_ptr() as u64,
+        out_len: out_file.len() as u64,
+        code: 0,
+    };
+    let r = syscall3(SYS_WIN32_RUN, &mut req as *mut _ as u64, 0, 0);
+    if r == ERROR {
+        None
+    } else {
+        Some(req.code as i64)
+    }
+}
+
 /// High-level URL fetch (libOS host): GET `url` (HTTP or HTTPS) and write the
 /// response body to the `/disk/...` file `dest`. Returns bytes written, or None
 /// if the host cannot fetch (bare metal falls back to raw-socket HTTP). This is
@@ -863,6 +900,7 @@ pub const SYS_FETCH_POST: u64 = 62;
 /// General-purpose HTTP(S) request with up to four headers, a method, and
 /// optional redirect following (used by the VRoid Hub license flow).
 pub const SYS_FETCH_EX: u64 = 63;
+pub const SYS_WIN32_RUN: u64 = 64;
 
 /// Instant UI-element snapshot from the host accessibility layer (Android
 /// AccessibilityService). Writes a text snapshot into `out`; returns the byte

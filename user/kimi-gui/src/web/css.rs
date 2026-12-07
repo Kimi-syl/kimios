@@ -1,0 +1,2518 @@
+//! Stylesheet parsing and the cascade.
+//!
+//! `collect` walks every `<style>` element and parses its text children into
+//! `Sheet`. `compute` fills one computed `Style` per node: UA defaults by tag,
+//! then author rules ordered by (specificity, source order), then the inline
+//! `style=""` attribute, with the inheritable properties propagated from the
+//! parent's computed style.
+//!
+//! The selector subset is: tag, `.class`, `#id`, `*`, compounds of those, one
+//! ancestor compound joined by a descendant or child combinator, and comma
+//! separated selector lists. Pseudo classes are ignored (the element matches),
+//! pseudo elements and `:not()` drop the rule, attribute selectors are ignored.
+//! `@import`/`@charset` are skipped, `@media`/`@font-face`/other at-rules are
+//! skipped with brace matching.
+//!
+//! Percentages of the containing block (width, margin, padding, border,
+//! radius) cannot be resolved before layout and are stored as 0; percentages of
+//! the parent font size (`font-size`, `line-height`) are resolved during the
+//! cascade.
+
+use super::{
+    parse_color, Align, Decl, Display, Dom, Edges, Node, Prop, Rule, Selector, Sheet, Str, Style,
+    Styles, Tag, Val, WhiteSpace, MAX_RULES, NIL, RULE_DECLS,
+};
+
+/// Number of slots in the per-property cascade (all `Prop` variants fit).
+const NPROPS: usize = 32;
+
+/// Declarations buffered per selector before they are split into rules. A
+/// single CSS block can hold many longhands once shorthands are expanded
+/// (`font:16px/1.6` -> size + line-height, `margin:a b c d` -> four sides),
+/// and RULE_DECLS is only 8, so overflow continues in extra rules rather
+/// than being dropped.
+const MAX_DECLS: usize = 32;
+
+// ---------------------------------------------------------------------------
+// Keyword table (`Val::Kw`)
+// ---------------------------------------------------------------------------
+
+pub const KW_NONE: u8 = 0;
+pub const KW_BLOCK: u8 = 1;
+pub const KW_INLINE: u8 = 2;
+pub const KW_INLINE_BLOCK: u8 = 3;
+pub const KW_LIST_ITEM: u8 = 4;
+pub const KW_TABLE: u8 = 5;
+pub const KW_TABLE_ROW: u8 = 6;
+pub const KW_TABLE_CELL: u8 = 7;
+pub const KW_TABLE_ROW_GROUP: u8 = 8;
+pub const KW_TABLE_HEADER_GROUP: u8 = 9;
+pub const KW_BOLD: u8 = 10;
+pub const KW_NORMAL: u8 = 11;
+pub const KW_ITALIC: u8 = 12;
+pub const KW_OBLIQUE: u8 = 13;
+pub const KW_UNDERLINE: u8 = 14;
+pub const KW_LINE_THROUGH: u8 = 15;
+pub const KW_OVERLINE: u8 = 16;
+pub const KW_LEFT: u8 = 17;
+pub const KW_CENTER: u8 = 18;
+pub const KW_RIGHT: u8 = 19;
+pub const KW_JUSTIFY: u8 = 20;
+pub const KW_PRE: u8 = 21;
+pub const KW_PRE_WRAP: u8 = 22;
+pub const KW_PRE_LINE: u8 = 23;
+pub const KW_NOWRAP: u8 = 24;
+pub const KW_AUTO: u8 = 25;
+pub const KW_DISC: u8 = 26;
+pub const KW_DECIMAL: u8 = 27;
+pub const KW_CIRCLE: u8 = 28;
+pub const KW_SQUARE: u8 = 29;
+pub const KW_TRANSPARENT: u8 = 30;
+pub const KW_INHERIT: u8 = 31;
+pub const KW_INITIAL: u8 = 32;
+pub const KW_SOLID: u8 = 33;
+pub const KW_DASHED: u8 = 34;
+pub const KW_DOTTED: u8 = 35;
+pub const KW_THIN: u8 = 36;
+pub const KW_MEDIUM: u8 = 37;
+pub const KW_THICK: u8 = 38;
+pub const KW_SMALLER: u8 = 39;
+pub const KW_LARGER: u8 = 40;
+
+/// Keyword code for a CSS identifier, used in `Val::Kw`.
+pub fn keyword(name: &str) -> Option<u8> {
+    let b = name.trim().as_bytes();
+    Some(match b {
+        b"none" => KW_NONE,
+        b"block" => KW_BLOCK,
+        b"inline" => KW_INLINE,
+        b"inline-block" => KW_INLINE_BLOCK,
+        b"list-item" => KW_LIST_ITEM,
+        b"table" => KW_TABLE,
+        b"table-row" => KW_TABLE_ROW,
+        b"table-cell" => KW_TABLE_CELL,
+        b"table-row-group" => KW_TABLE_ROW_GROUP,
+        b"table-header-group" => KW_TABLE_HEADER_GROUP,
+        b"bold" | b"bolder" => KW_BOLD,
+        b"normal" => KW_NORMAL,
+        b"italic" => KW_ITALIC,
+        b"oblique" => KW_OBLIQUE,
+        b"underline" => KW_UNDERLINE,
+        b"line-through" => KW_LINE_THROUGH,
+        b"overline" => KW_OVERLINE,
+        b"left" | b"start" => KW_LEFT,
+        b"center" => KW_CENTER,
+        b"right" | b"end" => KW_RIGHT,
+        b"-webkit-center" => KW_CENTER,
+        b"-webkit-left" => KW_LEFT,
+        b"-webkit-right" => KW_RIGHT,
+        b"justify" => KW_JUSTIFY,
+        b"flex" | b"grid" | b"flow-root" => KW_BLOCK,
+        b"inline-flex" => KW_INLINE_BLOCK,
+        b"pre" => KW_PRE,
+        b"pre-wrap" | b"break-spaces" => KW_PRE_WRAP,
+        b"pre-line" => KW_PRE_LINE,
+        b"nowrap" => KW_NOWRAP,
+        b"auto" => KW_AUTO,
+        b"disc" => KW_DISC,
+        b"decimal" => KW_DECIMAL,
+        b"circle" => KW_CIRCLE,
+        b"square" => KW_SQUARE,
+        b"transparent" => KW_TRANSPARENT,
+        b"inherit" => KW_INHERIT,
+        b"initial" | b"unset" => KW_INITIAL,
+        b"solid" => KW_SOLID,
+        b"dashed" => KW_DASHED,
+        b"dotted" => KW_DOTTED,
+        b"thin" => KW_THIN,
+        b"medium" => KW_MEDIUM,
+        b"thick" => KW_THICK,
+        b"smaller" => KW_SMALLER,
+        b"larger" => KW_LARGER,
+        _ => return None,
+    })
+}
+
+/// Inverse of [`keyword`] for debugging and tests.
+#[allow(dead_code)]
+pub fn kw_name(code: u8) -> &'static str {
+    match code {
+        KW_NONE => "none",
+        KW_BLOCK => "block",
+        KW_INLINE => "inline",
+        KW_INLINE_BLOCK => "inline-block",
+        KW_LIST_ITEM => "list-item",
+        KW_TABLE => "table",
+        KW_TABLE_ROW => "table-row",
+        KW_TABLE_CELL => "table-cell",
+        KW_BOLD => "bold",
+        KW_NORMAL => "normal",
+        KW_ITALIC => "italic",
+        KW_UNDERLINE => "underline",
+        KW_LINE_THROUGH => "line-through",
+        KW_LEFT => "left",
+        KW_CENTER => "center",
+        KW_RIGHT => "right",
+        KW_JUSTIFY => "justify",
+        KW_PRE => "pre",
+        KW_NOWRAP => "nowrap",
+        KW_AUTO => "auto",
+        KW_DISC => "disc",
+        KW_DECIMAL => "decimal",
+        KW_TRANSPARENT => "transparent",
+        _ => "",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Entry points
+// ---------------------------------------------------------------------------
+
+/// Collect author rules from `<style>` elements. Returns the sheet rule count.
+pub fn collect(dom: &Dom, sheet: &mut Sheet) -> usize {
+    let mut order: u16 = 0;
+    let mut i = 0usize;
+    while i < dom.count {
+        let node = *dom.node(i as u16);
+        if node.tag == Tag::Style {
+            let mut c = node.first;
+            while c != NIL && (c as usize) < dom.count {
+                let tn = *dom.node(c);
+                if tn.is_text && tn.text.len > 0 {
+                    let bytes = dom.bytes(tn.text);
+                    if !bytes.is_empty() {
+                        parse_stylesheet(bytes, tn.text.off, sheet, &mut order);
+                    }
+                }
+                c = tn.next;
+            }
+        }
+        i += 1;
+    }
+    sheet.count
+}
+
+/// Parse an inline `style="..."` block over `out`.
+///
+/// Call this after UA defaults and matched rules; inline values win. `em` and
+/// `%` values are resolved against `out`'s current font size (the cascade has
+/// no parent reference here). Returns `true` when at least one declaration was
+/// understood.
+#[allow(dead_code)]
+pub fn inline_style(src: &str, out: &mut Style) -> bool {
+    inline_style_vp(src, out, 440, 504)
+}
+
+/// [`inline_style`] with an explicit viewport for `vw`/`vh` values.
+pub fn inline_style_vp(src: &str, out: &mut Style, vw: i32, vh: i32) -> bool {
+    let mut casc = Cascade::new();
+    parse_inline(src.as_bytes(), &mut casc);
+    if !casc.any() {
+        return false;
+    }
+    let base = out.font_size.max(1);
+    casc.apply(out, base, vw, vh);
+    true
+}
+
+/// UA default style for a node, before author rules. `parent` is the parent's
+/// computed style, used for the inheritable properties and for relative sizes.
+pub fn default_style(tag: Tag, parent: Style) -> Style {
+    let mut s = Style::EMPTY;
+    s.display = tag.default_display();
+    s.font_size = parent.font_size.max(1);
+    s.color = if parent.color == 0 {
+        0x00e8_e8ec
+    } else {
+        parent.color
+    };
+    // Inheritable properties. UA rules for the tag may override them below.
+    s.bold = parent.bold;
+    s.italic = parent.italic;
+    s.underline = parent.underline;
+    s.align = parent.align;
+    s.white = parent.white;
+    s.line_height = parent.line_height;
+    s.list = parent.list;
+    s.margin = Edges::ZERO;
+    s.padding = Edges::ZERO;
+    s.border = Edges::ZERO;
+    s.link = NIL;
+    match tag {
+        Tag::Document | Tag::Html => {}
+        Tag::Body => {
+            s.font_size = 16;
+            s.color = 0x00e8_e8ec;
+        }
+        Tag::H1 => {
+            s.font_size = 24;
+            s.bold = true;
+            s.margin = Edges {
+                t: 12,
+                r: 0,
+                b: 12,
+                l: 0,
+            };
+        }
+        Tag::H2 => {
+            s.font_size = 20;
+            s.bold = true;
+            s.margin = Edges {
+                t: 10,
+                r: 0,
+                b: 10,
+                l: 0,
+            };
+        }
+        Tag::H3 => {
+            s.font_size = 17;
+            s.bold = true;
+            s.margin = Edges {
+                t: 8,
+                r: 0,
+                b: 8,
+                l: 0,
+            };
+        }
+        Tag::H4 => {
+            s.font_size = 16;
+            s.bold = true;
+            s.margin = Edges {
+                t: 8,
+                r: 0,
+                b: 8,
+                l: 0,
+            };
+        }
+        Tag::H5 => {
+            s.font_size = 13;
+            s.bold = true;
+            s.margin = Edges {
+                t: 6,
+                r: 0,
+                b: 6,
+                l: 0,
+            };
+        }
+        Tag::H6 => {
+            s.font_size = 11;
+            s.bold = true;
+            s.margin = Edges {
+                t: 6,
+                r: 0,
+                b: 6,
+                l: 0,
+            };
+        }
+        Tag::P => {
+            s.margin = Edges {
+                t: 8,
+                r: 0,
+                b: 8,
+                l: 0,
+            };
+        }
+        Tag::Dl | Tag::Figure => {
+            s.margin = Edges {
+                t: 8,
+                r: 0,
+                b: 8,
+                l: 0,
+            };
+        }
+        Tag::Blockquote => {
+            s.margin = Edges {
+                t: 8,
+                r: 24,
+                b: 8,
+                l: 24,
+            };
+        }
+        Tag::Ul | Tag::Ol => {
+            s.margin = Edges {
+                t: 8,
+                r: 0,
+                b: 8,
+                l: 0,
+            };
+            s.padding.l = 24;
+            s.list = if tag == Tag::Ol { 2 } else { 1 };
+        }
+        Tag::Li => {
+            s.list = if parent.list == 2 { 2 } else { 1 };
+            s.indent = 0;
+        }
+        Tag::Pre => {
+            s.margin = Edges {
+                t: 8,
+                r: 0,
+                b: 8,
+                l: 0,
+            };
+            s.font_size = 11;
+            s.white = WhiteSpace::Pre;
+        }
+        Tag::Hr => {
+            s.margin = Edges {
+                t: 8,
+                r: 0,
+                b: 8,
+                l: 0,
+            };
+        }
+        Tag::A => {
+            s.color = 0x006c_9cd8;
+            s.underline = true;
+        }
+        Tag::Strong | Tag::B => s.bold = true,
+        Tag::Em | Tag::I => s.italic = true,
+        Tag::U | Tag::S => s.underline = true,
+        Tag::Small => s.font_size = 9,
+        Tag::Big => s.font_size = 15,
+        Tag::Mark => {
+            s.bg = 0x00ff_ff00;
+            s.bg_alpha = 255;
+        }
+        Tag::Center => s.align = Align::Center,
+        Tag::Table | Tag::Thead | Tag::Tbody | Tag::Tfoot => {
+            // Block container: layout groups a table's children by tag.
+            s.display = Display::Block;
+        }
+        Tag::Tr => {
+            // A row is its own block container; cells sit side by side inside
+            // it because layout keys off `Tag::Tr` / `Tag::Td` / `Tag::Th`.
+            s.display = Display::Block;
+        }
+        Tag::Td => {
+            s.display = Display::Block;
+            // UA default cell padding so neighbours do not touch; real
+            // browsers use 1px, 2px reads better at our small font sizes.
+            s.padding = Edges::all(2);
+        }
+        Tag::Th => {
+            s.display = Display::Block;
+            s.bold = true;
+            s.align = Align::Center;
+            // Transparent like real browsers; the old dark UA background
+            // made unstyled headers dark-on-dark and illegible.
+            s.padding = Edges::all(2);
+        }
+        Tag::Br => s.display = Display::Inline,
+        Tag::Svg => s.display = Display::None,
+        _ => {}
+    }
+    s
+}
+
+/// Fill `styles` for every node in `dom`, using the default 440x504 viewport.
+#[allow(dead_code)]
+pub fn compute(dom: &Dom, sheet: &Sheet, styles: &mut Styles) {
+    compute_ctx(dom, sheet, styles, 440, 504);
+}
+
+/// [`compute`] with an explicit viewport (CSS px) for `vw`/`vh`/`vmin`/`vmax`.
+pub fn compute_ctx(dom: &Dom, sheet: &Sheet, styles: &mut Styles, vw: i32, vh: i32) {
+    let vw = vw.max(1);
+    let vh = vh.max(1);
+    let base = base_style();
+    let mut i = 0usize;
+    while i < dom.count {
+        let id = i as u16;
+        let node = *dom.node(id);
+        let parent_ok = node.parent != NIL && (node.parent as usize) < dom.count;
+        let parent_style = if parent_ok {
+            styles.get(node.parent)
+        } else {
+            base
+        };
+        let parent_tag = if parent_ok {
+            dom.node(node.parent).tag
+        } else {
+            Tag::Document
+        };
+        // A node inside a hidden subtree stays hidden whatever the rules say
+        // (a `display: none` box takes its descendants with it).
+        let hidden = is_hidden_tag(node.tag)
+            || is_hidden_tag(parent_tag)
+            || (parent_style.display == Display::None
+                && parent_tag != Tag::Document
+                && parent_tag != Tag::Html);
+        let mut s = if node.is_text {
+            text_style(parent_style)
+        } else {
+            default_style(node.tag, parent_style)
+        };
+        if !node.is_text {
+            let mut casc = Cascade::new();
+            let mut r = 0usize;
+            while r < sheet.count && r < MAX_RULES {
+                let rule = &sheet.rules[r];
+                if match_selector(dom, id, &rule.sel) {
+                    let nd = (rule.ndecl as usize).min(RULE_DECLS);
+                    let mut d = 0usize;
+                    while d < nd {
+                        casc.offer(
+                            rule.decls[d].prop,
+                            rule.decls[d].val,
+                            rule.sel.specificity,
+                            rule.order,
+                        );
+                        d += 1;
+                    }
+                }
+                r += 1;
+            }
+            casc.apply(&mut s, parent_style.font_size.max(1), vw, vh);
+            if !node.style.is_empty() {
+                inline_style_vp(dom.str(node.style), &mut s, vw, vh);
+            }
+        }
+        if hidden {
+            s.display = Display::None;
+        }
+        s.link = if node.tag == Tag::A { id } else { parent_style.link };
+        styles.set(id, s);
+        i += 1;
+    }
+}
+
+/// Tags whose subtrees never take part in layout.
+fn is_hidden_tag(tag: Tag) -> bool {
+    matches!(
+        tag,
+        Tag::None | Tag::Svg | Tag::Script | Tag::Style | Tag::Title | Tag::Meta | Tag::Link | Tag::Head
+    )
+}
+
+/// The document `<title>` text, if any.
+pub fn title_of(dom: &Dom) -> Str {
+    let t = dom.find(dom.root, Tag::Title);
+    if t == NIL {
+        return Str::EMPTY;
+    }
+    let mut c = dom.node(t).first;
+    while c != NIL && (c as usize) < dom.count {
+        let n = *dom.node(c);
+        if n.is_text && n.text.len > 0 {
+            return trim_str(dom, n.text);
+        }
+        c = n.next;
+    }
+    Str::EMPTY
+}
+
+// ---------------------------------------------------------------------------
+// Cascade
+// ---------------------------------------------------------------------------
+
+/// Winning value per property plus the (specificity, order) that won it.
+struct Cascade {
+    vals: [Val; NPROPS],
+    spec: [u16; NPROPS],
+    ord: [u16; NPROPS],
+    has: [bool; NPROPS],
+}
+
+impl Cascade {
+    fn new() -> Self {
+        Cascade {
+            vals: [Val::None; NPROPS],
+            spec: [0; NPROPS],
+            ord: [0; NPROPS],
+            has: [false; NPROPS],
+        }
+    }
+
+    fn offer(&mut self, prop: Prop, val: Val, spec: u16, order: u16) {
+        if prop == Prop::Unknown {
+            return;
+        }
+        let k = prop as usize;
+        if k >= NPROPS {
+            return;
+        }
+        if !self.has[k] || spec > self.spec[k] || (spec == self.spec[k] && order >= self.ord[k]) {
+            self.vals[k] = val;
+            self.spec[k] = spec;
+            self.ord[k] = order;
+            self.has[k] = true;
+        }
+    }
+
+    fn any(&self) -> bool {
+        let mut k = 0usize;
+        while k < NPROPS {
+            if self.has[k] {
+                return true;
+            }
+            k += 1;
+        }
+        false
+    }
+
+    fn apply(&self, s: &mut Style, base_fs: i16, vw: i32, vh: i32) {
+        for &prop in APPLY_ORDER.iter() {
+            let k = prop as usize;
+            if k < NPROPS && self.has[k] {
+                apply_val(s, prop, self.vals[k], base_fs, vw, vh);
+            }
+        }
+    }
+}
+
+const ALL_PROPS: [Prop; 30] = [
+    Prop::Unknown,
+    Prop::Color,
+    Prop::BgColor,
+    Prop::FontSize,
+    Prop::FontWeight,
+    Prop::FontStyle,
+    Prop::TextDecoration,
+    Prop::TextAlign,
+    Prop::Display,
+    Prop::Margin,
+    Prop::MarginTop,
+    Prop::MarginRight,
+    Prop::MarginBottom,
+    Prop::MarginLeft,
+    Prop::Padding,
+    Prop::PaddingTop,
+    Prop::PaddingRight,
+    Prop::PaddingBottom,
+    Prop::PaddingLeft,
+    Prop::Border,
+    Prop::BorderWidth,
+    Prop::BorderColor,
+    Prop::BorderRadius,
+    Prop::LineHeight,
+    Prop::WhiteSpace,
+    Prop::ListStyle,
+    Prop::Width,
+    Prop::Height,
+    Prop::MaxWidth,
+    Prop::MinWidth,
+];
+
+const APPLY_ORDER: [Prop; 27] = [
+    Prop::Display,
+    Prop::Color,
+    Prop::BgColor,
+    Prop::FontSize,
+    Prop::FontWeight,
+    Prop::FontStyle,
+    Prop::TextDecoration,
+    Prop::TextAlign,
+    Prop::WhiteSpace,
+    Prop::MarginTop,
+    Prop::MarginRight,
+    Prop::MarginBottom,
+    Prop::MarginLeft,
+    Prop::PaddingTop,
+    Prop::PaddingRight,
+    Prop::PaddingBottom,
+    Prop::PaddingLeft,
+    Prop::Border,
+    Prop::BorderWidth,
+    Prop::BorderColor,
+    Prop::BorderRadius,
+    Prop::LineHeight,
+    Prop::ListStyle,
+    Prop::Width,
+    Prop::Height,
+    Prop::MaxWidth,
+    Prop::MinWidth,
+];
+
+fn apply_val(s: &mut Style, prop: Prop, val: Val, base_fs: i16, vw: i32, vh: i32) {
+    // Relative lengths (em/ex/ch) use the element's own font size; the
+    // font-size property itself uses the parent size passed in `base_fs`.
+    let fs = s.font_size.max(1);
+    match prop {
+        Prop::Display => match val {
+            Val::Kw(k) => {
+                if let Some(d) = display_of(k) {
+                    s.display = d;
+                }
+            }
+            Val::None => s.display = Display::None,
+            _ => {}
+        },
+        Prop::Color => {
+            if let Val::Color(c) = val {
+                s.color = c;
+            }
+        }
+        Prop::BgColor => match val {
+            Val::Color(c) => {
+                s.bg = c;
+                s.bg_alpha = 255;
+            }
+            Val::Kw(k) => {
+                if k == KW_TRANSPARENT || k == KW_NONE || k == KW_INITIAL {
+                    s.bg_alpha = 0;
+                }
+            }
+            Val::None => s.bg_alpha = 0,
+            _ => {}
+        },
+        Prop::FontSize => match val {
+            Val::Px(v) => s.font_size = clamp_font(v as i32),
+            // `em`/`%` on font-size resolve against the parent's font size.
+            Val::Em(e) => s.font_size = clamp_font((base_fs as i32 * e as i32) / 100),
+            Val::Pct(p) => s.font_size = clamp_font((base_fs as i32 * p as i32) / 100),
+            Val::Vw(v) => s.font_size = clamp_font((vw * v as i32) / 10000),
+            Val::Vh(v) => s.font_size = clamp_font((vh * v as i32) / 10000),
+            Val::Kw(k) => {
+                if k == KW_INHERIT {
+                    s.font_size = clamp_font(base_fs as i32);
+                } else if k == KW_SMALLER {
+                    s.font_size = clamp_font((base_fs as i32 * 83) / 100);
+                } else if k == KW_LARGER {
+                    s.font_size = clamp_font((base_fs as i32 * 120) / 100);
+                }
+            }
+            Val::None => s.font_size = clamp_font(base_fs as i32),
+            _ => {}
+        },
+        Prop::FontWeight => match val {
+            Val::Kw(k) => {
+                if k == KW_BOLD {
+                    s.bold = true;
+                } else if k == KW_NORMAL || k == KW_INITIAL {
+                    s.bold = false;
+                }
+            }
+            _ => {}
+        },
+        Prop::FontStyle => match val {
+            Val::Kw(k) => {
+                if k == KW_ITALIC || k == KW_OBLIQUE {
+                    s.italic = true;
+                } else if k == KW_NORMAL || k == KW_INITIAL {
+                    s.italic = false;
+                }
+            }
+            _ => {}
+        },
+        Prop::TextDecoration => match val {
+            Val::Kw(k) => {
+                if k == KW_UNDERLINE || k == KW_LINE_THROUGH {
+                    s.underline = true;
+                } else if k == KW_NONE || k == KW_NORMAL || k == KW_INITIAL {
+                    s.underline = false;
+                }
+            }
+            _ => {}
+        },
+        Prop::TextAlign => match val {
+            Val::Kw(k) => {
+                if k == KW_CENTER {
+                    s.align = Align::Center;
+                } else if k == KW_RIGHT {
+                    s.align = Align::Right;
+                } else if k == KW_JUSTIFY {
+                    s.align = Align::Justify;
+                } else if k == KW_LEFT {
+                    s.align = Align::Left;
+                }
+            }
+            _ => {}
+        },
+        Prop::WhiteSpace => match val {
+            Val::Kw(k) => {
+                if k == KW_PRE || k == KW_PRE_WRAP || k == KW_PRE_LINE {
+                    s.white = WhiteSpace::Pre;
+                } else if k == KW_NOWRAP {
+                    s.white = WhiteSpace::NoWrap;
+                } else if k == KW_NORMAL || k == KW_INITIAL {
+                    s.white = WhiteSpace::Normal;
+                }
+            }
+            Val::None => s.white = WhiteSpace::Normal,
+            _ => {}
+        },
+        Prop::MarginTop => s.margin.t = edge_px(val, -2048, fs, vw, vh),
+        Prop::MarginRight => margin_right(s, val, fs, vw, vh),
+        Prop::MarginBottom => s.margin.b = edge_px(val, -2048, fs, vw, vh),
+        Prop::MarginLeft => margin_left(s, val, fs, vw, vh),
+        Prop::PaddingTop => s.padding.t = pad_px(val, fs, vw, vh),
+        Prop::PaddingRight => s.padding.r = pad_px(val, fs, vw, vh),
+        Prop::PaddingBottom => s.padding.b = pad_px(val, fs, vw, vh),
+        Prop::PaddingLeft => s.padding.l = pad_px(val, fs, vw, vh),
+        Prop::Border => match val {
+            Val::Px(v) => s.border = Edges::all(clamp_border(v as i32)),
+            Val::None => s.border = Edges::ZERO,
+            Val::Kw(k) => {
+                if k == KW_NONE || k == KW_NORMAL || k == KW_INITIAL {
+                    s.border = Edges::ZERO;
+                }
+            }
+            _ => {
+                if let Some(px) = len_px(val, fs, vw, vh) {
+                    s.border = Edges::all(clamp_border(px));
+                }
+            }
+        },
+        Prop::BorderWidth => match val {
+            Val::Px(v) => s.border = Edges::all(clamp_border(v as i32)),
+            Val::None => s.border = Edges::ZERO,
+            Val::Kw(k) => s.border = Edges::all(kw_border(k)),
+            _ => {
+                if let Some(px) = len_px(val, fs, vw, vh) {
+                    s.border = Edges::all(clamp_border(px));
+                }
+            }
+        },
+        Prop::BorderColor => {
+            if let Val::Color(c) = val {
+                s.border_color = c;
+            }
+        }
+        Prop::BorderRadius => s.radius = clamp_range(len_px(val, fs, vw, vh).unwrap_or(0), 0, 4096),
+        Prop::LineHeight => match val {
+            Val::Px(v) => s.line_height = clamp_range(v as i32, 0, 4096),
+            Val::Em(e) => {
+                s.line_height = clamp_range((fs as i32 * e as i32) / 100, 0, 4096)
+            }
+            Val::Pct(p) => {
+                s.line_height = clamp_range((s.font_size as i32 * p as i32) / 100, 0, 4096)
+            }
+            Val::Vw(_) | Val::Vh(_) => {
+                if let Some(px) = len_px(val, fs, vw, vh) {
+                    s.line_height = clamp_range(px, 0, 4096);
+                }
+            }
+            Val::Kw(k) => {
+                if k == KW_NORMAL || k == KW_NONE || k == KW_INITIAL {
+                    s.line_height = 0;
+                }
+            }
+            Val::None => s.line_height = 0,
+            _ => {}
+        },
+        Prop::ListStyle => match val {
+            Val::Kw(k) => {
+                if k == KW_DECIMAL {
+                    s.list = 2;
+                } else if k == KW_DISC || k == KW_CIRCLE || k == KW_SQUARE {
+                    s.list = 1;
+                } else if k == KW_NONE || k == KW_INITIAL {
+                    s.list = 0;
+                }
+            }
+            Val::None => s.list = 0,
+            _ => {}
+        },
+        Prop::Width => s.width = box_px(val, fs, vw, vh),
+        Prop::Height => s.height = box_px(val, fs, vw, vh),
+        Prop::MaxWidth => s.max_width = box_px(val, fs, vw, vh),
+        Prop::MinWidth => s.min_width = box_px(val, fs, vw, vh),
+        // Shorthands are expanded while parsing; they never reach this table.
+        Prop::Margin | Prop::Padding | Prop::Unknown => {}
+    }
+}
+
+/// `true` for the `auto` keyword (used by the margin shorthand).
+fn is_auto(val: Val) -> bool {
+    matches!(val, Val::Kw(k) if k == KW_AUTO)
+}
+
+/// Resolve a length value to px against `fs` (the element's own font size) and
+/// the viewport. `Pct` is deliberately not handled here: the containing block
+/// width is only known to layout, so callers treat it as 0.
+fn len_px(val: Val, fs: i16, vw: i32, vh: i32) -> Option<i32> {
+    match val {
+        Val::Px(v) => Some(v as i32),
+        Val::Em(e) => Some((fs as i32 * e as i32) / 100),
+        Val::Vw(v) => Some((vw.saturating_mul(v as i32)) / 10000),
+        Val::Vh(v) => Some((vh.saturating_mul(v as i32)) / 10000),
+        _ => None,
+    }
+}
+
+fn margin_left(s: &mut Style, val: Val, fs: i16, vw: i32, vh: i32) {
+    if is_auto(val) {
+        s.margin.l = 0;
+        s.margin_auto |= 1;
+    } else {
+        s.margin_auto &= !1;
+        s.margin.l = edge_px(val, -2048, fs, vw, vh);
+    }
+}
+
+fn margin_right(s: &mut Style, val: Val, fs: i16, vw: i32, vh: i32) {
+    if is_auto(val) {
+        s.margin.r = 0;
+        s.margin_auto |= 2;
+    } else {
+        s.margin_auto &= !2;
+        s.margin.r = edge_px(val, -2048, fs, vw, vh);
+    }
+}
+
+/// An explicit box width/height/max/min-width: auto, `none` and percentages
+/// all clear to 0 (layout cannot resolve them at cascade time).
+fn box_px(val: Val, fs: i16, vw: i32, vh: i32) -> i16 {
+    match len_px(val, fs, vw, vh) {
+        Some(v) => clamp_range(v, 0, 4096),
+        None => 0,
+    }
+}
+
+fn display_of(k: u8) -> Option<Display> {
+    Some(match k {
+        KW_NONE => Display::None,
+        KW_BLOCK => Display::Block,
+        KW_INLINE => Display::Inline,
+        KW_INLINE_BLOCK => Display::InlineBlock,
+        KW_LIST_ITEM => Display::ListItem,
+        KW_TABLE | KW_TABLE_ROW_GROUP | KW_TABLE_HEADER_GROUP => Display::Block,
+        KW_TABLE_ROW => Display::TableRow,
+        KW_TABLE_CELL => Display::TableCell,
+        _ => return None,
+    })
+}
+
+fn edge_px(val: Val, min: i32, fs: i16, vw: i32, vh: i32) -> i16 {
+    match len_px(val, fs, vw, vh) {
+        Some(v) => clamp_range(v, min, 2048),
+        None => 0,
+    }
+}
+
+fn pad_px(val: Val, fs: i16, vw: i32, vh: i32) -> i16 {
+    match len_px(val, fs, vw, vh) {
+        Some(v) => clamp_range(v, 0, 2048),
+        None => 0,
+    }
+}
+
+fn kw_border(k: u8) -> i16 {
+    match k {
+        KW_THIN => 1,
+        KW_MEDIUM => 3,
+        KW_THICK => 5,
+        KW_NONE => 0,
+        _ => 0,
+    }
+}
+
+fn clamp_range(v: i32, lo: i32, hi: i32) -> i16 {
+    if v < lo {
+        lo as i16
+    } else if v > hi {
+        hi as i16
+    } else {
+        v as i16
+    }
+}
+
+fn clamp_font(v: i32) -> i16 {
+    clamp_range(v, 1, 200)
+}
+
+fn clamp_border(v: i32) -> i16 {
+    clamp_range(v, 0, 64)
+}
+
+fn base_style() -> Style {
+    let mut s = Style::EMPTY;
+    s.color = 0x00e8_e8ec;
+    s.font_size = 16;
+    s.display = Display::None;
+    s
+}
+
+/// Style for a text run: the parent's inherited style, forced inline.
+fn text_style(parent: Style) -> Style {
+    let mut s = parent;
+    s.display = if parent.display == Display::None {
+        Display::None
+    } else {
+        Display::Inline
+    };
+    s.bg_alpha = 0;
+    s.margin = Edges::ZERO;
+    s.padding = Edges::ZERO;
+    s.border = Edges::ZERO;
+    s.radius = 0;
+    s.indent = 0;
+    s.width = 0;
+    s.height = 0;
+    s.max_width = 0;
+    s.min_width = 0;
+    s.margin_auto = 0;
+    s
+}
+
+// ---------------------------------------------------------------------------
+// Selector matching
+// ---------------------------------------------------------------------------
+
+fn match_selector(dom: &Dom, id: u16, sel: &Selector) -> bool {
+    let node = *dom.node(id);
+    if node.is_text {
+        return false;
+    }
+    if !compound_matches(
+        dom,
+        &node,
+        sel.tag,
+        sel.id,
+        &sel.classes,
+        sel.nclass,
+    ) {
+        return false;
+    }
+    if !sel.has_parent {
+        return true;
+    }
+    if sel.descendant {
+        let mut p = node.parent;
+        while p != NIL && (p as usize) < dom.count {
+            let pn = *dom.node(p);
+            if !pn.is_text
+                && compound_matches(
+                    dom,
+                    &pn,
+                    sel.anc_tag,
+                    sel.anc_id,
+                    &sel.anc_classes,
+                    sel.anc_nclass,
+                )
+            {
+                return true;
+            }
+            p = pn.parent;
+        }
+        false
+    } else {
+        let p = node.parent;
+        if p == NIL || (p as usize) >= dom.count {
+            return false;
+        }
+        let pn = *dom.node(p);
+        !pn.is_text
+            && compound_matches(
+                dom,
+                &pn,
+                sel.anc_tag,
+                sel.anc_id,
+                &sel.anc_classes,
+                sel.anc_nclass,
+            )
+    }
+}
+
+fn compound_matches(
+    dom: &Dom,
+    node: &Node,
+    tag: Tag,
+    id: Str,
+    classes: &[Str; 3],
+    nclass: u8,
+) -> bool {
+    if tag != Tag::Other && node.tag != tag {
+        return false;
+    }
+    if !id.is_empty() && !str_eq(dom, node.id, id) {
+        return false;
+    }
+    let n = (nclass as usize).min(3);
+    let mut k = 0usize;
+    while k < n {
+        if !class_list_has(dom, node.class, classes[k]) {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+fn str_eq(dom: &Dom, a: Str, b: Str) -> bool {
+    let ab = dom.bytes(a);
+    let bb = dom.bytes(b);
+    !bb.is_empty() && ab == bb
+}
+
+fn class_list_has(dom: &Dom, list: Str, want: Str) -> bool {
+    let b = dom.bytes(list);
+    let w = dom.bytes(want);
+    if w.is_empty() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < b.len() {
+        while i < b.len() && is_space_byte(b[i]) {
+            i += 1;
+        }
+        let s = i;
+        while i < b.len() && !is_space_byte(b[i]) {
+            i += 1;
+        }
+        if i > s && &b[s..i] == w {
+            return true;
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Stylesheet parsing
+// ---------------------------------------------------------------------------
+
+fn parse_stylesheet(src: &[u8], base: u32, sheet: &mut Sheet, order: &mut u16) {
+    let mut i = 0usize;
+    while i < src.len() {
+        i = skip_ws_comments(src, i);
+        if i >= src.len() {
+            break;
+        }
+        let c = src[i];
+        if c == b'@' {
+            i = skip_at_rule(src, i);
+            continue;
+        }
+        if c == b'}' || c == b';' {
+            i += 1;
+            continue;
+        }
+        // Selector list up to `{`.
+        let sel_start = i;
+        let mut j = i;
+        let mut found = false;
+        while j < src.len() {
+            let ch = src[j];
+            if ch == b'{' {
+                found = true;
+                break;
+            }
+            if ch == b';' || ch == b'}' {
+                break;
+            }
+            j += 1;
+        }
+        if !found {
+            i = if j < src.len() { j + 1 } else { src.len() };
+            continue;
+        }
+        let sel_end = j;
+        i = j + 1;
+        let mut decls = [Decl::EMPTY; MAX_DECLS];
+        let mut nd = 0usize;
+        let (n2, next) = parse_decls(src, i, &mut decls, nd);
+        nd = n2;
+        i = next;
+        if nd == 0 {
+            continue;
+        }
+        emit_rules(src, base, sel_start, sel_end, &decls, nd, sheet, order);
+    }
+}
+
+fn emit_rules(
+    src: &[u8],
+    base: u32,
+    s0: usize,
+    e0: usize,
+    decls: &[Decl; MAX_DECLS],
+    nd: usize,
+    sheet: &mut Sheet,
+    order: &mut u16,
+) {
+    let mut s = s0;
+    while s <= e0 {
+        let mut e = s;
+        let mut depth = 0i32;
+        let mut q = 0u8;
+        while e < e0 {
+            let c = src[e];
+            if q != 0 {
+                if c == q {
+                    q = 0;
+                }
+            } else if c == b'"' || c == b'\'' {
+                q = c;
+            } else if c == b'(' {
+                depth += 1;
+            } else if c == b')' {
+                if depth > 0 {
+                    depth -= 1;
+                }
+            } else if c == b',' && depth == 0 {
+                break;
+            }
+            e += 1;
+        }
+        let (a, b) = trim_range(src, s, e);
+        if b > a {
+            if let Some(sel) = parse_selector(src, base, a, b) {
+                // A rule holds at most RULE_DECLS declarations, so rules with
+                // many longhands (e.g. padding: a b c d after font:) continue
+                // in extra rules with the same selector and order. That keeps
+                // every declaration instead of silently dropping the tail.
+                let mut off = 0usize;
+                while off < nd && sheet.count < MAX_RULES {
+                    let take = if nd - off > RULE_DECLS { RULE_DECLS } else { nd - off };
+                    let mut rule = Rule {
+                        sel,
+                        decls: [Decl::EMPTY; RULE_DECLS],
+                        ndecl: take as u8,
+                        order: *order,
+                    };
+                    let mut k = 0usize;
+                    while k < take {
+                        rule.decls[k] = decls[off + k];
+                        k += 1;
+                    }
+                    sheet.rules[sheet.count] = rule;
+                    sheet.count += 1;
+                    off += take;
+                }
+            }
+            *order = order.saturating_add(1);
+        }
+        s = e + 1;
+    }
+}
+
+/// Parse `name: value; ...` declarations starting at `i`. Returns the new
+/// declaration count and the index after the closing `}`.
+fn parse_decls(
+    src: &[u8],
+    mut i: usize,
+    decls: &mut [Decl; MAX_DECLS],
+    mut n: usize,
+) -> (usize, usize) {
+    loop {
+        i = skip_ws_comments(src, i);
+        if i >= src.len() {
+            return (n, i);
+        }
+        let c = src[i];
+        if c == b'}' {
+            return (n, i + 1);
+        }
+        if c == b';' {
+            i += 1;
+            continue;
+        }
+        let ps = i;
+        let mut j = i;
+        while j < src.len() && src[j] != b':' && src[j] != b'}' && src[j] != b';' {
+            j += 1;
+        }
+        if j >= src.len() || src[j] != b':' {
+            i = j;
+            if i < src.len() && src[i] == b';' {
+                i += 1;
+            }
+            continue;
+        }
+        let (ps, pe) = trim_range(src, ps, j);
+        j += 1;
+        let vs = j;
+        let mut depth = 0i32;
+        let mut q = 0u8;
+        while j < src.len() {
+            let ch = src[j];
+            if q != 0 {
+                if ch == q {
+                    q = 0;
+                }
+            } else if ch == b'"' || ch == b'\'' {
+                q = ch;
+            } else if ch == b'(' {
+                depth += 1;
+            } else if ch == b')' {
+                if depth > 0 {
+                    depth -= 1;
+                }
+            } else if depth == 0 && (ch == b';' || ch == b'}') {
+                break;
+            }
+            j += 1;
+        }
+        let (vs, ve) = trim_range(src, vs, j);
+        let (vs, ve) = strip_important(src, vs, ve);
+        if pe > ps && ve > vs {
+            let mut tmp = Cascade::new();
+            parse_declaration(&src[ps..pe], &src[vs..ve], 0, 0, &mut tmp);
+            for &p in ALL_PROPS.iter() {
+                let k = p as usize;
+                if k < NPROPS && tmp.has[k] && n < MAX_DECLS {
+                    decls[n] = Decl { prop: p, val: tmp.vals[k] };
+                    n += 1;
+                }
+            }
+        }
+        i = j;
+        if i < src.len() && src[i] == b';' {
+            i += 1;
+        }
+        if i < src.len() && src[i] == b'}' {
+            return (n, i + 1);
+        }
+    }
+}
+
+/// Parse an inline `prop: value;` list into `casc` (no braces).
+fn parse_inline(src: &[u8], casc: &mut Cascade) {
+    let mut i = 0usize;
+    let mut order: u16 = 0;
+    while i < src.len() {
+        i = skip_ws_comments(src, i);
+        if i >= src.len() {
+            break;
+        }
+        if src[i] == b';' || src[i] == b'}' {
+            i += 1;
+            continue;
+        }
+        let ps = i;
+        let mut j = i;
+        while j < src.len() && src[j] != b':' && src[j] != b';' && src[j] != b'}' {
+            j += 1;
+        }
+        if j >= src.len() || src[j] != b':' {
+            i = j;
+            if i < src.len() {
+                i += 1;
+            }
+            continue;
+        }
+        let (ps, pe) = trim_range(src, ps, j);
+        j += 1;
+        let vs = j;
+        let mut depth = 0i32;
+        let mut q = 0u8;
+        while j < src.len() {
+            let ch = src[j];
+            if q != 0 {
+                if ch == q {
+                    q = 0;
+                }
+            } else if ch == b'"' || ch == b'\'' {
+                q = ch;
+            } else if ch == b'(' {
+                depth += 1;
+            } else if ch == b')' {
+                if depth > 0 {
+                    depth -= 1;
+                }
+            } else if depth == 0 && (ch == b';' || ch == b'}') {
+                break;
+            }
+            j += 1;
+        }
+        let (vs, ve) = trim_range(src, vs, j);
+        let (vs, ve) = strip_important(src, vs, ve);
+        if pe > ps && ve > vs {
+            parse_declaration(&src[ps..pe], &src[vs..ve], 1, order, casc);
+            order = order.saturating_add(1);
+        }
+        i = j;
+        if i < src.len() && src[i] == b';' {
+            i += 1;
+        }
+    }
+}
+
+fn parse_declaration(name: &[u8], value: &[u8], spec: u16, order: u16, c: &mut Cascade) {
+    if name.is_empty() || value.is_empty() {
+        return;
+    }
+    if name.eq_ignore_ascii_case(b"font") {
+        parse_font_shorthand(value, spec, order, c);
+        return;
+    }
+    let prop = prop_for_name(name);
+    match prop {
+        Prop::Unknown => {}
+        Prop::Margin | Prop::Padding => parse_edges(name, value, spec, order, c),
+        Prop::Border => parse_border(value, spec, order, c),
+        Prop::BorderWidth => {
+            if let Some((s, e, _)) = next_token(value, 0) {
+                let tok = &value[s..e];
+                if let Some(v) = parse_border_width(tok) {
+                    c.offer(Prop::BorderWidth, v, spec, order);
+                }
+            }
+        }
+        Prop::BorderColor => {
+            if let Some(col) = parse_color_value(value) {
+                c.offer(Prop::BorderColor, Val::Color(col), spec, order);
+            }
+        }
+        Prop::BgColor => {
+            // `background` shorthand: url()/gradient tokens are ignored, the
+            // first recognisable colour wins.
+            let mut i = 0usize;
+            while let Some((s, e, next)) = next_token(value, i) {
+                i = next;
+                let tok = &value[s..e];
+                if tok.eq_ignore_ascii_case(b"transparent") {
+                    c.offer(Prop::BgColor, Val::Kw(KW_TRANSPARENT), spec, order);
+                    return;
+                }
+                if tok.eq_ignore_ascii_case(b"none") {
+                    c.offer(Prop::BgColor, Val::Kw(KW_NONE), spec, order);
+                    return;
+                }
+                if starts_ci(tok, b"url(") || starts_ci(tok, b"linear-gradient(") {
+                    continue;
+                }
+                if let Some(col) = parse_color_bytes(tok) {
+                    c.offer(Prop::BgColor, Val::Color(col), spec, order);
+                    return;
+                }
+            }
+        }
+        Prop::Color => {
+            let t = trim_bytes(value);
+            if t.eq_ignore_ascii_case(b"inherit") || t.eq_ignore_ascii_case(b"initial") {
+                return;
+            }
+            if let Some(col) = parse_color_bytes(t) {
+                c.offer(Prop::Color, Val::Color(col), spec, order);
+            }
+        }
+        Prop::FontSize => {
+            if let Some(v) = parse_font_size(value) {
+                c.offer(Prop::FontSize, v, spec, order);
+            }
+        }
+        Prop::FontWeight => {
+            if let Some(v) = parse_font_weight(value) {
+                c.offer(Prop::FontWeight, v, spec, order);
+            }
+        }
+        Prop::FontStyle => {
+            if let Some(v) = parse_font_style(value) {
+                c.offer(Prop::FontStyle, v, spec, order);
+            }
+        }
+        Prop::TextDecoration => {
+            if let Some(v) = parse_text_decoration(value) {
+                c.offer(Prop::TextDecoration, v, spec, order);
+            }
+        }
+        Prop::TextAlign => {
+            if let Some(v) = parse_single_keyword(value) {
+                if v != KW_NONE {
+                    c.offer(Prop::TextAlign, Val::Kw(v), spec, order);
+                }
+            }
+        }
+        Prop::WhiteSpace => {
+            if let Some(v) = parse_single_keyword(value) {
+                c.offer(Prop::WhiteSpace, Val::Kw(v), spec, order);
+            }
+        }
+        Prop::Display => {
+            if let Some(v) = parse_single_keyword(value) {
+                c.offer(Prop::Display, Val::Kw(v), spec, order);
+            }
+        }
+        Prop::ListStyle => {
+            let mut i = 0usize;
+            while let Some((s, e, next)) = next_token(value, i) {
+                i = next;
+                let tok = &value[s..e];
+                if let Some(v) = keyword_bytes(tok) {
+                    if v == KW_DISC
+                        || v == KW_DECIMAL
+                        || v == KW_CIRCLE
+                        || v == KW_SQUARE
+                        || v == KW_NONE
+                    {
+                        c.offer(Prop::ListStyle, Val::Kw(v), spec, order);
+                        return;
+                    }
+                }
+            }
+        }
+        Prop::LineHeight => {
+            if let Some(v) = parse_line_height(value) {
+                c.offer(Prop::LineHeight, v, spec, order);
+            }
+        }
+        Prop::BorderRadius => {
+            let t = trim_bytes(value);
+            if t.eq_ignore_ascii_case(b"inherit") {
+                return;
+            }
+            if let Some(v) = parse_len(t) {
+                c.offer(Prop::BorderRadius, v, spec, order);
+            }
+        }
+        Prop::Width | Prop::Height | Prop::MaxWidth | Prop::MinWidth => {
+            let t = trim_bytes(value);
+            if t.eq_ignore_ascii_case(b"inherit") {
+                return;
+            }
+            if let Some(v) = parse_len(t) {
+                c.offer(prop, v, spec, order);
+            }
+        }
+        Prop::MarginTop
+        | Prop::MarginRight
+        | Prop::MarginBottom
+        | Prop::MarginLeft
+        | Prop::PaddingTop
+        | Prop::PaddingRight
+        | Prop::PaddingBottom
+        | Prop::PaddingLeft => {
+            let t = trim_bytes(value);
+            if t.eq_ignore_ascii_case(b"inherit") {
+                return;
+            }
+            let margin = matches!(
+                prop,
+                Prop::MarginTop | Prop::MarginRight | Prop::MarginBottom | Prop::MarginLeft
+            );
+            if margin && t.eq_ignore_ascii_case(b"auto") {
+                c.offer(prop, Val::Kw(KW_AUTO), spec, order);
+                return;
+            }
+            if let Some(v) = parse_len(t) {
+                c.offer(prop, v, spec, order);
+            }
+        }
+    }
+}
+
+fn parse_edges(name: &[u8], value: &[u8], spec: u16, order: u16, c: &mut Cascade) {
+    let margin = name.eq_ignore_ascii_case(b"margin");
+    let props: [Prop; 4] = if margin {
+        [
+            Prop::MarginTop,
+            Prop::MarginRight,
+            Prop::MarginBottom,
+            Prop::MarginLeft,
+        ]
+    } else {
+        [
+            Prop::PaddingTop,
+            Prop::PaddingRight,
+            Prop::PaddingBottom,
+            Prop::PaddingLeft,
+        ]
+    };
+    let mut vals = [Val::None; 4];
+    let mut cnt = 0usize;
+    let mut i = 0usize;
+    while cnt < 4 {
+        let (s, e, next) = match next_token(value, i) {
+            Some(t) => t,
+            None => break,
+        };
+        i = next;
+        let tok = &value[s..e];
+        if margin && (tok.eq_ignore_ascii_case(b"auto") || tok.eq_ignore_ascii_case(b"inherit")) {
+            if tok.eq_ignore_ascii_case(b"inherit") {
+                return;
+            }
+            vals[cnt] = Val::Kw(KW_AUTO);
+            cnt += 1;
+            continue;
+        }
+        match parse_len(tok) {
+            Some(v) => {
+                vals[cnt] = v;
+                cnt += 1;
+            }
+            None => return,
+        }
+    }
+    if cnt == 0 {
+        return;
+    }
+    let (t, r, b, l) = match cnt {
+        1 => (vals[0], vals[0], vals[0], vals[0]),
+        2 => (vals[0], vals[1], vals[0], vals[1]),
+        3 => (vals[0], vals[1], vals[2], vals[1]),
+        _ => (vals[0], vals[1], vals[2], vals[3]),
+    };
+    c.offer(props[0], t, spec, order);
+    c.offer(props[1], r, spec, order);
+    c.offer(props[2], b, spec, order);
+    c.offer(props[3], l, spec, order);
+}
+
+fn parse_border(value: &[u8], spec: u16, order: u16, c: &mut Cascade) {
+    let mut width: Option<Val> = None;
+    let mut color: Option<u32> = None;
+    let mut none = false;
+    let mut i = 0usize;
+    while let Some((s, e, next)) = next_token(value, i) {
+        i = next;
+        let tok = &value[s..e];
+        if starts_ci(tok, b"url(") {
+            continue;
+        }
+        if let Some(k) = keyword_bytes(tok) {
+            if k == KW_NONE || k == KW_NORMAL || k == KW_INITIAL {
+                none = true;
+                continue;
+            }
+            if k == KW_THIN || k == KW_MEDIUM || k == KW_THICK {
+                width = Some(Val::Px(kw_border(k)));
+                continue;
+            }
+            if k == KW_SOLID || k == KW_DASHED || k == KW_DOTTED {
+                continue;
+            }
+        }
+        if let Some(v) = parse_len(tok) {
+            width = Some(v);
+            continue;
+        }
+        if let Some(col) = parse_color_bytes(tok) {
+            color = Some(col);
+        }
+    }
+    if none {
+        c.offer(Prop::Border, Val::Px(0), spec, order);
+    } else if let Some(w) = width {
+        c.offer(Prop::BorderWidth, w, spec, order);
+    }
+    if let Some(col) = color {
+        c.offer(Prop::BorderColor, Val::Color(col), spec, order);
+    }
+}
+
+fn parse_font_shorthand(value: &[u8], spec: u16, order: u16, c: &mut Cascade) {
+    let mut i = 0usize;
+    let mut size_seen = false;
+    while let Some((s, e, next)) = next_token(value, i) {
+        i = next;
+        let tok = &value[s..e];
+        if tok.eq_ignore_ascii_case(b"bold") || tok.eq_ignore_ascii_case(b"bolder") {
+            c.offer(Prop::FontWeight, Val::Kw(KW_BOLD), spec, order);
+            continue;
+        }
+        if tok.eq_ignore_ascii_case(b"italic") || tok.eq_ignore_ascii_case(b"oblique") {
+            c.offer(Prop::FontStyle, Val::Kw(KW_ITALIC), spec, order);
+            continue;
+        }
+        let mut split = false;
+        let mut k = 0usize;
+        while k < tok.len() {
+            if tok[k] == b'/' {
+                split = true;
+                break;
+            }
+            k += 1;
+        }
+        if split {
+            let (a, b) = (trim_bytes(&tok[..k]), trim_bytes(&tok[k + 1..]));
+            if let Some(v) = parse_font_size(a) {
+                c.offer(Prop::FontSize, v, spec, order);
+                size_seen = true;
+            }
+            if let Some(v) = parse_line_height(b) {
+                c.offer(Prop::LineHeight, v, spec, order);
+            }
+            continue;
+        }
+        if !size_seen {
+            if let Some(v) = parse_font_size(tok) {
+                c.offer(Prop::FontSize, v, spec, order);
+                size_seen = true;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Declarations -> Prop
+// ---------------------------------------------------------------------------
+
+fn prop_for_name(name: &[u8]) -> Prop {
+    if name.eq_ignore_ascii_case(b"color") {
+        Prop::Color
+    } else if name.eq_ignore_ascii_case(b"background")
+        || name.eq_ignore_ascii_case(b"background-color")
+    {
+        Prop::BgColor
+    } else if name.eq_ignore_ascii_case(b"font-size") {
+        Prop::FontSize
+    } else if name.eq_ignore_ascii_case(b"font-weight") {
+        Prop::FontWeight
+    } else if name.eq_ignore_ascii_case(b"font-style") {
+        Prop::FontStyle
+    } else if name.eq_ignore_ascii_case(b"text-decoration")
+        || name.eq_ignore_ascii_case(b"text-decoration-line")
+    {
+        Prop::TextDecoration
+    } else if name.eq_ignore_ascii_case(b"text-align") {
+        Prop::TextAlign
+    } else if name.eq_ignore_ascii_case(b"display") {
+        Prop::Display
+    } else if name.eq_ignore_ascii_case(b"margin") {
+        Prop::Margin
+    } else if name.eq_ignore_ascii_case(b"margin-top") {
+        Prop::MarginTop
+    } else if name.eq_ignore_ascii_case(b"margin-right") {
+        Prop::MarginRight
+    } else if name.eq_ignore_ascii_case(b"margin-bottom") {
+        Prop::MarginBottom
+    } else if name.eq_ignore_ascii_case(b"margin-left") {
+        Prop::MarginLeft
+    } else if name.eq_ignore_ascii_case(b"padding") {
+        Prop::Padding
+    } else if name.eq_ignore_ascii_case(b"padding-top") {
+        Prop::PaddingTop
+    } else if name.eq_ignore_ascii_case(b"padding-right") {
+        Prop::PaddingRight
+    } else if name.eq_ignore_ascii_case(b"padding-bottom") {
+        Prop::PaddingBottom
+    } else if name.eq_ignore_ascii_case(b"padding-left") {
+        Prop::PaddingLeft
+    } else if name.eq_ignore_ascii_case(b"border") {
+        Prop::Border
+    } else if name.eq_ignore_ascii_case(b"border-width") {
+        Prop::BorderWidth
+    } else if name.eq_ignore_ascii_case(b"border-color") {
+        Prop::BorderColor
+    } else if name.eq_ignore_ascii_case(b"border-radius") {
+        Prop::BorderRadius
+    } else if name.eq_ignore_ascii_case(b"line-height") {
+        Prop::LineHeight
+    } else if name.eq_ignore_ascii_case(b"white-space") {
+        Prop::WhiteSpace
+    } else if name.eq_ignore_ascii_case(b"list-style")
+        || name.eq_ignore_ascii_case(b"list-style-type")
+    {
+        Prop::ListStyle
+    } else if name.eq_ignore_ascii_case(b"width") {
+        Prop::Width
+    } else if name.eq_ignore_ascii_case(b"height") {
+        Prop::Height
+    } else if name.eq_ignore_ascii_case(b"max-width") {
+        Prop::MaxWidth
+    } else if name.eq_ignore_ascii_case(b"min-width") {
+        Prop::MinWidth
+    } else {
+        Prop::Unknown
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Value parsing
+// ---------------------------------------------------------------------------
+
+/// Parse `1.5` style numbers into hundredths (150). Returns `(value, used)`.
+fn parse_num(b: &[u8]) -> Option<(i32, usize)> {
+    let mut i = 0usize;
+    let mut sign: i32 = 1;
+    if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+        if b[i] == b'-' {
+            sign = -1;
+        }
+        i += 1;
+    }
+    let ds = i;
+    let mut v: i32 = 0;
+    while i < b.len() && b[i].is_ascii_digit() {
+        v = v.saturating_mul(10).saturating_add((b[i] - b'0') as i32);
+        if v > 1_000_000 {
+            v = 1_000_000;
+        }
+        i += 1;
+    }
+    let mut any = i > ds;
+    let mut frac: i32 = 0;
+    let mut scale: i32 = 1;
+    if i < b.len() && b[i] == b'.' {
+        i += 1;
+        let fs = i;
+        while i < b.len() && b[i].is_ascii_digit() && scale < 1000 {
+            frac = frac * 10 + (b[i] - b'0') as i32;
+            scale *= 10;
+            i += 1;
+        }
+        if i > fs {
+            any = true;
+        }
+    }
+    if !any {
+        return None;
+    }
+    let mut h = v.saturating_mul(100);
+    h = h.saturating_add(frac.saturating_mul(100) / scale);
+    Some((sign.saturating_mul(h), i))
+}
+
+fn round_h(h: i32) -> i32 {
+    if h >= 0 {
+        (h + 50) / 100
+    } else {
+        -((-h + 50) / 100)
+    }
+}
+
+fn round_pct(h: i32) -> i32 {
+    if h >= 0 {
+        (h + 50) / 100
+    } else {
+        -((-h + 50) / 100)
+    }
+}
+
+/// Parse a length: px (also the default for a unitless non-zero number), em,
+/// rem, ex, ch, %, pt, pc, in, cm, mm, vw, vh, vmin, vmax. `em`/`ex`/`ch` stay
+/// relative (`Val::Em`) and are resolved against the element's font size during
+/// the cascade; `vw`/`vh` stay relative against the viewport. `auto`/`inherit`
+/// are `Val::None`.
+fn parse_len(v: &[u8]) -> Option<Val> {
+    let t = trim_bytes(v);
+    if t.is_empty() {
+        return None;
+    }
+    if t.eq_ignore_ascii_case(b"auto")
+        || t.eq_ignore_ascii_case(b"inherit")
+        || t.eq_ignore_ascii_case(b"initial")
+        || t.eq_ignore_ascii_case(b"unset")
+    {
+        return Some(Val::None);
+    }
+    let (h, used) = parse_num(t)?;
+    let unit = trim_bytes(&t[used..]);
+    if unit.is_empty() {
+        return Some(Val::Px(clamp_len(round_h(h))));
+    }
+    if unit.eq_ignore_ascii_case(b"px") {
+        Some(Val::Px(clamp_len(round_h(h))))
+    } else if unit.eq_ignore_ascii_case(b"em") {
+        Some(Val::Em(clamp_em(h)))
+    } else if unit.eq_ignore_ascii_case(b"rem") {
+        Some(Val::Px(clamp_len(round_h(h) * 16)))
+    } else if unit.eq_ignore_ascii_case(b"ex") || unit.eq_ignore_ascii_case(b"ch") {
+        // Half an em is a good enough approximation for the bitmap fonts.
+        Some(Val::Em(clamp_em(h / 2)))
+    } else if unit.eq_ignore_ascii_case(b"vw") || unit.eq_ignore_ascii_case(b"vmin") {
+        // `vmin` maps to `vw` (exact on the portrait 480x800 screen).
+        Some(Val::Vw(clamp_em(h)))
+    } else if unit.eq_ignore_ascii_case(b"vh") || unit.eq_ignore_ascii_case(b"vmax") {
+        // `vmax` maps to `vh` (exact on the portrait 480x800 screen).
+        Some(Val::Vh(clamp_em(h)))
+    } else if unit == b"%" {
+        Some(Val::Pct(clamp_pct(round_pct(h))))
+    } else if unit.eq_ignore_ascii_case(b"pt") {
+        Some(Val::Px(clamp_len((h.saturating_mul(4) + 150) / 300)))
+    } else if unit.eq_ignore_ascii_case(b"pc") {
+        Some(Val::Px(clamp_len((h.saturating_mul(16)) / 100)))
+    } else if unit.eq_ignore_ascii_case(b"in") {
+        Some(Val::Px(clamp_len((h.saturating_mul(96)) / 100)))
+    } else if unit.eq_ignore_ascii_case(b"cm") {
+        Some(Val::Px(clamp_len((h.saturating_mul(96)) / 254)))
+    } else if unit.eq_ignore_ascii_case(b"mm") {
+        Some(Val::Px(clamp_len((h.saturating_mul(96)) / 2540)))
+    } else {
+        None
+    }
+}
+
+/// Clamp a hundredths-of-em value into the `Val::Em(i16)` range.
+fn clamp_em(h: i32) -> i16 {
+    clamp_range(h, -32768, 32767)
+}
+
+fn parse_font_size(v: &[u8]) -> Option<Val> {
+    let t = trim_bytes(v);
+    if t.is_empty() {
+        return None;
+    }
+    if t.eq_ignore_ascii_case(b"inherit") || t.eq_ignore_ascii_case(b"unset") {
+        return Some(Val::None);
+    }
+    if t.eq_ignore_ascii_case(b"medium") {
+        return Some(Val::Px(16));
+    }
+    if t.eq_ignore_ascii_case(b"larger") {
+        return Some(Val::Pct(120));
+    }
+    if t.eq_ignore_ascii_case(b"smaller") {
+        return Some(Val::Pct(83));
+    }
+    if t.eq_ignore_ascii_case(b"x-small") {
+        return Some(Val::Px(10));
+    }
+    if t.eq_ignore_ascii_case(b"small") {
+        return Some(Val::Px(13));
+    }
+    if t.eq_ignore_ascii_case(b"large") {
+        return Some(Val::Px(18));
+    }
+    if t.eq_ignore_ascii_case(b"x-large") {
+        return Some(Val::Px(24));
+    }
+    if t.eq_ignore_ascii_case(b"xx-large") {
+        return Some(Val::Px(32));
+    }
+    let (h, used) = parse_num(t)?;
+    let unit = trim_bytes(&t[used..]);
+    if unit.is_empty() {
+        return None;
+    }
+    if unit.eq_ignore_ascii_case(b"px") {
+        Some(Val::Px(clamp_len(round_h(h))))
+    } else if unit.eq_ignore_ascii_case(b"em") {
+        // Relative to the parent font size, resolved by the cascade.
+        Some(Val::Em(clamp_em(h)))
+    } else if unit == b"%" {
+        Some(Val::Pct(clamp_pct(round_pct(h))))
+    } else if unit.eq_ignore_ascii_case(b"rem") {
+        Some(Val::Px(clamp_len(round_h(h) * 16)))
+    } else if unit.eq_ignore_ascii_case(b"ex") || unit.eq_ignore_ascii_case(b"ch") {
+        Some(Val::Em(clamp_em(h / 2)))
+    } else if unit.eq_ignore_ascii_case(b"vw") {
+        Some(Val::Vw(clamp_em(h)))
+    } else if unit.eq_ignore_ascii_case(b"vh") {
+        Some(Val::Vh(clamp_em(h)))
+    } else if unit.eq_ignore_ascii_case(b"pt") {
+        Some(Val::Px(clamp_len((h.saturating_mul(4) + 150) / 300)))
+    } else {
+        None
+    }
+}
+
+fn parse_line_height(v: &[u8]) -> Option<Val> {
+    let t = trim_bytes(v);
+    if t.is_empty() {
+        return None;
+    }
+    if t.eq_ignore_ascii_case(b"normal") {
+        return Some(Val::Kw(KW_NORMAL));
+    }
+    if t.eq_ignore_ascii_case(b"inherit") || t.eq_ignore_ascii_case(b"initial") {
+        return Some(Val::None);
+    }
+    let (h, used) = parse_num(t)?;
+    let unit = trim_bytes(&t[used..]);
+    if unit.is_empty() {
+        if h == 0 {
+            return Some(Val::Px(0));
+        }
+        // Unitless line-height is a multiplier of the font size.
+        return Some(Val::Pct(clamp_pct(round_pct(h))));
+    }
+    if unit.eq_ignore_ascii_case(b"px") {
+        Some(Val::Px(clamp_len(round_h(h))))
+    } else if unit.eq_ignore_ascii_case(b"em") {
+        Some(Val::Em(clamp_em(h)))
+    } else if unit == b"%" {
+        Some(Val::Pct(clamp_pct(round_pct(h))))
+    } else if unit.eq_ignore_ascii_case(b"rem") {
+        Some(Val::Px(clamp_len(round_h(h) * 16)))
+    } else if unit.eq_ignore_ascii_case(b"vw") {
+        Some(Val::Vw(clamp_em(h)))
+    } else if unit.eq_ignore_ascii_case(b"vh") {
+        Some(Val::Vh(clamp_em(h)))
+    } else if unit.eq_ignore_ascii_case(b"pt") {
+        Some(Val::Px(clamp_len((h.saturating_mul(4) + 150) / 300)))
+    } else {
+        None
+    }
+}
+
+fn parse_border_width(tok: &[u8]) -> Option<Val> {
+    if let Some(k) = keyword_bytes(tok) {
+        if k == KW_THIN || k == KW_MEDIUM || k == KW_THICK {
+            return Some(Val::Px(kw_border(k)));
+        }
+        if k == KW_NONE {
+            return Some(Val::Px(0));
+        }
+    }
+    parse_len(tok)
+}
+
+fn parse_font_weight(v: &[u8]) -> Option<Val> {
+    let t = trim_bytes(v);
+    if t.eq_ignore_ascii_case(b"bold") || t.eq_ignore_ascii_case(b"bolder") {
+        return Some(Val::Kw(KW_BOLD));
+    }
+    if t.eq_ignore_ascii_case(b"normal")
+        || t.eq_ignore_ascii_case(b"lighter")
+        || t.eq_ignore_ascii_case(b"inherit")
+    {
+        return Some(Val::Kw(KW_NORMAL));
+    }
+    let (h, used) = parse_num(t)?;
+    if used == t.len() && h >= 0 {
+        let n = round_h(h);
+        if n >= 600 {
+            return Some(Val::Kw(KW_BOLD));
+        }
+        return Some(Val::Kw(KW_NORMAL));
+    }
+    None
+}
+
+fn parse_font_style(v: &[u8]) -> Option<Val> {
+    let t = trim_bytes(v);
+    if t.eq_ignore_ascii_case(b"italic") || t.eq_ignore_ascii_case(b"oblique") {
+        return Some(Val::Kw(KW_ITALIC));
+    }
+    if t.eq_ignore_ascii_case(b"normal") || t.eq_ignore_ascii_case(b"inherit") {
+        return Some(Val::Kw(KW_NORMAL));
+    }
+    None
+}
+
+fn parse_text_decoration(v: &[u8]) -> Option<Val> {
+    let mut i = 0usize;
+    let mut out: Option<u8> = None;
+    while let Some((s, e, next)) = next_token(v, i) {
+        i = next;
+        if let Some(k) = keyword_bytes(&v[s..e]) {
+            if k == KW_UNDERLINE || k == KW_LINE_THROUGH {
+                return Some(Val::Kw(k));
+            }
+            if k == KW_NONE {
+                out = Some(KW_NONE);
+            }
+        }
+    }
+    out.map(Val::Kw)
+}
+
+fn parse_single_keyword(v: &[u8]) -> Option<u8> {
+    let t = trim_bytes(v);
+    keyword_bytes(t)
+}
+
+// ---------------------------------------------------------------------------
+// Selector parsing
+// ---------------------------------------------------------------------------
+
+struct Compound {
+    tag: Tag,
+    id: Str,
+    classes: [Str; 3],
+    nclass: u8,
+}
+
+fn parse_selector(src: &[u8], base: u32, s0: usize, e0: usize) -> Option<Selector> {
+    let (s, e) = trim_range(src, s0, e0);
+    if e <= s {
+        return None;
+    }
+    let mut comps = [(0usize, 0usize); 4];
+    let mut combs = [0u8; 4];
+    let mut ncomp = 0usize;
+    let mut comb = 0u8;
+    let mut start = s;
+    let mut i = s;
+    while i < e {
+        let c = src[i];
+        if is_space_byte(c) {
+            let (a, b) = trim_range(src, start, i);
+            if b > a {
+                push_comp(&mut comps, &mut combs, &mut ncomp, comb, a, b);
+                comb = 1;
+            }
+            i += 1;
+            while i < e && is_space_byte(src[i]) {
+                i += 1;
+            }
+            if i < e && src[i] == b'>' {
+                comb = 2;
+                i += 1;
+                while i < e && is_space_byte(src[i]) {
+                    i += 1;
+                }
+            }
+            start = i;
+            continue;
+        }
+        if c == b'>' {
+            let (a, b) = trim_range(src, start, i);
+            if b > a {
+                push_comp(&mut comps, &mut combs, &mut ncomp, comb, a, b);
+                comb = 2;
+            }
+            i += 1;
+            while i < e && is_space_byte(src[i]) {
+                i += 1;
+            }
+            start = i;
+            continue;
+        }
+        if c == b'+' || c == b'~' {
+            return None;
+        }
+        i += 1;
+    }
+    let (a, b) = trim_range(src, start, e);
+    if b > a {
+        push_comp(&mut comps, &mut combs, &mut ncomp, comb, a, b);
+    }
+    if ncomp == 0 {
+        return None;
+    }
+    let subject_idx = ncomp - 1;
+    let (ss, se) = comps[subject_idx];
+    let subject = parse_compound(src, base, ss, se)?;
+    let mut sel = Selector::EMPTY;
+    sel.tag = subject.tag;
+    sel.id = subject.id;
+    sel.classes = subject.classes;
+    sel.nclass = subject.nclass;
+    if subject_idx > 0 {
+        let (as_, ae) = comps[subject_idx - 1];
+        let anc = parse_compound(src, base, as_, ae)?;
+        sel.has_parent = true;
+        sel.descendant = combs[subject_idx] != 2;
+        sel.anc_tag = anc.tag;
+        sel.anc_id = anc.id;
+        sel.anc_classes = anc.classes;
+        sel.anc_nclass = anc.nclass;
+    }
+    let mut spec: u16 = 0;
+    let mut k = 0usize;
+    while k < ncomp {
+        let (a2, b2) = comps[k];
+        let (ids, cls, tags) = count_compound(src, a2, b2);
+        spec = spec.saturating_add((ids as u16).saturating_mul(100));
+        spec = spec.saturating_add((cls as u16).saturating_mul(10));
+        spec = spec.saturating_add(tags as u16);
+        k += 1;
+    }
+    sel.specificity = spec;
+    Some(sel)
+}
+
+fn push_comp(
+    comps: &mut [(usize, usize); 4],
+    combs: &mut [u8; 4],
+    ncomp: &mut usize,
+    comb: u8,
+    a: usize,
+    b: usize,
+) {
+    if *ncomp >= 4 {
+        comps[0] = comps[1];
+        comps[1] = comps[2];
+        comps[2] = comps[3];
+        combs[0] = combs[1];
+        combs[1] = combs[2];
+        combs[2] = combs[3];
+        *ncomp = 3;
+    }
+    combs[*ncomp] = comb;
+    comps[*ncomp] = (a, b);
+    *ncomp += 1;
+}
+
+fn parse_compound(src: &[u8], base: u32, s: usize, e: usize) -> Option<Compound> {
+    let mut c = Compound {
+        tag: Tag::Other,
+        id: Str::EMPTY,
+        classes: [Str::EMPTY; 3],
+        nclass: 0,
+    };
+    let mut i = s;
+    let mut something = false;
+    if i < e && src[i] == b'*' {
+        something = true;
+        i += 1;
+    } else if i < e && is_ident_start(src[i]) {
+        let st = i;
+        while i < e && is_ident_char(src[i]) {
+            i += 1;
+        }
+        let t = Tag::parse(&src[st..i]);
+        if t == Tag::Other {
+            return None;
+        }
+        c.tag = t;
+        something = true;
+    }
+    while i < e {
+        let ch = src[i];
+        if ch == b'#' {
+            i += 1;
+            let st = i;
+            while i < e && is_ident_char(src[i]) {
+                i += 1;
+            }
+            if i == st {
+                return None;
+            }
+            if c.id.is_empty() {
+                c.id = make_str(base, st, i);
+            }
+            something = true;
+        } else if ch == b'.' {
+            i += 1;
+            let st = i;
+            while i < e && is_ident_char(src[i]) {
+                i += 1;
+            }
+            if i == st {
+                return None;
+            }
+            if (c.nclass as usize) < 3 {
+                c.classes[c.nclass as usize] = make_str(base, st, i);
+            }
+            c.nclass = c.nclass.saturating_add(1);
+            something = true;
+        } else if ch == b':' {
+            i += 1;
+            if i < e && src[i] == b':' {
+                return None;
+            }
+            let st = i;
+            while i < e && is_ident_char(src[i]) {
+                i += 1;
+            }
+            if i == st {
+                return None;
+            }
+            let pname = &src[st..i];
+            if pname.eq_ignore_ascii_case(b"not")
+                || pname.eq_ignore_ascii_case(b"before")
+                || pname.eq_ignore_ascii_case(b"after")
+                || pname.eq_ignore_ascii_case(b"first-line")
+                || pname.eq_ignore_ascii_case(b"first-letter")
+            {
+                return None;
+            }
+            if i < e && src[i] == b'(' {
+                let mut depth = 0i32;
+                while i < e {
+                    if src[i] == b'(' {
+                        depth += 1;
+                    } else if src[i] == b')' {
+                        depth -= 1;
+                        i += 1;
+                        if depth == 0 {
+                            break;
+                        }
+                        continue;
+                    }
+                    i += 1;
+                }
+            }
+            something = true;
+        } else if ch == b'[' {
+            let mut depth = 0i32;
+            while i < e {
+                if src[i] == b'[' {
+                    depth += 1;
+                } else if src[i] == b']' {
+                    depth -= 1;
+                    i += 1;
+                    if depth == 0 {
+                        break;
+                    }
+                    continue;
+                }
+                i += 1;
+            }
+            something = true;
+        } else {
+            return None;
+        }
+    }
+    if !something {
+        return None;
+    }
+    if c.nclass > 3 {
+        c.nclass = 3;
+    }
+    Some(c)
+}
+
+fn count_compound(src: &[u8], s: usize, e: usize) -> (u32, u32, u32) {
+    let mut ids = 0u32;
+    let mut cls = 0u32;
+    let mut tags = 0u32;
+    let mut i = s;
+    while i < e {
+        let c = src[i];
+        if c == b'#' {
+            ids += 1;
+            i += 1;
+            while i < e && is_ident_char(src[i]) {
+                i += 1;
+            }
+        } else if c == b'.' {
+            cls += 1;
+            i += 1;
+            while i < e && is_ident_char(src[i]) {
+                i += 1;
+            }
+        } else if c == b':' {
+            cls += 1;
+            i += 1;
+            if i < e && src[i] == b':' {
+                i += 1;
+            }
+            while i < e && is_ident_char(src[i]) {
+                i += 1;
+            }
+        } else if c == b'[' {
+            cls += 1;
+            let mut depth = 0i32;
+            while i < e {
+                if src[i] == b'[' {
+                    depth += 1;
+                } else if src[i] == b']' {
+                    depth -= 1;
+                    i += 1;
+                    if depth == 0 {
+                        break;
+                    }
+                    continue;
+                }
+                i += 1;
+            }
+        } else if c == b'*' {
+            i += 1;
+        } else if is_ident_start(c) {
+            tags += 1;
+            while i < e && is_ident_char(src[i]) {
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    (ids, cls, tags)
+}
+
+fn make_str(base: u32, s: usize, e: usize) -> Str {
+    Str {
+        off: base.saturating_add(s as u32),
+        len: (e.saturating_sub(s)) as u32,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Byte helpers
+// ---------------------------------------------------------------------------
+
+fn is_space_byte(b: u8) -> bool {
+    b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' || b == 0x0c
+}
+
+fn is_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_' || b == b'-'
+}
+
+fn is_ident_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+fn trim_bytes(b: &[u8]) -> &[u8] {
+    let (s, e) = trim_range(b, 0, b.len());
+    &b[s..e]
+}
+
+fn trim_range(src: &[u8], s: usize, e: usize) -> (usize, usize) {
+    let e = e.min(src.len());
+    let s = s.min(e);
+    let mut a = s;
+    let mut b = e;
+    while a < b && is_space_byte(src[a]) {
+        a += 1;
+    }
+    while b > a && is_space_byte(src[b - 1]) {
+        b -= 1;
+    }
+    (a, b)
+}
+
+fn starts_ci(hay: &[u8], needle: &[u8]) -> bool {
+    hay.len() >= needle.len() && hay[..needle.len()].eq_ignore_ascii_case(needle)
+}
+
+fn keyword_bytes(b: &[u8]) -> Option<u8> {
+    let s = core::str::from_utf8(b).ok()?;
+    keyword(s)
+}
+
+fn parse_color_bytes(b: &[u8]) -> Option<u32> {
+    let s = core::str::from_utf8(b).ok()?;
+    parse_color(s)
+}
+
+fn parse_color_value(v: &[u8]) -> Option<u32> {
+    let t = trim_bytes(v);
+    if t.is_empty() {
+        return None;
+    }
+    if t.eq_ignore_ascii_case(b"inherit")
+        || t.eq_ignore_ascii_case(b"initial")
+        || t.eq_ignore_ascii_case(b"transparent")
+    {
+        return None;
+    }
+    parse_color_bytes(t)
+}
+
+fn clamp_len(v: i32) -> i16 {
+    if v < -2048 {
+        -2048
+    } else if v > 2048 {
+        2048
+    } else {
+        v as i16
+    }
+}
+
+fn clamp_pct(v: i32) -> i16 {
+    if v < -1000 {
+        -1000
+    } else if v > 1000 {
+        1000
+    } else {
+        v as i16
+    }
+}
+
+/// Trim ASCII whitespace off a `Str` without copying.
+fn trim_str(dom: &Dom, s: Str) -> Str {
+    let b = dom.bytes(s);
+    let (a, e) = trim_range(b, 0, b.len());
+    if e <= a {
+        return Str::EMPTY;
+    }
+    Str {
+        off: s.off.saturating_add(a as u32),
+        len: (e - a) as u32,
+    }
+}
+
+fn next_token(v: &[u8], from: usize) -> Option<(usize, usize, usize)> {
+    let mut i = from;
+    while i < v.len() && (is_space_byte(v[i]) || v[i] == b',') {
+        i += 1;
+    }
+    if i >= v.len() {
+        return None;
+    }
+    let s = i;
+    let mut depth = 0i32;
+    while i < v.len() {
+        let c = v[i];
+        if c == b'(' {
+            depth += 1;
+        } else if c == b')' {
+            if depth > 0 {
+                depth -= 1;
+            }
+        } else if depth == 0 && (is_space_byte(c) || c == b',') {
+            break;
+        }
+        i += 1;
+    }
+    Some((s, i, i))
+}
+
+fn skip_comment(src: &[u8], i: usize) -> usize {
+    let mut j = i + 2;
+    while j + 1 < src.len() {
+        if src[j] == b'*' && src[j + 1] == b'/' {
+            return j + 2;
+        }
+        j += 1;
+    }
+    src.len()
+}
+
+fn skip_ws_comments(src: &[u8], mut i: usize) -> usize {
+    loop {
+        while i < src.len() && is_space_byte(src[i]) {
+            i += 1;
+        }
+        if i + 1 < src.len() && src[i] == b'/' && src[i + 1] == b'*' {
+            i = skip_comment(src, i);
+        } else {
+            return i;
+        }
+    }
+}
+
+fn skip_block(src: &[u8], open: usize) -> usize {
+    let mut depth = 0i32;
+    let mut k = open;
+    while k < src.len() {
+        match src[k] {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth <= 0 {
+                    return k + 1;
+                }
+            }
+            b'"' | b'\'' => {
+                let q = src[k];
+                k += 1;
+                while k < src.len() && src[k] != q {
+                    k += 1;
+                }
+            }
+            b'/' => {
+                if k + 1 < src.len() && src[k + 1] == b'*' {
+                    k = skip_comment(src, k);
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        k += 1;
+    }
+    src.len()
+}
+
+fn skip_at_rule(src: &[u8], i: usize) -> usize {
+    let mut j = i + 1;
+    while j < src.len() && (src[j].is_ascii_alphanumeric() || src[j] == b'-') {
+        j += 1;
+    }
+    let mut k = j;
+    let mut q = 0u8;
+    while k < src.len() {
+        let c = src[k];
+        if q != 0 {
+            if c == q {
+                q = 0;
+            }
+        } else if c == b'"' || c == b'\'' {
+            q = c;
+        } else if c == b'{' {
+            return skip_block(src, k);
+        } else if c == b';' {
+            return k + 1;
+        } else if c == b'/' && k + 1 < src.len() && src[k + 1] == b'*' {
+            k = skip_comment(src, k);
+            continue;
+        }
+        k += 1;
+    }
+    src.len()
+}
+
+fn strip_important(src: &[u8], vs: usize, ve: usize) -> (usize, usize) {
+    let mut e = ve;
+    // Look backwards for "important" after a '!'.
+    if e >= vs + 9 {
+        let tail = &src[e - 9..e];
+        if tail.eq_ignore_ascii_case(b"important") {
+            let mut k = e - 9;
+            while k > vs && is_space_byte(src[k - 1]) {
+                k -= 1;
+            }
+            if k > vs && src[k - 1] == b'!' {
+                e = k - 1;
+            }
+        }
+    }
+    trim_range(src, vs, e)
+}

@@ -1,0 +1,612 @@
+//! Browser engine: page state, navigation, resource loading and rendering.
+//!
+//! This is the glue above the four pipeline stages. It owns one page's arenas
+//! (as a single large static so the allocator-free userland can hold it),
+//! fetches documents and images, re-runs the pipeline when the viewport
+//! changes, and answers hit-tests for links and form controls.
+//!
+//! Implemented by the Lead.
+
+use super::{
+    css, html, image, layout, paint, Dom, FragKind, FragList, ImageStore, Rect, Sheet, Str, Styles,
+    Tag, Viewport, NIL,
+};
+use crate::draw::Screen;
+use libkimi as k;
+
+/// Document height cap so a pathological page cannot make scrolling absurd.
+pub const MAX_DOC_HEIGHT: i32 = 200_000;
+
+pub struct Engine {
+    pub dom: Dom,
+    pub sheet: Sheet,
+    pub styles: Styles,
+    pub frags: FragList,
+    pub images: ImageStore,
+    pub vp: Viewport,
+    /// Current document URL (for resolving relative links/images).
+    pub url: [u8; 512],
+    pub url_len: usize,
+    /// Directory part of `url`, used to resolve relative references.
+    pub base: [u8; 512],
+    pub base_len: usize,
+    pub title: [u8; 128],
+    pub title_len: usize,
+    pub ok: bool,
+    /// Human readable state shown in the browser's address bar.
+    pub status: [u8; 96],
+    pub status_len: usize,
+    /// Counters for the host harness (image pipeline diagnostics).
+    pub dbg: [u32; 8],
+}
+
+impl Engine {
+    pub const EMPTY: Engine = Engine {
+        dom: Dom::EMPTY,
+        sheet: Sheet::EMPTY,
+        styles: Styles::EMPTY,
+        frags: FragList::EMPTY,
+        images: ImageStore::EMPTY,
+        vp: Viewport {
+            width: 480,
+            height: 620,
+            scroll_y: 0,
+        },
+        url: [0u8; 512],
+        url_len: 0,
+        base: [0u8; 512],
+        base_len: 0,
+        title: [0u8; 128],
+        title_len: 0,
+        ok: false,
+        status: [0u8; 96],
+        status_len: 0,
+        dbg: [0; 8],
+    };
+
+    /// Run HTML, CSS and layout for the current viewport.
+    pub fn load_html(&mut self, bytes: &[u8], url: &str, width: i32, height: i32) {
+        self.vp.width = if width > 0 { width } else { 480 };
+        self.vp.height = if height > 0 { height } else { 620 };
+        self.vp.scroll_y = 0;
+        self.set_url(url);
+        self.images.clear();
+        self.sheet.clear();
+        self.ok = html::parse(&mut self.dom, bytes);
+        css::collect(&self.dom, &mut self.sheet);
+        // Resolve vw/vh/vmin/vmax against the real viewport.
+        css::compute_ctx(
+            &self.dom,
+            &self.sheet,
+            &mut self.styles,
+            self.vp.width,
+            self.vp.height,
+        );
+        layout::build(&self.dom, &self.styles, self.vp.width, &mut self.frags);
+        if self.frags.height > MAX_DOC_HEIGHT {
+            self.frags.height = MAX_DOC_HEIGHT;
+        }
+        let t = css::title_of(&self.dom);
+        let tb = self.dom.text.bytes(t);
+        let n = tb.len().min(self.title.len());
+        self.title[..n].copy_from_slice(&tb[..n]);
+        self.title_len = n;
+    }
+
+    pub fn set_url(&mut self, url: &str) {
+        let b = url.as_bytes();
+        let n = b.len().min(self.url.len());
+        self.url[..n].copy_from_slice(&b[..n]);
+        self.url_len = n;
+        self.base_len = 0;
+        if let Some(slash) = url.rfind('/') {
+            if slash + 1 <= self.base.len() {
+                self.base[..slash + 1].copy_from_slice(&url.as_bytes()[..slash + 1]);
+                self.base_len = slash + 1;
+            }
+        }
+    }
+
+    pub fn url_str(&self) -> &str {
+        core::str::from_utf8(&self.url[..self.url_len]).unwrap_or("")
+    }
+
+    pub fn title_str(&self) -> &str {
+        core::str::from_utf8(&self.title[..self.title_len]).unwrap_or("")
+    }
+
+    /// Re-run layout after a viewport change (rotation, window resize).
+    pub fn relayout(&mut self, width: i32, height: i32) {
+        if width <= 0 || height <= 0 {
+            return;
+        }
+        self.vp.width = width;
+        self.vp.height = height;
+        layout::build(&self.dom, &self.styles, width, &mut self.frags);
+        if self.frags.height > MAX_DOC_HEIGHT {
+            self.frags.height = MAX_DOC_HEIGHT;
+        }
+        self.clamp_scroll();
+    }
+
+    pub fn max_scroll(&self) -> i32 {
+        (self.frags.height - self.vp.height).max(0)
+    }
+
+    pub fn clamp_scroll(&mut self) {
+        let m = self.max_scroll();
+        if self.vp.scroll_y > m {
+            self.vp.scroll_y = m;
+        }
+        if self.vp.scroll_y < 0 {
+            self.vp.scroll_y = 0;
+        }
+    }
+
+    pub fn scroll_by(&mut self, dy: i32) {
+        self.vp.scroll_y = self.vp.scroll_y.saturating_add(dy);
+        self.clamp_scroll();
+    }
+
+    /// Paint the page into `content` (app-space screen rect).
+    pub fn draw(&self, screen: &Screen, content: Rect) {
+        screen.fill(
+            content.x as i64,
+            content.y as i64,
+            content.w as i64,
+            content.h as i64,
+            0x0010_1114,
+        );
+        paint::draw(
+            screen,
+            &self.dom,
+            &self.styles,
+            &self.frags,
+            &self.images,
+            content,
+            self.vp.scroll_y,
+        );
+    }
+
+    /// Link (`<a href>`) under an app-space screen point, if any.
+    pub fn link_at(&self, content: Rect, x: i32, y: i32) -> Option<Str> {
+        if x < content.x || x >= content.right() || y < content.y || y >= content.bottom() {
+            return None;
+        }
+        let dx = x - content.x;
+        let dy = y - content.y + self.vp.scroll_y;
+        let id = super::link_at(&self.dom, &self.frags, &self.styles, dx, dy);
+        if id == NIL {
+            return None;
+        }
+        let href = self.dom.node(id).href;
+        if href.is_empty() {
+            None
+        } else {
+            Some(href)
+        }
+    }
+
+    /// Text of a node as a UTF-8 string.
+    pub fn node_text(&self, id: u16) -> &str {
+        self.dom.str(self.dom.node(id).text)
+    }
+
+    /// Resolve `href` (possibly relative) against `base`.
+    pub fn resolve(&self, href: Str, out: &mut [u8; 512]) -> usize {
+        let raw = self.dom.text.bytes(href);
+        resolve_url(&self.base[..self.base_len], raw, out)
+    }
+
+    pub fn set_status(&mut self, text: &str) {
+        let n = text.len().min(self.status.len());
+        self.status[..n].copy_from_slice(&text.as_bytes()[..n]);
+        self.status_len = n;
+    }
+
+    pub fn status_str(&self) -> &str {
+        core::str::from_utf8(&self.status[..self.status_len]).unwrap_or("")
+    }
+
+    /// Fetch `url` and run the full pipeline on it.
+    ///
+    /// `url` may be an absolute `http(s)://` address, a `file://` URL or a
+    /// local `/disk/...` path (handy for tests and for saved pages).
+    pub fn load(&mut self, url: &str, width: i32, height: i32) -> bool {
+        let mut norm = [0u8; 512];
+        let n = normalize_url(url, &mut norm);
+        if n == 0 {
+            self.ok = false;
+            self.set_status("Enter an address");
+            return false;
+        }
+        let target = core::str::from_utf8(&norm[..n]).unwrap_or("");
+        self.ok = false;
+        self.set_status("Loading...");
+        let local = local_path(target);
+        let buf = page_buf();
+        let got = if let Some(path) = local {
+            read_local(path, buf)
+        } else {
+            let _ = k::mkdir("/disk/tmp");
+            if k::fetch_ex("GET", target, PAGE_TMP, "", &[], true, "").is_none() {
+                self.set_status("Could not fetch the page");
+                return false;
+            }
+            read_local(PAGE_TMP, buf)
+        };
+        if got == 0 {
+            self.set_status("Empty page");
+            return false;
+        }
+        self.load_html(&buf[..got], target, width, height);
+        if self.dom.count == 0 {
+            self.set_status("Could not parse the page");
+            return false;
+        }
+        self.load_images();
+        self.ok = true;
+        true
+    }
+
+    /// Load a document that is already in memory (used by tests and
+    /// `about:`-style local pages).
+    pub fn load_bytes(&mut self, bytes: &[u8], url: &str, width: i32, height: i32) -> bool {
+        self.load_html(bytes, url, width, height);
+        self.load_images();
+        self.ok = self.dom.count > 0;
+        self.ok
+    }
+
+    /// Render `bytes` in memory without touching the global engine or the
+    /// network. Used by the host render harness and by the start page.
+    pub fn render_document(&mut self, bytes: &[u8], url: &str, width: i32, height: i32) -> bool {
+        self.images.clear();
+        self.load_bytes(bytes, url, width, height)
+    }
+
+    /// Reset the embedded image store (needed before rendering a second
+    /// document into the same engine without leaking atlas memory).
+    pub fn clear_images(&mut self) {
+        self.images.clear();
+    }
+
+    /// Fetch and decode the images referenced by the document.
+    ///
+    /// Image loading is best effort: a failure leaves a placeholder box, it
+    /// never fails the page. Only the first `image::MAX_PER_PAGE` images are
+    /// considered so a gallery cannot stall the UI for minutes.
+    pub fn load_images(&mut self) {
+        self.dbg = [0; 8];
+        let mut keys = [(NIL, 0u16); 32];
+        keys[0].0 = NIL;
+        let mut nkeys = 0usize;
+        let mut buf = image_buf();
+        let mut node = 0u16;
+        while node != NIL && nkeys < keys.len() {
+            self.dbg[1] += 1;
+            let nd = self.dom.node(node);
+            if nd.tag == Tag::Img {
+                self.dbg[2] += 1;
+                if !nd.src.is_empty() {
+                    self.dbg[3] += 1;
+                    let mut path = [0u8; 512];
+                    let plen = self.resolve(nd.src, &mut path);
+                    if plen > 1 {
+                        self.dbg[4] += 1;
+                        let target = core::str::from_utf8(&path[..plen]).unwrap_or("");
+                        let got = if let Some(local) = local_path(target) {
+                            self.dbg[5] += 1;
+                            read_local(local, buf)
+                        } else {
+                            let name = img_tmp_name(nkeys);
+                            if k::fetch_ex("GET", target, name, "", &[], true, "").is_some() {
+                                read_local(name, buf)
+                            } else {
+                                0
+                            }
+                        };
+                        if got > 0 {
+                            self.dbg[6] += got as u32;
+                            if let Some(key) = image::decode(&buf[..got], &mut self.images) {
+                                keys[nkeys] = (node, key);
+                                nkeys += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            node = self.dom.next_in_tree(node);
+        }
+        self.dbg[0] = nkeys as u32;
+        self.dbg[7] = nkeys as u32;
+        // Attach the decoded keys to the image fragments so the painter can
+        // draw them without knowing about the DOM.
+        let mut i = 0usize;
+        while i < self.frags.count {
+            let f = self.frags.items[i];
+            if f.kind == FragKind::Image && f.img == 0 {
+                let mut k = 0usize;
+                while k < nkeys {
+                    if keys[k].0 == f.node {
+                        // Image store key 0 is valid, so store key + 1 and
+                        // keep 0 as "no image" (the painter subtracts one).
+                        self.frags.items[i].img = keys[k].1.saturating_add(1);
+                        break;
+                    }
+                    k += 1;
+                }
+            }
+            i += 1;
+        }
+    }
+}
+
+/// Page bytes buffer. 256 KiB is enough for the HTML of ordinary pages; a
+/// bigger document is truncated rather than rejected.
+pub const PAGE_BUF_LEN: usize = 262_144;
+static mut PAGE_BUF: [u8; PAGE_BUF_LEN] = [0; PAGE_BUF_LEN];
+
+pub fn page_buf() -> &'static mut [u8] {
+    unsafe { &mut *core::ptr::addr_of_mut!(PAGE_BUF) }
+}
+
+/// Image bytes buffer (one image at a time).
+pub const IMG_BUF_LEN: usize = 262_144;
+static mut IMG_BUF: [u8; IMG_BUF_LEN] = [0; IMG_BUF_LEN];
+
+pub fn image_buf() -> &'static mut [u8] {
+    unsafe { &mut *core::ptr::addr_of_mut!(IMG_BUF) }
+}
+
+/// Where asynchronous page fetches land before they are rendered.
+pub const PAGE_TMP: &str = "/disk/tmp/web_page.bin";
+
+fn img_tmp_name(index: usize) -> &'static str {
+    const NAMES: [&str; 8] = [
+        "/disk/tmp/web_img0.bin",
+        "/disk/tmp/web_img1.bin",
+        "/disk/tmp/web_img2.bin",
+        "/disk/tmp/web_img3.bin",
+        "/disk/tmp/web_img4.bin",
+        "/disk/tmp/web_img5.bin",
+        "/disk/tmp/web_img6.bin",
+        "/disk/tmp/web_img7.bin",
+    ];
+    NAMES[index.min(NAMES.len() - 1)]
+}
+
+/// Read a local file into `buf`; returns the byte count (0 on any failure).
+pub fn read_local(path: &str, buf: &mut [u8]) -> usize {
+    // `k::stat` yields (kind, size): kind 1 = file, 2 = directory.
+    let Some((kind, size)) = k::stat(path) else {
+        return 0;
+    };
+    if kind != 1 {
+        return 0;
+    }
+    let want = (size as usize).min(buf.len());
+    if want == 0 {
+        return 0;
+    }
+    let Some(handle) = k::open(path) else {
+        return 0;
+    };
+    let got = k::read_file(handle, 0, &mut buf[..want]);
+    k::close(handle);
+    got
+}
+
+/// Path of a local document if `url` names one, else None.
+pub fn local_path(url: &str) -> Option<&str> {
+    if let Some(rest) = url.strip_prefix("file://") {
+        if rest.starts_with('/') {
+            return Some(rest);
+        }
+        return None;
+    }
+    if url.starts_with("/disk/") {
+        return Some(url);
+    }
+    None
+}
+
+/// True when `url` names a document on disk (no network round trip needed).
+pub fn is_local(url: &str) -> bool {
+    local_path(url).is_some()
+}
+
+/// Normalise user input into a fetchable URL: add `https://` when no scheme
+/// is present and reject inputs that cannot be a page address.
+pub fn normalize_url(input: &str, out: &mut [u8; 512]) -> usize {
+    let t = input.trim();
+    if t.is_empty() {
+        return 0;
+    }
+    let lower_ok = !t.starts_with('/') || t.starts_with("/disk/");
+    if starts_with_ci(t.as_bytes(), b"http://")
+        || starts_with_ci(t.as_bytes(), b"https://")
+        || starts_with_ci(t.as_bytes(), b"file://")
+        || t.starts_with("/disk/")
+    {
+        let n = t.len().min(out.len());
+        out[..n].copy_from_slice(&t.as_bytes()[..n]);
+        return n;
+    }
+    if !lower_ok {
+        return 0;
+    }
+    let prefix = b"https://";
+    let mut n = prefix.len();
+    if n >= out.len() {
+        return 0;
+    }
+    out[..n].copy_from_slice(prefix);
+    let m = t.len().min(out.len() - n);
+    out[n..n + m].copy_from_slice(&t.as_bytes()[..m]);
+    n += m;
+    n
+}
+
+/// Join `href` onto `base` (a directory URL ending with '/'). Handles absolute
+/// URLs, protocol-relative `//host/x`, root-relative `/path`, and `../`.
+pub fn resolve_url(base: &[u8], href: &[u8], out: &mut [u8; 512]) -> usize {
+    let href = trim_bytes(href);
+    if href.is_empty() {
+        return 0;
+    }
+    if starts_with_ci(href, b"http://") || starts_with_ci(href, b"https://") {
+        let n = href.len().min(out.len());
+        out[..n].copy_from_slice(&href[..n]);
+        return n;
+    }
+    if href.starts_with(b"//") {
+        let prefix = b"https:";
+        let mut n = prefix.len();
+        out[..n].copy_from_slice(prefix);
+        let m = href.len().min(out.len() - n);
+        out[n..n + m].copy_from_slice(&href[..m]);
+        return n + m;
+    }
+    if href.starts_with(b"/") {
+        // A local file base means the href is already a filesystem path.
+        if starts_with_ci(base, b"file://") {
+            let n = href.len().min(out.len());
+            out[..n].copy_from_slice(&href[..n]);
+            return n;
+        }
+        // Keep "scheme://host" from base.
+        let mut i = 0usize;
+        let mut n = 0usize;
+        let mut slashes = 0;
+        while i < base.len() && n < out.len() {
+            out[n] = base[i];
+            n += 1;
+            if base[i] == b'/' {
+                slashes += 1;
+                if slashes == 3 {
+                    break;
+                }
+            }
+            i += 1;
+        }
+        let m = href.len().min(out.len() - n);
+        out[n..n + m].copy_from_slice(&href[..m]);
+        return n + m;
+    }
+    // Any other absolute URL (file:, data:, about:, ...) is used as-is.
+    let mut sc = 0usize;
+    while sc < href.len() && sc < 16 {
+        let c = href[sc];
+        if c == b':' {
+            if sc > 0 && href.len() > sc + 2 && href[sc + 1] == b'/' && href[sc + 2] == b'/' {
+                let n = href.len().min(out.len());
+                out[..n].copy_from_slice(&href[..n]);
+                return n;
+            }
+            break;
+        }
+        if !(c.is_ascii_alphanumeric() || c == b'+' || c == b'-' || c == b'.') {
+            break;
+        }
+        sc += 1;
+    }
+    // Relative: join, then collapse "." and "..".
+    // Fast path: without dot segments plain concatenation keeps the scheme
+    // intact ("file:///disk/" + "a.png" must stay "file:///disk/a.png").
+    let mut dots = false;
+    let mut i = 0usize;
+    while i + 1 < href.len() {
+        if (i == 0 || href[i - 1] == b'/') && href[i] == b'.' {
+            if href[i + 1] == b'.' || href[i + 1] == b'/' {
+                dots = true;
+                break;
+            }
+        }
+        i += 1;
+    }
+    if !dots && base.len() + href.len() <= out.len() {
+        out[..base.len()].copy_from_slice(base);
+        out[base.len()..base.len() + href.len()].copy_from_slice(href);
+        return base.len() + href.len();
+    }
+    let mut tmp = [0u8; 512];
+    let mut t = 0usize;
+    while t < base.len() && t < tmp.len() {
+        tmp[t] = base[t];
+        t += 1;
+    }
+    let mut h = 0usize;
+    while h < href.len() && t < tmp.len() {
+        tmp[t] = href[h];
+        t += 1;
+        h += 1;
+    }
+    let mut starts: [u16; 64] = [0; 64];
+    let mut sp = 0usize;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i <= t {
+        if i == t || tmp[i] == b'/' {
+            let seg = &tmp[start..i];
+            if seg == b".." {
+                if sp > 2 {
+                    sp -= 1;
+                }
+            } else if !seg.is_empty() && seg != b"." {
+                if sp < starts.len() {
+                    starts[sp] = start as u16;
+                    sp += 1;
+                }
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    let mut n = 0usize;
+    let mut k = 0usize;
+    while k < sp {
+        let s = starts[k] as usize;
+        let mut e = s;
+        while e < t && tmp[e] != b'/' {
+            e += 1;
+        }
+        if n + (e - s) + 1 > out.len() {
+            break;
+        }
+        out[n..n + (e - s)].copy_from_slice(&tmp[s..e]);
+        n += e - s;
+        out[n] = b'/';
+        n += 1;
+        k += 1;
+    }
+    if n == 0 {
+        let m = base.len().min(out.len());
+        out[..m].copy_from_slice(&base[..m]);
+        return m;
+    }
+    n
+}
+
+pub fn starts_with_ci(hay: &[u8], needle: &[u8]) -> bool {
+    hay.len() >= needle.len() && hay[..needle.len()].eq_ignore_ascii_case(needle)
+}
+
+fn trim_bytes(b: &[u8]) -> &[u8] {
+    let mut s = 0;
+    let mut e = b.len();
+    while s < e && (b[s] == b' ' || b[s] == b'\t' || b[s] == b'\n' || b[s] == b'\r') {
+        s += 1;
+    }
+    while e > s && (b[e - 1] == b' ' || b[e - 1] == b'\t' || b[e - 1] == b'\n' || b[e - 1] == b'\r') {
+        e -= 1;
+    }
+    &b[s..e]
+}
+
+pub static mut ENGINE: Engine = Engine::EMPTY;
+
+/// The one page the browser owns.
+pub fn engine() -> &'static mut Engine {
+    unsafe { &mut *core::ptr::addr_of_mut!(ENGINE) }
+}

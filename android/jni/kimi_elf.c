@@ -1,23 +1,40 @@
-// KimiOS libOS — native Linux ELF execution on the Android host kernel.
+// KimiOS libOS - native Linux ELF execution on the Android host kernel.
 //
-// Strategy (see docs/research): Android IS a Linux kernel. We fork a child,
-// map a dynamically-linked musl aarch64 ELF + its PT_INTERP (ld-musl) into the
-// child address space with mmap(NULL) reservations, build a SysV aarch64
-// startup stack + auxv, and jump to the interpreter entry. The guest then
-// issues REAL `svc #0` syscalls serviced by the Android kernel itself, so
-// threads/futex/epoll/sockets/mmap/mprotect/dlopen and /proc all work natively.
+// Strategy: Android IS a Linux kernel. We fork a child, map the guest program
+// and its PT_INTERP (musl ld-musl-<arch>.so.1 or glibc ld-linux-<arch>.so.2)
+// into the child address space with mmap reservations, build a SysV startup
+// stack + auxv, and jump to the interpreter entry. The guest then issues REAL
+// syscalls (svc #0 on AArch64, syscall on x86_64) serviced by the Android
+// kernel itself, so threads/futex/epoll/sockets/mmap/mprotect/dlopen and /proc
+// all work natively.
 //
-// Three mandatory mitigations:
+// The loader is architecture-generic: the host must match the guest ELF
+// machine (aarch64 build runs aarch64 binaries, x86_64 build runs x86_64
+// binaries); anything else is rejected with a clear message before any code
+// from the guest runs.
+//
+// Three mandatory Android mitigations (unchanged):
 //   1. SIGSYS->ENOSYS shim: Android's app seccomp filter answers blocked probed
-//      syscalls (io_uring_setup, faccessat2, fchmodat2, clone3, ...) with
-//      SECCOMP_RET_TRAP (SIGSYS = process death), NOT ENOSYS. musl/libuv probe
-//      these expecting ENOSYS fallback; without the shim node dies at startup.
-//   2. targetSdk 28 (untrusted_app_27): grants execmod + sandbox execve.
-//   3. 4 KiB pages: musl ldso file-mmaps 4 KiB-aligned Alpine libs.
+//      syscalls (io_uring_setup, rseq, clone3, faccessat2, fchmodat2, ...) with
+//      SECCOMP_RET_TRAP (SIGSYS = process death), NOT ENOSYS. musl/libuv/glibc
+//      probe these expecting ENOSYS fallback; without the shim the guest dies.
+//   2. targetSdk 28 (untrusted_app_27): grants execmod + sandbox execve, and
+//      anonymous PROT_EXEC (needed for JIT).
+//   3. 4 KiB pages: musl/glibc ldso file-mmap 4 KiB-aligned libs.
 //
-// Forked child (not in-process thread): exit_group kills only the child, no
-// TPIDR_EL0/bionic TLS conflict, no ART sigchain clobbering by V8. The child
-// uses RAW syscalls only after fork (multithreaded-fork safety: no malloc/stdio).
+// Forked child (not an in-process thread): exit_group kills only the child, no
+// bionic TLS conflict, no ART sigchain clobbering by V8. After fork the child
+// uses RAW syscalls only (multithreaded-fork safety: no malloc/stdio). All
+// diagnostics written from the child go through raw write(2).
+//
+// AArch64/x86_64 differences isolated here:
+//   - raw syscall ABI (x8/svc vs rax/syscall) and syscall numbers
+//   - signal frame register locations (uc_mcontext.regs[0]/pc vs gregs[REG_*])
+//   - rt_sigreturn trampoline instruction sequence
+//   - entry trampoline (sp/x1 vs rsp/rsi) and registers zeroed for the guest
+//   - AT_PLATFORM string
+// Everything else (ELF mapping, PT_INTERP, auxv/stack layout, PT_TLS via the
+// guest ldso) is identical SysV ELF64.
 
 #define _GNU_SOURCE
 #ifndef KIMI_ELF_NO_JNI
@@ -40,6 +57,7 @@
 #include <stdlib.h>
 #include <sys/ioctl.h>
 #include <termios.h>
+#include <elf.h>
 
 #define LOG_TAG "KimiOS-elf"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
@@ -48,36 +66,76 @@
 #ifndef SYS_SECCOMP
 #define SYS_SECCOMP 1
 #endif
-
-// ---------------- aarch64 raw syscalls (fork-safe) ----------------
-#define SYS_io_uring_setup 425
-#define SYS_io_uring_enter 426
-#define SYS_io_uring_register 427
-#define SYS_clone3 435
-#define SYS_openat2 437
-#define SYS_faccessat2 439
-#define SYS_epoll_pwait2 441
-#define SYS_fchmodat2 452
-#define SYS_openat 56
-#define SYS_close 57
-#define SYS_read 63
-#define SYS_write 64
-#define SYS_pread64 67
-#define SYS_exit 93
-#define SYS_exit_group 94
-#define SYS_rt_sigaction 134
-#define SYS_rt_sigprocmask 135
-#define SYS_dup3 24
-#define SYS_chdir 49
-#define SYS_mmap 222
-#define SYS_mprotect 226
-#define SYS_getrandom 278
 #ifndef MAP_FIXED_NOREPLACE
 #define MAP_FIXED_NOREPLACE 0x100000
 #endif
 #ifndef AT_FDCWD
 #define AT_FDCWD (-100)
 #endif
+#ifndef AT_SYSINFO_EHDR
+#define AT_SYSINFO_EHDR 33
+#endif
+#ifndef AT_MINSIGSTKSZ
+#define AT_MINSIGSTKSZ 51
+#endif
+#ifndef EM_AARCH64
+#define EM_AARCH64 183
+#endif
+#ifndef EM_X86_64
+#define EM_X86_64 62
+#endif
+
+// ===========================================================================
+// Architecture selection
+// ===========================================================================
+
+#if defined(__aarch64__)
+#define KIMI_ARCH_NAME "aarch64"
+#define KIMI_EM_MACHINE EM_AARCH64
+#elif defined(__x86_64__)
+#define KIMI_ARCH_NAME "x86_64"
+#define KIMI_EM_MACHINE EM_X86_64
+#else
+#error "kimi_elf.c: unsupported host architecture; needs aarch64 or x86_64"
+#endif
+
+// Guest ABI error codes (distinct, so the caller can tell failures apart).
+enum {
+    KE_OK = 0,
+    KE_OPEN = -1,    // could not open the ELF file
+    KE_IO = -2,      // short read / lseek failure
+    KE_FORMAT = -3,  // malformed ELF (header, program headers, offsets)
+    KE_ARCH = -4,    // guest ELF machine != host machine
+    KE_INTERP = -5,  // PT_INTERP could not be resolved inside the sysroot
+    KE_MAP = -6,     // mmap reservation / segment mapping failed
+    KE_TOOBIG = -7,  // implausible image size (overflow / allocation cap)
+    KE_STACK = -8,   // startup stack allocation / layout failure
+    KE_ARG = -9,     // NULL/empty argument
+};
+
+// ===========================================================================
+// Raw syscalls (fork-safe: no bionic, no malloc, no TLS)
+// ===========================================================================
+
+#if defined(__aarch64__)
+#define K_SYS_OPENAT 56
+#define K_SYS_CLOSE 57
+#define K_SYS_READ 63
+#define K_SYS_WRITE 64
+#define K_SYS_PREAD64 67
+#define K_SYS_LSEEK 62
+#define K_SYS_EXIT 93
+#define K_SYS_EXIT_GROUP 94
+#define K_SYS_RT_SIGACTION 134
+#define K_SYS_RT_SIGPROCMASK 135
+#define K_SYS_RT_SIGRETURN 139
+#define K_SYS_DUP3 24
+#define K_SYS_CHDIR 49
+#define K_SYS_MMAP 222
+#define K_SYS_MPROTECT 226
+#define K_SYS_GETRANDOM 278
+#define K_SYS_SETSID 157
+#define K_SYS_IOCTL 29
 
 static inline long k_sys(long n, long a, long b, long c, long d, long e, long f) {
     register long x8 __asm__("x8") = n;
@@ -94,274 +152,757 @@ static inline long k_sys(long n, long a, long b, long c, long d, long e, long f)
     return x0;
 }
 
-// ---------------- ELF64 ----------------
-#include <elf.h>
-#ifndef PT_PHDR
-#define PT_PHDR 6
+#else // __x86_64__
+
+#define K_SYS_OPENAT 257
+#define K_SYS_CLOSE 3
+#define K_SYS_READ 0
+#define K_SYS_WRITE 1
+#define K_SYS_PREAD64 17
+#define K_SYS_LSEEK 8
+#define K_SYS_EXIT 60
+#define K_SYS_EXIT_GROUP 231
+#define K_SYS_RT_SIGACTION 13
+#define K_SYS_RT_SIGPROCMASK 14
+#define K_SYS_RT_SIGRETURN 15
+#define K_SYS_DUP3 292
+#define K_SYS_CHDIR 80
+#define K_SYS_MMAP 9
+#define K_SYS_MPROTECT 10
+#define K_SYS_GETRANDOM 318
+#define K_SYS_SETSID 112
+#define K_SYS_IOCTL 16
+
+static inline long k_sys(long n, long a, long b, long c, long d, long e, long f) {
+    register long r10 __asm__("r10") = d;
+    register long r8 __asm__("r8") = e;
+    register long r9 __asm__("r9") = f;
+    __asm__ volatile("syscall"
+                     : "+a"(n)
+                     : "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8), "r"(r9)
+                     : "rcx", "r11", "memory", "cc");
+    return n;
+}
+
 #endif
-#ifndef EM_AARCH64
-#define EM_AARCH64 183
-#endif
 
-// captured in parent before fork (async-signal-safe to read in child)
-static uint64_t g_hwcap, g_hwcap2, g_pagesz = 4096;
-static uint64_t g_uid, g_gid;
-static uint8_t g_random[16];
+// ===========================================================================
+// Tiny freestanding helpers (safe after fork; no locale, no stdio)
+// ===========================================================================
 
-typedef struct {
-    uint64_t entry; // absolute interpreter (or exe) entry
-    uint64_t sp;    // initial stack pointer (points at argc)
-} kimi_image;
+static long k_strlen(const char *s) {
+    long n = 0;
+    if (!s) return 0;
+    while (s[n]) n++;
+    return n;
+}
 
-static long k_pread(long fd, void *buf, long n, uint64_t off) {
+static char *k_stpcpy(char *d, const char *s) {
+    while ((*d = *s) != 0) { d++; s++; }
+    return d;
+}
+
+static const char *k_basename(const char *p) {
+    const char *b = p;
+    if (!p) return "";
+    for (; *p; p++)
+        if (*p == '/') b = p + 1;
+    return b;
+}
+
+// Concatenate up to three strings; returns -1 when the result does not fit.
+static int k_join(char *out, size_t cap, const char *a, const char *b, const char *c) {
+    size_t la = (size_t)k_strlen(a);
+    size_t lb = b ? (size_t)k_strlen(b) : 0;
+    size_t lc = c ? (size_t)k_strlen(c) : 0;
+    if (la + lb + lc + 1 > cap) return -1;
+    memcpy(out, a, la);
+    if (b) memcpy(out + la, b, lb);
+    if (c) memcpy(out + la + lb, c, lc);
+    out[la + lb + lc] = 0;
+    return 0;
+}
+
+static long k_pread(int fd, void *buf, long n, uint64_t off) {
     long got = 0;
     while (got < n) {
-        long r = k_sys(SYS_pread64, fd, (long)((uint8_t *)buf + got), n - got,
-                       (long)(off + got), 0, 0);
+        long r = k_sys(K_SYS_PREAD64, fd, (long)((uint8_t *)buf + got), n - got,
+                       (long)(off + (uint64_t)got), 0, 0);
         if (r <= 0) break;
         got += r;
     }
     return got;
 }
 
-// Map one ELF (exe or interpreter) at a fresh mmap(NULL) reservation.
-static int load_one(const char *path, uint64_t *base_out, uint64_t *entry_out,
-                    uint64_t *phdr_out, uint64_t *phent_out, uint64_t *phnum_out,
-                    char *interp_out, long interp_cap) {
-    long fd = k_sys(SYS_openat, AT_FDCWD, (long)path, O_RDONLY, 0, 0, 0);
-    if (fd < 0) { LOGE("open %s -> %ld", path, fd); return -1; }
-    Elf64_Ehdr eh;
-    if (k_pread(fd, &eh, sizeof eh, 0) != (long)sizeof eh) { k_sys(SYS_close, fd, 0, 0, 0, 0, 0); return -1; }
-    if (eh.e_ident[0] != 0x7f || eh.e_ident[1] != 'E' || eh.e_ident[2] != 'L' ||
-        eh.e_ident[3] != 'F' || eh.e_ident[4] != 2 || eh.e_ident[5] != 1 ||
-        eh.e_machine != EM_AARCH64 || (eh.e_type != ET_DYN && eh.e_type != ET_EXEC)) {
-        k_sys(SYS_close, fd, 0, 0, 0, 0, 0); LOGE("not aarch64 ELF: %s", path); return -1;
+static void k_write_all(int fd, const char *s) {
+    long n = k_strlen(s);
+    while (n > 0) {
+        long r = k_sys(K_SYS_WRITE, fd, (long)s, n, 0, 0, 0);
+        if (r <= 0) return;
+        s += r;
+        n -= r;
     }
-    const uint64_t PG = g_pagesz;
-    static uint8_t phbuf[16384];
-    long phsz = (long)eh.e_phnum * eh.e_phentsize;
-    if (phsz > (long)sizeof phbuf) phsz = sizeof phbuf;
-    if (k_pread(fd, phbuf, phsz, eh.e_phoff) != phsz) { k_sys(SYS_close, fd, 0, 0, 0, 0, 0); return -1; }
-    Elf64_Phdr *ph = (Elf64_Phdr *)phbuf;
-    int nph = eh.e_phnum;
+}
 
+// Child-side diagnostics: raw write(2) only; never enters bionic.
+static void k_diag(const char *a, const char *b, const char *c) {
+    k_write_all(2, "kimi-elf: ");
+    if (a) k_write_all(2, a);
+    if (b) k_write_all(2, b);
+    if (c) k_write_all(2, c);
+    k_write_all(2, "\n");
+}
+
+static const char *k_machine_name(unsigned m) {
+    switch (m) {
+    case EM_X86_64: return "x86_64";
+    case EM_AARCH64: return "aarch64";
+    case 3: return "i386";
+    case 40: return "arm";
+    case 243: return "riscv64";
+    default: return "unknown";
+    }
+}
+
+// "this build can only run <host> Linux binaries" - the clean mismatch error.
+static void k_arch_diag(const char *path, unsigned machine) {
+    static char b[1024];
+    char *p = b;
+    p = k_stpcpy(p, "cannot run ");
+    p = k_stpcpy(p, path ? path : "(null)");
+    p = k_stpcpy(p, ": guest ELF is ");
+    p = k_stpcpy(p, k_machine_name(machine));
+    p = k_stpcpy(p, ", but this build can only run " KIMI_ARCH_NAME " Linux binaries");
+    *p++ = '\n';
+    *p = 0;
+    k_write_all(2, "kimi-elf: ");
+    k_write_all(2, b);
+}
+
+// ===========================================================================
+// ELF64 loading
+// ===========================================================================
+
+// Captured in the parent before fork; read-only in the child.
+static uint64_t g_hwcap, g_hwcap2, g_pagesz = 4096;
+static uint64_t g_uid, g_gid;
+static uint64_t g_vdso, g_minsigstksz;
+static uint8_t g_random[16];
+
+typedef struct {
+    uint64_t base;    // load bias (0 for ET_EXEC)
+    uint64_t entry;   // absolute entry address
+    uint64_t phdr;    // absolute address of the program header table
+    uint64_t phent;   // e_phentsize
+    uint64_t phnum;   // e_phnum
+    uint64_t lo, hi;  // page-aligned span of all PT_LOAD segments (vaddrs)
+    int type;         // ET_EXEC or ET_DYN
+    char interp[256]; // PT_INTERP payload ("" when static)
+} kimi_elf_info;
+
+#define KIMI_MAX_PH 512
+#define KIMI_PH_BUF (KIMI_MAX_PH * 64)
+#define KIMI_MAX_IMAGE (1ull << 40) // 1 TiB sanity cap for one reservation
+
+static Elf64_Phdr g_ph[KIMI_MAX_PH];
+
+// Validate and map one ELF image (the executable or its interpreter).
+static int map_elf(const char *path, kimi_elf_info *out) {
+    memset(out, 0, sizeof *out);
+    if (!path || !path[0]) return KE_ARG;
+
+    long fd = k_sys(K_SYS_OPENAT, AT_FDCWD, (long)(uintptr_t)path, O_RDONLY, 0, 0, 0);
+    if (fd < 0) {
+        k_diag("cannot open ", path, "");
+        return KE_OPEN;
+    }
+    long fsz = k_sys(K_SYS_LSEEK, fd, 0, 2 /*SEEK_END*/, 0, 0, 0);
+    if (fsz < (long)sizeof(Elf64_Ehdr)) {
+        k_sys(K_SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+        k_diag("not an ELF file: ", path, "");
+        return KE_FORMAT;
+    }
+    uint64_t fsize = (uint64_t)fsz;
+
+    Elf64_Ehdr eh;
+    if (k_pread((int)fd, &eh, (long)sizeof eh, 0) != (long)sizeof eh) {
+        k_sys(K_SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+        return KE_IO;
+    }
+    if (eh.e_ident[EI_MAG0] != 0x7f || eh.e_ident[EI_MAG1] != 'E' ||
+        eh.e_ident[EI_MAG2] != 'L' || eh.e_ident[EI_MAG3] != 'F' ||
+        eh.e_ident[EI_CLASS] != ELFCLASS64 || eh.e_ident[EI_DATA] != ELFDATA2LSB ||
+        eh.e_ident[EI_VERSION] != EV_CURRENT || eh.e_version != EV_CURRENT) {
+        k_sys(K_SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+        k_diag("malformed ELF header: ", path, "");
+        return KE_FORMAT;
+    }
+    if (eh.e_machine != KIMI_EM_MACHINE) {
+        k_sys(K_SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+        k_arch_diag(path, eh.e_machine);
+        return KE_ARCH;
+    }
+    if (eh.e_type != ET_EXEC && eh.e_type != ET_DYN) {
+        k_sys(K_SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+        k_diag("not an executable/shared object: ", path, "");
+        return KE_FORMAT;
+    }
+    if (eh.e_phentsize < sizeof(Elf64_Phdr) || eh.e_phnum == 0 ||
+        eh.e_phnum > KIMI_MAX_PH) {
+        k_sys(K_SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+        k_diag("bad program header count/size: ", path, "");
+        return KE_FORMAT;
+    }
+    uint64_t phtotal = (uint64_t)eh.e_phnum * (uint64_t)eh.e_phentsize;
+    if (phtotal > KIMI_PH_BUF || eh.e_phoff > fsize || phtotal > fsize - eh.e_phoff) {
+        k_sys(K_SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+        k_diag("program headers outside file: ", path, "");
+        return KE_FORMAT;
+    }
+
+    static uint8_t phbuf[KIMI_PH_BUF];
+    if (k_pread((int)fd, phbuf, (long)phtotal, eh.e_phoff) != (long)phtotal) {
+        k_sys(K_SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+        return KE_IO;
+    }
+    int nph = (int)eh.e_phnum;
+    for (int i = 0; i < nph; i++)
+        memcpy(&g_ph[i], phbuf + (uint64_t)i * eh.e_phentsize, sizeof(Elf64_Phdr));
+
+    // First pass: locate PT_INTERP, validate loadable segments, compute span.
     uint64_t lo = ~0ull, hi = 0;
+    int nload = 0;
+    int have_interp = 0;
     for (int i = 0; i < nph; i++) {
-        if (ph[i].p_type != PT_LOAD || ph[i].p_memsz == 0) continue;
-        uint64_t s = ph[i].p_vaddr & ~(PG - 1);
-        uint64_t e = (ph[i].p_vaddr + ph[i].p_memsz + PG - 1) & ~(PG - 1);
+        const Elf64_Phdr *p = &g_ph[i];
+        if (p->p_type == PT_INTERP && !have_interp) {
+            uint64_t n = p->p_filesz;
+            if (p->p_offset > fsize || n > fsize - p->p_offset || n == 0) {
+                k_sys(K_SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+                k_diag("bad PT_INTERP: ", path, "");
+                return KE_FORMAT;
+            }
+            if (n >= sizeof out->interp) n = sizeof out->interp - 1;
+            if (k_pread((int)fd, out->interp, (long)n, p->p_offset) != (long)n) {
+                k_sys(K_SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+                return KE_IO;
+            }
+            out->interp[n] = 0;
+            // Reject a missing NUL terminator inside the segment.
+            if (k_strlen(out->interp) > (long)n) {
+                k_sys(K_SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+                k_diag("unterminated PT_INTERP: ", path, "");
+                return KE_FORMAT;
+            }
+            have_interp = 1;
+            continue;
+        }
+        if (p->p_type != PT_LOAD || p->p_memsz == 0) continue;
+        if (p->p_filesz > p->p_memsz || p->p_offset > fsize ||
+            p->p_filesz > fsize - p->p_offset) {
+            k_sys(K_SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+            k_diag("segment outside file: ", path, "");
+            return KE_FORMAT;
+        }
+        if (p->p_vaddr + p->p_memsz < p->p_vaddr) {
+            k_sys(K_SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+            k_diag("segment address overflow: ", path, "");
+            return KE_FORMAT;
+        }
+        uint64_t s = p->p_vaddr & ~(g_pagesz - 1);
+        uint64_t e = (p->p_vaddr + p->p_memsz + g_pagesz - 1) & ~(g_pagesz - 1);
         if (s < lo) lo = s;
         if (e > hi) hi = e;
+        nload++;
     }
-    if (lo == ~0ull) { k_sys(SYS_close, fd, 0, 0, 0, 0, 0); return -1; }
+    if (nload == 0 || lo >= hi || (hi - lo) > KIMI_MAX_IMAGE) {
+        k_sys(K_SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+        k_diag("no loadable segments: ", path, "");
+        return KE_TOOBIG;
+    }
+    if (eh.e_entry < lo || eh.e_entry >= hi) {
+        k_sys(K_SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+        k_diag("entry point outside image: ", path, "");
+        return KE_FORMAT;
+    }
+
+    uint64_t span = hi - lo;
     uint64_t base;
     if (eh.e_type == ET_EXEC) {
-        // Non-PIE image linked at a fixed address: map it exactly there so the
-        // interpreter applies its absolute relocations correctly.
-        void *res = (void *)k_sys(SYS_mmap, (long)lo, (long)(hi - lo), PROT_NONE,
-                                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
-        if ((long)res < 0)
-            res = (void *)k_sys(SYS_mmap, (long)lo, (long)(hi - lo), PROT_NONE,
-                                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-        if ((long)res < 0) { k_sys(SYS_close, fd, 0, 0, 0, 0, 0); LOGE("ET_EXEC reserve failed lo=%#lx", (unsigned long)lo); return -1; }
+        // Fixed-address image: it must be mapped exactly where it was linked,
+        // because a non-PIE ET_EXEC bakes absolute addresses into its code.
+        // NEVER fall back to a blind MAP_FIXED here: that would silently
+        // unmap the loader's own .so or the ART runtime if the range is taken.
+        // MAP_FIXED_NOREPLACE fails atomically when anything is mapped there;
+        // report a clean, actionable error instead (requires kernel >= 4.17,
+        // which every Android 10+ device and the x86_64 emulator satisfy).
+        void *res = (void *)k_sys(K_SYS_MMAP, (long)lo, (long)span, PROT_NONE,
+                                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+                                  -1, 0);
+        if ((long)res < 0) {
+            k_sys(K_SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+            k_diag("cannot map non-PIE ET_EXEC at its linked address for ", path,
+                   " (range already in use; rebuild the guest as PIE)");
+            return KE_MAP;
+        }
         base = 0;
     } else {
-        void *res = (void *)k_sys(SYS_mmap, 0, (long)(hi - lo), PROT_NONE,
+        // PIE: reserve anywhere, then bias vaddrs by the reservation address.
+        void *res = (void *)k_sys(K_SYS_MMAP, 0, (long)span, PROT_NONE,
                                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if ((long)res < 0) { k_sys(SYS_close, fd, 0, 0, 0, 0, 0); LOGE("reserve mmap failed"); return -1; }
+        if ((long)res < 0) {
+            k_sys(K_SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+            k_diag("cannot reserve address space for ", path, "");
+            return KE_MAP;
+        }
         base = (uint64_t)res - lo;
     }
 
+    // Program header address for AT_PHDR (prefer the explicit PT_PHDR).
     uint64_t phdr_va = 0;
     int found_phdr = 0;
     for (int i = 0; i < nph; i++) {
-        if (ph[i].p_type == PT_PHDR) { phdr_va = base + ph[i].p_vaddr; found_phdr = 1; }
-        if (ph[i].p_type == PT_INTERP && interp_out && interp_cap > 0) {
-            long n = (long)ph[i].p_filesz;
-            if (n >= interp_cap) n = interp_cap - 1;
-            k_pread(fd, interp_out, n, ph[i].p_offset);
-            interp_out[n] = 0;
-        }
-        if (ph[i].p_type != PT_LOAD || ph[i].p_memsz == 0) continue;
-        uint64_t va = base + ph[i].p_vaddr;
-        uint64_t pg_start = va & ~(PG - 1);
-        uint64_t pg_end = (va + ph[i].p_memsz + PG - 1) & ~(PG - 1);
-        uint64_t off_page = ph[i].p_offset & ~(PG - 1);
-        int prot = (ph[i].p_flags & PF_R ? PROT_READ : 0) |
-                   (ph[i].p_flags & PF_W ? PROT_WRITE : 0) |
-                   (ph[i].p_flags & PF_X ? PROT_EXEC : 0);
-        if (!found_phdr && ph[i].p_offset <= eh.e_phoff &&
-            eh.e_phoff < ph[i].p_offset + ph[i].p_filesz) {
-            phdr_va = va + (eh.e_phoff - ph[i].p_offset);
+        if (g_ph[i].p_type == PT_PHDR && g_ph[i].p_vaddr != 0) {
+            phdr_va = base + g_ph[i].p_vaddr;
             found_phdr = 1;
+            break;
         }
-        if (ph[i].p_filesz) {
-            uint64_t file_end = (va + ph[i].p_filesz + PG - 1) & ~(PG - 1);
-            void *m = (void *)k_sys(SYS_mmap, (long)pg_start, (long)(file_end - pg_start),
-                                    prot, MAP_PRIVATE | MAP_FIXED, fd, (long)off_page);
-            if ((long)m < 0) { k_sys(SYS_close, fd, 0, 0, 0, 0, 0); LOGE("seg mmap failed"); return -1; }
-            if (ph[i].p_memsz > ph[i].p_filesz) {
-                uint64_t bss_start = va + ph[i].p_filesz;
-                uint64_t ze = (va + ph[i].p_memsz) < file_end ? (va + ph[i].p_memsz) : file_end;
-                if (ze > bss_start && (prot & PROT_WRITE))
-                    memset((void *)bss_start, 0, (size_t)(ze - bss_start));
-                if (pg_end > file_end)
-                    k_sys(SYS_mmap, (long)file_end, (long)(pg_end - file_end), prot,
-                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    }
+    if (!found_phdr) {
+        for (int i = 0; i < nph; i++) {
+            const Elf64_Phdr *p = &g_ph[i];
+            if (p->p_type != PT_LOAD || p->p_filesz == 0) continue;
+            if (eh.e_phoff >= p->p_offset && eh.e_phoff < p->p_offset + p->p_filesz) {
+                phdr_va = base + p->p_vaddr + (eh.e_phoff - p->p_offset);
+                found_phdr = 1;
+                break;
+            }
+        }
+    }
+    if (!found_phdr) {
+        k_sys(K_SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+        k_diag("cannot locate phdr table in ", path, "");
+        return KE_FORMAT;
+    }
+
+    // Map each PT_LOAD inside the reservation.
+    for (int i = 0; i < nph; i++) {
+        const Elf64_Phdr *p = &g_ph[i];
+        if (p->p_type != PT_LOAD || p->p_memsz == 0) continue;
+        uint64_t va = base + p->p_vaddr;
+        uint64_t seg_end = va + p->p_memsz;
+        uint64_t map_start = va & ~(g_pagesz - 1);
+        uint64_t map_end = (seg_end + g_pagesz - 1) & ~(g_pagesz - 1);
+        int prot = (p->p_flags & PF_R ? PROT_READ : 0) |
+                   (p->p_flags & PF_W ? PROT_WRITE : 0) |
+                   (p->p_flags & PF_X ? PROT_EXEC : 0);
+
+        int congruent = ((p->p_offset ^ p->p_vaddr) & (g_pagesz - 1)) == 0;
+        if (p->p_filesz != 0 && congruent) {
+            // Fast path: file-backed private mapping (page cache shared, text
+            // executable without execmod because the file is unmodified).
+            uint64_t file_end = (va + p->p_filesz + g_pagesz - 1) & ~(g_pagesz - 1);
+            uint64_t off_page = p->p_offset & ~(g_pagesz - 1);
+            void *m = (void *)k_sys(K_SYS_MMAP, (long)map_start,
+                                    (long)(file_end - map_start), prot,
+                                    MAP_PRIVATE | MAP_FIXED, fd, (long)off_page);
+            if ((long)m < 0) {
+                k_sys(K_SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+                k_diag("file mapping failed for ", path, "");
+                return KE_MAP;
+            }
+            if (map_end > file_end) {
+                void *z = (void *)k_sys(K_SYS_MMAP, (long)file_end,
+                                        (long)(map_end - file_end), prot,
+                                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+                if ((long)z < 0) {
+                    k_sys(K_SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+                    k_diag("bss mapping failed for ", path, "");
+                    return KE_MAP;
+                }
+            }
+            // Zero the partial page between p_filesz and p_memsz. Anonymous
+            // pages are already zero; only the shared file page needs work.
+            uint64_t bss_start = va + p->p_filesz;
+            uint64_t bss_end = seg_end < file_end ? seg_end : file_end;
+            if (bss_end > bss_start) {
+                if (prot & PROT_WRITE) {
+                    memset((void *)bss_start, 0, (size_t)(bss_end - bss_start));
+                } else {
+                    // Read-only segment with a bss tail (rare): temporarily add
+                    // write permission, zero, then restore the original prot.
+                    if (k_sys(K_SYS_MPROTECT, (long)map_start,
+                              (long)(map_end - map_start),
+                              PROT_READ | PROT_WRITE, 0, 0, 0) == 0) {
+                        memset((void *)bss_start, 0, (size_t)(bss_end - bss_start));
+                        k_sys(K_SYS_MPROTECT, (long)map_start,
+                              (long)(map_end - map_start), prot, 0, 0, 0);
+                    }
+                }
             }
         } else {
-            k_sys(SYS_mmap, (long)pg_start, (long)(pg_end - pg_start), prot,
-                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+            // Slow path: p_offset/p_vaddr are not page-congruent (or pure bss).
+            // Map anonymous RW, copy the file bytes, zero the tail, then apply
+            // the final protection.
+            void *m = (void *)k_sys(K_SYS_MMAP, (long)map_start,
+                                    (long)(map_end - map_start),
+                                    PROT_READ | PROT_WRITE,
+                                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+            if ((long)m < 0) {
+                k_sys(K_SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+                k_diag("anonymous mapping failed for ", path, "");
+                return KE_MAP;
+            }
+            if (p->p_filesz != 0 &&
+                k_pread((int)fd, (void *)va, (long)p->p_filesz, p->p_offset) !=
+                    (long)p->p_filesz) {
+                k_sys(K_SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+                k_diag("segment read failed for ", path, "");
+                return KE_IO;
+            }
+            if (p->p_memsz > p->p_filesz)
+                memset((void *)(va + p->p_filesz), 0,
+                       (size_t)(p->p_memsz - p->p_filesz));
+            if (prot != (PROT_READ | PROT_WRITE))
+                k_sys(K_SYS_MPROTECT, (long)map_start, (long)(map_end - map_start),
+                      prot, 0, 0, 0);
         }
     }
-    k_sys(SYS_close, fd, 0, 0, 0, 0, 0);
-    *base_out = base;
-    *entry_out = base + eh.e_entry;
-    *phdr_out = phdr_va;
-    *phent_out = eh.e_phentsize;
-    *phnum_out = eh.e_phnum;
-    return 0;
+    k_sys(K_SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+
+    out->base = base;
+    out->entry = base + eh.e_entry;
+    out->phdr = phdr_va;
+    out->phent = eh.e_phentsize;
+    out->phnum = eh.e_phnum;
+    out->lo = lo;
+    out->hi = hi;
+    out->type = eh.e_type;
+    return KE_OK;
 }
 
-// ---------------- SysV aarch64 startup stack + auxv ----------------
-#define STACK_SZ (16u * 1024u * 1024u)
-#define FRAME_BUF 16384
+static int k_is_file(const char *path) {
+    long fd = k_sys(K_SYS_OPENAT, AT_FDCWD, (long)(uintptr_t)path, O_RDONLY, 0, 0, 0);
+    if (fd < 0) return 0;
+    k_sys(K_SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+    return 1;
+}
 
-static uint64_t build_stack(uint64_t stack_top, uint64_t phdr, uint64_t phent,
-                            uint64_t phnum, uint64_t entry, uint64_t at_base,
-                            char *const argv[], char *const envp[]) {
-    static uint8_t buf[FRAME_BUF];
+// Resolve PT_INTERP inside the guest root. Accepts absolute sysroot layouts
+// (Alpine /lib/ld-musl-<arch>.so.1, Debian /lib64/ld-linux-<arch>.so.2) and
+// distro variants that keep the loader under /usr/lib.
+static int resolve_interp(const char *sysroot, const char *interp, char *out,
+                          size_t cap) {
+    const char *base = k_basename(interp);
+    static char cand[1024];
+
+    if (interp[0] == '/') {
+        if (k_join(cand, sizeof cand, sysroot, interp, NULL) == 0 && k_is_file(cand)) goto found;
+        if (k_join(cand, sizeof cand, sysroot, "/usr", interp) == 0 && k_is_file(cand)) goto found;
+    } else {
+        if (k_join(cand, sizeof cand, sysroot, "/", interp) == 0 && k_is_file(cand)) goto found;
+    }
+    if (k_join(cand, sizeof cand, sysroot, "/usr/lib/", base) == 0 && k_is_file(cand)) goto found;
+    if (k_join(cand, sizeof cand, sysroot, "/lib/", base) == 0 && k_is_file(cand)) goto found;
+    if (k_join(cand, sizeof cand, sysroot, "/lib64/", base) == 0 && k_is_file(cand)) goto found;
+    if (k_join(cand, sizeof cand, sysroot, "/usr/lib64/", base) == 0 && k_is_file(cand)) goto found;
+    // Last resort: an unmodified absolute path (host root == guest root, useful
+    // for the host validation harness when sysroot is the real root).
+    if (interp[0] == '/' && k_is_file(interp)) {
+        if (k_strlen(interp) + 1 > (long)cap) return KE_INTERP;
+        k_stpcpy(out, interp);
+        return KE_OK;
+    }
+    return KE_INTERP;
+
+found:
+    if (k_strlen(cand) + 1 > (long)cap) return KE_INTERP;
+    k_stpcpy(out, cand);
+    return KE_OK;
+}
+
+// ===========================================================================
+// Guest environment: make a distro ldso find its libraries inside the sysroot
+// ===========================================================================
+//
+// glibc's ld.so has compiled-in absolute defaults (/lib, /lib64, /usr/lib,
+// /usr/lib64, plus multiarch dirs) that do NOT point at the sysroot, and we
+// never chroot() (the guest must still see /proc etc.). It does honour
+// LD_LIBRARY_PATH unconditionally (we are not AT_SECURE), so the loader
+// prepends the sysroot's library directories. musl only reads LD_LIBRARY_PATH
+// too, so the same mechanism covers both ABIs. A /etc/ld.so.cache is not
+// synthesized: glibc treats a missing cache as "no cached entries" and falls
+// back to the default + LD_LIBRARY_PATH search, which is exactly what we want.
+
+#if defined(__x86_64__)
+static const char *const k_lib_subdirs[] = {
+    "/lib", "/lib64", "/usr/lib", "/usr/lib64",
+    "/lib/x86_64-linux-gnu", "/usr/lib/x86_64-linux-gnu", NULL,
+};
+#else
+static const char *const k_lib_subdirs[] = {
+    "/lib", "/usr/lib", "/lib/aarch64-linux-gnu", "/usr/lib/aarch64-linux-gnu", NULL,
+};
+#endif
+
+#define KIMI_ENV_MAX 140
+#define KIMI_ENV_STORE 8192
+
+// Copy envp, replacing LD_LIBRARY_PATH with one that also covers the sysroot.
+static int env_prepare(const char *sysroot, char *const envp[], char *out[],
+                       int outcap, char *store, size_t storecap) {
+    static char value[4096];
+    size_t v = 0;
+    const char *old = NULL;
+    int n = 0, i = 0;
+
+    while (envp && envp[i] && i < KIMI_ENV_MAX) {
+        const char *e = envp[i];
+        if (e && strncmp(e, "LD_LIBRARY_PATH=", 16) == 0) {
+            old = e + 16;
+        } else if (e && n < outcap - 1) {
+            out[n++] = (char *)e;
+        }
+        i++;
+    }
+
+    if (old && old[0]) {
+        size_t l = (size_t)k_strlen(old);
+        if (l >= sizeof value) l = sizeof value - 1;
+        memcpy(value, old, l);
+        v = l;
+    }
+    for (const char *const *d = k_lib_subdirs; *d; d++) {
+        size_t ls = sysroot[0] ? (size_t)k_strlen(sysroot) : 0;
+        size_t ld = (size_t)k_strlen(*d);
+        size_t need = ls + ld + (v ? 1 : 0);
+        if (v + need + 1 > sizeof value) continue;
+        if (v) value[v++] = ':';
+        if (ls) { memcpy(value + v, sysroot, ls); v += ls; }
+        memcpy(value + v, *d, ld);
+        v += ld;
+    }
+    value[v] = 0;
+
+    size_t need = 16 + v + 1;
+    if (need <= storecap) {
+        memcpy(store, "LD_LIBRARY_PATH=", 16);
+        memcpy(store + 16, value, v + 1);
+        out[n++] = store;
+    }
+    if (n < outcap) out[n] = NULL;
+    return n;
+}
+
+// ===========================================================================
+// SysV startup stack + auxv
+// ===========================================================================
+
+#define KIMI_STACK_SZ (16u * 1024u * 1024u)
+#define KIMI_FRAME_BUF 65536
+#define KIMI_MAX_ARGV 64
+#define KIMI_MAX_ENVP 128
+
+// Layout (low -> high): argc, argv[], NULL, envp[], NULL, auxv pairs, AT_NULL,
+// strings (argv..., envp..., platform), 16 random bytes. The kernel convention
+// is preserved so musl's ldso, glibc's rtld and libuv's process-title code all
+// see what they expect (argv[0] must be the lowest string; libuv computes the
+// argv block size as argv[last]+len - argv[0] and underflows otherwise).
+static uint64_t build_stack(uint64_t stack_top, const kimi_elf_info *exe,
+                            const kimi_elf_info *interp, char *const argv[],
+                            char *const envp[]) {
+    static uint8_t buf[KIMI_FRAME_BUF];
     memset(buf, 0, sizeof buf);
-    long cur = FRAME_BUF;
+    long cur = KIMI_FRAME_BUF;
     int argc = 0, envc = 0;
-    while (argv && argv[argc] && argc < 64) argc++;
-    while (envp && envp[envc] && envc < 128) envc++;
+
+    while (argv && argv[argc] && argc < KIMI_MAX_ARGV) argc++;
+    while (envp && envp[envc] && envc < KIMI_MAX_ENVP) envc++;
     if (argc < 1) argc = 1;
 
-    cur -= 16;
+    cur -= 16; // AT_RANDOM payload
     long random_off = cur;
     memcpy(buf + cur, g_random, 16);
-    const char *plat = "aarch64";
-    cur -= (long)strlen(plat) + 1;
-    memcpy(buf + cur, plat, strlen(plat) + 1);
 
-    // Lay argv then envp strings ASCENDING and contiguous (kernel convention).
-    // libuv's uv_set_process_title (node `process.title`, set by npm) computes
-    // the argv block size as argv[last]+len - argv[0]; a descending layout
-    // underflows it to a negative memset size and crashes. argv[0] must be the
-    // lowest string address, with argv[1..] and envp[0..] following upward.
-    long env_off[128];
-    long arg_off[64];
+    long plat_len = (long)k_strlen(KIMI_ARCH_NAME) + 1;
+    cur -= plat_len;
+    long plat_off = cur;
+    memcpy(buf + cur, KIMI_ARCH_NAME, (size_t)plat_len);
+
+    long arg_off[KIMI_MAX_ARGV];
+    long env_off[KIMI_MAX_ENVP];
     long strbytes = 0;
-    for (int i = 0; i < argc; i++) strbytes += (long)strlen(argv[i] ? argv[i] : "") + 1;
-    for (int i = 0; i < envc; i++) strbytes += (long)strlen(envp[i]) + 1;
+    for (int i = 0; i < argc; i++)
+        strbytes += (long)k_strlen(argv ? (argv[i] ? argv[i] : "") : "") + 1;
+    for (int i = 0; i < envc; i++) strbytes += (long)k_strlen(envp[i]) + 1;
+    if (strbytes > cur) return 0;
+
     long pos = cur - strbytes;
     for (int i = 0; i < argc; i++) {
-        const char *s = argv[i] ? argv[i] : "";
-        long l = (long)strlen(s) + 1;
-        arg_off[i] = pos; memcpy(buf + pos, s, l); pos += l;
+        const char *s = argv ? (argv[i] ? argv[i] : "") : "";
+        long l = (long)k_strlen(s) + 1;
+        arg_off[i] = pos;
+        memcpy(buf + pos, s, (size_t)l);
+        pos += l;
     }
     for (int i = 0; i < envc; i++) {
-        long l = (long)strlen(envp[i]) + 1;
-        env_off[i] = pos; memcpy(buf + pos, envp[i], l); pos += l;
+        long l = (long)k_strlen(envp[i]) + 1;
+        env_off[i] = pos;
+        memcpy(buf + pos, envp[i], (size_t)l);
+        pos += l;
     }
     cur -= strbytes;
 
-    // auxv pairs (terminated by AT_NULL)
-    uint64_t auxv[][2] = {
-        {3, phdr}, {4, phent}, {5, phnum}, {6, g_pagesz}, {7, at_base},
-        {8, 0}, {9, entry}, {11, g_uid}, {12, g_uid}, {13, g_gid}, {14, g_gid},
-        {16, g_hwcap}, {26, g_hwcap2}, {17, 100}, {23, 0},
-        {25, 0 /*random va, fixed below*/}, {31, 0 /*execfn va*/}, {0, 0},
-    };
-    int nauxv = (int)(sizeof auxv / sizeof auxv[0]);
+    // Auxiliary vector. AT_BASE is the interpreter base (0 for static, which is
+    // what both musl and glibc expect); AT_ENTRY/AT_PHDR always describe the
+    // executable.
+    uint64_t av[24][2];
+    int nauxv = 0;
+#define K_AV(t, v) do { av[nauxv][0] = (uint64_t)(t); av[nauxv][1] = (uint64_t)(v); nauxv++; } while (0)
+    K_AV(AT_PHDR, exe->phdr);
+    K_AV(AT_PHENT, exe->phent);
+    K_AV(AT_PHNUM, exe->phnum);
+    K_AV(AT_PAGESZ, g_pagesz);
+    K_AV(AT_BASE, interp ? interp->base : 0);
+    K_AV(AT_FLAGS, 0);
+    K_AV(AT_ENTRY, exe->entry);
+    K_AV(AT_UID, g_uid);
+    K_AV(AT_EUID, g_uid);
+    K_AV(AT_GID, g_gid);
+    K_AV(AT_EGID, g_gid);
+    K_AV(AT_HWCAP, g_hwcap);
+    K_AV(AT_HWCAP2, g_hwcap2);
+    K_AV(AT_CLKTCK, 100);
+    K_AV(AT_SECURE, 0);
+    K_AV(AT_RANDOM, 0);   // patched below
+    K_AV(AT_EXECFN, 0);   // patched below
+    K_AV(AT_PLATFORM, 0); // patched below
+    if (g_vdso) K_AV(AT_SYSINFO_EHDR, g_vdso);
+    if (g_minsigstksz) K_AV(AT_MINSIGSTKSZ, g_minsigstksz);
+    K_AV(AT_NULL, 0);
+#undef K_AV
 
     cur &= ~15l;
     long structured = 8 + 8 * (argc + 1) + 8 * (envc + 1) + 16 * nauxv;
-    if ((cur - structured) & 15) cur -= 8;
+    if (structured & 15) structured += 8; // keep the initial SP 16-byte aligned
+    if (cur - structured < 0) return 0;
 
-    uint64_t base = stack_top - FRAME_BUF;
+    long sp_off = cur - structured;
+    long argc_off = sp_off;
+    long argv_off = argc_off + 8;
+    long envp_off = argv_off + 8 * argc + 8;
+    long auxv_off = envp_off + 8 * envc + 8;
+
+    uint64_t base = stack_top - KIMI_FRAME_BUF;
     uint64_t random_va = base + (uint64_t)random_off;
+    uint64_t plat_va = base + (uint64_t)plat_off;
     uint64_t argv0_va = base + (uint64_t)arg_off[0];
     for (int i = 0; i < nauxv; i++) {
-        if (auxv[i][0] == 25) auxv[i][1] = random_va;
-        if (auxv[i][0] == 31) auxv[i][1] = argv0_va;
+        if (av[i][0] == AT_RANDOM) av[i][1] = random_va;
+        else if (av[i][0] == AT_EXECFN) av[i][1] = argv0_va;
+        else if (av[i][0] == AT_PLATFORM) av[i][1] = plat_va;
     }
 
-    cur -= 16 * nauxv;
-    long auxv_off = cur;
-    for (int i = 0; i < nauxv; i++) {
-        memcpy(buf + auxv_off + i * 16, &auxv[i][0], 8);
-        memcpy(buf + auxv_off + i * 16 + 8, &auxv[i][1], 8);
-    }
-    cur -= 8; // envp NULL terminator (buf zeroed)
-    cur -= 8 * envc;
-    long envp_off = cur;
-    for (int i = 0; i < envc; i++) {
-        uint64_t va = base + (uint64_t)env_off[i];
-        memcpy(buf + envp_off + i * 8, &va, 8);
-    }
-    cur -= 8; // argv NULL terminator
-    cur -= 8 * argc;
-    long argv_off = cur;
-    for (int i = 0; i < argc; i++) {
-        uint64_t va = base + (uint64_t)arg_off[i];
-        memcpy(buf + argv_off + i * 8, &va, 8);
-    }
-    cur -= 8;
-    long argc_off = cur;
     uint64_t ac = (uint64_t)argc;
     memcpy(buf + argc_off, &ac, 8);
+    for (int i = 0; i < argc; i++) {
+        uint64_t va = base + (uint64_t)arg_off[i];
+        memcpy(buf + argv_off + 8 * i, &va, 8);
+    }
+    for (int i = 0; i < envc; i++) {
+        uint64_t va = base + (uint64_t)env_off[i];
+        memcpy(buf + envp_off + 8 * i, &va, 8);
+    }
+    for (int i = 0; i < nauxv; i++) {
+        memcpy(buf + auxv_off + 16 * i, &av[i][0], 8);
+        memcpy(buf + auxv_off + 16 * i + 8, &av[i][1], 8);
+    }
 
-    uint64_t sp = base + (uint64_t)argc_off;
-    memcpy((void *)(stack_top - (FRAME_BUF - cur)), buf + cur, (size_t)(FRAME_BUF - cur));
+    uint64_t sp = stack_top - (uint64_t)(KIMI_FRAME_BUF - sp_off);
+    memcpy((void *)sp, buf + sp_off, (size_t)(KIMI_FRAME_BUF - sp_off));
     return sp;
 }
 
-// ---------------- SIGSYS -> ENOSYS shim ----------------
-// Guest signal handlers MUST be installed with raw rt_sigaction + SA_RESTORER,
-// NOT bionic sigaction(): bionic wraps handlers in its sigchain dispatcher,
-// which reads bionic TLS via TPIDR_EL0. The guest thread's TPIDR_EL0 belongs to
-// musl, so the sigchain dispatcher null-derefs (fault 0x308) the moment any
-// signal (e.g. the io_uring SIGSYS probe) is delivered. A raw kernel handler
-// with our own rt_sigreturn restorer bypasses sigchain; the handler itself is
-// compiled no_stack_protector so it never touches TPIDR-relative TLS.
+// ===========================================================================
+// Signal trampolines / handlers
+// ===========================================================================
+//
+// Guest handlers are installed with raw rt_sigaction + SA_RESTORER, never
+// bionic sigaction(): bionic wraps handlers in its sigchain dispatcher, which
+// reads bionic TLS. The guest thread's TLS register belongs to the guest libc,
+// so the dispatcher null-derefs the first time a signal arrives. Our handlers
+// are no_stack_protector so they never touch TLS-relative state either.
+
+#ifndef SA_RESTORER
 #define SA_RESTORER 0x04000000UL
+#endif
 #define K_SA_SIGINFO 4UL
+
 struct k_sigaction {
     void *handler;
     unsigned long flags;
     void *restorer;
     uint64_t mask;
 };
+
+#if defined(__aarch64__)
+
 __attribute__((naked)) static void k_sigreturn(void) {
     __asm__ volatile("mov x8, #139\n\tsvc #0\n\t"); // rt_sigreturn
 }
+
+static inline void k_sig_set_retval(void *ucv) {
+    ucontext_t *uc = (ucontext_t *)ucv;
+    uc->uc_mcontext.regs[0] = (uint64_t)(-38); // -ENOSYS
+}
+
+static inline uint64_t k_sig_pc(void *ucv) {
+    ucontext_t *uc = (ucontext_t *)ucv;
+    return (uint64_t)uc->uc_mcontext.pc;
+}
+
+#else // __x86_64__
+
+__attribute__((naked)) static void k_sigreturn(void) {
+    __asm__ volatile("movq $15, %rax\n\tsyscall\n\t"); // rt_sigreturn
+}
+
+static inline void k_sig_set_retval(void *ucv) {
+    ucontext_t *uc = (ucontext_t *)ucv;
+    uc->uc_mcontext.gregs[REG_RAX] = (uint64_t)(-38); // -ENOSYS
+}
+
+static inline uint64_t k_sig_pc(void *ucv) {
+    ucontext_t *uc = (ucontext_t *)ucv;
+    return (uint64_t)uc->uc_mcontext.gregs[REG_RIP];
+}
+
+#endif
+
 static void k_install_sig(int sig, void *handler) {
     struct k_sigaction ksa;
     ksa.handler = handler;
     ksa.flags = K_SA_SIGINFO | SA_RESTORER;
     ksa.restorer = (void *)k_sigreturn;
     ksa.mask = 0;
-    k_sys(SYS_rt_sigaction, sig, (long)&ksa, 0, 8, 0, 0);
+    k_sys(K_SYS_RT_SIGACTION, sig, (long)&ksa, 0, 8, 0, 0);
 }
+
 static void k_sig_default(int sig) {
     struct k_sigaction dfl;
     dfl.handler = (void *)0; // SIG_DFL
     dfl.flags = 0;
     dfl.restorer = 0;
     dfl.mask = 0;
-    k_sys(SYS_rt_sigaction, sig, (long)&dfl, 0, 8, 0, 0);
+    k_sys(K_SYS_RT_SIGACTION, sig, (long)&dfl, 0, 8, 0, 0);
 }
 
 __attribute__((no_stack_protector))
 static void sigsys_handler(int sig, siginfo_t *si, void *ucv) {
     if (si->si_code == SYS_SECCOMP) {
-        // Android's app seccomp filter answers blocked syscalls with a SIGSYS
-        // trap; musl/libc probe them expecting ENOSYS fallback. Answer every
-        // trapped syscall with -ENOSYS so callers fall back instead of dying.
-        ucontext_t *uc = (ucontext_t *)ucv;
-        uc->uc_mcontext.regs[0] = (uint64_t)(-38); // -ENOSYS
+        // Android's seccomp filter answers blocked syscalls with a SIGSYS
+        // trap; musl/libuv/glibc probe them expecting ENOSYS fallback.
+        k_sig_set_retval(ucv);
         return;
     }
     k_sig_default(sig); // not a seccomp trap: real SIGSYS -> fatal
@@ -370,26 +911,31 @@ static void sigsys_handler(int sig, siginfo_t *si, void *ucv) {
 // ---------------- guest fatal-signal diagnostics ----------------
 static char *hex64(char *p, uint64_t v) {
     static const char d[] = "0123456789abcdef";
-    *p++ = '0'; *p++ = 'x';
+    *p++ = '0';
+    *p++ = 'x';
     for (int i = 60; i >= 0; i -= 4) *p++ = d[(v >> i) & 15];
     return p;
 }
+
 __attribute__((no_stack_protector))
 static void fatal_handler(int sig, siginfo_t *si, void *ucv) {
-    ucontext_t *uc = (ucontext_t *)ucv;
     char buf[192];
     char *p = buf;
     const char *m = "GUEST-FATAL sig=";
     while (*m) *p++ = *m++;
-    *p++ = '0' + (sig / 10 % 10); *p++ = '0' + (sig % 10);
-    m = " addr="; while (*m) *p++ = *m++;
+    *p++ = (char)('0' + (sig / 10 % 10));
+    *p++ = (char)('0' + (sig % 10));
+    m = " addr=";
+    while (*m) *p++ = *m++;
     p = hex64(p, (uint64_t)(uintptr_t)si->si_addr);
-    m = " pc="; while (*m) *p++ = *m++;
-    p = hex64(p, (uint64_t)uc->uc_mcontext.pc);
+    m = " pc=";
+    while (*m) *p++ = *m++;
+    p = hex64(p, k_sig_pc(ucv));
     *p++ = '\n';
-    k_sys(SYS_write, 2, (long)buf, (long)(p - buf), 0, 0, 0);
+    k_sys(K_SYS_WRITE, 2, (long)buf, (long)(p - buf), 0, 0, 0);
     k_sig_default(sig);
 }
+
 static void kimi_fatal_diagnose_install(void) {
     int sigs[] = { SIGSEGV, SIGBUS, SIGILL, SIGABRT, SIGFPE };
     for (unsigned i = 0; i < sizeof sigs / sizeof sigs[0]; i++)
@@ -401,115 +947,192 @@ static void install_sigsys_shim(void) {
     kimi_fatal_diagnose_install();
 }
 
-// ---------------- load + enter ----------------
+// ===========================================================================
+// Load + enter
+// ===========================================================================
+
+typedef struct {
+    uint64_t entry; // absolute interpreter (or exe) entry
+    uint64_t sp;    // initial stack pointer (points at argc)
+} kimi_image;
+
 static int kimi_elf_load(const char *exe, const char *sysroot,
                          char *const argv[], char *const envp[], kimi_image *img) {
-    uint64_t ebase, eentry, ephdr, ephent, ephnum;
-    char interp[256];
-    interp[0] = 0;
-    if (load_one(exe, &ebase, &eentry, &ephdr, &ephent, &ephnum, interp, sizeof interp) != 0)
-        return -1;
-    uint64_t ibase = 0, ientry = eentry, iphdr = 0, iphent = 0, iphnum = 0;
-    if (interp[0]) {
-        char ipath[512];
-        long sl = (long)strlen(sysroot);
-        if (sl > 400) sl = 400;
-        memcpy(ipath, sysroot, sl);
-        long il = (long)strlen(interp);
-        if (sl + il >= (long)sizeof ipath) il = (long)sizeof ipath - sl - 1;
-        memcpy(ipath + sl, interp, il);
-        ipath[sl + il] = 0;
-        if (load_one(ipath, &ibase, &ientry, &iphdr, &iphent, &iphnum, NULL, 0) != 0)
-            return -1;
-        LOGI("loaded exe base=%#lx interp=%s base=%#lx", (unsigned long)ebase, ipath, (unsigned long)ibase);
+    if (!exe || !exe[0] || !sysroot || !sysroot[0]) return KE_ARG;
+
+    static kimi_elf_info exe_i;
+    static kimi_elf_info itp_i;
+    int rc = map_elf(exe, &exe_i);
+    if (rc != KE_OK) return rc;
+
+    kimi_elf_info *ip = NULL;
+    if (exe_i.interp[0]) {
+        static char ipath[1024];
+        rc = resolve_interp(sysroot, exe_i.interp, ipath, sizeof ipath);
+        if (rc != KE_OK) {
+            k_diag("cannot resolve the program interpreter ", exe_i.interp,
+                   " inside the sysroot");
+            return KE_INTERP;
+        }
+        rc = map_elf(ipath, &itp_i);
+        if (rc != KE_OK) return rc;
+        ip = &itp_i;
     }
-    void *st = (void *)k_sys(SYS_mmap, 0, STACK_SZ + g_pagesz, PROT_NONE,
+
+    // Inject sysroot library dirs into LD_LIBRARY_PATH (glibc + musl).
+    static char env_store[KIMI_ENV_STORE];
+    char *env2[KIMI_ENV_MAX + 2];
+    env_prepare(sysroot, envp, env2, KIMI_ENV_MAX + 1, env_store, sizeof env_store);
+
+    void *st = (void *)k_sys(K_SYS_MMAP, 0, KIMI_STACK_SZ + g_pagesz, PROT_NONE,
                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if ((long)st < 0) return -1;
-    k_sys(SYS_mprotect, (long)((uint8_t *)st + g_pagesz), STACK_SZ,
+    if ((long)st < 0) {
+        k_diag("cannot reserve the guest stack", NULL, NULL);
+        return KE_STACK;
+    }
+    k_sys(K_SYS_MPROTECT, (long)((uint8_t *)st + g_pagesz), KIMI_STACK_SZ,
           PROT_READ | PROT_WRITE, 0, 0, 0);
-    uint64_t stack_top = (uint64_t)st + g_pagesz + STACK_SZ;
-    uint64_t sp = build_stack(stack_top, ephdr, ephent, ephnum, eentry, ibase, argv, envp);
-    img->entry = interp[0] ? ientry : eentry;
+    uint64_t stack_top = (uint64_t)st + g_pagesz + KIMI_STACK_SZ;
+    uint64_t sp = build_stack(stack_top, &exe_i, ip, argv, env2);
+    if (!sp) {
+        k_diag("cannot build the guest startup stack", NULL, NULL);
+        return KE_STACK;
+    }
+
+    img->entry = ip ? ip->entry : exe_i.entry;
     img->sp = sp;
-    return 0;
+    return KE_OK;
 }
 
-static void kimi_elf_enter(const kimi_image *img) {
-    uint64_t empty = 0;
-    k_sys(SYS_rt_sigprocmask, 0 /*SIG_SETMASK*/, (long)&empty, 0, 8, 0, 0);
-    __asm__ volatile("mov sp, %0\n\tbr %1" ::"r"(img->sp), "r"(img->entry) : "memory", "cc");
+#if defined(__aarch64__)
+__attribute__((noreturn))
+static void kimi_elf_enter(uint64_t sp, uint64_t entry) {
+    // Fixed scratch registers (x16/x17) so the register zeroing below can never
+    // alias the values being passed. x0 = rtld_fini (0: what exec gives us).
+    register uint64_t r_sp __asm__("x16") = sp;
+    register uint64_t r_entry __asm__("x17") = entry;
+    __asm__ volatile("mov x29, xzr\n\t"
+                     "mov x30, xzr\n\t"
+                     "mov x0, xzr\n\t"
+                     "mov sp, %0\n\t"
+                     "br %1\n\t" ::"r"(r_sp),
+                     "r"(r_entry)
+                     : "memory", "cc");
     __builtin_unreachable();
 }
+#else
+__attribute__((noreturn))
+static void kimi_elf_enter(uint64_t sp, uint64_t entry) {
+    // rdx = rtld_fini (glibc's static _start forwards it to __libc_start_main
+    // as atexit(rtld_fini); garbage there crashes at exit). The kernel exec
+    // path zeroes it, so do the same. rbp is zeroed for clean backtraces.
+    // Fixed scratch registers (r11/rax) keep the zeroing from clobbering the
+    // values being passed.
+    register uint64_t r_sp __asm__("r11") = sp;
+    register uint64_t r_entry __asm__("rax") = entry;
+    __asm__ volatile("cld\n\t"
+                     "xorl %%edx, %%edx\n\t"
+                     "xorl %%ebp, %%ebp\n\t"
+                     "movq %0, %%rsp\n\t"
+                     "jmp *%1\n\t" ::"r"(r_sp),
+                     "r"(r_entry)
+                     : "memory", "cc");
+    __builtin_unreachable();
+}
+#endif
 
-// ---------------- parent orchestration ----------------
-pid_t kimi_guest_spawn(const char *exe, const char *sysroot,
-                       char *const argv[], char *const envp[],
-                       int *out_stdin, int *out_stdout) {
+// ===========================================================================
+// Parent orchestration
+// ===========================================================================
+
+static void capture_host_aux(void) {
     g_hwcap = getauxval(AT_HWCAP);
     g_hwcap2 = getauxval(AT_HWCAP2);
+    g_vdso = getauxval(AT_SYSINFO_EHDR);
+    g_minsigstksz = getauxval(AT_MINSIGSTKSZ);
     long ps = sysconf(_SC_PAGESIZE);
     if (ps > 0) g_pagesz = (uint64_t)ps;
     g_uid = getuid();
     g_gid = getgid();
-    if (k_sys(SYS_getrandom, (long)g_random, sizeof g_random, 0, 0, 0, 0) != (long)sizeof g_random)
+    if (k_sys(K_SYS_GETRANDOM, (long)g_random, sizeof g_random, 0, 0, 0, 0) !=
+        (long)sizeof g_random)
         for (int i = 0; i < 16; i++) g_random[i] = (uint8_t)(i * 7 + 13);
     if (g_pagesz != 4096)
-        LOGE("WARNING: page size %lu != 4096; musl 4KiB-aligned libs may fail", (unsigned long)g_pagesz);
+        LOGE("WARNING: page size %lu != 4096; 4 KiB-aligned guest libs may fail",
+             (unsigned long)g_pagesz);
+}
+
+// Child side: raw syscalls only from the fork point on.
+static void child_run(const char *exe, const char *sysroot, char *const argv[],
+                      char *const envp[]) {
+    install_sigsys_shim();
+    // cwd = sysroot so relative data paths (etc/resolv.conf, etc/ssl) resolve.
+    k_sys(K_SYS_CHDIR, (long)(uintptr_t)sysroot, 0, 0, 0, 0, 0);
+    kimi_image img;
+    int rc = kimi_elf_load(exe, sysroot, argv, envp, &img);
+    if (rc != KE_OK) {
+        // kimi_elf_load already wrote the specific reason to stderr.
+        LOGE("guest load failed (%d) for %s", rc, exe);
+        k_sys(K_SYS_EXIT, 127, 0, 0, 0, 0, 0);
+    }
+    // Unblock all signals (bionic may have left SIGSYS masked) and enter.
+    uint64_t empty = 0;
+    k_sys(K_SYS_RT_SIGPROCMASK, 0 /*SIG_SETMASK*/, (long)&empty, 0, 8, 0, 0);
+    kimi_elf_enter(img.sp, img.entry);
+}
+
+pid_t kimi_guest_spawn(const char *exe, const char *sysroot,
+                       char *const argv[], char *const envp[],
+                       int *out_stdin, int *out_stdout) {
+    capture_host_aux();
 
     int inpipe[2], outpipe[2];
     if (pipe2(inpipe, O_CLOEXEC) != 0 || pipe2(outpipe, O_CLOEXEC) != 0) return -1;
     pid_t pid = fork();
     if (pid == 0) {
-        // child: raw syscalls only from here
-        k_sys(SYS_close, inpipe[1], 0, 0, 0, 0, 0);
-        k_sys(SYS_close, outpipe[0], 0, 0, 0, 0, 0);
-        k_sys(SYS_dup3, inpipe[0], 0, 0, 0, 0, 0);
-        k_sys(SYS_dup3, outpipe[1], 1, 0, 0, 0, 0);
-        k_sys(SYS_dup3, outpipe[1], 2, 0, 0, 0, 0);
-        k_sys(SYS_close, inpipe[0], 0, 0, 0, 0, 0);
-        k_sys(SYS_close, outpipe[1], 0, 0, 0, 0, 0);
-        for (int fd = 3; fd < 1024; fd++) k_sys(SYS_close, fd, 0, 0, 0, 0, 0);
-        install_sigsys_shim();
-        // cwd = sysroot so musl reads the relative "etc/resolv.conf" shim
-        // (Android has no /etc/resolv.conf; see tools/prepare_sysroot.py).
-        k_sys(SYS_chdir, (long)sysroot, 0, 0, 0, 0, 0);
-        kimi_image img;
-        if (kimi_elf_load(exe, sysroot, argv, envp, &img) != 0)
-            k_sys(SYS_exit, 127, 0, 0, 0, 0, 0);
-        kimi_elf_enter(&img);
-        k_sys(SYS_exit, 127, 0, 0, 0, 0, 0);
+        k_sys(K_SYS_CLOSE, inpipe[1], 0, 0, 0, 0, 0);
+        k_sys(K_SYS_CLOSE, outpipe[0], 0, 0, 0, 0, 0);
+        k_sys(K_SYS_DUP3, inpipe[0], 0, 0, 0, 0, 0);
+        k_sys(K_SYS_DUP3, outpipe[1], 1, 0, 0, 0, 0);
+        k_sys(K_SYS_DUP3, outpipe[1], 2, 0, 0, 0, 0);
+        k_sys(K_SYS_CLOSE, inpipe[0], 0, 0, 0, 0, 0);
+        k_sys(K_SYS_CLOSE, outpipe[1], 0, 0, 0, 0, 0);
+        for (int fd = 3; fd < 1024; fd++) k_sys(K_SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+        child_run(exe, sysroot, argv, envp);
+        k_sys(K_SYS_EXIT, 127, 0, 0, 0, 0, 0);
     }
-    k_sys(SYS_close, inpipe[0], 0, 0, 0, 0, 0);
-    k_sys(SYS_close, outpipe[1], 0, 0, 0, 0, 0);
+    k_sys(K_SYS_CLOSE, inpipe[0], 0, 0, 0, 0, 0);
+    k_sys(K_SYS_CLOSE, outpipe[1], 0, 0, 0, 0, 0);
     if (out_stdin) *out_stdin = inpipe[1];
     if (out_stdout) *out_stdout = outpipe[0];
     return pid;
 }
 
 // Interactive variant: give the guest a real PTY (controlling terminal) so
-// isatty()/TIOCGWINSZ/line-discipline/job-control work — required for TUI apps
-// (sh -i, top, vi, htop). Returns the child pid; *out_master is the parent's
-// non-blocking master fd (write = child stdin, read = child stdout+stderr).
+// isatty()/TIOCGWINSZ/line-discipline/job-control work (sh -i, top, vi, htop).
+// Returns the child pid; *out_master is the parent's non-blocking master fd
+// (write = child stdin, read = child stdout+stderr).
 pid_t kimi_guest_spawn_pty(const char *exe, const char *sysroot,
-                           char *const argv[], char *const envp[],
-                           int rows, int cols, int *out_master) {
-    g_hwcap = getauxval(AT_HWCAP);
-    g_hwcap2 = getauxval(AT_HWCAP2);
-    long ps = sysconf(_SC_PAGESIZE);
-    if (ps > 0) g_pagesz = (uint64_t)ps;
-    g_uid = getuid();
-    g_gid = getgid();
-    if (k_sys(SYS_getrandom, (long)g_random, sizeof g_random, 0, 0, 0, 0) != (long)sizeof g_random)
-        for (int i = 0; i < 16; i++) g_random[i] = (uint8_t)(i * 7 + 13);
+                           char *const argv[], char *const envp[], int rows,
+                           int cols, int *out_master) {
+    capture_host_aux();
 
     int master = posix_openpt(O_RDWR | O_NOCTTY);
     if (master < 0) return -1;
-    if (grantpt(master) != 0 || unlockpt(master) != 0) { close(master); return -1; }
+    if (grantpt(master) != 0 || unlockpt(master) != 0) {
+        close(master);
+        return -1;
+    }
     const char *slave_name = ptsname(master);
-    if (!slave_name) { close(master); return -1; }
+    if (!slave_name) {
+        close(master);
+        return -1;
+    }
     int slave = open(slave_name, O_RDWR);
-    if (slave < 0) { close(master); return -1; }
+    if (slave < 0) {
+        close(master);
+        return -1;
+    }
     struct winsize ws;
     memset(&ws, 0, sizeof ws);
     ws.ws_row = (unsigned short)rows;
@@ -518,24 +1141,17 @@ pid_t kimi_guest_spawn_pty(const char *exe, const char *sysroot,
 
     pid_t pid = fork();
     if (pid == 0) {
-        // child: new session + controlling tty. RAW syscalls only after fork
-        // (calling bionic close/setsid/ioctl here trips the seccomp filter ->
-        // uncatchable SIGSYS death). setsid=157, ioctl=29, TIOCSCTTY=0x540E.
-        k_sys(SYS_close, master, 0, 0, 0, 0, 0);
-        k_sys(157 /*setsid*/, 0, 0, 0, 0, 0, 0);
-        k_sys(29 /*ioctl*/, slave, 0x540E /*TIOCSCTTY*/, 0, 0, 0, 0);
-        k_sys(SYS_dup3, slave, 0, 0, 0, 0, 0);
-        k_sys(SYS_dup3, slave, 1, 0, 0, 0, 0);
-        k_sys(SYS_dup3, slave, 2, 0, 0, 0, 0);
-        if (slave > 2) k_sys(SYS_close, slave, 0, 0, 0, 0, 0);
-        for (int fd = 3; fd < 1024; fd++) k_sys(SYS_close, fd, 0, 0, 0, 0, 0);
-        install_sigsys_shim();
-        k_sys(SYS_chdir, (long)sysroot, 0, 0, 0, 0, 0);
-        kimi_image img;
-        if (kimi_elf_load(exe, sysroot, argv, envp, &img) != 0)
-            k_sys(SYS_exit, 127, 0, 0, 0, 0, 0);
-        kimi_elf_enter(&img);
-        k_sys(SYS_exit, 127, 0, 0, 0, 0, 0);
+        // New session + controlling tty. Raw syscalls only after fork.
+        k_sys(K_SYS_CLOSE, master, 0, 0, 0, 0, 0);
+        k_sys(K_SYS_SETSID, 0, 0, 0, 0, 0, 0);
+        k_sys(K_SYS_IOCTL, slave, 0x540E /*TIOCSCTTY*/, 0, 0, 0, 0);
+        k_sys(K_SYS_DUP3, slave, 0, 0, 0, 0, 0);
+        k_sys(K_SYS_DUP3, slave, 1, 0, 0, 0, 0);
+        k_sys(K_SYS_DUP3, slave, 2, 0, 0, 0, 0);
+        if (slave > 2) k_sys(K_SYS_CLOSE, slave, 0, 0, 0, 0, 0);
+        for (int fd = 3; fd < 1024; fd++) k_sys(K_SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+        child_run(exe, sysroot, argv, envp);
+        k_sys(K_SYS_EXIT, 127, 0, 0, 0, 0, 0);
     }
     close(slave);
     int fl = fcntl(master, F_GETFL, 0);
@@ -578,9 +1194,12 @@ int kimi_guest_capture(const char *exe, const char *sysroot, char *const argv[],
     return c;
 }
 
-// ---------------- JNI ----------------
+// ===========================================================================
+// JNI
+// ===========================================================================
 #ifndef KIMI_ELF_NO_JNI
 typedef struct { int fd; } reader_arg;
+
 static void *stdout_reader(void *arg) {
     reader_arg *ra = (reader_arg *)arg;
     char buf[4096];
@@ -596,9 +1215,9 @@ static void *stdout_reader(void *arg) {
 }
 
 JNIEXPORT jint JNICALL
-Java_com_kimios_libos_KimiBridge_nativeRunElf(JNIEnv *env, jclass cls,
-                                              jstring jexe, jstring jsysroot,
-                                              jobjectArray jargv, jobjectArray jenvp) {
+Java_com_kimios_libos_KimiBridge_nativeRunElf(JNIEnv *env, jclass cls, jstring jexe,
+                                              jstring jsysroot, jobjectArray jargv,
+                                              jobjectArray jenvp) {
     (void)cls;
     const char *exe = (*env)->GetStringUTFChars(env, jexe, NULL);
     const char *sysroot = (*env)->GetStringUTFChars(env, jsysroot, NULL);

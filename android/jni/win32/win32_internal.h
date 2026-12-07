@@ -1,0 +1,387 @@
+/* KimiOS Windows compatibility layer - internal shared definitions.
+ *
+ * Only the portable C11 core includes this file.  Nothing here depends on JNI,
+ * Android or any libc extension beyond POSIX.
+ *
+ * ABI note: guest images are Windows x86_64 code.  Every function the guest can
+ * call is compiled with GCC's ms_abi attribute (rcx/rdx/r8/r9 argument passing,
+ * 32-byte shadow space, xmm6-xmm15 callee saved).  Functions prefixed with
+ * shim_* are guest-facing and therefore ms_abi; every other function in this
+ * layer is a normal host (SysV) function.
+ *
+ * Variadic Windows entry points cannot use C varargs here: GCC's ms_abi
+ * implementation does not produce a usable va_list for them.  They are small
+ * assembly stubs (win32_printf.c) that spill rcx..r9 into the caller's shadow
+ * space and pass the resulting flat argument window to a fixed-arity C
+ * function, which is exactly how the Windows x64 variadic ABI is laid out.
+ */
+#ifndef KIMI_WIN32_INTERNAL_H
+#define KIMI_WIN32_INTERNAL_H
+
+/* sigjmp_buf/sigsetjmp are POSIX; ask glibc for them before any libc header.
+ * Every core translation unit sets this first, and so must anything else that
+ * includes this header. */
+#if !defined(_GNU_SOURCE) && !defined(_POSIX_C_SOURCE) && !defined(__ANDROID__)
+#define _GNU_SOURCE 1
+#endif
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <setjmp.h>
+
+#include "win32.h"
+
+#if defined(__x86_64__)
+#define KIMI_WINAPI __attribute__((ms_abi))
+#define KIMI_HOST_X86_64 1
+#else
+#define KIMI_WINAPI
+#define KIMI_HOST_X86_64 0
+#endif
+
+#define KIMI_HIDDEN __attribute__((visibility("hidden")))
+
+/* ------------------------------------------------------------------ types */
+
+/* Win32 scalar types.  They are fixed width on purpose: the host is LP64, so
+ * the Windows `long` (32-bit) must never be spelled `long` in a shim. */
+typedef int32_t w32_bool;
+typedef uint8_t w32_byte;
+typedef uint16_t w32_word;
+typedef uint32_t w32_dword;
+typedef int32_t w32_long;  /* Windows LONG (always 32-bit) */
+typedef uint32_t w32_ulong;
+typedef uint64_t w32_qword;
+typedef uint64_t w32_size; /* SIZE_T / ULONG_PTR */
+typedef intptr_t w32_intptr;
+typedef uint64_t w32_handle; /* HANDLE, HMODULE, HINSTANCE, DWORD_PTR */
+typedef void *w32_ptr;
+
+#define W32_TRUE ((w32_bool)1)
+#define W32_FALSE ((w32_bool)0)
+#define W32_INVALID_HANDLE ((w32_handle)(w32_intptr)-1)
+#define W32_STD_INPUT_HANDLE ((w32_handle)(w32_intptr)-10)
+#define W32_STD_OUTPUT_HANDLE ((w32_handle)(w32_intptr)-11)
+#define W32_STD_ERROR_HANDLE ((w32_handle)(w32_intptr)-12)
+
+/* ------------------------------------------------------------------- PE */
+
+#define KIMI_PE_MAX_SECTIONS 96
+#define KIMI_PE_MAX_DIRS 16
+
+typedef struct kimi_pe_section {
+    char name[9];
+    uint32_t va;         /* VirtualAddress (rva) */
+    uint32_t vsize;      /* VirtualSize */
+    uint32_t raw_size;   /* SizeOfRawData */
+    uint32_t raw_off;    /* PointerToRawData */
+    uint32_t chars;      /* Characteristics */
+} kimi_pe_section;
+
+typedef struct kimi_pe_dir {
+    uint32_t rva;
+    uint32_t size;
+} kimi_pe_dir;
+
+typedef struct kimi_pe_image {
+    uint8_t *base;      /* first byte of the mapped image (ImageBase) */
+    uint8_t *map;       /* mmap base (page aligned, may be < base)     */
+    size_t map_len;
+    uint64_t preferred; /* ImageBase from the optional header          */
+    uint64_t delta;     /* base - preferred, applied by relocations    */
+    uint32_t size_image;
+    uint32_t size_headers;
+    uint32_t entry_rva;
+    uint16_t subsystem;
+    uint16_t dll_chars;
+    uint32_t file_chars;
+    int has_relocs;
+    int rebased;
+
+    kimi_pe_dir dirs[KIMI_PE_MAX_DIRS];
+    uint32_t dir_count;
+
+    int nsec;
+    kimi_pe_section sec[KIMI_PE_MAX_SECTIONS];
+
+    /* TLS directory, when present (PE32+ layout). */
+    int has_tls;
+    uint64_t tls_raw_start, tls_raw_end, tls_index_addr, tls_callbacks;
+    uint32_t tls_zero_fill, tls_chars;
+} kimi_pe_image;
+
+/* ---------------------------------------------------------------- context */
+
+typedef struct kimi_region {
+    uint64_t lo, hi;
+} kimi_region;
+
+#define KIMI_MAX_REGIONS 256
+
+/* FILE* emulation handed to the guest (see win32_msvcrt.c). */
+#define KIMI_FILE_MAGIC 0x4B494D46u /* "KIMF" */
+
+typedef struct kimi_file {
+    uint32_t magic;
+    int kind; /* KIMI_FILE_STDIN / STDOUT / STDERR / DISK */
+    FILE *fp; /* host stream for DISK, NULL otherwise            */
+    int eof;
+    int err;
+    int ungot; /* pushed-back byte or -1                          */
+    int append;
+    int fd;    /* small CRT file descriptor, -1 when not one     */
+    struct kimi_file *next;
+} kimi_file;
+
+enum {
+    KIMI_FILE_STDIN = 1,
+    KIMI_FILE_STDOUT = 2,
+    KIMI_FILE_STDERR = 3,
+    KIMI_FILE_DISK = 4
+};
+
+typedef struct kimi_w32_ctx {
+    FILE *out;        /* guest stdout + stderr sink */
+    char *err;        /* diagnostic buffer          */
+    size_t errlen;
+
+    kimi_pe_image img;
+
+    /* Guest process image: stack, TEB, PEB, parameters. */
+    void *stack_map;
+    size_t stack_map_len;
+    uint64_t stack_top;   /* TEB.StackBase (highest usable address + 1) */
+    uint64_t stack_limit; /* TEB.StackLimit (lowest usable address)     */
+    void *teb;
+    void *peb;
+    void *params;
+    size_t params_len;
+    void *ldr;
+    void *tls_block;
+    size_t tls_block_len;
+    w32_dword tls_index;
+
+    int argc;
+    char **argv;   /* host-owned copies, also handed to the guest */
+    char **envp;
+    char *cmdline; /* Windows style command line (ANSI)           */
+
+    w32_handle hinstance;
+    w32_handle std_in, std_out, std_err;
+    w32_handle process_heap;
+    w32_handle console_out;
+    uint32_t last_error;
+    uint32_t pid;
+    uint32_t tid;
+    int tty; /* out is a terminal (affects nothing today, kept for shims) */
+
+    /* Guest-allocated CRT streams (fopen results).  iob[0..2] are stdin, stdout
+ * and stderr and live in the guest data arena so guests see valid pointers. */
+    kimi_file *files;
+    kimi_file *iob; /* array of 3 */
+
+    /* Termination plumbing. */
+    sigjmp_buf jb;
+    volatile int jump_reason; /* 0 = none, 1 = ExitProcess/exit, 2 = fatal signal */
+    volatile int fatal_sig;
+    volatile uint64_t fatal_addr;
+    volatile uint64_t fatal_pc;
+    volatile uint32_t exit_code;
+
+    /* Runtime bookkeeping. */
+    uint64_t start_ms;
+    uint64_t qpc_freq;
+    uint64_t qpc_base;
+    int gs_installed;
+    int in_guest; /* 1 while guest code may be executing */
+    uint64_t gs_saved;
+    kimi_region regions[KIMI_MAX_REGIONS];
+    int nregions;
+
+    /* Guest data arena: argv arrays, environment blocks, ANSI/wide command
+     * lines.  Mapped, never freed until the process is torn down. */
+    void *arena;
+    size_t arena_len;
+    size_t arena_used;
+    int g_argc;
+    int g_envc;
+    char **g_argv;
+    char **g_envp;
+    int gw_argc;
+    uint16_t **gw_argv;
+    uint16_t **gw_envp;
+    char *cmdline_a;
+    uint16_t *cmdline_w;
+    char exe_path[1024]; /* Windows form of the image path */
+} kimi_w32_ctx;
+
+/* Active context.  The guest is single threaded by construction, so a single
+ * global is enough; it is saved/restored around nested runs. */
+kimi_w32_ctx *kimi_ctx(void);
+void kimi_ctx_set(kimi_w32_ctx *c);
+
+/* ------------------------------------------------------------- utilities */
+
+/* Format into the context diagnostic buffer; returns `code` so callers can
+ * write `return kimi_err(c, KIMI_W32_ERR_x, "...");`. */
+int kimi_err(kimi_w32_ctx *c, int code, const char *fmt, ...);
+
+/* Debug tracing, enabled with KIMI_WIN32_DEBUG=1 in the host environment. */
+void kimi_dbg(const char *fmt, ...);
+int kimi_dbg_enabled(void);
+
+void kimi_debug_init(void);
+
+/* Translate a Windows path ("C:\\a\\b", "a\\b") to a host path.  Returns 0 on
+ * success.  Only drive letters are stripped; UNC paths are passed through. */
+int kimi_host_path(const char *win, char *out, size_t cap);
+
+/* Translate a host path to a Windows path (host root becomes Z:). */
+int kimi_win_path(const char *host, char *out, size_t cap);
+
+/* Parse a Windows command line into argv (CommandLineToArgvW quoting rules).
+ * The returned array and strings are malloc'ed; free with kimi_free_argv(). */
+int kimi_split_cmdline(const char *cmd, char ***argv_out, int *argc_out);
+void kimi_free_argv(char **argv, int argc);
+
+/* Build a Windows command line from argv[0..argc-1]. */
+char *kimi_build_cmdline(int argc, char **argv);
+
+/* Minimal guest pointer validation.  Returns 1 when `len` bytes at `ptr` look
+ * dereferenceable: non-NULL and inside a registered region (or, for unknown
+ * regions, at least a low canonical address).  Not a security boundary. */
+int kimi_ptr_ok(const void *ptr, size_t len);
+size_t kimi_cstr_max(const char *s, size_t limit);
+
+void kimi_region_add(uint64_t lo, uint64_t len);
+void kimi_region_del(uint64_t lo);
+
+/* Find the registered region containing `lo`.  Returns 1 and fills base/len. */
+int kimi_region_query(uint64_t lo, uint64_t *base, uint64_t *len);
+
+/* 64-bit monotonically increasing nanosecond clock (host). */
+uint64_t kimi_now_ns(void);
+
+/* UTF-8 -> UTF-16LE.  Returns number of code units written (no terminator). */
+size_t kimi_utf8_to_utf16(const char *in, uint16_t *out, size_t out_cap);
+
+/* UTF-16LE -> UTF-8.  Returns number of bytes written (no terminator). */
+size_t kimi_utf16_to_utf8(const uint16_t *in, size_t in_len, char *out, size_t out_cap);
+
+/* Environment table with Windows semantics, initialized from the host
+ * environ block when a guest process starts. */
+void kimi_env_init(void);
+void kimi_env_free(void);
+char *kimi_env_get(const char *name);
+int kimi_env_put(const char *kv);
+/* NULL-terminated array of "NAME=value" strings; do not free. */
+char **kimi_env_table(int *count);
+
+/* ----------------------------------------------------------- PE loading */
+
+/* Read, validate and map `path`.  Fills *img.  Returns 0 or a negative error
+ * code with a diagnostic in c->err. */
+int kimi_pe_load(kimi_w32_ctx *c, const char *path, kimi_pe_image *img);
+
+/* Unmap everything kimi_pe_load mapped. */
+void kimi_pe_unload(kimi_pe_image *img);
+
+/* Apply base relocations for the chosen load address. */
+int kimi_pe_relocate(kimi_w32_ctx *c, kimi_pe_image *img);
+
+/* Set final page protections after relocations and IAT patching. */
+int kimi_pe_protect(kimi_w32_ctx *c, kimi_pe_image *img);
+
+/* ------------------------------------------------------------- imports */
+
+/* Walk the import directory, patch the IAT with shim addresses.  On failure
+ * the error text lists every unresolved import. */
+int kimi_import_resolve(kimi_w32_ctx *c, kimi_pe_image *img);
+
+/* Invoke the per-DLL attach hook for every imported shim DLL, in import order.
+ * This models DllMain(DLL_PROCESS_ATTACH) for the DLLs we substitute. */
+int kimi_import_attach(kimi_w32_ctx *c, kimi_pe_image *img);
+
+/* ------------------------------------------------------------- process */
+
+int kimi_process_setup(kimi_w32_ctx *c, int argc, char **argv);
+void kimi_process_teardown(kimi_w32_ctx *c);
+
+/* Allocate from the guest data arena (zeroed, 16-byte aligned when align <= 16). */
+void *kimi_guest_alloc(kimi_w32_ctx *c, size_t size, size_t align);
+
+/* Guest argv/envp tables, built on first use.  The arrays and strings live in
+ * the guest data arena, so they are valid pointers for guest code. */
+int kimi_guest_args(kimi_w32_ctx *c, int *argc, char ***argv, char ***envp);
+int kimi_guest_wargs(kimi_w32_ctx *c, int *argc, uint16_t ***argv, uint16_t ***envp);
+char *kimi_guest_cmdline(kimi_w32_ctx *c);
+uint16_t *kimi_guest_cmdline_w(kimi_w32_ctx *c);
+
+/* Per-DLL attach hooks, the moral equivalent of DllMain(DLL_PROCESS_ATTACH). */
+void kimi_kernel32_attach(kimi_w32_ctx *c);
+void kimi_msvcrt_attach(kimi_w32_ctx *c);
+
+/* Enter the image at its entry point on the guest stack.  Returns the value
+ * left in rax, or -1 after a longjmp (check c->jump_reason). */
+long kimi_process_enter(kimi_w32_ctx *c);
+
+/* Switch the host GS base to the guest TEB (x86_64 Linux/Android only). */
+int kimi_gs_install(kimi_w32_ctx *c);
+void kimi_gs_restore(kimi_w32_ctx *c);
+
+/* Init/term for the FILE* emulation layer. */
+void kimi_crt_init(kimi_w32_ctx *c);
+void kimi_crt_term(kimi_w32_ctx *c);
+
+/* Allocate a guest-visible kimi_file, or resolve a guest FILE* to its host
+ * stream.  kimi_stream_fp returns NULL for an invalid guest pointer. */
+kimi_file *kimi_stream_new(kimi_w32_ctx *c, FILE *fp, int kind);
+FILE *kimi_stream_fp(kimi_w32_ctx *c, w32_ptr stream);
+void kimi_stream_close(kimi_w32_ctx *c, kimi_file *f);
+int kimi_stream_write(kimi_w32_ctx *c, w32_ptr stream, const char *data, size_t len);
+int kimi_stream_read(kimi_w32_ctx *c, w32_ptr stream, char *data, size_t len);
+
+/* Formatted output.  The variadic entry points are hand written assembly
+ * stubs that marshal the Windows register slots into an array of 8-byte
+ * arguments, so the formatter never touches a host va_list. */
+int32_t kimi_do_printf(char *args);
+int32_t kimi_do_fprintf(char *args);
+int32_t kimi_do_sprintf(char *args);
+int32_t kimi_do_snprintf(char *args);
+int32_t kimi_do__snprintf(char *args);
+int kimi_format_run(char **out, size_t *out_len, const char *fmt, char *args);
+
+/* Shared heap used by both the kernel32 heap APIs and the CRT malloc. */
+void *kimi_heap_alloc(size_t size, size_t align);
+void *kimi_heap_realloc(void *ptr, size_t size);
+void kimi_heap_free(void *ptr);
+size_t kimi_heap_size(const void *ptr);
+
+/* Terminate the guest like ExitProcess: unwinds back to kimi_process_enter. */
+void kimi_exit_guest(kimi_w32_ctx *c, uint32_t code) __attribute__((noreturn));
+
+/* --------------------------------------------------------------- shims */
+
+typedef struct kimi_shim {
+    const char *module;
+    const char *name;
+    void *fn;
+    uint16_t ordinal; /* 0 when the export is name-only */
+} kimi_shim;
+
+extern const kimi_shim kimi_shims[];
+extern const size_t kimi_shim_count;
+
+/* Look up a name or ordinal in the shim tables for a module key.  module_key is
+ * the normalized (lowercase, no path, no .dll) module name. */
+const kimi_shim *kimi_shim_find(const char *module_key, const char *name);
+const kimi_shim *kimi_shim_find_ordinal(const char *module_key, unsigned ord);
+
+/* Normalize an imported DLL name to a table key ("C:\\x\\KERNEL32.dll" ->
+ * "kernel32").  api-ms-win-crt-* and ucrtbase collapse to "ucrt"; kernelbase
+ * collapses to "kernel32".  Returns 0 on success, -1 when the module is not
+ * one we substitute. */
+int kimi_module_key(const char *dll_name, char *out, size_t cap);
+
+#endif /* KIMI_WIN32_INTERNAL_H */

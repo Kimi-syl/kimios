@@ -1,0 +1,1334 @@
+//! HTML tokenizer + tree builder.
+//!
+//! A tolerant subset of HTML5: doctype/comment/PI markup is skipped,
+//! raw-text elements (`script`, `style`, `title`, `textarea`) are consumed
+//! specially, void elements and the `<tag/>` syntax never open a scope, and a
+//! handful of implied end tags (`p`, `li`, `dt`, `dd`, `tr`, `td`, `th`,
+//! `option`, table sections) keep real-world markup's tree shape close to what
+//! a browser builds.
+//!
+//! Text is whitespace-collapsed while parsing (CSS `white-space: normal`),
+//! except inside `pre`/`textarea`. Character references are decoded straight
+//! into the document arena (UTF-8), and adjacent text runs are merged in place
+//! whenever the previous run is still the tail of the arena. Every arena
+//! overflow drops new nodes instead of failing the parse; malformed input is
+//! truncated or ignored, never trusted.
+//!
+//! Contract: `parse(&mut dom, bytes) -> bool` clears `dom`, builds
+//! Document -> Html -> Head/Body, and returns `true` when the document has a
+//! body element.
+
+use super::{Display, Dom, Node, Str, Tag, NIL, TEXT_CAP};
+
+/// Deepest element nesting the tree builder keeps. Elements deeper than this
+/// are dropped and their children attach to the nearest kept ancestor.
+const MAX_STACK: usize = 192;
+/// Attributes inspected per start tag; the rest are skipped.
+const MAX_ATTRS: usize = 32;
+
+#[derive(Clone, Copy)]
+struct Attr {
+    /// Byte range of the attribute name in the source.
+    name: (u32, u32),
+    /// Byte range of the (undecoded) value in the source.
+    val: (u32, u32),
+}
+
+impl Attr {
+    const EMPTY: Attr = Attr {
+        name: (0, 0),
+        val: (0, 0),
+    };
+}
+
+#[derive(Clone, Copy)]
+enum RawKind {
+    Script,
+    Style,
+    Title,
+    Text,
+}
+
+struct Parser<'a> {
+    dom: &'a mut Dom,
+    src: &'a [u8],
+    i: usize,
+    stack: [u16; MAX_STACK],
+    sp: usize,
+    html: u16,
+    head: u16,
+    body: u16,
+    in_body: bool,
+}
+
+/// Parse `src` as an HTML document into `dom`.
+pub fn parse(dom: &mut Dom, src: &[u8]) -> bool {
+    dom.clear();
+    let root = dom.alloc(Tag::Document, false);
+    if root == NIL {
+        return false;
+    }
+    dom.root = root;
+    let html = dom.alloc(Tag::Html, false);
+    let head = dom.alloc(Tag::Head, false);
+    let body = dom.alloc(Tag::Body, false);
+    if html == NIL || head == NIL || body == NIL {
+        return false;
+    }
+    dom.append(root, html);
+    dom.append(html, head);
+    dom.append(html, body);
+    let mut p = Parser {
+        dom,
+        src,
+        i: 0,
+        stack: [NIL; MAX_STACK],
+        sp: 0,
+        html,
+        head,
+        body,
+        in_body: false,
+    };
+    p.enter_head();
+    p.run();
+    // A document always has at least html/head/body, so an element exists
+    // unless the arena refused the very first allocations (handled above).
+    true
+}
+
+impl<'a> Parser<'a> {
+    fn run(&mut self) {
+        while self.i < self.src.len() {
+            if self.src[self.i] != b'<' {
+                self.text_until_lt();
+                continue;
+            }
+            if self.i + 1 >= self.src.len() {
+                let at = self.i;
+                self.i += 1;
+                self.emit_text(at, self.i);
+                continue;
+            }
+            let c = self.src[self.i + 1];
+            if c == b'!' {
+                self.markup_decl();
+            } else if c == b'/' {
+                self.end_tag();
+            } else if c == b'?' {
+                self.skip_tag();
+            } else if is_name_start(c) {
+                self.start_tag();
+            } else {
+                // A stray '<' is text.
+                let at = self.i;
+                self.i += 1;
+                self.emit_text(at, self.i);
+            }
+        }
+    }
+
+    fn cur(&self) -> u16 {
+        if self.sp == 0 {
+            self.body
+        } else {
+            self.stack[self.sp - 1]
+        }
+    }
+
+    fn enter_head(&mut self) {
+        self.stack[0] = self.html;
+        self.stack[1] = self.head;
+        self.sp = 2;
+        self.in_body = false;
+    }
+
+    fn enter_body(&mut self) {
+        self.stack[0] = self.html;
+        self.stack[1] = self.body;
+        self.sp = 2;
+        self.in_body = true;
+    }
+
+    fn in_pre(&self) -> bool {
+        let mut k = 0usize;
+        while k < self.sp {
+            if self.dom.nodes[self.stack[k] as usize].tag == Tag::Pre {
+                return true;
+            }
+            k += 1;
+        }
+        false
+    }
+
+    // -- text ---------------------------------------------------------------
+
+    fn text_until_lt(&mut self) {
+        let src = self.src;
+        let start = self.i;
+        let mut j = start;
+        while j < src.len() && src[j] != b'<' {
+            j += 1;
+        }
+        self.i = j;
+        self.emit_text(start, j);
+    }
+
+    fn emit_text(&mut self, s: usize, e: usize) {
+        let src = self.src;
+        if e <= s || s >= src.len() {
+            return;
+        }
+        let e = e.min(src.len());
+        let raw = &src[s..e];
+        if !self.in_body && !only_space(raw) {
+            self.enter_body();
+        }
+        let parent = self.cur();
+        let collapse = !self.in_pre();
+        self.insert_text(parent, raw, collapse, true);
+    }
+
+    /// Append `raw` (decoded, optionally collapsed) as a text run under
+    /// `parent`, merging into the previous run when it is arena-adjacent.
+    fn insert_text(&mut self, parent: u16, raw: &[u8], collapse: bool, decode: bool) {
+        if parent == NIL || (parent as usize) >= self.dom.count || raw.is_empty() {
+            return;
+        }
+        if collapse && only_space(raw) && !self.keep_space(parent) {
+            return;
+        }
+        let start = self.dom.text.len;
+        if start >= TEXT_CAP {
+            return;
+        }
+        let avail = TEXT_CAP - start;
+        let raw = if raw.len() > avail { &raw[..avail] } else { raw };
+        if raw.is_empty() {
+            return;
+        }
+        let last = self.dom.nodes[parent as usize].last;
+        let mut merge = NIL;
+        let mut at_line_start = last == NIL;
+        if last != NIL && (last as usize) < self.dom.count {
+            let nd = self.dom.nodes[last as usize];
+            if nd.is_text {
+                let off = nd.text.off as usize;
+                let len = nd.text.len as usize;
+                if off <= start && off + len == start {
+                    merge = last;
+                }
+                if len > 0 && off + len <= self.dom.text.len {
+                    at_line_start = is_space_byte(self.dom.text.buf[off + len - 1]);
+                }
+            } else if block_display(nd.tag) {
+                at_line_start = true;
+            }
+        }
+        let mut n = 0usize;
+        let mut pending_space = false;
+        let mut j = 0usize;
+        while j < raw.len() {
+            let b = raw[j];
+            if decode && b == b'&' {
+                let mut tmp = [0u8; 8];
+                if let Some((m, used)) = decode_entity(raw, j, &mut tmp) {
+                    if pending_space {
+                        pending_space = false;
+                        if n > 0 || !at_line_start {
+                            n = self.put_byte(start, n, b' ');
+                        }
+                    }
+                    let mut k = 0usize;
+                    while k < m {
+                        n = self.put_byte(start, n, tmp[k]);
+                        k += 1;
+                    }
+                    j += used;
+                    continue;
+                }
+            }
+            if collapse && is_space_byte(b) {
+                pending_space = true;
+                j += 1;
+                continue;
+            }
+            if pending_space {
+                pending_space = false;
+                if n > 0 || !at_line_start {
+                    n = self.put_byte(start, n, b' ');
+                }
+            }
+            n = self.put_byte(start, n, b);
+            j += 1;
+        }
+        if pending_space && (n > 0 || !at_line_start) {
+            n = self.put_byte(start, n, b' ');
+        }
+        if n == 0 {
+            return;
+        }
+        if merge != NIL {
+            let nd = &mut self.dom.nodes[merge as usize];
+            nd.text.len = nd.text.len.saturating_add(n as u32);
+            self.dom.text.len = start + n;
+            return;
+        }
+        let id = self.dom.alloc(Tag::Other, true);
+        if id == NIL {
+            self.dom.text.len = start;
+            return;
+        }
+        self.dom.text.len = start + n;
+        self.dom.nodes[id as usize].text = Str {
+            off: start as u32,
+            len: n as u32,
+        };
+        self.dom.append(parent, id);
+    }
+
+    /// May a whitespace-only run under `parent` be kept?
+    fn keep_space(&self, parent: u16) -> bool {
+        if (parent as usize) >= self.dom.count {
+            return false;
+        }
+        let p = &self.dom.nodes[parent as usize];
+        match p.tag {
+            Tag::Document
+            | Tag::Html
+            | Tag::Head
+            | Tag::Title
+            | Tag::Meta
+            | Tag::Link
+            | Tag::Style
+            | Tag::Script
+            | Tag::None
+            | Tag::Table
+            | Tag::Thead
+            | Tag::Tbody
+            | Tag::Tr
+            | Tag::Ul
+            | Tag::Ol
+            | Tag::Dl
+            | Tag::Select => return false,
+            _ => {}
+        }
+        let last = p.last;
+        if last == NIL || (last as usize) >= self.dom.count {
+            return false;
+        }
+        let l = &self.dom.nodes[last as usize];
+        if l.is_text {
+            return true;
+        }
+        !block_display(l.tag)
+    }
+
+    fn put_byte(&mut self, start: usize, n: usize, b: u8) -> usize {
+        let at = start + n;
+        if at < TEXT_CAP {
+            self.dom.text.buf[at] = b;
+            n + 1
+        } else {
+            n
+        }
+    }
+
+    // -- markup -------------------------------------------------------------
+
+    fn markup_decl(&mut self) {
+        let src = self.src;
+        let i = self.i;
+        if i + 4 <= src.len() && &src[i..i + 4] == b"<!--" {
+            let mut j = i + 4;
+            while j + 3 <= src.len() {
+                if &src[j..j + 3] == b"-->" {
+                    self.i = j + 3;
+                    return;
+                }
+                j += 1;
+            }
+            self.i = src.len();
+            return;
+        }
+        if i + 9 <= src.len() && src[i..i + 9].eq_ignore_ascii_case(b"<![cdata[") {
+            let mut j = i + 9;
+            while j + 3 <= src.len() {
+                if &src[j..j + 3] == b"]]>" {
+                    self.i = j + 3;
+                    return;
+                }
+                j += 1;
+            }
+            self.i = src.len();
+            return;
+        }
+        self.skip_tag();
+    }
+
+    fn skip_tag(&mut self) {
+        let src = self.src;
+        let mut j = self.i + 1;
+        while j < src.len() && src[j] != b'>' {
+            j += 1;
+        }
+        if j < src.len() {
+            j += 1;
+        }
+        self.i = j;
+    }
+
+    fn start_tag(&mut self) {
+        let src = self.src;
+        let mut j = self.i + 1;
+        let ns = j;
+        while j < src.len() && !is_space_byte(src[j]) && src[j] != b'>' && src[j] != b'/' {
+            j += 1;
+        }
+        let ne = j;
+        let mut attrs = [Attr::EMPTY; MAX_ATTRS];
+        let mut na = 0usize;
+        let mut self_closing = false;
+        loop {
+            while j < src.len() && is_space_byte(src[j]) {
+                j += 1;
+            }
+            if j >= src.len() {
+                break;
+            }
+            if src[j] == b'>' {
+                j += 1;
+                break;
+            }
+            if src[j] == b'/' {
+                if j + 1 < src.len() && src[j + 1] == b'>' {
+                    j += 2;
+                    self_closing = true;
+                    break;
+                }
+                j += 1;
+                continue;
+            }
+            let ans = j;
+            while j < src.len()
+                && !is_space_byte(src[j])
+                && src[j] != b'='
+                && src[j] != b'>'
+                && src[j] != b'/'
+            {
+                j += 1;
+            }
+            let ane = j;
+            if ane == ans {
+                j += 1;
+                continue;
+            }
+            while j < src.len() && is_space_byte(src[j]) {
+                j += 1;
+            }
+            let mut vs = 0usize;
+            let mut ve = 0usize;
+            if j < src.len() && src[j] == b'=' {
+                j += 1;
+                while j < src.len() && is_space_byte(src[j]) {
+                    j += 1;
+                }
+                if j < src.len() && (src[j] == b'"' || src[j] == b'\'') {
+                    let q = src[j];
+                    j += 1;
+                    vs = j;
+                    while j < src.len() && src[j] != q {
+                        j += 1;
+                    }
+                    ve = j;
+                    if j < src.len() {
+                        j += 1;
+                    }
+                } else {
+                    vs = j;
+                    while j < src.len() && !is_space_byte(src[j]) && src[j] != b'>' {
+                        j += 1;
+                    }
+                    ve = j;
+                }
+            }
+            if na < MAX_ATTRS {
+                attrs[na] = Attr {
+                    name: (ans as u32, ane as u32),
+                    val: (vs as u32, ve as u32),
+                };
+                na += 1;
+            }
+        }
+        self.i = j;
+        if ne <= ns {
+            return;
+        }
+        let tag = tag_for_name(&src[ns..ne]);
+        self.open_element(ns, ne, tag, &attrs[..na], self_closing);
+    }
+
+    fn end_tag(&mut self) {
+        let src = self.src;
+        let mut j = self.i + 2;
+        let ns = j;
+        while j < src.len() && !is_space_byte(src[j]) && src[j] != b'>' && src[j] != b'/' {
+            j += 1;
+        }
+        let ne = j;
+        while j < src.len() && src[j] != b'>' {
+            j += 1;
+        }
+        if j < src.len() {
+            j += 1;
+        }
+        self.i = j;
+        if ne <= ns {
+            return;
+        }
+        let tag = tag_for_name(&src[ns..ne]);
+        self.close_element(tag);
+    }
+
+    fn open_element(&mut self, ns: usize, ne: usize, tag: Tag, attrs: &[Attr], self_closing: bool) {
+        let src = self.src;
+        let name = &src[ns..ne];
+        match tag {
+            Tag::Html => {
+                let h = self.html;
+                self.apply_attrs(h, attrs);
+                return;
+            }
+            Tag::Head => {
+                if !self.in_body {
+                    self.enter_head();
+                    let h = self.head;
+                    self.apply_attrs(h, attrs);
+                }
+                return;
+            }
+            Tag::Body => {
+                self.enter_body();
+                let b = self.body;
+                self.apply_attrs(b, attrs);
+                return;
+            }
+            _ => {}
+        }
+        if !self.in_body {
+            if is_head_tag(tag) || is_head_name(name) {
+                self.enter_head();
+            } else {
+                self.enter_body();
+            }
+        }
+        self.close_for_start(tag);
+        let void = is_void_name(name) || is_void(tag);
+        if void && tag == Tag::Other {
+            // A void element the layout engine does not know: nothing to show.
+            return;
+        }
+        if !self_closing && !void && self.sp >= MAX_STACK {
+            // Too deep: drop this element; its content joins the parent.
+            return;
+        }
+        let parent = self.cur();
+        let id = self.dom.alloc(tag, false);
+        if id == NIL {
+            return;
+        }
+        self.dom.append(parent, id);
+        self.apply_attrs(id, attrs);
+        if void || self_closing {
+            return;
+        }
+        self.stack[self.sp] = id;
+        self.sp += 1;
+        match tag {
+            Tag::Style => self.consume_raw(id, name, RawKind::Style),
+            Tag::Script => self.consume_raw(id, name, RawKind::Script),
+            Tag::Title => self.consume_raw(id, name, RawKind::Title),
+            Tag::Textarea => self.consume_raw(id, name, RawKind::Text),
+            _ => {}
+        }
+    }
+
+    fn consume_raw(&mut self, id: u16, name: &[u8], kind: RawKind) {
+        let src = self.src;
+        let from = self.i;
+        let (ce, after) = find_raw_end(src, from, name);
+        let content = &src[from..ce];
+        self.i = after;
+        match kind {
+            RawKind::Script => {}
+            RawKind::Style => {
+                if !content.is_empty() {
+                    self.insert_text(id, content, false, false);
+                }
+                let k = self.dom.intern(b"css");
+                self.dom.nodes[id as usize].kind = k;
+            }
+            RawKind::Title => {
+                if !content.is_empty() {
+                    self.insert_text(id, content, true, true);
+                }
+            }
+            RawKind::Text => {
+                if !content.is_empty() {
+                    self.insert_text(id, content, false, true);
+                }
+            }
+        }
+        if self.sp > 0 {
+            self.sp -= 1;
+        }
+    }
+
+    fn close_element(&mut self, tag: Tag) {
+        match tag {
+            Tag::Body => {
+                self.enter_body();
+                return;
+            }
+            Tag::Html => return,
+            Tag::Head => {
+                if !self.in_body {
+                    self.enter_body();
+                }
+                return;
+            }
+            _ => {}
+        }
+        if is_void(tag) {
+            return;
+        }
+        let mut k = self.sp;
+        while k > 2 {
+            let t = self.dom.nodes[self.stack[k - 1] as usize].tag;
+            if t == tag {
+                self.sp = k - 1;
+                return;
+            }
+            k -= 1;
+        }
+        // Stray end tag: ignored.
+    }
+
+    fn close_for_start(&mut self, tag: Tag) {
+        if is_block_start(tag) {
+            self.pop_p();
+        }
+        match tag {
+            Tag::Li => self.pop_scope(&[Tag::Li], &[Tag::Ul, Tag::Ol, Tag::Table, Tag::Select]),
+            Tag::Dt | Tag::Dd => self.pop_scope(&[Tag::Dt, Tag::Dd], &[Tag::Dl, Tag::Table]),
+            Tag::Tr => self.pop_scope(&[Tag::Tr], &[Tag::Table]),
+            Tag::Td | Tag::Th => self.pop_scope(&[Tag::Td, Tag::Th], &[Tag::Tr, Tag::Table]),
+            Tag::Thead | Tag::Tbody => {
+                self.pop_scope(&[Tag::Thead, Tag::Tbody], &[Tag::Table])
+            }
+            Tag::Option => self.pop_scope(&[Tag::Option], &[Tag::Select]),
+            _ => {}
+        }
+    }
+
+    /// Close an open `p` in button scope, if any.
+    fn pop_p(&mut self) {
+        let mut k = self.sp;
+        while k > 2 {
+            let t = self.dom.nodes[self.stack[k - 1] as usize].tag;
+            if t == Tag::P {
+                self.sp = k - 1;
+                return;
+            }
+            if is_block_boundary(t) {
+                return;
+            }
+            k -= 1;
+        }
+    }
+
+    /// Pop to the nearest `targets` entry unless a `stops` entry comes first.
+    fn pop_scope(&mut self, targets: &[Tag], stops: &[Tag]) {
+        let mut k = self.sp;
+        while k > 2 {
+            let t = self.dom.nodes[self.stack[k - 1] as usize].tag;
+            if targets.contains(&t) {
+                self.sp = k - 1;
+                return;
+            }
+            if stops.contains(&t) {
+                return;
+            }
+            k -= 1;
+        }
+    }
+
+    // -- attributes ---------------------------------------------------------
+
+    fn apply_attrs(&mut self, id: u16, attrs: &[Attr]) {
+        let src = self.src;
+        let mut seen: u32 = 0;
+        let mut a = 0usize;
+        while a < attrs.len() {
+            let at = attrs[a];
+            a += 1;
+            let ns = at.name.0 as usize;
+            let ne = at.name.1 as usize;
+            if ne <= ns || ne > src.len() {
+                continue;
+            }
+            let bit = attr_bit(&src[ns..ne]);
+            if bit == 0 || seen & bit != 0 {
+                continue;
+            }
+            seen |= bit;
+            let vs = (at.val.0 as usize).min(src.len());
+            let ve = (at.val.1 as usize).min(src.len()).max(vs);
+            match bit {
+                A_ID => {
+                    let v = self.intern_value(vs, ve);
+                    self.dom.nodes[id as usize].id = v;
+                }
+                A_CLASS => {
+                    let v = self.intern_value(vs, ve);
+                    self.dom.nodes[id as usize].class = v;
+                }
+                A_STYLE => {
+                    let v = self.intern_value(vs, ve);
+                    self.dom.nodes[id as usize].style = v;
+                }
+                A_HREF => {
+                    let v = self.intern_value(vs, ve);
+                    self.dom.nodes[id as usize].href = v;
+                }
+                A_SRC => {
+                    let v = self.intern_value(vs, ve);
+                    self.dom.nodes[id as usize].src = v;
+                }
+                A_ALT => {
+                    let v = self.intern_value(vs, ve);
+                    self.dom.nodes[id as usize].alt = v;
+                }
+                A_NAME => {
+                    let v = self.intern_value(vs, ve);
+                    self.dom.nodes[id as usize].name = v;
+                }
+                A_VALUE => {
+                    let v = self.intern_value(vs, ve);
+                    self.dom.nodes[id as usize].value = v;
+                }
+                A_TYPE => {
+                    let v = self.intern_value(vs, ve);
+                    self.dom.nodes[id as usize].kind = v;
+                }
+                A_WIDTH => {
+                    let v = parse_dim(&src[vs..ve]);
+                    self.dom.nodes[id as usize].width = v;
+                }
+                A_HEIGHT => {
+                    let v = parse_dim(&src[vs..ve]);
+                    self.dom.nodes[id as usize].height = v;
+                }
+                A_CHECKED => {
+                    self.dom.nodes[id as usize].checked = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn intern_value(&mut self, s: usize, e: usize) -> Str {
+        let src = self.src;
+        let (s, e) = trim_range(src, s, e);
+        if e <= s {
+            return Str::EMPTY;
+        }
+        self.intern_decoded(s, e)
+    }
+
+    /// Intern `src[s..e]` with character references decoded.
+    fn intern_decoded(&mut self, s: usize, e: usize) -> Str {
+        let src = self.src;
+        let start = self.dom.text.len;
+        if start >= TEXT_CAP || e <= s {
+            return Str::EMPTY;
+        }
+        let avail = TEXT_CAP - start;
+        let raw = &src[s..e];
+        if raw.len() > avail {
+            return Str::EMPTY;
+        }
+        if !raw.contains(&b'&') {
+            return self.dom.intern(raw);
+        }
+        let mut n = 0usize;
+        let mut j = 0usize;
+        while j < raw.len() {
+            let b = raw[j];
+            if b == b'&' {
+                let mut tmp = [0u8; 8];
+                if let Some((m, used)) = decode_entity(raw, j, &mut tmp) {
+                    let mut k = 0usize;
+                    while k < m {
+                        n = self.put_byte(start, n, tmp[k]);
+                        k += 1;
+                    }
+                    j += used;
+                    continue;
+                }
+            }
+            n = self.put_byte(start, n, b);
+            j += 1;
+        }
+        if n == 0 {
+            return Str::EMPTY;
+        }
+        self.dom.text.len = start + n;
+        Str {
+            off: start as u32,
+            len: n as u32,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Name classification
+// ---------------------------------------------------------------------------
+
+fn tag_for_name(name: &[u8]) -> Tag {
+    if name.eq_ignore_ascii_case(b"strike") {
+        return Tag::S;
+    }
+    // `<template>` contents are never rendered; share the hidden `None` tag.
+    if name.eq_ignore_ascii_case(b"template") {
+        return Tag::None;
+    }
+    Tag::parse(name)
+}
+
+fn is_head_tag(tag: Tag) -> bool {
+    matches!(
+        tag,
+        Tag::Title | Tag::Meta | Tag::Link | Tag::Style | Tag::Script | Tag::None
+    )
+}
+
+fn is_head_name(name: &[u8]) -> bool {
+    name.eq_ignore_ascii_case(b"base")
+}
+
+fn is_void(tag: Tag) -> bool {
+    matches!(
+        tag,
+        Tag::Br | Tag::Img | Tag::Hr | Tag::Input | Tag::Meta | Tag::Link
+    )
+}
+
+fn is_void_name(n: &[u8]) -> bool {
+    n.eq_ignore_ascii_case(b"area")
+        || n.eq_ignore_ascii_case(b"base")
+        || n.eq_ignore_ascii_case(b"br")
+        || n.eq_ignore_ascii_case(b"col")
+        || n.eq_ignore_ascii_case(b"embed")
+        || n.eq_ignore_ascii_case(b"hr")
+        || n.eq_ignore_ascii_case(b"img")
+        || n.eq_ignore_ascii_case(b"input")
+        || n.eq_ignore_ascii_case(b"link")
+        || n.eq_ignore_ascii_case(b"meta")
+        || n.eq_ignore_ascii_case(b"param")
+        || n.eq_ignore_ascii_case(b"source")
+        || n.eq_ignore_ascii_case(b"track")
+        || n.eq_ignore_ascii_case(b"wbr")
+}
+
+/// Tags whose start closes an open `<p>`.
+fn is_block_start(tag: Tag) -> bool {
+    matches!(
+        tag,
+        Tag::Div
+            | Tag::P
+            | Tag::H1
+            | Tag::H2
+            | Tag::H3
+            | Tag::H4
+            | Tag::H5
+            | Tag::H6
+            | Tag::Ul
+            | Tag::Ol
+            | Tag::Li
+            | Tag::Dl
+            | Tag::Dt
+            | Tag::Dd
+            | Tag::Pre
+            | Tag::Blockquote
+            | Tag::Hr
+            | Tag::Table
+            | Tag::Thead
+            | Tag::Tbody
+            | Tag::Tr
+            | Tag::Td
+            | Tag::Th
+            | Tag::Form
+            | Tag::Section
+            | Tag::Article
+            | Tag::Header
+            | Tag::Footer
+            | Tag::Main
+            | Tag::Nav
+            | Tag::Aside
+            | Tag::Figure
+            | Tag::Figcaption
+            | Tag::Center
+    )
+}
+
+/// Elements that stop an implied `</p>` search (a `p` inside them is not the
+/// one the new block's start tag should close).
+fn is_block_boundary(tag: Tag) -> bool {
+    matches!(
+        tag,
+        Tag::Div
+            | Tag::Table
+            | Tag::Thead
+            | Tag::Tbody
+            | Tag::Tr
+            | Tag::Td
+            | Tag::Th
+            | Tag::Ul
+            | Tag::Ol
+            | Tag::Li
+            | Tag::Dl
+            | Tag::Dt
+            | Tag::Dd
+            | Tag::Pre
+            | Tag::Blockquote
+            | Tag::H1
+            | Tag::H2
+            | Tag::H3
+            | Tag::H4
+            | Tag::H5
+            | Tag::H6
+            | Tag::Form
+            | Tag::Section
+            | Tag::Article
+            | Tag::Header
+            | Tag::Footer
+            | Tag::Main
+            | Tag::Nav
+            | Tag::Aside
+            | Tag::Figure
+            | Tag::Figcaption
+            | Tag::Center
+            | Tag::Hr
+    )
+}
+
+fn block_display(tag: Tag) -> bool {
+    matches!(
+        tag.default_display(),
+        Display::Block | Display::ListItem | Display::TableRow | Display::TableCell | Display::None
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Attribute helpers
+// ---------------------------------------------------------------------------
+
+const A_ID: u32 = 1 << 0;
+const A_CLASS: u32 = 1 << 1;
+const A_STYLE: u32 = 1 << 2;
+const A_HREF: u32 = 1 << 3;
+const A_SRC: u32 = 1 << 4;
+const A_ALT: u32 = 1 << 5;
+const A_NAME: u32 = 1 << 6;
+const A_VALUE: u32 = 1 << 7;
+const A_TYPE: u32 = 1 << 8;
+const A_WIDTH: u32 = 1 << 9;
+const A_HEIGHT: u32 = 1 << 10;
+const A_CHECKED: u32 = 1 << 11;
+
+fn attr_bit(name: &[u8]) -> u32 {
+    match name.len() {
+        2 => {
+            if name.eq_ignore_ascii_case(b"id") {
+                A_ID
+            } else {
+                0
+            }
+        }
+        3 => {
+            if name.eq_ignore_ascii_case(b"alt") {
+                A_ALT
+            } else if name.eq_ignore_ascii_case(b"src") {
+                A_SRC
+            } else {
+                0
+            }
+        }
+        4 => {
+            if name.eq_ignore_ascii_case(b"href") {
+                A_HREF
+            } else if name.eq_ignore_ascii_case(b"name") {
+                A_NAME
+            } else if name.eq_ignore_ascii_case(b"type") {
+                A_TYPE
+            } else {
+                0
+            }
+        }
+        5 => {
+            if name.eq_ignore_ascii_case(b"class") {
+                A_CLASS
+            } else if name.eq_ignore_ascii_case(b"style") {
+                A_STYLE
+            } else if name.eq_ignore_ascii_case(b"value") {
+                A_VALUE
+            } else if name.eq_ignore_ascii_case(b"width") {
+                A_WIDTH
+            } else {
+                0
+            }
+        }
+        6 => {
+            if name.eq_ignore_ascii_case(b"height") {
+                A_HEIGHT
+            } else {
+                0
+            }
+        }
+        7 => {
+            if name.eq_ignore_ascii_case(b"checked") {
+                A_CHECKED
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn parse_dim(b: &[u8]) -> i16 {
+    let mut v: i32 = 0;
+    let mut any = false;
+    let mut k = 0usize;
+    while k < b.len() {
+        let c = b[k];
+        if c.is_ascii_digit() {
+            any = true;
+            v = v.saturating_mul(10).saturating_add((c - b'0') as i32);
+            if v > 4096 {
+                v = 4096;
+            }
+        } else if c == b'%' {
+            return 0;
+        } else if c == b' ' || c == b'\t' {
+            // ignore
+        } else {
+            break;
+        }
+        k += 1;
+    }
+    if any {
+        v as i16
+    } else {
+        0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Byte helpers
+// ---------------------------------------------------------------------------
+
+fn is_name_start(b: u8) -> bool {
+    b.is_ascii_alphabetic()
+}
+
+fn is_space_byte(b: u8) -> bool {
+    b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' || b == 0x0c
+}
+
+fn only_space(raw: &[u8]) -> bool {
+    let mut k = 0usize;
+    while k < raw.len() {
+        if !is_space_byte(raw[k]) {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+fn trim_range(src: &[u8], s: usize, e: usize) -> (usize, usize) {
+    let e = e.min(src.len());
+    let s = s.min(e);
+    let mut a = s;
+    let mut b = e;
+    while a < b && is_space_byte(src[a]) {
+        a += 1;
+    }
+    while b > a && is_space_byte(src[b - 1]) {
+        b -= 1;
+    }
+    (a, b)
+}
+
+/// Find `</name ...>` starting at `from`. Returns `(content_end, resume_at)`;
+/// when the end tag is missing the whole remaining input is the content.
+fn find_raw_end(src: &[u8], from: usize, name: &[u8]) -> (usize, usize) {
+    let nl = name.len();
+    let mut i = from;
+    while i + 2 + nl <= src.len() {
+        if src[i] == b'<' && src[i + 1] == b'/' && src[i + 2..i + 2 + nl].eq_ignore_ascii_case(name) {
+            let j = i + 2 + nl;
+            if j >= src.len() || is_space_byte(src[j]) || src[j] == b'>' || src[j] == b'/' {
+                let mut k = j;
+                while k < src.len() && src[k] != b'>' {
+                    k += 1;
+                }
+                let after = if k < src.len() { k + 1 } else { src.len() };
+                return (i, after);
+            }
+        }
+        i += 1;
+    }
+    (src.len(), src.len())
+}
+
+fn utf8_encode(cp: u32, out: &mut [u8; 4]) -> usize {
+    if cp < 0x80 {
+        out[0] = cp as u8;
+        1
+    } else if cp < 0x800 {
+        out[0] = 0xc0 | ((cp >> 6) as u8);
+        out[1] = 0x80 | ((cp & 0x3f) as u8);
+        2
+    } else if cp < 0x10000 {
+        out[0] = 0xe0 | ((cp >> 12) as u8);
+        out[1] = 0x80 | (((cp >> 6) & 0x3f) as u8);
+        out[2] = 0x80 | ((cp & 0x3f) as u8);
+        3
+    } else {
+        out[0] = 0xf0 | ((cp >> 18) as u8);
+        out[1] = 0x80 | (((cp >> 12) & 0x3f) as u8);
+        out[2] = 0x80 | (((cp >> 6) & 0x3f) as u8);
+        out[3] = 0x80 | ((cp & 0x3f) as u8);
+        4
+    }
+}
+
+/// Decode one character reference at `amp` (which must point at `&`).
+///
+/// Writes the replacement bytes into `out` and returns `(written, consumed)`.
+/// Code points the active UI font cannot draw are replaced with a short ASCII
+/// approximation: an ugly glyph is far better than text that silently
+/// disappears. Unknown *named* references return `None`, so the caller keeps
+/// the literal `&name;` source text instead of dropping it.
+fn decode_entity(raw: &[u8], amp: usize, out: &mut [u8; 8]) -> Option<(usize, usize)> {
+    let mut j = amp + 1;
+    if j >= raw.len() {
+        return None;
+    }
+    if raw[j] == b'#' {
+        j += 1;
+        let hex = j < raw.len() && (raw[j] == b'x' || raw[j] == b'X');
+        if hex {
+            j += 1;
+        }
+        let ds = j;
+        let max = if hex { 6 } else { 7 };
+        while j < raw.len() && j - ds < max {
+            let ok = if hex {
+                raw[j].is_ascii_hexdigit()
+            } else {
+                raw[j].is_ascii_digit()
+            };
+            if !ok {
+                break;
+            }
+            j += 1;
+        }
+        if j == ds || j >= raw.len() || raw[j] != b';' {
+            return None;
+        }
+        let mut v: u32 = 0;
+        let mut k = ds;
+        while k < j {
+            let d = match raw[k] {
+                b'0'..=b'9' => (raw[k] - b'0') as u32,
+                b'a'..=b'f' => (raw[k] - b'a' + 10) as u32,
+                b'A'..=b'F' => (raw[k] - b'A' + 10) as u32,
+                _ => return None,
+            };
+            let base = if hex { 16 } else { 10 };
+            v = v.saturating_mul(base).saturating_add(d);
+            if v > 0x10ffff {
+                v = 0x10ffff;
+            }
+            k += 1;
+        }
+        let cp = if v == 0 || (0xd800..=0xdfff).contains(&v) {
+            0xfffd
+        } else {
+            v
+        };
+        return Some((push_cp(cp, out), j + 1 - amp));
+    }
+    let ns = j;
+    while j < raw.len() && j - ns < 32 && raw[j].is_ascii_alphanumeric() {
+        j += 1;
+    }
+    if j >= raw.len() || raw[j] != b';' {
+        return None;
+    }
+    let name = &raw[ns..j];
+    let cp = match name {
+        b"amp" | b"AMP" => 0x26,
+        b"lt" | b"LT" => 0x3c,
+        b"gt" | b"GT" => 0x3e,
+        b"quot" | b"QUOT" => 0x22,
+        b"apos" => 0x27,
+        // The bitmap fonts have no U+00A0 glyph; a normal space is closer.
+        b"nbsp" => 0x20,
+        b"ensp" | b"emsp" | b"thinsp" => 0x20,
+        b"shy" => 0xad,
+        b"zwsp" => 0x200b,
+        b"zwnj" => 0x200c,
+        b"zwj" => 0x200d,
+        b"copy" | b"COPY" => 0xa9,
+        b"reg" | b"REG" => 0xae,
+        b"trade" => 0x2122,
+        b"hellip" => 0x2026,
+        b"mdash" => 0x2014,
+        b"ndash" => 0x2013,
+        b"laquo" => 0xab,
+        b"raquo" => 0xbb,
+        b"ldquo" => 0x201c,
+        b"rdquo" => 0x201d,
+        b"lsquo" => 0x2018,
+        b"rsquo" => 0x2019,
+        b"middot" => 0xb7,
+        b"bull" => 0x2022,
+        b"dagger" => 0x2020,
+        b"Dagger" => 0x2021,
+        b"prime" => 0x2032,
+        b"Prime" => 0x2033,
+        b"deg" => 0xb0,
+        b"times" => 0xd7,
+        b"divide" => 0xf7,
+        b"minus" => 0x2212,
+        b"euro" => 0x20ac,
+        b"pound" => 0xa3,
+        b"yen" => 0xa5,
+        b"cent" => 0xa2,
+        b"sect" => 0xa7,
+        b"para" => 0xb6,
+        b"plusmn" => 0xb1,
+        b"frac12" => 0xbd,
+        b"frac14" => 0xbc,
+        b"frac34" => 0xbe,
+        b"sup2" => 0xb2,
+        b"sup3" => 0xb3,
+        b"larr" => 0x2190,
+        b"rarr" => 0x2192,
+        b"uarr" => 0x2191,
+        b"darr" => 0x2193,
+        b"harr" => 0x2194,
+        b"infin" => 0x221e,
+        b"ne" => 0x2260,
+        b"le" => 0x2264,
+        b"ge" => 0x2265,
+        b"asymp" => 0x2248,
+        b"alpha" => 0x3b1,
+        b"beta" => 0x3b2,
+        b"gamma" => 0x3b3,
+        b"delta" => 0x3b4,
+        b"mu" => 0x3bc,
+        b"pi" => 0x3c0,
+        b"sigma" => 0x3c3,
+        b"omega" => 0x3c9,
+        _ => return None,
+    };
+    Some((push_cp(cp, out), j + 1 - amp))
+}
+
+/// Encode `cp` for the text arena, approximating anything the fonts cannot
+/// draw. Returns how many bytes were written to `out`.
+fn push_cp(cp: u32, out: &mut [u8; 8]) -> usize {
+    if cp < 0x80 {
+        out[0] = cp as u8;
+        return 1;
+    }
+    // Keep anything the active UI font has a glyph for. Codepoints in the
+    // CJK / fullwidth ranges are also kept: layout/paint fall back to the
+    // bundled CJK atlas. Codepoints above it (emoji, rare symbols) have no
+    // glyph anywhere, so they take the visible approximation below instead.
+    if (0x2e80..=0xffef).contains(&cp) || crate::theme::ui_font().glyph_for(cp).is_some() {
+        let mut tmp = [0u8; 4];
+        let m = utf8_encode(cp, &mut tmp);
+        out[..m].copy_from_slice(&tmp[..m]);
+        return m;
+    }
+    let rep: &[u8] = match cp {
+        0xa0 => b" ",
+        0xa2 => b"c",
+        0xa3 => b"GBP",
+        0xa5 => b"JPY",
+        0xa9 => b"(c)",
+        0xab => b"<<",
+        0xad | 0x200b | 0x200c | 0x200d => b"",
+        0xae => b"(R)",
+        0xb0 => b"o",
+        0xb1 => b"+/-",
+        0xb2 => b"2",
+        0xb3 => b"3",
+        0xb6 => b"P",
+        0xb7 => b".",
+        0xbb => b">>",
+        0xbc => b"1/4",
+        0xbd => b"1/2",
+        0xbe => b"3/4",
+        0xd7 => b"x",
+        0xf7 => b"/",
+        0x2013 => b"-",
+        0x2014 => b"--",
+        0x2018 | 0x2019 => b"'",
+        0x201c | 0x201d => b"\"",
+        0x2020 => b"+",
+        0x2021 => b"++",
+        0x2022 => b"*",
+        0x2026 => b"...",
+        0x2032 => b"'",
+        0x2033 => b"''",
+        0x20ac => b"EUR",
+        0x2122 => b"(TM)",
+        0x2190 => b"<-",
+        0x2191 => b"^",
+        0x2192 => b"->",
+        0x2193 => b"v",
+        0x2194 => b"<->",
+        0x221e => b"inf",
+        0x2248 => b"~",
+        0x2260 => b"!=",
+        0x2264 => b"<=",
+        0x2265 => b">=",
+        0x2212 => b"-",
+        0x3b1 => b"alpha",
+        0x3b2 => b"beta",
+        0x3b3 => b"gamma",
+        0x3b4 => b"delta",
+        0x3bc => b"mu",
+        0x3c0 => b"pi",
+        0x3c3 => b"sigma",
+        0x3c9 => b"omega",
+        _ => b"?",
+    };
+    let n = rep.len().min(out.len());
+    out[..n].copy_from_slice(&rep[..n]);
+    n
+}
+
+/// Kept so the unused-import lint stays quiet if `Node` ever stops being used
+/// indirectly through `Dom::nodes`.
+#[allow(dead_code)]
+fn _node_is_used(n: &Node) -> bool {
+    n.is_text
+}

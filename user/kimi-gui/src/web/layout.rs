@@ -1,0 +1,1646 @@
+//! Box layout: DOM + computed styles -> a flat display list.
+//!
+//! Contract: `layout::build(&dom, &styles, viewport_width, &mut frags)` walks
+//! the tree, applies the CSS box model (block flow, inline text with line
+//! breaking, images, list markers, `<hr>`) and emits `Frag`s in paint order
+//! (parents before children, backgrounds before text). `frags.height` is the
+//! full document height.
+//!
+//! Coordinates are document-space CSS pixels: y starts at 0 at the top of the
+//! document and `paint::draw` subtracts the scroll offset. Blocks live inside
+//! `0..width`.
+//!
+//! The algorithm is a streaming line breaker: a `Flow` walks the inline content
+//! of one block, measuring characters into a `Word` buffer. A word is only
+//! committed to the `Line` when it is complete, so a word that does not fit is
+//! moved to the next line without any re-measuring. Committed runs keep the
+//! byte range of their text node, which lets `emit_line` hand out `Str` slices
+//! straight into the text arena (no allocation anywhere).
+//!
+//! Frag contract implemented here:
+//! * `Bg`/`Border` per element box, rect = border box (height patched after the
+//!   children are laid out), emitted before the children.
+//! * `Text` = one frag per wrapped line per text node, `text` is exactly that
+//!   run's characters (no leading/trailing whitespace, never a `\n`), rect.x =
+//!   run left, rect.y = line top, rect.w = run width (text + merged spaces),
+//!   rect.h = line height. Inline elements with a background get a `Bg` frag
+//!   with the same rect just before their text.
+//! * `Image` = the `<img>` node in `node`, `img` left 0 for the engine to fill
+//!   with the image store key; rect = the reserved box (width/height attrs, or
+//!   200x150, clamped to the line width keeping the ratio).
+//! * `Hr` = a 1 px rule, rect is the rule's box.
+//! * `Marker`: `node` is the list item, `img` encodes the marker: 0 = disc,
+//!   n > 0 = decimal number n. (The painter formats it into a stack buffer.)
+//! * `line_start` = true on the first fragment of a line.
+//!
+//! Simplifications (v1):
+//! * `inline-block` and `table-cell` are laid out as full-width blocks; a
+//!   `<table>` gets a real (if minimal) grid: one row per `<tr>`, cells side by
+//!   side in columns sized from the widest cell of that column.
+//! * Only sibling block margins collapse (`max(prev_bottom, next_top)`);
+//!   parent/child margins do not collapse. `margin: auto` is not supported.
+//! * A `<table>` shrinks to the width of its columns instead of spanning the
+//!   containing block; rows and columns are capped at 64 and 16, and any
+//!   content beyond the caps is not laid out.
+//! * `text-align: justify` is treated as left.
+//! * Text is measured from rounded per-character advances, while the painter
+//!   advances fractionally, so a line can be a pixel or two narrower/wider than
+//!   its box.
+//! * `white-space: pre` keeps everything (including tabs and newlines) and does
+//!   not wrap; `nowrap` collapses but never wraps.
+//! * Line boxes are at least 1.4 em tall (`line_h`) so ascenders, descenders and
+//!   underlines of neighbouring lines never touch.
+
+use super::{
+    Align, Display, Dom, Frag, FragKind, FragList, Rect, Str, Style, Styles, Tag, WhiteSpace,
+    MAX_FRAGS, MAX_NODES, NIL,
+};
+
+/// Inline runs kept for one line box; a line with more runs is broken early.
+const MAX_RUNS: usize = 32;
+/// Chunks kept for the word currently being measured.
+const MAX_CHUNKS: usize = 8;
+/// Nesting cap for the recursive block/inline walk (protects the stack).
+const MAX_DEPTH: u8 = 32;
+/// Iteration cap for one child list (malformed DOM guard).
+const MAX_ITER: usize = MAX_NODES;
+/// Rows tracked for one table (the rest are ignored).
+const MAX_TROWS: usize = 64;
+/// Columns tracked for one table (the rest are ignored).
+const MAX_TCOLS: usize = 16;
+
+// ---------------------------------------------------------------------------
+// Text measurement
+// ---------------------------------------------------------------------------
+
+/// Advance width of `ch` at `size` CSS px, taken from the active UI font atlas.
+///
+/// This mirrors `Screen::font_text`: the space advance has a 0.25 em floor so
+/// words do not run together, characters the UI font lacks fall back to the
+/// bundled CJK atlas, and anything left advances by 0.4 em. The painter reuses
+/// this function for list markers so both stages agree on text width.
+pub fn char_px(ch: char, size: i32) -> i32 {
+    let size = size.clamp(1, 512);
+    let font = crate::theme::ui_font();
+    let em = if font.em > 0 { font.em as i32 } else { 1 };
+    if let Some(g) = font.glyph_for(ch as u32) {
+        let adv = if ch == ' ' {
+            (g.advance as i32).max(em / 4)
+        } else {
+            g.advance as i32
+        };
+        return scale_advance(adv, size, em);
+    }
+    if let Some(fb) = crate::font_store::cjk() {
+        let fem = if fb.em > 0 { fb.em as i32 } else { 1 };
+        if let Some(g) = fb.glyph_for(ch as u32) {
+            let adv = if ch == ' ' {
+                (g.advance as i32).max(fem / 4)
+            } else {
+                g.advance as i32
+            };
+            return scale_advance(adv, size, fem);
+        }
+    }
+    ((size as i64 * 2) / 5) as i32
+}
+
+fn scale_advance(units: i32, size: i32, em: i32) -> i32 {
+    if units <= 0 || em <= 0 {
+        return 0;
+    }
+    let v = (units as i64 * size as i64 + em as i64 / 2) / em as i64;
+    v.clamp(0, 4096) as i32
+}
+
+/// Line box height for `st`: never tighter than 1.4 em, so ascenders,
+/// descenders and underlines of neighbouring lines stay apart. The painter
+/// centres the em box inside this height, exactly like `paint.rs` does for
+/// every `Text` fragment.
+fn line_h(st: &Style) -> i32 {
+    let size = if st.font_size > 0 {
+        st.font_size as i32
+    } else {
+        16
+    };
+    // Both numbers round up: a fractional line-height must never shrink the
+    // line box below the declared value (`line-height: 1.4` on 17 px text is
+    // 23.8 px, so the box needs 24 px, not 23).
+    let own = if st.line_height > 0 {
+        pct_h(size, st.line_height as i32)
+    } else {
+        pct_h(size, 150)
+    };
+    let min = pct_h(size, 140);
+    own.max(min).max(1)
+}
+
+/// `pct` percent of `size`, rounded up so a fractional value never truncates.
+fn pct_h(size: i32, pct: i32) -> i32 {
+    let num = size.saturating_mul(pct).saturating_add(99);
+    (num / 100).max(1)
+}
+
+/// True for displays the block flow stacks vertically.
+fn is_block(d: Display) -> bool {
+    matches!(
+        d,
+        Display::Block
+            | Display::ListItem
+            | Display::TableRow
+            | Display::TableCell
+            | Display::InlineBlock
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Line breaker
+// ---------------------------------------------------------------------------
+
+/// A byte range of one text node (or one atomic inline box) waiting to be
+/// measured as part of the current word.
+#[derive(Clone, Copy)]
+struct Chunk {
+    node: u16,
+    /// Nearest inline ancestor with a background, painted behind this run.
+    bg: u16,
+    start: u32,
+    end: u32,
+    w: i32,
+    lh: i32,
+    img: bool,
+}
+
+impl Chunk {
+    const EMPTY: Chunk = Chunk {
+        node: NIL,
+        bg: NIL,
+        start: 0,
+        end: 0,
+        w: 0,
+        lh: 0,
+        img: false,
+    };
+}
+
+/// A committed piece of the current line.
+#[derive(Clone, Copy)]
+struct Run {
+    node: u16,
+    bg: u16,
+    start: u32,
+    end: u32,
+    x: i32,
+    w: i32,
+    lh: i32,
+    img: bool,
+    /// Only whitespace; trimmed when it ends up last on the line.
+    space: bool,
+}
+
+impl Run {
+    const EMPTY: Run = Run {
+        node: NIL,
+        bg: NIL,
+        start: 0,
+        end: 0,
+        x: 0,
+        w: 0,
+        lh: 0,
+        img: false,
+        space: false,
+    };
+}
+
+struct Line {
+    x: i32,
+    right: i32,
+    pen: i32,
+    /// Pen position after the last non-space run; the line width.
+    last: i32,
+    h: i32,
+    n: usize,
+    runs: [Run; MAX_RUNS],
+    any: bool,
+    /// The last character fed was collapsible whitespace.
+    last_space: bool,
+}
+
+impl Line {
+    fn new(x: i32, right: i32) -> Line {
+        Line {
+            x,
+            right,
+            pen: x,
+            last: x,
+            h: 0,
+            n: 0,
+            runs: [Run::EMPTY; MAX_RUNS],
+            any: false,
+            last_space: false,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.pen = self.x;
+        self.last = self.x;
+        self.h = 0;
+        self.n = 0;
+        self.any = false;
+        self.last_space = false;
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Word {
+    chunks: [Chunk; MAX_CHUNKS],
+    n: usize,
+    w: i32,
+    lh: i32,
+    /// False for `white-space: pre` / `nowrap`: the word may overflow.
+    wrap: bool,
+}
+
+impl Word {
+    const EMPTY: Word = Word {
+        chunks: [Chunk::EMPTY; MAX_CHUNKS],
+        n: 0,
+        w: 0,
+        lh: 0,
+        wrap: true,
+    };
+}
+
+/// One block's inline flow: a line under construction plus the word buffer.
+struct Flow<'a> {
+    dom: &'a Dom,
+    styles: &'a Styles,
+    frags: &'a mut FragList,
+    line: Line,
+    word: Word,
+    y: i32,
+    align: Align,
+    /// Fragment count when the flow started (used for empty-block placeholders).
+    started: usize,
+    /// At least one line (or placeholder) was emitted.
+    emitted: bool,
+}
+
+impl<'a> Flow<'a> {
+    fn new(
+        dom: &'a Dom,
+        styles: &'a Styles,
+        frags: &'a mut FragList,
+        x: i32,
+        right: i32,
+        y: i32,
+        align: Align,
+    ) -> Flow<'a> {
+        let started = frags.count;
+        Flow {
+            dom,
+            styles,
+            frags,
+            line: Line::new(x, right),
+            word: Word::EMPTY,
+            y,
+            align,
+            started,
+            emitted: false,
+        }
+    }
+
+    fn full(&self) -> bool {
+        self.frags.count >= MAX_FRAGS
+    }
+
+    fn push(&mut self, f: Frag) {
+        if self.frags.count < MAX_FRAGS {
+            self.frags.push(f);
+        }
+    }
+
+    fn text_frag(&mut self, rect: Rect, node: u16, text: Str, line_start: bool) {
+        self.push(Frag {
+            rect,
+            kind: FragKind::Text,
+            node,
+            text,
+            img: 0,
+            line_start,
+        });
+    }
+
+    /// Commit the pending word to the line, wrapping first when it does not fit.
+    fn commit_word(&mut self) {
+        if self.word.n == 0 {
+            return;
+        }
+        if self.word.wrap
+            && self.line.any
+            && self.line.pen.saturating_add(self.word.w) > self.line.right
+        {
+            self.emit_line();
+        }
+        self.append_word();
+    }
+
+    fn append_word(&mut self) {
+        if self.word.n == 0 {
+            return;
+        }
+        let mut i = 0usize;
+        while i < self.word.n {
+            if self.line.n >= MAX_RUNS {
+                // Too many inline runs for one line: keep the word together by
+                // starting a new line here.
+                self.emit_line();
+            }
+            let c = self.word.chunks[i];
+            if self.line.n < MAX_RUNS {
+                let x = self.line.pen;
+                self.line.runs[self.line.n] = Run {
+                    node: c.node,
+                    bg: c.bg,
+                    start: c.start,
+                    end: c.end,
+                    x,
+                    w: c.w,
+                    lh: c.lh,
+                    img: c.img,
+                    space: false,
+                };
+                self.line.n += 1;
+                self.line.pen = self.line.pen.saturating_add(c.w);
+                self.line.last = self.line.pen;
+                if c.lh > self.line.h {
+                    self.line.h = c.lh;
+                }
+                self.line.any = true;
+            }
+            i += 1;
+        }
+        self.word.n = 0;
+        self.word.w = 0;
+        self.word.lh = 0;
+        self.word.wrap = true;
+    }
+
+    /// Append a measured word to the line without any wrap check.
+    fn push_space(&mut self, node: u16, start: u32, end: u32, w: i32, lh: i32) {
+        if self.line.n >= MAX_RUNS {
+            self.emit_line();
+        }
+        if self.line.n < MAX_RUNS {
+            let x = self.line.pen;
+            self.line.runs[self.line.n] = Run {
+                node,
+                bg: NIL,
+                start,
+                end,
+                x,
+                w,
+                lh,
+                img: false,
+                space: true,
+            };
+            self.line.n += 1;
+            self.line.pen = self.line.pen.saturating_add(w);
+            if lh > self.line.h {
+                self.line.h = lh;
+            }
+            self.line.any = true;
+        }
+    }
+
+    /// Paint the current line (if any) and move to the next one.
+    fn emit_line(&mut self) {
+        if !self.line.any {
+            self.line.reset();
+            return;
+        }
+        let mut n = self.line.n;
+        while n > 0 && self.line.runs[n - 1].space {
+            n -= 1;
+        }
+        let h = if self.line.h > 0 { self.line.h } else { 4 };
+        let mut used = if n > 0 { self.line.last - self.line.x } else { 0 };
+        if used < 0 {
+            used = 0;
+        }
+        let avail = (self.line.right - self.line.x).max(0);
+        let mut off = 0i32;
+        if n > 0 && used < avail {
+            off = match self.align {
+                Align::Center => (avail - used) / 2,
+                Align::Right => avail - used,
+                _ => 0,
+            }
+            .max(0);
+        }
+        let y = self.y;
+        let mut i = 0usize;
+        let mut first = true;
+        while i < n && !self.full() {
+            let r = self.line.runs[i];
+            if r.img {
+                self.push(Frag {
+                    rect: Rect {
+                        x: r.x.saturating_add(off),
+                        y: y.saturating_add(h - r.lh),
+                        w: r.w,
+                        h: r.lh.max(1),
+                    },
+                    kind: FragKind::Image,
+                    node: r.node,
+                    text: Str::EMPTY,
+                    img: 0,
+                    line_start: first,
+                });
+                first = false;
+                i += 1;
+                continue;
+            }
+            // Rejoin contiguous pieces of the same text node into one slice.
+            let mut end_off = r.end;
+            let mut w = r.w;
+            let mut j = i + 1;
+            while j < n {
+                let q = self.line.runs[j];
+                if q.img || q.node != r.node || q.bg != r.bg || q.start != end_off {
+                    break;
+                }
+                end_off = q.end;
+                w = w.saturating_add(q.w);
+                j += 1;
+            }
+            let rect = Rect {
+                x: r.x.saturating_add(off),
+                y,
+                w,
+                h,
+            };
+            if r.bg != NIL {
+                self.push(Frag {
+                    rect,
+                    kind: FragKind::Bg,
+                    node: r.bg,
+                    text: Str::EMPTY,
+                    img: 0,
+                    line_start: false,
+                });
+            }
+            let base = self.dom.node(r.node).text;
+            let text = Str {
+                off: base.off.saturating_add(r.start),
+                len: end_off.saturating_sub(r.start),
+            };
+            self.text_frag(rect, r.node, text, first);
+            first = false;
+            i = j;
+        }
+        self.emitted = true;
+        self.y = self.y.saturating_add(h);
+        self.line.reset();
+    }
+
+    /// End the current line, keeping a line box even when it is empty (`<br>`).
+    fn hard_break(&mut self, lh: i32, node: u16) {
+        self.commit_word();
+        if self.line.any {
+            self.emit_line();
+        } else {
+            let h = lh.max(1);
+            let rect = Rect {
+                x: self.line.x,
+                y: self.y,
+                w: 0,
+                h,
+            };
+            self.text_frag(rect, node, Str::EMPTY, true);
+            self.emitted = true;
+            self.y = self.y.saturating_add(h);
+            self.line.reset();
+        }
+    }
+
+    /// Flush the pending word and line (used at block boundaries).
+    fn flush(&mut self) {
+        self.commit_word();
+        if self.line.any {
+            self.emit_line();
+        }
+    }
+
+    /// End the flow: flush, and leave one placeholder frag for an empty block.
+    fn finish(&mut self, lh: i32, node: u16) {
+        self.commit_word();
+        if self.line.any {
+            self.emit_line();
+        } else {
+            self.line.reset();
+        }
+        if !self.emitted && self.frags.count == self.started {
+            let rect = Rect {
+                x: self.line.x,
+                y: self.y,
+                w: 0,
+                h: 0,
+            };
+            self.text_frag(rect, node, Str::EMPTY, true);
+            let _ = lh;
+        }
+    }
+
+    /// Feed one character of `node`.
+    fn add_char(&mut self, ch: char, node: u16, start: u32, end: u32, st: &Style, bg: u16) {
+        if self.full() {
+            return;
+        }
+        let size = if st.font_size > 0 {
+            st.font_size as i32
+        } else {
+            16
+        };
+        let lh = line_h(&st);
+        let adv = if ch == '\t' {
+            char_px(' ', size).saturating_mul(4)
+        } else {
+            char_px(ch, size)
+        };
+        if st.white == WhiteSpace::Pre {
+            if ch == '\n' {
+                self.hard_break(lh, node);
+                return;
+            }
+            if ch == '\r' {
+                return;
+            }
+            self.push_text(node, start, end, adv, lh, st, bg);
+            return;
+        }
+        if super::is_space(ch) {
+            // Collapse runs of whitespace and drop it at the start of a line.
+            // "Start of line" means nothing was committed AND no word is
+            // pending: the pending word is what the space would follow.
+            let empty = !self.line.any && self.word.n == 0;
+            if empty || self.line.last_space {
+                return;
+            }
+            self.commit_word();
+            self.push_space(node, start, end, adv, lh);
+            self.line.last_space = true;
+            return;
+        }
+        self.line.last_space = false;
+        self.push_text(node, start, end, adv, lh, st, bg);
+        // Break opportunities: after a hyphen and between CJK characters.
+        let cp = ch as u32;
+        if cp >= 0x2E80 || ch == '-' {
+            self.commit_word();
+        }
+    }
+
+    fn push_text(&mut self, node: u16, start: u32, end: u32, adv: i32, lh: i32, st: &Style, bg: u16) {
+        if self.word.n >= MAX_CHUNKS {
+            self.commit_word();
+        }
+        if self.word.n == 0 {
+            self.word.wrap = st.white == WhiteSpace::Normal;
+            self.word.w = 0;
+            self.word.lh = 0;
+        }
+        if self.word.n > 0 {
+            let i = self.word.n - 1;
+            let c = &mut self.word.chunks[i];
+            if !c.img && c.node == node && c.bg == bg && c.end == start {
+                c.end = end;
+                c.w = c.w.saturating_add(adv);
+                if lh > c.lh {
+                    c.lh = lh;
+                }
+                self.word.w = self.word.w.saturating_add(adv);
+                if lh > self.word.lh {
+                    self.word.lh = lh;
+                }
+                return;
+            }
+        }
+        if self.word.n < MAX_CHUNKS {
+            self.word.chunks[self.word.n] = Chunk {
+                node,
+                bg,
+                start,
+                end,
+                w: adv,
+                lh,
+                img: false,
+            };
+            self.word.n += 1;
+        }
+        self.word.w = self.word.w.saturating_add(adv);
+        if lh > self.word.lh {
+            self.word.lh = lh;
+        }
+    }
+
+    /// Place an atomic `<img>` box in the inline flow.
+    fn push_image(&mut self, node: u16) {
+        if self.full() {
+            return;
+        }
+        self.commit_word();
+        let n = self.dom.node(node);
+        let st = self.styles.get(node);
+        let avail = (self.line.right - self.line.x).max(1);
+        // A CSS width/height wins over the width/height attributes; when only
+        // one of them is set the other is scaled by the attribute ratio (or
+        // left at the 200x150 default). The painter rescales the decoded
+        // image into this rect keeping its own aspect, so a slightly wrong
+        // ratio here only changes the box size, never the picture.
+        let aw = if n.width > 0 { n.width as i32 } else { 0 };
+        let ah = if n.height > 0 { n.height as i32 } else { 0 };
+        let mut iw = if st.width > 0 {
+            st.width as i32
+        } else if aw > 0 {
+            aw
+        } else {
+            200
+        };
+        let mut ih = if st.height > 0 {
+            st.height as i32
+        } else if ah > 0 {
+            ah
+        } else {
+            150
+        };
+        if iw <= 0 {
+            iw = 200;
+        }
+        if ih <= 0 {
+            ih = 150;
+        }
+        if st.width > 0 && st.height <= 0 && aw > 0 && ah > 0 {
+            ih = (((iw as i64) * (ah as i64)) / (aw as i64)).max(1) as i32;
+        } else if st.height > 0 && st.width <= 0 && aw > 0 && ah > 0 {
+            iw = (((ih as i64) * (aw as i64)) / (ah as i64)).max(1) as i32;
+        }
+        if iw > avail {
+            ih = ((ih as i64 * avail as i64) / iw as i64).max(1) as i32;
+            iw = avail;
+        }
+        self.line.last_space = false;
+        self.word.n = 0;
+        self.word.w = iw;
+        self.word.lh = ih.max(1);
+        self.word.wrap = st.white == WhiteSpace::Normal;
+        self.word.chunks[0] = Chunk {
+            node,
+            bg: NIL,
+            start: 0,
+            end: 0,
+            w: iw,
+            lh: ih.max(1),
+            img: true,
+        };
+        self.word.n = 1;
+        self.commit_word();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Inline traversal
+// ---------------------------------------------------------------------------
+
+/// Nearest inline ancestor of `node` that paints a background, or `NIL`.
+fn inline_bg(dom: &Dom, styles: &Styles, node: u16) -> u16 {
+    let mut n = dom.node(node).parent;
+    let mut guard = 0u8;
+    while n != NIL && guard < 64 {
+        guard += 1;
+        let st = styles.get(n);
+        if st.bg_alpha != 0 && st.display == Display::Inline {
+            return n;
+        }
+        if is_block(st.display) || st.display == Display::None {
+            break;
+        }
+        n = dom.node(n).parent;
+    }
+    NIL
+}
+
+/// Decode one UTF-8 scalar at `i`, tolerating (and stepping over) bad bytes.
+fn decode_utf8(bytes: &[u8], i: usize) -> (char, usize) {
+    if i >= bytes.len() {
+        return ('\u{FFFD}', 1);
+    }
+    let b0 = bytes[i];
+    if b0 < 0x80 {
+        return (b0 as char, 1);
+    }
+    let n = if b0 & 0xE0 == 0xC0 {
+        2
+    } else if b0 & 0xF0 == 0xE0 {
+        3
+    } else if b0 & 0xF8 == 0xF0 {
+        4
+    } else {
+        1
+    };
+    if n > 1 && i + n <= bytes.len() {
+        if let Ok(s) = core::str::from_utf8(&bytes[i..i + n]) {
+            if let Some(c) = s.chars().next() {
+                return (c, n);
+            }
+        }
+    }
+    ('\u{FFFD}', 1)
+}
+
+/// Feed one text node into the flow, one character at a time.
+fn feed_text(flow: &mut Flow, node: u16, depth: u8) {
+    if depth > MAX_DEPTH || flow.full() {
+        return;
+    }
+    let dom = flow.dom;
+    let styles = flow.styles;
+    let raw = dom.node(node).text;
+    let bytes = dom.text.bytes(raw);
+    let st = styles.get(node);
+    let bg = inline_bg(dom, styles, node);
+    let mut i = 0usize;
+    let mut guard = 0usize;
+    while i < bytes.len() && !flow.full() {
+        guard += 1;
+        if guard > MAX_NODES {
+            break;
+        }
+        let (ch, step) = decode_utf8(bytes, i);
+        let start = i as u32;
+        i += step;
+        let cp = ch as u32;
+        // Drop stray control characters (keep the whitespace ones).
+        if cp < 0x20 && ch != '\n' && ch != '\t' && ch != '\r' && ch != '\x0c' {
+            continue;
+        }
+        flow.add_char(ch, node, start, i as u32, &st, bg);
+    }
+}
+
+/// Feed one inline subtree into the flow. Block boxes met inside an inline
+/// run are stacked as blocks after flushing the current line.
+fn feed_inline(flow: &mut Flow, node: u16, depth: u8) {
+    if depth > MAX_DEPTH || flow.full() || node == NIL {
+        return;
+    }
+    let dom = flow.dom;
+    if (node as usize) >= dom.count {
+        return;
+    }
+    let n = dom.node(node);
+    if n.is_text {
+        feed_text(flow, node, depth);
+        return;
+    }
+    let styles = flow.styles;
+    let st = styles.get(node);
+    if st.display == Display::None {
+        return;
+    }
+    if n.tag == Tag::Br {
+        let lh = line_h(&st);
+        flow.hard_break(lh, node);
+        return;
+    }
+    if n.tag == Tag::Img {
+        flow.push_image(node);
+        return;
+    }
+    if is_block(st.display) {
+        // Block inside an inline run: flush the text, then stack the box.
+        flow.flush();
+        let mt = st.margin.t.max(0) as i32;
+        let mb = st.margin.b.max(0) as i32;
+        let ml = st.margin.l.max(0) as i32;
+        let mr = st.margin.r.max(0) as i32;
+        let avail = (flow.line.right - flow.line.x).max(1);
+        let bw = (avail - ml - mr).max(1);
+        let bx = flow.line.x.saturating_add(ml);
+        let by = flow.y.saturating_add(mt);
+        flow.y = by;
+        let bh = layout_block(dom, styles, flow.frags, node, bx, by, bw, depth + 1, 0, 0, 0);
+        flow.y = by.saturating_add(bh).saturating_add(mb);
+        flow.wrap_reset();
+        return;
+    }
+    let mut c = n.first;
+    let mut guard = 0usize;
+    while c != NIL && guard < MAX_ITER && !flow.full() {
+        guard += 1;
+        if (c as usize) >= dom.count {
+            break;
+        }
+        let next = dom.node(c).next;
+        feed_inline(flow, c, depth + 1);
+        c = next;
+    }
+}
+
+impl<'a> Flow<'a> {
+    fn wrap_reset(&mut self) {
+        self.line.last_space = false;
+        self.word.n = 0;
+        self.word.w = 0;
+        self.word.lh = 0;
+        self.word.wrap = true;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Block layout
+// ---------------------------------------------------------------------------
+
+/// Lay out the children of `parent` inside `(x, y, width)` and return the
+/// content bottom (the last box bottom, plus the last bottom margin).
+fn layout_children(
+    dom: &Dom,
+    styles: &Styles,
+    frags: &mut FragList,
+    parent: u16,
+    x: i32,
+    y: i32,
+    width: i32,
+    depth: u8,
+) -> i32 {
+    if depth > MAX_DEPTH || parent == NIL || (parent as usize) >= dom.count {
+        return y;
+    }
+    let pst = styles.get(parent);
+    let width = width.max(1);
+    let right = x.saturating_add(width);
+    let mut flow = Flow::new(dom, styles, frags, x, right, y, pst.align);
+    let numbered = pst.list == 2;
+    let parent_pad_l = pst.padding.l.max(0) as i32;
+    let mut li_index = 0i32;
+    let mut child = dom.node(parent).first;
+    let mut guard = 0usize;
+    let mut last_mb = 0i32;
+    let mut saw_block = false;
+    while child != NIL && guard < MAX_ITER {
+        guard += 1;
+        if (child as usize) >= dom.count {
+            break;
+        }
+        let next = dom.node(child).next;
+        let node = dom.node(child);
+        let is_text = node.is_text;
+        let tag = node.tag;
+        let st = styles.get(child);
+        let disp = if is_text { Display::Inline } else { st.display };
+        if disp != Display::None {
+            if is_block(disp) {
+                flow.flush();
+                if flow.full() {
+                    break;
+                }
+                let mt = st.margin.t.max(0) as i32;
+                let mb = st.margin.b.max(0) as i32;
+                let ml = st.margin.l.max(0) as i32;
+                let mr = st.margin.r.max(0) as i32;
+                // Collapse adjacent vertical margins (simple max form).
+                let gap = if saw_block { last_mb.max(mt) } else { mt };
+                flow.y = flow.y.saturating_add(gap);
+                let bw = (width - ml - mr).max(1);
+                let bx = x.saturating_add(ml);
+                if tag == Tag::Hr {
+                    let rect = Rect {
+                        x: bx,
+                        y: flow.y,
+                        w: bw,
+                        h: 1,
+                    };
+                    flow.push(Frag {
+                        rect,
+                        kind: FragKind::Hr,
+                        node: child,
+                        text: Str::EMPTY,
+                        img: 0,
+                        line_start: true,
+                    });
+                    flow.y = flow.y.saturating_add(1);
+                } else {
+                    let mut marker = 0u8;
+                    let mut marker_index = 0i32;
+                    if disp == Display::ListItem {
+                        if numbered {
+                            li_index = li_index.saturating_add(1);
+                            marker = 2;
+                            marker_index = li_index;
+                        } else {
+                            marker = 1;
+                        }
+                    }
+                    // The parent list's own padding already opens the gutter,
+                    // so only the surplus of `indent` is added.
+                    let indent_extra = if marker != 0 {
+                        (st.indent.max(0) as i32 - parent_pad_l).max(0)
+                    } else {
+                        0
+                    };
+                    let by = flow.y;
+                    let bh = layout_block(
+                        dom,
+                        styles,
+                        flow.frags,
+                        child,
+                        bx,
+                        by,
+                        bw,
+                        depth + 1,
+                        marker,
+                        marker_index,
+                        indent_extra,
+                    );
+                    flow.y = by.saturating_add(bh);
+                }
+                last_mb = mb;
+                saw_block = true;
+            } else {
+                // Inline content after a block starts below its bottom margin.
+                if saw_block {
+                    flow.y = flow.y.saturating_add(last_mb);
+                    last_mb = 0;
+                    saw_block = false;
+                }
+                feed_inline(&mut flow, child, depth + 1);
+            }
+        }
+        child = next;
+    }
+    flow.finish(line_h(&pst), parent);
+    let bottom = flow.y;
+    if saw_block {
+        bottom.saturating_add(last_mb)
+    } else {
+        bottom
+    }
+}
+
+/// Lay out one block box whose border box is `(x, y, width)` and return the
+/// border-box height (margins are handled by the caller).
+#[allow(clippy::too_many_arguments)]
+fn layout_block(
+    dom: &Dom,
+    styles: &Styles,
+    frags: &mut FragList,
+    node: u16,
+    x: i32,
+    y: i32,
+    width: i32,
+    depth: u8,
+    marker: u8,
+    marker_index: i32,
+    indent_extra: i32,
+) -> i32 {
+    if depth > MAX_DEPTH || (node as usize) >= dom.count {
+        return 0;
+    }
+    let st = styles.get(node);
+    let bt = st.border.t.max(0) as i32;
+    let brw = st.border.r.max(0) as i32;
+    let bb = st.border.b.max(0) as i32;
+    let bl = st.border.l.max(0) as i32;
+    let pt = st.padding.t.max(0) as i32;
+    let pr = st.padding.r.max(0) as i32;
+    let pb = st.padding.b.max(0) as i32;
+    let pl = st.padding.l.max(0) as i32;
+    let avail = width.max(1);
+    let shift = indent_extra.max(0);
+    // Used width: an explicit `width` otherwise the containing block, then
+    // clamped by `min-width` / `max-width` (both already in px).
+    let mut used_w = if st.width > 0 {
+        st.width as i32
+    } else {
+        avail
+    };
+    if st.min_width > 0 {
+        used_w = used_w.max(st.min_width as i32);
+    }
+    if st.max_width > 0 {
+        used_w = used_w.min(st.max_width as i32);
+    }
+    // A table shrinks to the width of its columns (`display: table`), so its
+    // border box lines up with the cells instead of spanning the container.
+    if st.width <= 0 && dom.node(node).tag == Tag::Table {
+        let inner = (used_w - bl - brw - pl - pr - shift).max(1);
+        let mut cols = [0i32; MAX_TCOLS];
+        let n = table_columns(dom, styles, node, inner, &mut cols);
+        if n > 0 {
+            let mut sum = 0i32;
+            let mut i = 0usize;
+            while i < n {
+                sum = sum.saturating_add(cols[i]);
+                i += 1;
+            }
+            used_w = sum
+                .saturating_add(bl)
+                .saturating_add(brw)
+                .saturating_add(pl)
+                .saturating_add(pr)
+                .saturating_add(shift);
+        }
+    }
+    let box_w = used_w.clamp(1, avail);
+    // Auto margins distribute the leftover width of the containing block to
+    // the auto sides (both bits set = the usual `margin: 0 auto` centring).
+    let ml = st.margin.l.max(0) as i32;
+    let mr = st.margin.r.max(0) as i32;
+    let mut ox = 0i32;
+    if st.margin_auto != 0 {
+        let edge = box_w.saturating_add(ml).saturating_add(mr);
+        if edge < avail {
+            let leftover = avail - edge;
+            if st.margin_auto & 3 == 3 {
+                ox = leftover / 2;
+            } else if st.margin_auto & 1 != 0 {
+                ox = leftover;
+            }
+        }
+    }
+    let x = x.saturating_add(ox);
+    let content_x = x
+        .saturating_add(bl)
+        .saturating_add(pl)
+        .saturating_add(shift);
+    let content_w = (box_w - bl - brw - pl - pr - shift).max(1);
+    let content_y = y.saturating_add(bt).saturating_add(pt);
+
+    // Background and border boxes go first (children paint on top); their
+    // height is patched once the content height is known.
+    let mut bg_at = usize::MAX;
+    if st.bg_alpha != 0 || st.radius > 0 {
+        let idx = frags.count;
+        frags.push(Frag {
+            rect: Rect {
+                x,
+                y,
+                w: box_w,
+                h: 0,
+            },
+            kind: FragKind::Bg,
+            node,
+            text: Str::EMPTY,
+            img: 0,
+            line_start: false,
+        });
+        if frags.count > idx {
+            bg_at = idx;
+        }
+    }
+    let mut border_at = usize::MAX;
+    if bt > 0 || brw > 0 || bb > 0 || bl > 0 {
+        let idx = frags.count;
+        frags.push(Frag {
+            rect: Rect {
+                x,
+                y,
+                w: box_w,
+                h: 0,
+            },
+            kind: FragKind::Border,
+            node,
+            text: Str::EMPTY,
+            img: 0,
+            line_start: false,
+        });
+        if frags.count > idx {
+            border_at = idx;
+        }
+    }
+
+    // List marker, in the gutter left of the content box.
+    if marker != 0 {
+        let size = if st.font_size > 0 {
+            st.font_size as i32
+        } else {
+            16
+        };
+        let want = if marker == 2 {
+            let mut digits = 1;
+            let mut n = marker_index;
+            while n >= 10 {
+                n /= 10;
+                digits += 1;
+            }
+            (char_px('0', size) * digits).saturating_add(char_px('.', size))
+        } else {
+            char_px('*', size).saturating_add(char_px(' ', size))
+        }
+        .max(8);
+        // Markers hang in the list's padding gutter, just left of the item text
+        // (`list-style-position: outside`) with a small gap before the text.
+        let gap = (want / 4).clamp(3, 6);
+        let mw = want;
+        let mx = (content_x - gap - mw).max(0);
+        let lh = line_h(&st);
+        let rect = Rect {
+            x: mx,
+            y: content_y,
+            w: mw,
+            h: lh,
+        };
+        let num = if marker == 2 {
+            marker_index.clamp(1, 65535) as u16
+        } else {
+            0
+        };
+        frags.push(Frag {
+            rect,
+            kind: FragKind::Marker,
+            node,
+            text: Str::EMPTY,
+            img: num,
+            line_start: true,
+        });
+    }
+
+    let body = if dom.node(node).tag == Tag::Table {
+        content_y.saturating_add(layout_table(
+            dom,
+            styles,
+            frags,
+            node,
+            content_x,
+            content_y,
+            content_w,
+            depth + 1,
+        ))
+    } else {
+        layout_children(dom, styles, frags, node, content_x, content_y, content_w, depth + 1)
+    };
+    let mut content_h = (body - content_y).max(0);
+    // `height` acts as a minimum content height.
+    if st.height > 0 {
+        let min_h = st.height as i32;
+        if min_h > content_h {
+            content_h = min_h;
+        }
+    }
+    let h = (content_h + bt + bb + pt + pb).max(1);
+    if bg_at != usize::MAX && bg_at < frags.count {
+        frags.items[bg_at].rect.h = h;
+    }
+    if border_at != usize::MAX && border_at < frags.count {
+        frags.items[border_at].rect.h = h;
+    }
+    h
+}
+
+// ---------------------------------------------------------------------------
+// Tables
+// ---------------------------------------------------------------------------
+
+/// Cells are only recognised by tag; their `display` value does not have to be
+/// `table-cell`, which keeps the layout independent of the CSS engine's table
+/// support.
+fn is_cell_tag(tag: Tag) -> bool {
+    matches!(tag, Tag::Td | Tag::Th)
+}
+
+/// Collect the rows of a table: `<tr>` children, plus the rows inside
+/// `<thead>`/`<tbody>`/`<tfoot>` wrappers. Returns how many were stored.
+fn table_rows(dom: &Dom, node: u16, rows: &mut [u16; MAX_TROWS]) -> usize {
+    let mut n = 0usize;
+    let mut child = dom.node(node).first;
+    let mut guard = 0usize;
+    while child != NIL && n < MAX_TROWS && guard < MAX_ITER {
+        guard += 1;
+        let cn = dom.node(child);
+        let next = cn.next;
+        if cn.tag == Tag::Tr {
+            rows[n] = child;
+            n += 1;
+        } else if matches!(cn.tag, Tag::Thead | Tag::Tbody | Tag::Tfoot) {
+            let mut r = cn.first;
+            let mut g = 0usize;
+            while r != NIL && n < MAX_TROWS && g < MAX_ITER {
+                g += 1;
+                let rn = dom.node(r);
+                if rn.tag == Tag::Tr {
+                    rows[n] = r;
+                    n += 1;
+                }
+                r = rn.next;
+            }
+        }
+        child = next;
+    }
+    n
+}
+
+/// Sum the advances of all text below `node` (whitespace collapsed) into `acc`,
+/// used to size table columns.
+fn text_run_w(dom: &Dom, styles: &Styles, node: u16, depth: u8, acc: &mut i32) {
+    if depth > MAX_DEPTH || (node as usize) >= dom.count || *acc > 4096 {
+        return;
+    }
+    let n = dom.node(node);
+    if n.is_text {
+        let st = styles.get(node);
+        let size = if st.font_size > 0 {
+            st.font_size as i32
+        } else {
+            16
+        };
+        let bytes = dom.bytes(n.text);
+        let mut i = 0usize;
+        let mut guard = 0usize;
+        let mut space = false;
+        while i < bytes.len() && guard < 8192 && *acc <= 4096 {
+            guard += 1;
+            let (ch, adv) = decode_utf8(bytes, i);
+            if adv == 0 {
+                break;
+            }
+            i += adv;
+            if matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0c') {
+                if !space {
+                    *acc = acc.saturating_add(char_px(' ', size));
+                    space = true;
+                }
+            } else {
+                *acc = acc.saturating_add(char_px(ch, size));
+                space = false;
+            }
+        }
+        return;
+    }
+    let mut child = n.first;
+    let mut guard = 0usize;
+    while child != NIL && guard < MAX_ITER {
+        guard += 1;
+        text_run_w(dom, styles, child, depth + 1, acc);
+        child = dom.node(child).next;
+    }
+}
+
+/// Natural width of a cell: its text plus its own padding and border.
+fn cell_natural_w(dom: &Dom, styles: &Styles, cell: u16, depth: u8) -> i32 {
+    let st = styles.get(cell);
+    let mut w = st.padding.l.max(0) as i32
+        + st.padding.r.max(0) as i32
+        + st.border.l.max(0) as i32
+        + st.border.r.max(0) as i32;
+    text_run_w(dom, styles, cell, depth, &mut w);
+    w.clamp(8, 4096)
+}
+
+/// Width of the longest word below `node` (whitespace collapsed): the width a
+/// column may not shrink below, or the cell's text would spill out of it.
+fn text_run_min_w(dom: &Dom, styles: &Styles, node: u16, depth: u8, acc: &mut i32) {
+    if depth > MAX_DEPTH || (node as usize) >= dom.count {
+        return;
+    }
+    let n = dom.node(node);
+    if n.is_text {
+        let st = styles.get(node);
+        let size = if st.font_size > 0 {
+            st.font_size as i32
+        } else {
+            16
+        };
+        let bytes = dom.bytes(n.text);
+        let mut i = 0usize;
+        let mut guard = 0usize;
+        let mut word = 0i32;
+        while i < bytes.len() && guard < 8192 {
+            guard += 1;
+            let (ch, adv) = decode_utf8(bytes, i);
+            if adv == 0 {
+                break;
+            }
+            i += adv;
+            if matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0c') {
+                if word > *acc {
+                    *acc = word;
+                }
+                word = 0;
+            } else {
+                word = word.saturating_add(char_px(ch, size)).min(4096);
+            }
+        }
+        if word > *acc {
+            *acc = word;
+        }
+        return;
+    }
+    let mut child = n.first;
+    let mut guard = 0usize;
+    while child != NIL && guard < MAX_ITER {
+        guard += 1;
+        text_run_min_w(dom, styles, child, depth + 1, acc);
+        child = dom.node(child).next;
+    }
+}
+
+/// Minimum width of a cell: its longest word plus its own padding and border.
+fn cell_min_w(dom: &Dom, styles: &Styles, cell: u16, depth: u8) -> i32 {
+    let st = styles.get(cell);
+    let mut w = st.padding.l.max(0) as i32
+        + st.padding.r.max(0) as i32
+        + st.border.l.max(0) as i32
+        + st.border.r.max(0) as i32;
+    text_run_min_w(dom, styles, cell, depth, &mut w);
+    w.clamp(8, 4096)
+}
+
+/// Column widths for a table: the natural (max-content) width of every column,
+/// shrunk when the total exceeds `avail`.  Shrinking never takes a column below
+/// its min-content width (longest word + the cell's padding and border) unless
+/// even those do not fit.  Returns the column count (0 when there are no cells).
+fn table_columns(
+    dom: &Dom,
+    styles: &Styles,
+    node: u16,
+    avail: i32,
+    col_w: &mut [i32; MAX_TCOLS],
+) -> usize {
+    let mut rows = [NIL; MAX_TROWS];
+    let nrows = table_rows(dom, node, &mut rows);
+    if nrows == 0 {
+        return 0;
+    }
+    let mut ncols = 0usize;
+    let mut desired = [0i32; MAX_TCOLS];
+    let mut min_w = [0i32; MAX_TCOLS];
+    let mut r = 0usize;
+    while r < nrows {
+        let mut c = 0usize;
+        let mut cell = dom.node(rows[r]).first;
+        let mut guard = 0usize;
+        while cell != NIL && c < MAX_TCOLS && guard < MAX_ITER {
+            guard += 1;
+            let cn = dom.node(cell);
+            let next = cn.next;
+            if !cn.is_text && is_cell_tag(cn.tag) {
+                let w = cell_natural_w(dom, styles, cell, 1);
+                if w > desired[c] {
+                    desired[c] = w;
+                }
+                let mw = cell_min_w(dom, styles, cell, 1);
+                if mw > min_w[c] {
+                    min_w[c] = mw;
+                }
+                c += 1;
+            }
+            cell = next;
+        }
+        if c > ncols {
+            ncols = c;
+        }
+        r += 1;
+    }
+    let mut total = 0i32;
+    let mut total_min = 0i32;
+    let mut c = 0usize;
+    while c < ncols {
+        col_w[c] = desired[c].max(8);
+        if min_w[c] > col_w[c] {
+            min_w[c] = col_w[c];
+        }
+        min_w[c] = min_w[c].max(8);
+        total = total.saturating_add(col_w[c]);
+        total_min = total_min.saturating_add(min_w[c]);
+        c += 1;
+    }
+    if total <= avail {
+        return ncols;
+    }
+    if total_min >= avail {
+        // Not even the longest words fit: proportional shrink of the minima.
+        let mut used = 0i32;
+        let mut c = 0usize;
+        while c < ncols {
+            let w = ((min_w[c] as i64 * avail as i64) / total_min.max(1) as i64) as i32;
+            let left = (avail - used).max(1);
+            let w = w.clamp(8, left);
+            col_w[c] = w;
+            used = used.saturating_add(w);
+            c += 1;
+        }
+        return ncols;
+    }
+    // Give every column its min-content width, then share what is left in
+    // proportion to how much that column still wants.
+    let mut wanted = 0i32;
+    let mut c = 0usize;
+    while c < ncols {
+        wanted = wanted.saturating_add((col_w[c] - min_w[c]).max(0));
+        c += 1;
+    }
+    let room = (avail - total_min).max(0);
+    let mut used = 0i32;
+    let mut c = 0usize;
+    while c < ncols {
+        let want = (col_w[c] - min_w[c]).max(0);
+        let share = if wanted > 0 {
+            ((want as i64 * room as i64) / wanted as i64) as i32
+        } else {
+            0
+        };
+        col_w[c] = min_w[c].saturating_add(share);
+        used = used.saturating_add(col_w[c]);
+        c += 1;
+    }
+    // Rounding leaves a few pixels: hand them to the widest wants, one each.
+    let mut round = 0usize;
+    let mut c = 0usize;
+    while used < avail && round < MAX_TCOLS {
+        if c >= ncols {
+            c = 0;
+        }
+        if col_w[c] < desired[c] {
+            col_w[c] = col_w[c].saturating_add(1);
+            used = used.saturating_add(1);
+        }
+        c += 1;
+        round += 1;
+    }
+    ncols
+}
+
+/// Minimal table layout: one box per `<tr>`, cells side by side in columns
+/// sized from the widest cell of the column (shrunk proportionally when the
+/// natural widths do not fit), and every cell box stretched to the row height.
+/// Returns the content height.
+#[allow(clippy::too_many_arguments)]
+fn layout_table(
+    dom: &Dom,
+    styles: &Styles,
+    frags: &mut FragList,
+    node: u16,
+    x: i32,
+    y: i32,
+    width: i32,
+    depth: u8,
+) -> i32 {
+    if depth > MAX_DEPTH || (node as usize) >= dom.count {
+        return 0;
+    }
+    let avail = width.max(1);
+    let mut rows = [NIL; MAX_TROWS];
+    let nrows = table_rows(dom, node, &mut rows);
+    if nrows == 0 {
+        return 0;
+    }
+    let mut col_w = [0i32; MAX_TCOLS];
+    let ncols = table_columns(dom, styles, node, avail, &mut col_w);
+    if ncols == 0 {
+        return 0;
+    }
+
+    // Lay the cells out row by row, then stretch each cell's background and
+    // border boxes to the final row height.
+    let mut cy = y;
+    let mut r = 0usize;
+    while r < nrows {
+        let row = rows[r];
+        if (row as usize) >= dom.count {
+            r += 1;
+            continue;
+        }
+        let mut cells = [NIL; MAX_TCOLS];
+        let mut starts = [0usize; MAX_TCOLS];
+        let mut ends = [0usize; MAX_TCOLS];
+        let mut ncells = 0usize;
+        let mut row_h = 0i32;
+        let mut cx = x;
+        let mut cell = dom.node(row).first;
+        let mut guard = 0usize;
+        while cell != NIL && ncells < ncols && guard < MAX_ITER {
+            guard += 1;
+            let cn = dom.node(cell);
+            let next = cn.next;
+            if !cn.is_text && is_cell_tag(cn.tag) {
+                let cw = col_w[ncells].max(1);
+                let start = frags.count;
+                let h = layout_block(
+                    dom,
+                    styles,
+                    frags,
+                    cell,
+                    cx,
+                    cy,
+                    cw,
+                    depth + 1,
+                    0,
+                    0,
+                    0,
+                );
+                if h > row_h {
+                    row_h = h;
+                }
+                cells[ncells] = cell;
+                starts[ncells] = start;
+                ends[ncells] = frags.count;
+                ncells += 1;
+                cx = cx.saturating_add(cw);
+            }
+            cell = next;
+        }
+        // Stretch the cell boxes to the row height (shorter cells first).
+        let mut k = 0usize;
+        while k < ncells {
+            let target = cells[k];
+            let end = ends[k].min(frags.count);
+            let mut i = starts[k];
+            while i < end {
+                let f = &mut frags.items[i];
+                if f.node == target && (f.kind == FragKind::Bg || f.kind == FragKind::Border) {
+                    f.rect.h = row_h;
+                }
+                i += 1;
+            }
+            k += 1;
+        }
+        cy = cy.saturating_add(row_h);
+        r += 1;
+    }
+    (cy - y).max(0)
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+
+/// First element that looks like page content, used when there is no `<body>`.
+fn first_content(dom: &Dom) -> u16 {
+    let mut i = 0usize;
+    while i < dom.count {
+        let id = i as u16;
+        let n = dom.node(id);
+        if n.is_element()
+            && matches!(
+                n.tag,
+                Tag::Div
+                    | Tag::Main
+                    | Tag::Section
+                    | Tag::Article
+                    | Tag::P
+                    | Tag::Ul
+                    | Tag::Ol
+                    | Tag::Table
+                    | Tag::Center
+                    | Tag::Pre
+                    | Tag::H1
+                    | Tag::H2
+                    | Tag::H3
+                    | Tag::Body
+            )
+        {
+            return id;
+        }
+        i += 1;
+    }
+    NIL
+}
+
+/// Lay out `dom` into `frags` for a viewport `width` CSS px wide.
+pub fn build(dom: &Dom, styles: &Styles, width: i32, frags: &mut FragList) {
+    frags.clear();
+    if dom.count == 0 || dom.root == NIL || (dom.root as usize) >= dom.count {
+        frags.height = 0;
+        return;
+    }
+    let w = if width > 0 { width } else { 480 };
+    let mut start = dom.find(dom.root, Tag::Body);
+    if start != NIL && (start as usize) >= dom.count {
+        start = NIL;
+    }
+    if start == NIL {
+        start = first_content(dom);
+    }
+    if start == NIL {
+        frags.height = 0;
+        return;
+    }
+    let st = styles.get(start);
+    // The outermost box keeps its own margins (the browser body margin).
+    let ml = st.margin.l.max(0) as i32;
+    let mr = st.margin.r.max(0) as i32;
+    let mt = st.margin.t.max(0) as i32;
+    let mb = st.margin.b.max(0) as i32;
+    let bottom = if dom.node(start).is_text {
+        layout_children(dom, styles, frags, start, 0, 0, w, 0)
+    } else if is_block(st.display) {
+        let sw = (w - ml - mr).max(1);
+        let h = layout_block(dom, styles, frags, start, ml, mt, sw, 0, 0, 0, 0);
+        mt.saturating_add(h).saturating_add(mb)
+    } else if st.display == Display::None {
+        0
+    } else {
+        layout_children(dom, styles, frags, start, 0, 0, w, 0)
+    };
+    frags.height = bottom.max(0);
+}

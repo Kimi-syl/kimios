@@ -1,0 +1,10 @@
+[package]
+name = "imagedec"
+version = "0.1.0"
+edition = "2021"
+description = "Stand-alone validation harness for user/kimi-gui/src/web/image.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 2

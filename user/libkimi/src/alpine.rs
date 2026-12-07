@@ -20,7 +20,20 @@ const REPO: &str = "/disk/alpine/repo.cfg";
 const SYSROOT: &str = "/disk/alpine/root";
 const TMP: &str = "/disk/alpine/pkg.apk";
 const DEFAULT_ROOT: &str = "http://dl-cdn.alpinelinux.org/alpine/latest-stable";
+
+/// Alpine repository architecture token.
+///
+/// The guest binaries we can execute must match the host ABI (see
+/// `kimi_elf.c`), so apkg downloads the package set of the host build:
+/// arm64 devices use `aarch64`, the x86_64 emulator build uses `x86_64`
+/// (Alpine's name for 64-bit x86).  Keeping this tied to the Rust target
+/// means a cross-built APK installs packages its own loader can run.
+#[cfg(target_arch = "aarch64")]
 const ARCH: &str = "aarch64";
+#[cfg(target_arch = "x86_64")]
+const ARCH: &str = "x86_64";
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+compile_error!("apkg supports only aarch64 and x86_64 host builds");
 
 // ---------------------------------------------------------------------------
 // Streaming input
