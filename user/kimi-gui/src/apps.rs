@@ -476,7 +476,9 @@ impl Browser {
     pub fn poll(&mut self) -> bool {
         // Pictures keep arriving after the page is up; each call starts or
         // finishes at most one download so the UI never stalls on an image.
-        let mut dirty = crate::web::engine::engine().step_images();
+        let eng = crate::web::engine::engine();
+        let mut dirty = eng.step_styles().unwrap_or(false);
+        dirty |= eng.step_images();
         if !self.pending {
             return dirty;
         }
@@ -567,6 +569,14 @@ impl Browser {
         self.scroll = 0;
         self.scroll_px = 0;
         let ok = crate::web::engine::engine().render_document(bytes, base, rect.w, rect.h);
+        // Offline pages get their stylesheets applied right here: the disc is
+        // fast and the caller expects a finished frame.  Remote sheets keep
+        // arriving through poll() in the running app.
+        let eng = crate::web::engine::engine();
+        let mut pumped = 0;
+        while pumped < 8 && eng.step_styles() == Some(true) {
+            pumped += 1;
+        }
         self.web_ok = ok;
         if !ok {
             self.set_status("Could not parse the page");
