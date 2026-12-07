@@ -66,6 +66,10 @@ public final class KimiBridge {
      *  detaches). Returns the syscall result (ERROR = -1). */
     public static native long nativePluginTest(String id, int background);
 
+    /** User-Agent for page fetches: a real mobile browser so sites send
+     *  the narrow-screen layout they built for this width. */
+    private static final String BROWSER_UA = "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36 KimiOS/1.0";
+
     // Host services for GUI-thread syscalls. Set by MainActivity on the Java
     // side so the static methods below never need a Context passed through C.
     private static volatile Context appContext;
@@ -214,7 +218,7 @@ public final class KimiBridge {
             c.setConnectTimeout(15000);
             c.setReadTimeout(60000);
             c.setRequestMethod(method);
-            c.setRequestProperty("User-Agent", "KimiOS-libos");
+            c.setRequestProperty("User-Agent", BROWSER_UA);
             for (int i = 0; headerNames != null && i < headerNames.length; i++) {
                 if (headerNames[i] != null && headerNames[i].length() > 0)
                     c.setRequestProperty(headerNames[i], headerValues[i] == null ? "" : headerValues[i]);
@@ -301,7 +305,7 @@ public final class KimiBridge {
                         c.setInstanceFollowRedirects(false);
                         c.setConnectTimeout(30000);
                         c.setReadTimeout(60000);
-                        c.setRequestProperty("User-Agent", "KimiOS-libos");
+                        c.setRequestProperty("User-Agent", BROWSER_UA);
                         StringBuilder ck = new StringBuilder();
                         for (java.util.Map.Entry<String, String> e : jar.entrySet()) {
                             if (ck.length() > 0) ck.append("; ");
