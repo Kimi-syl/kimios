@@ -441,7 +441,12 @@ impl Browser {
             return;
         }
         let dest = crate::web::engine::PAGE_TMP;
-        if !k::fetch_async(target, dest) {
+        // Send the cookie jar's tickets for this host and keep whatever the
+        // response sets: without this a login form can never stay logged in.
+        let mut jar = [0u8; 512];
+        let jn = crate::web::cookies::header(target, &mut jar);
+        let cookie = core::str::from_utf8(&jar[..jn]).unwrap_or("");
+        if !k::fetch_async_ex(target, dest, cookie, crate::web::engine::HDR_TMP) {
             self.set_status("Could not start the request");
             return;
         }
@@ -490,6 +495,18 @@ impl Browser {
                 let n = self.url_len.min(url.len());
                 url[..n].copy_from_slice(&self.url[..n]);
                 let target = core::str::from_utf8(&url[..n]).unwrap_or("");
+                // Keep the tickets this response set before parsing, so a
+                // page that only redirects still updates the jar.
+                {
+                    let mut hb = [0u8; 4096];
+                    let hn = crate::web::engine::read_local(
+                        crate::web::engine::HDR_TMP,
+                        &mut hb,
+                    );
+                    if hn > 0 && crate::web::cookies::store_from(target, &hb[..hn]) > 0 {
+                        crate::web::cookies::save();
+                    }
+                }
                 let ok =
                     crate::web::engine::engine().render_document(&buf[..got], target, rect.w, rect.h);
                 self.web_ok = ok;

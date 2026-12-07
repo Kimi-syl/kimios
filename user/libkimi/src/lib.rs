@@ -666,6 +666,27 @@ pub fn fetch_progress(out: &mut [u64; 3]) -> bool {
     syscall3(SYS_FETCH_PROGRESS, out.as_mut_ptr() as u64, 0, 0) != ERROR
 }
 
+/// Async HTTP(S) GET with a `Cookie` request header and a response-header
+/// capture file. `hdrs_out` (a `/disk/...` path, or "" for none) receives
+/// `STATUS <code>` plus every response header, which is how the browser keeps
+/// a cookie jar for pages it navigated to.
+pub fn fetch_async_ex(url: &str, dest: &str, cookie: &str, hdrs_out: &str) -> bool {
+    #[repr(C)]
+    struct Req {
+        up: u64, ul: u64,
+        dp: u64, dl: u64,
+        cp: u64, cl: u64,
+        hp: u64, hl: u64,
+    }
+    let req = Req {
+        up: url.as_ptr() as u64, ul: url.len() as u64,
+        dp: dest.as_ptr() as u64, dl: dest.len() as u64,
+        cp: cookie.as_ptr() as u64, cl: cookie.len() as u64,
+        hp: hdrs_out.as_ptr() as u64, hl: hdrs_out.len() as u64,
+    };
+    syscall3(SYS_FETCH_ASYNC_EX, &req as *const _ as u64, 0, 0) != ERROR
+}
+
 /// Authenticated HTTPS GET of `url` -> `/disk/...` dest with a Bearer token.
 /// Returns bytes written or None. Host-only (Java does the TLS + header).
 pub fn fetch_auth(url: &str, dest: &str, key: &str) -> Option<u64> {
@@ -901,6 +922,8 @@ pub const SYS_FETCH_POST: u64 = 62;
 /// optional redirect following (used by the VRoid Hub license flow).
 pub const SYS_FETCH_EX: u64 = 63;
 pub const SYS_WIN32_RUN: u64 = 64;
+/// Async GET with a cookie header and response-header capture. Host-only.
+pub const SYS_FETCH_ASYNC_EX: u64 = 65;
 
 /// Instant UI-element snapshot from the host accessibility layer (Android
 /// AccessibilityService). Writes a text snapshot into `out`; returns the byte

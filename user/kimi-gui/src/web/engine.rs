@@ -793,7 +793,7 @@ fn contains_word_ci(haystack: &str, needle: &str) -> bool {
 /// Where downloaded stylesheets land (one file, reused).
 const CSS_TMP: &str = "/disk/tmp/web_style.css";
 /// Response headers of the last request, used to harvest `Set-Cookie`.
-const HDR_TMP: &str = "/disk/tmp/web_hdrs.txt";
+pub const HDR_TMP: &str = "/disk/tmp/web_hdrs.txt";
 
 /// `<link rel=stylesheet>` hrefs plus the node they belong to.
 const MAX_SHEETS: usize = 6;

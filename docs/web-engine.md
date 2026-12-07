@@ -97,12 +97,24 @@ control (hidden inputs take no room) and `paint.rs` draws the boxes.
   `Content-Type: application/x-www-form-urlencoded`.
 * `local_path` ignores any `?query`/`#fragment`, so a form on a local page can
   submit to another local file (`tools/host/pages/form_submit.html`).
+* Tapping a control goes through `browser_touch_up` → `engine.field_at` →
+  `activate_field`: a text field keeps `Browser::field_focus` set so the OSK
+  stays up (the shell asks `field_hit` before closing it), ENTER submits, and a
+  checkbox/radio/select toggles and re-lays out in place.
 
 Cookies live in `web/cookies.rs`: a fixed 24-entry jar persisted to
 `/disk/web_cookies.txt`, matched by host (a leading dot matches subdomains),
 sent as a `Cookie` header on page/stylesheet/image fetches and updated from
 `Set-Cookie` in the response headers. There is no path, expiry or Secure
 handling, and the jar is shared by every site.
+
+Page navigation uses the asynchronous fetch (`k::fetch_async_ex`, SYS 65),
+which takes the jar's header for the target host and a capture file
+(`/disk/tmp/web_hdrs.txt`); `Browser::poll` feeds that file back into the jar as
+soon as the transfer finishes. Java follows redirects by hand
+(`setInstanceFollowRedirects(false)`, up to 6 hops) so each hop's `Set-Cookie`
+is captured and re-sent — with `HttpURLConnection`'s built-in redirect the 302's
+cookies are invisible and a login can never survive a redirect.
 
 ## Limits (fixed, no allocator)
 

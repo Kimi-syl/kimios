@@ -71,6 +71,7 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
 static jclass g_bridge;
 static jmethodID g_fetch_async_mid, g_fetch_progress_mid, g_fetch_auth_mid, g_fetch_hdr_mid, g_fetch_post_mid;
 static jmethodID g_fetch_ex_mid;
+static jmethodID g_fetch_async_ex_mid;
 static jmethodID g_fetch_mid, g_local_time_mid, g_location_mid, g_open_url_mid,
                  g_audio_mid, g_audio_query_mid, g_import_mid,
                  g_sysinfo_mid, g_proclist_mid;
@@ -683,6 +684,52 @@ static uint64_t fs_fetch_async(const char *url, const char *dest) {
     gui_done(env, attached);
     return 0;
 }
+// SYS 65: async download with a cookie header and a response-header capture.
+struct fetch_async_ex_req {
+    uint64_t url_ptr, url_len;
+    uint64_t dest_ptr, dest_len;
+    uint64_t cookie_ptr, cookie_len;
+    uint64_t hdr_ptr, hdr_len;
+};
+
+static uint64_t fs_fetch_async_ex(uint64_t a0) {
+    struct fetch_async_ex_req *rq = (struct fetch_async_ex_req *)(uintptr_t)a0;
+    char url[1024], dest[512], cookie[1024], hdr[512], p[512], hp[512];
+    if (!rq) return ERROR;
+    if (!str_arg(rq->url_ptr, rq->url_len, url, sizeof url)) return ERROR;
+    if (!str_arg(rq->dest_ptr, rq->dest_len, dest, sizeof dest)) return ERROR;
+    cookie[0] = '\0';
+    if (rq->cookie_len && !str_arg(rq->cookie_ptr, rq->cookie_len, cookie, sizeof cookie)) return ERROR;
+    hdr[0] = '\0';
+    if (rq->hdr_len && !str_arg(rq->hdr_ptr, rq->hdr_len, hdr, sizeof hdr)) return ERROR;
+    if (strncmp(dest, "/disk/", 6)) return ERROR;
+    if (!safe_rel(dest + 6)) return ERROR;
+    disk_path(dest + 6, p, sizeof p);
+    hp[0] = '\0';
+    if (hdr[0]) {
+        if (strncmp(hdr, "/disk/", 6)) return ERROR;
+        if (!safe_rel(hdr + 6)) return ERROR;
+        disk_path(hdr + 6, hp, sizeof hp);
+    }
+    if (!g_bridge || !g_fetch_async_ex_mid) return ERROR;
+    LOG("fetchAsyncEx url='%s' dest='%s' cookie=%ds hdr='%s'", url, p,
+        (int)strlen(cookie), hp);
+    int attached = 0; JNIEnv *env = gui_env(&attached);
+    if (!env) return ERROR;
+    jstring ju = (*env)->NewStringUTF(env, url);
+    jstring jd = (*env)->NewStringUTF(env, p);
+    jstring jc = cookie[0] ? (*env)->NewStringUTF(env, cookie) : NULL;
+    jstring jh = hp[0] ? (*env)->NewStringUTF(env, hp) : NULL;
+    if (!(*env)->ExceptionCheck(env))
+        (*env)->CallStaticLongMethod(env, g_bridge, g_fetch_async_ex_mid, ju, jd, jc, jh);
+    if (ju) (*env)->DeleteLocalRef(env, ju);
+    if (jd) (*env)->DeleteLocalRef(env, jd);
+    if (jc) (*env)->DeleteLocalRef(env, jc);
+    if (jh) (*env)->DeleteLocalRef(env, jh);
+    gui_done(env, attached);
+    return 0;
+}
+
 // SYS 58: write [done,total,state] into u64[3] at a0.
 static uint64_t fs_fetch_progress(uint64_t a0) {
     if (!g_bridge || !g_fetch_progress_mid) return ERROR;
@@ -1492,6 +1539,7 @@ uint64_t kimi_host_syscall(uint64_t n, uint64_t a0, uint64_t a1, uint64_t a2, ui
     }
     case 63: return fs_fetch_ex(a0, a1, a2); // SYS_FETCH_EX
     case 64: return fs_win32_run(a0);        // SYS_WIN32_RUN
+    case 65: return fs_fetch_async_ex(a0);   // SYS_FETCH_ASYNC_EX
     default: LOG("unhandled syscall %llu", (unsigned long long)n); return ERROR;
     }
 }
@@ -1516,6 +1564,7 @@ Java_com_kimios_libos_KimiBridge_nativeInit(JNIEnv *env, jclass cls, jstring fil
         g_bridge = (jclass)(*env)->NewGlobalRef(env, local);
         g_fetch_mid       = (*env)->GetStaticMethodID(env, g_bridge, "nativeFetchUrl",  "(Ljava/lang/String;Ljava/lang/String;)J");
         g_fetch_async_mid = (*env)->GetStaticMethodID(env, g_bridge, "nativeFetchAsync","(Ljava/lang/String;Ljava/lang/String;)J");
+        g_fetch_async_ex_mid = (*env)->GetStaticMethodID(env, g_bridge, "nativeFetchAsyncEx","(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)J");
         g_fetch_auth_mid = (*env)->GetStaticMethodID(env, g_bridge, "nativeFetchAuth","(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)J");
     g_fetch_hdr_mid = (*env)->GetStaticMethodID(env, g_bridge, "nativeFetchHdr","(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)J");
         g_fetch_post_mid = (*env)->GetStaticMethodID(env, g_bridge, "nativeFetchPost","(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)J");

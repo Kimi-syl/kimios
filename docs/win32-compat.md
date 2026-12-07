@@ -547,15 +547,21 @@ tools/win32/run_host_tests.sh
 ```
 
 builds `bin/host` from the same core, cross builds the fixtures with
-`x86_64-w64-mingw32-gcc`, and asserts output plus exit codes for 21 test groups
-(49 checks) covering hello, hello with relocations, arguments, exit codes, guest
+`x86_64-w64-mingw32-gcc`, and asserts output plus exit codes for 31 test groups
+(72 checks) covering hello, hello with relocations, arguments, exit codes, guest
 files, kernel32 file/console APIs, directory enumeration, raw
 `GetCommandLineA`/`WriteFile`, the printf formatter, CRT startup with `atexit`
 and `getenv`, heap/VirtualAlloc/time, a loopback TCP echo of 64 KiB across
 `send`/`recv`/`select`/`ioctlsocket`, `getaddrinfo`, a winsock import resolved
-purely by ordinal, `SetStdHandle`/`GetStdHandle`, a guest `SIGSEGV`, and both
-missing-import diagnostics. `KIMI_WIN32_BLOCK_BASE=1` forces the rebase path;
-`KIMI_WIN32_DEBUG=1` traces the loader.
+purely by ordinal, `SetStdHandle`/`GetStdHandle`, a guest `SIGSEGV`, both
+missing-import diagnostics, two threads incrementing one interlocked counter,
+`WaitForMultipleObjects` ordering/`WAIT_ALL`/timeout and auto-reset events, SRW
+locks with a condition variable, reverse-order `atexit`, `_s` overrun rejection
+with handler and `errno`, `FormatMessageA` on a system error plus `LocalFree`,
+`BCryptGenRandom` distinct outputs, `MoveFileExW` replace/`ERROR_ALREADY_EXISTS`,
+`LoadLibraryExW` known/unknown modules, and toolhelp module enumeration.
+`KIMI_WIN32_BLOCK_BASE=1` forces the rebase path; `KIMI_WIN32_DEBUG=1` traces the
+loader.
 
 ## Limitations
 
@@ -565,23 +571,37 @@ missing-import diagnostics. `KIMI_WIN32_BLOCK_BASE=1` forces the rebase path;
   JIT; the loader returns `KIMI_W32_ERR_UNSUP` there instead of crashing.
 * One guest at a time: the loader keeps its state in a single process-wide
   context, so `kimi_win32_run` is not reentrant. Serialize calls from Java.
-* No guest DLL loading: imports must come from kernel32/msvcrt/UCRT/ws2, and
-  `LoadLibraryA` only resolves those synthetic handles.
+* No guest DLL loading: imports must come from kernel32/msvcrt/UCRT/ws2/bcrypt,
+  and `LoadLibraryExA/W` only resolves those synthetic handles.
 * Winsock covers the blocking BSD-usable surface. There is no `WSAAsyncSelect`,
   no overlapped I/O or completion ports, no `WSARecv`/`WSASend` scatter-gather,
   no raw sockets and no IPv6 socket-option tuning beyond what the host passes
   through; `WSAIoctl` returns `WSAENOTSUP` for anything except `FIONBIO` and
   `FIONREAD`. `select` is limited to 64 sockets per set, like the Windows one.
-* No threads (`CreateThread`, `_beginthreadex` returns 0) and therefore no
-  real synchronization primitives; critical sections are no-ops, which is safe
-  only because the guest is single-threaded.
-* No SEH or C++ exceptions: `__C_specific_handler` reports "continue search"
-  and frames are not unwound. A MinGW program that relies on `__try/__except`
-  will not recover; a C++ program that throws is unsupported.
+* No threads are created on behalf of guest DLLs and there is no thread
+  suspension (`CREATE_SUSPENDED` fails with `ERROR_CALL_NOT_IMPLEMENTED`), no
+  `SetThreadContext`, no fibers and no thread pooling. `ExitProcess` from a
+  worker thread cannot forcibly terminate other workers; they are detached
+  after a bounded grace period. Named kernel objects (events, mutexes,
+  semaphores) are not implemented.
+* No SEH or C++ exceptions: `__C_specific_handler` reports "continue search",
+  `RtlLookupFunctionEntry` returns NULL (no `.pdata` parsing), `RtlVirtualUnwind`
+  unwinds a leaf frame only and `RtlUnwindEx` performs just the terminal restore.
+  A MinGW program that relies on `__try/__except` will not recover; a C++
+  program that throws is unsupported.
 * No GUI subsystem, no window APIs, no `user32`/`gdi32`; the loader rejects
   non-console subsystems up front.
-* No `CreateProcess`/`ShellExecute`, no pipes or console redirection objects,
-  no handles inheritance.
+* No `CreateProcess`/`ShellExecute`, no pipes or console redirection objects
+  (`PeekNamedPipe` reports `ERROR_INVALID_HANDLE` for every handle this layer
+  creates), no handle inheritance.
+* No TLS, no certificate store and no certificate-chain validation: `crypt32`,
+  the security crypto API set, `iphlpapi` and `sspicli` resolve their names but
+  fail with `ERROR_CALL_NOT_IMPLEMENTED` (or NULL). A TLS client such as
+  `curl.exe` can load and reach its own error path, not a fake session.
+* Toolhelp module enumeration is synthetic: it lists the exe and only the shimmed
+  modules, with fabricated base addresses and a fixed `System32` path, because
+  there is no real module list. Snapshot process enumeration returns just the
+  current process.
 * Static TLS index 0 only (no `TlsAlloc` for the image's own TLS via PE TLS
   directory indices beyond the first slot); `TlsAlloc` slots work for
   `TlsGetValue`/`TlsSetValue`.

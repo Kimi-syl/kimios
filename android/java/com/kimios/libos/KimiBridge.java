@@ -261,20 +261,89 @@ public final class KimiBridge {
 
     /** Start a background HTTP(S) GET -> file, updating dlDone/dlTotal. */
     public static long nativeFetchAsync(String url, String dest) {
+        return nativeFetchAsyncEx(url, dest, null, null);
+    }
+
+    /** Same as {@link #nativeFetchAsync(String,String)} but sends `cookie` (a
+     *  ready-to-use `a=1; b=2` header, or null) and, when `headerFile` is not
+     *  null, writes every response header of every hop to it so the guest can
+     *  keep a cookie jar. Redirects are followed by hand because
+     *  HttpURLConnection hides the 302's Set-Cookie otherwise. */
+    public static long nativeFetchAsyncEx(final String url, final String dest,
+                                          final String cookie, final String headerFile) {
         dlDone = 0; dlTotal = 0; dlState = 1;
         final String u = url, d = dest;
         new Thread(new Runnable() {
             @Override public void run() {
+                java.io.FileWriter hw = null;
                 try {
                     java.io.File f = new java.io.File(d);
                     java.io.File parent = f.getParentFile();
                     if (parent != null) parent.mkdirs();
-                    java.net.HttpURLConnection c = (java.net.HttpURLConnection) new java.net.URL(u).openConnection();
-                    c.setInstanceFollowRedirects(true);
-                    c.setConnectTimeout(30000);
-                    c.setReadTimeout(60000);
-                    c.setRequestProperty("User-Agent", "KimiOS-libos");
-                    int code = c.getResponseCode();
+                    if (headerFile != null) {
+                        try { hw = new java.io.FileWriter(headerFile, false); }
+                        catch (Throwable ignored) { hw = null; }
+                    }
+                    // Tickets the server hands us along the chain, in order.
+                    java.util.LinkedHashMap<String, String> jar =
+                        new java.util.LinkedHashMap<String, String>();
+                    if (cookie != null) {
+                        for (String part : cookie.split(";")) {
+                            int eq = part.indexOf('=');
+                            if (eq > 0) jar.put(part.substring(0, eq).trim(), part.substring(eq + 1).trim());
+                        }
+                    }
+                    String cur = u;
+                    int code = 0;
+                    java.net.HttpURLConnection c = null;
+                    for (int hop = 0; hop < 6; hop++) {
+                        c = (java.net.HttpURLConnection) new java.net.URL(cur).openConnection();
+                        c.setInstanceFollowRedirects(false);
+                        c.setConnectTimeout(30000);
+                        c.setReadTimeout(60000);
+                        c.setRequestProperty("User-Agent", "KimiOS-libos");
+                        StringBuilder ck = new StringBuilder();
+                        for (java.util.Map.Entry<String, String> e : jar.entrySet()) {
+                            if (ck.length() > 0) ck.append("; ");
+                            ck.append(e.getKey()).append('=').append(e.getValue());
+                        }
+                        if (ck.length() > 0) c.setRequestProperty("Cookie", ck.toString());
+                        code = c.getResponseCode();
+                        // Absorb this hop's cookies before deciding what to do.
+                        java.util.List<String> sc = c.getHeaderFields().get("Set-Cookie");
+                        if (sc != null) for (String v : sc) {
+                            int semi = v.indexOf(';');
+                            String pair = semi >= 0 ? v.substring(0, semi) : v;
+                            int eq = pair.indexOf('=');
+                            if (eq > 0) {
+                                String cn = pair.substring(0, eq).trim();
+                                String cv = pair.substring(eq + 1).trim();
+                                if (cv.length() == 0) jar.remove(cn);
+                                else jar.put(cn, cv);
+                            }
+                        }
+                        if (hw != null) {
+                            hw.write("STATUS " + code + "\n");
+                            hw.write("X-Kimi-Hop " + hop + " " + cur + "\n");
+                            for (java.util.Map.Entry<String, java.util.List<String>> e
+                                 : c.getHeaderFields().entrySet()) {
+                                if (e.getKey() == null) continue;
+                                for (String v : e.getValue())
+                                    hw.write(e.getKey() + ": " + v + "\n");
+                            }
+                            hw.flush();
+                        }
+                        String loc = c.getHeaderField("Location");
+                        if (code >= 300 && code < 400 && loc != null && hop < 5) {
+                            java.net.URL base = new java.net.URL(cur);
+                            cur = new java.net.URL(base, loc).toString();
+                            c.disconnect();
+                            continue;
+                        }
+                        break;
+                    }
+                    if (hw != null) { hw.close(); hw = null; }
+                    if (c == null) throw new java.io.IOException("no response");
                     if (code < 200 || code >= 300) {
                         // Report the status back through dlTotal (negative) so the
                         // guest can say "HTTP 404 not found" instead of guessing.
@@ -296,6 +365,8 @@ public final class KimiBridge {
                 } catch (Throwable e) {
                     android.util.Log.e("KimiOS", "asyncFetch[" + u + "]: " + e);
                     dlState = 3;
+                } finally {
+                    try { if (hw != null) hw.close(); } catch (Throwable ignored) { }
                 }
             }
         }, "kimi-dl").start();
