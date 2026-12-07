@@ -65,8 +65,9 @@ user, so no allocator or locking is needed.
   `https://`), keeps 8 history entries and drives Back/Forward/Reload.
 * Network pages are fetched **asynchronously** (`k::fetch_async` +
   `k::fetch_progress`), so the 60 s HTTP timeout can never freeze the GUI
-  thread; `Browser::poll()` is called once per second from the main loop and
-  renders the page when the download completes.
+  thread; `Browser::poll()` runs on **every frame** (not once a second) so the
+  page, its queued stylesheets and its images all make progress independently,
+  and it renders the page as soon as the download completes.
 * Local pages (`file:///...`, `/disk/...`) are read directly and synchronously.
 * Dragging scrolls the page (`browser_touch_move` → `set_scroll_px`), a tap that
   moved less than 12 px is treated as a click and resolved with
@@ -78,6 +79,24 @@ user, so no allocator or locking is needed.
   (`Browser::field_focus`); while it is set, typed bytes go to the engine
   instead of the address bar, Backspace deletes and Enter submits the form the
   control belongs to. A tap on a submit button submits directly.
+
+* An empty tab is a start page, not an empty box: it offers six large tap
+  targets (`WEB_START` — Hacker News, Wikipedia, MDN, CNN Lite, DuckDuckGo,
+  example.com) inside the content rect, and tapping one navigates there.
+* The last successfully loaded address is written to `/disk/web_last.txt`
+  (`history_changed`) and is filled into the address bar at launch, so the app
+  resumes where you left off. It is never fetched automatically: opening the
+  Browser starts no network request of its own. A `/disk/web_boot.txt` URL
+  still wins over it and is deleted once consumed.
+* Page, stylesheet and image requests announce a mobile Chrome `User-Agent`
+  (`KimiBridge.BROWSER_UA`), because servers hand a 440 px viewport the desktop
+  layout when the client looks unknown — Wikipedia served its Vector skin,
+  whose grid page container pushed the article below a 1100 px sidebar. The
+  VRoid and geolocation API calls keep the plain app agent.
+* URL joining follows the browser rules: absolute URLs pass through, `//host/x`
+  becomes `https://host/x`, `/path` joins against `scheme://host` (without
+  doubling the slash) or against `/disk` for local documents, and
+  `resolve_url`/`local_path` strip `?query`/`#fragment` before touching disk.
 
 ## Forms and cookies
 
