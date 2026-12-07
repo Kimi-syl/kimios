@@ -30,6 +30,27 @@
 
 use super::{Dom, Frag, FragKind, FragList, Image, ImageStore, Rect, Styles};
 
+/// True when `node` or one of its ancestors is `position: fixed` / `sticky`.
+///
+/// Layout places those boxes in viewport coordinates, so the painter must not
+/// add the scroll offset to them or to anything nested inside them.
+fn in_pinned_subtree(dom: &Dom, styles: &Styles, node: u16) -> bool {
+    let mut cur = node;
+    let mut guard = 0u32;
+    while cur != crate::web::NIL && guard < 256 {
+        let s = styles.get(cur);
+        if s.position == 3 || s.position == 4 {
+            return true;
+        }
+        if cur == dom.root {
+            break;
+        }
+        cur = dom.node(cur).parent;
+        guard += 1;
+    }
+    false
+}
+
 pub fn draw(
     screen: &crate::draw::Screen,
     dom: &Dom,
@@ -59,6 +80,14 @@ pub fn draw(
         let frag = frags.items[i];
         i += 1;
         let st = styles.get(frag.node);
+        // `fixed` and `sticky` boxes are laid out in viewport coordinates, so
+        // they must ignore the scroll offset — and so must everything inside
+        // them, because the whole subtree moves with the pinned box.
+        let oy = if in_pinned_subtree(dom, styles, frag.node) {
+            content.y as i64
+        } else {
+            oy
+        };
         match frag.kind {
             FragKind::Bg => {
                 if st.bg_alpha == 0 {
@@ -511,7 +540,7 @@ fn draw_field(
             }
             if kind == super::CTL_PASSWORD {
                 // One asterisk per character: never show the value itself.
-                let mut buf = [b'*'; 64];
+                let buf = [b'*'; 64];
                 let mut n = 0usize;
                 for _ in text.chars() {
                     if n >= buf.len() {

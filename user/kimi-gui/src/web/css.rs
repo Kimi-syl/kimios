@@ -13,15 +13,33 @@
 //! `name`, `value`, `type`, `width`, `height`, `checked`) and support `[a]`,
 //! `[a=v]`, `[a~=v]`, `[a^=v]`, `[a$=v]`, `[a*=v]`, `[a|=v]` plus the ` i`
 //! case-insensitive flag and optional quotes; any attribute the parser drops is
-//! treated as absent. Pseudo classes are ignored (the element matches), pseudo
-//! elements and `:not()` drop the rule. `@import`/`@charset` are skipped,
-//! `@media`/`@font-face`/other at-rules are skipped with brace matching.
+//! treated as absent. Pseudo classes are matched against the state the DOM
+//! carries: `:link` needs an `<a>` with an `href`, `:checked` the `checked`
+//! attribute, `:enabled` a form control, `:root` the `<html>` element;
+//! `:first-child`/`:last-child`/`:only-child`/`:nth-child()`(`odd`/`even`/small
+//! integers only)/`-of-type` use real sibling position and `:not()` accepts one
+//! simple selector. Rules whose selector needs any other state (`:visited`,
+//! `:hover`, `:active`, `:focus`, `:target`, `:disabled`, `:required`, ...)
+//! never match, and pseudo elements, `:is()`/`:where()`/`:has()` and the
+//! sibling combinators `+`/`~` drop the rule. `@import`/`@charset` are skipped,
+//! `@font-face`/`@keyframes`/other at-rules are skipped with brace matching;
+//! `@media` bodies are filtered against the logical viewport (`MEDIA_VW` x
+//! `MEDIA_VH`), so a desktop-only block does not apply on this device and
+//! `@supports` bodies are kept.
 //!
 //! Percentages of the containing block for `width`/`height` are kept apart in
 //! `Style::width_pct`/`height_pct` so layout can resolve them; percentages of
 //! the containing block elsewhere (margin, padding, border, radius) are stored
 //! as 0; percentages of the parent font size (`font-size`, `line-height`) are
 //! resolved during the cascade.
+//!
+//! The value keywords `inherit`, `initial`, `unset` and `revert` keep the
+//! ordinary property slot: `apply_keywords` copies the parent's computed value
+//! for `inherit` and the node's UA base value for the other three. `cursor`
+//! is parsed into `Style::cursor` (an inert id: nothing paints a cursor) with
+//! `!important` handling, and `pointer-events` goes into `Style::pointer`,
+//! inherited by descendants, which [`Styles::clickable`] exposes for engine hit
+//! testing.
 
 use super::{
     parse_color, Align, Decl, Display, Dom, Edges, Node, Prop, Rule, Selector, Sheet, Str, Style,
@@ -29,7 +47,7 @@ use super::{
 };
 
 /// Number of slots in the per-property cascade (all `Prop` variants fit).
-const NPROPS: usize = 32;
+const NPROPS: usize = 37;
 
 /// Declarations buffered per selector before they are split into rules. A
 /// single CSS block can hold many longhands once shorthands are expanded
@@ -37,6 +55,42 @@ const NPROPS: usize = 32;
 /// and RULE_DECLS is only 8, so overflow continues in extra rules rather
 /// than being dropped.
 const MAX_DECLS: usize = 32;
+
+/// `Node::flags` bit the HTML parser sets for `hidden` or
+/// `aria-hidden="true"`. Those nodes are never painted, like a `[hidden]`
+/// user agent rule (`display: none`) would do.
+pub const FLAG_ATTR_HIDDEN: u8 = 1 << 5;
+
+// ---------------------------------------------------------------------------
+// Visibility-only declarations
+// ---------------------------------------------------------------------------
+//
+// `visibility`, `opacity`, `transform`, far off-screen `left`/`right` offsets
+// and `text-indent` are not part of `Prop`: they do not paint, they decide
+// whether the box exists at all. The cascade tracks them in separate slots and
+// `compute` mirrors a "hidden" verdict with `display: none`, which the layout
+// pass already skips (taking the whole subtree with it).
+
+/// Visibility channels tracked by [`Cascade`].
+const NHIDE: usize = 6;
+const HIDE_VIS: usize = 0;
+const HIDE_OPACITY: usize = 1;
+const HIDE_TRANSFORM: usize = 2;
+const HIDE_OFFSET: usize = 3;
+const HIDE_INDENT: usize = 4;
+const HIDE_CLIP: usize = 5;
+
+/// Hide declarations ride inside rule `Decl`s as
+/// `Decl { prop: Prop::Unknown, val: Val::Px(HIDE_BASE + ch * 4 + kind) }`.
+const HIDE_BASE: i16 = 1000;
+
+/// Hide verdicts.
+const HIDE_OFF: u8 = 0;
+const HIDE_ON: u8 = 1;
+/// Hidden only when the element is the first child of `<body>` (a right-hand
+/// drawer parked at `translateX(100%)`; the same offset anywhere else is a
+/// normal layout technique).
+const HIDE_ON_FIRST_CHILD: u8 = 2;
 
 // ---------------------------------------------------------------------------
 // Keyword table (`Val::Kw`)
@@ -83,6 +137,42 @@ pub const KW_MEDIUM: u8 = 37;
 pub const KW_THICK: u8 = 38;
 pub const KW_SMALLER: u8 = 39;
 pub const KW_LARGER: u8 = 40;
+// `position` values (stored in `Style::position` as 0..4).
+pub const KW_STATIC: u8 = 41;
+pub const KW_RELATIVE: u8 = 42;
+pub const KW_ABSOLUTE: u8 = 43;
+pub const KW_FIXED: u8 = 44;
+pub const KW_STICKY: u8 = 45;
+
+// Logical viewport the style sheets are filtered for. The engine renders into
+// a 480x800 framebuffer minus its chrome and calls `compute_ctx` with the
+// defaults `440, 504`; media queries are evaluated against that same box at
+// parse time so desktop-only blocks do not apply on this device.
+pub const MEDIA_VW: i32 = 440;
+pub const MEDIA_VH: i32 = 504;
+
+// `pointer-events` values (stored in `Style::pointer`).
+pub const POINTER_AUTO: u8 = 0;
+pub const POINTER_NONE: u8 = 1;
+pub const POINTER_ALL: u8 = 2;
+
+// `cursor` ids. Inert documentation: nothing paints a cursor in this engine,
+// but the cascade keeps the author value exactly like a browser would.
+pub const CURSOR_AUTO: u8 = 0;
+pub const CURSOR_DEFAULT: u8 = 1;
+pub const CURSOR_URL: u8 = 2;
+pub const CURSOR_ZOOM_IN: u8 = 3;
+pub const CURSOR_ZOOM_OUT: u8 = 4;
+pub const CURSOR_PROGRESS: u8 = 5;
+pub const CURSOR_GRAB: u8 = 6;
+pub const CURSOR_GRABBING: u8 = 7;
+pub const CURSOR_HELP: u8 = 8;
+pub const CURSOR_WAIT: u8 = 9;
+pub const CURSOR_MOVE: u8 = 10;
+pub const CURSOR_NONE: u8 = 11;
+pub const CURSOR_NOT_ALLOWED: u8 = 12;
+pub const CURSOR_CROSSHAIR: u8 = 13;
+pub const CURSOR_POINTER: u8 = 14;
 
 /// Keyword code for a CSS identifier, used in `Val::Kw`.
 pub fn keyword(name: &str) -> Option<u8> {
@@ -134,6 +224,11 @@ pub fn keyword(name: &str) -> Option<u8> {
         b"thick" => KW_THICK,
         b"smaller" => KW_SMALLER,
         b"larger" => KW_LARGER,
+        b"static" => KW_STATIC,
+        b"relative" => KW_RELATIVE,
+        b"absolute" => KW_ABSOLUTE,
+        b"fixed" => KW_FIXED,
+        b"sticky" => KW_STICKY,
         _ => return None,
     })
 }
@@ -221,13 +316,24 @@ pub fn inline_style(src: &str, out: &mut Style) -> bool {
 
 /// [`inline_style`] with an explicit viewport for `vw`/`vh` values.
 pub fn inline_style_vp(src: &str, out: &mut Style, vw: i32, vh: i32) -> bool {
+    // No parent style is available through this entry point, so `inherit`
+    // resolves against the style the node already has.
+    let cur = *out;
+    inline_apply(src, out, &cur, &cur, vw, vh)
+}
+
+/// Apply a node's inline `style=""` declarations on top of the rule cascade.
+/// `parent` and `base` resolve `inherit` / `initial`; inline declarations
+/// always outrank the rules because their cascade is applied afterwards.
+fn inline_apply(src: &str, s: &mut Style, parent: &Style, base: &Style, vw: i32, vh: i32) -> bool {
     let mut casc = Cascade::new();
     parse_inline(src.as_bytes(), &mut casc);
-    if !casc.any() {
+    if !casc.any() && !casc.cursor.set && !casc.pointer.set {
         return false;
     }
-    let base = out.font_size.max(1);
-    casc.apply(out, base, vw, vh);
+    let base_fs = s.font_size.max(1);
+    casc.apply(s, base_fs, vw, vh);
+    apply_keywords(s, &casc, parent, base);
     true
 }
 
@@ -356,7 +462,10 @@ pub fn default_style(tag: Tag, parent: Style) -> Style {
             s.list = if tag == Tag::Ol { 2 } else { 1 };
         }
         Tag::Li => {
-            s.list = if parent.list == 2 { 2 } else { 1 };
+            // Mirror the parent list so `list-style-type: none` on the list
+            // (0) also clears the item's own list type instead of forcing a
+            // disc onto every item.
+            s.list = parent.list;
             s.indent = 0;
         }
         Tag::Pre => {
@@ -524,6 +633,9 @@ pub fn compute_ctx(dom: &Dom, sheet: &Sheet, styles: &mut Styles, vw: i32, vh: i
         };
         if !node.is_text {
             apply_hints(dom, &node, &mut s);
+            // UA base this node started from: `initial` / `unset` copy fields
+            // back out of it (empty for non-inherited properties).
+            let ua_base = s;
             let mut casc = Cascade::new();
             let mut r = 0usize;
             while r < sheet.count && r < MAX_RULES {
@@ -532,21 +644,54 @@ pub fn compute_ctx(dom: &Dom, sheet: &Sheet, styles: &mut Styles, vw: i32, vh: i
                     let nd = (rule.ndecl as usize).min(RULE_DECLS);
                     let mut d = 0usize;
                     while d < nd {
-                        casc.offer(
-                            rule.decls[d].prop,
-                            rule.decls[d].val,
-                            rule.sel.specificity,
-                            rule.order,
-                        );
+                        let decl = rule.decls[d];
+                        if decl.prop == Prop::Unknown {
+                            // A visibility-only declaration carried in the rule.
+                            if let Some((ch, kind)) = hide_decl(decl.val) {
+                                casc.offer_hide(ch, kind, rule.sel.specificity, rule.order);
+                            }
+                        } else {
+                            casc.offer(decl.prop, decl.val, rule.sel.specificity, rule.order);
+                        }
                         d += 1;
                     }
                 }
                 r += 1;
             }
             casc.apply(&mut s, parent_style.font_size.max(1), vw, vh);
+            // `inherit` / `initial` need the parent's computed style, which is
+            // final by now because the walk is top-down.
+            apply_keywords(&mut s, &casc, &parent_style, &ua_base);
             if !node.style.is_empty() {
-                inline_style_vp(dom.str(node.style), &mut s, vw, vh);
+                inline_apply(dom.str(node.style), &mut s, &parent_style, &ua_base, vw, vh);
             }
+            // Visibility-only declarations decide whether the box exists at
+            // all. Mirroring them with `display: none` is what layout already
+            // honours (it skips the whole subtree).
+            let mut hid = false;
+            let mut ch = 0usize;
+            while ch < NHIDE {
+                let h = casc.hide[ch];
+                if h.set && hide_kind_on(dom, id, ch, h.kind) {
+                    hid = true;
+                }
+                ch += 1;
+            }
+            if !node.style.is_empty() {
+                // An inline declaration outranks any rule.
+                match inline_hide(dom, id, &node) {
+                    INLINE_HIDDEN => hid = true,
+                    INLINE_VISIBLE => hid = false,
+                    _ => {}
+                }
+            }
+            // `hidden` / `aria-hidden="true"` is the user agent hide and cannot
+            // be overridden by CSS, exactly like `[hidden] { display: none }`
+            // with the attribute rule winning over visibility.
+            if node.flags & FLAG_ATTR_HIDDEN != 0 {
+                hid = true;
+            }
+            s.hidden = hid;
             // A table cell does not inherit the page's text alignment: browsers
             // let `<center>` (or `body { text-align:center }`) centre the table
             // box itself, not the text inside its cells.
@@ -562,7 +707,7 @@ pub fn compute_ctx(dom: &Dom, sheet: &Sheet, styles: &mut Styles, vw: i32, vh: i
                 }
             }
         }
-        if hidden {
+        if hidden || s.hidden {
             s.display = Display::None;
         }
         s.link = if node.tag == Tag::A { id } else { parent_style.link };
@@ -570,6 +715,41 @@ pub fn compute_ctx(dom: &Dom, sheet: &Sheet, styles: &mut Styles, vw: i32, vh: i
         i += 1;
     }
     adaptive_text(dom, styles);
+}
+
+impl Styles {
+    /// `false` when the node (or an ancestor) declared `pointer-events: none`,
+    /// i.e. engine hit testing must not activate links or form fields there.
+    pub fn clickable(&self, node: u16) -> bool {
+        self.get(node).pointer != POINTER_NONE
+    }
+}
+
+/// Result of the inline `style=""` visibility scan.
+const INLINE_NONE: u8 = 0;
+const INLINE_VISIBLE: u8 = 1;
+const INLINE_HIDDEN: u8 = 2;
+
+/// Resolve the node's inline `style=""` visibility-only declarations with the
+/// node in hand (the "first child of body" right-drawer test needs it).
+/// Returns [`INLINE_HIDDEN`], [`INLINE_VISIBLE`] when an inline declaration
+/// overrides the rules, or [`INLINE_NONE`] when the attribute does not speak
+/// about visibility at all.
+fn inline_hide(dom: &Dom, id: u16, node: &Node) -> u8 {
+    let mut casc = Cascade::new();
+    parse_inline(dom.bytes(node.style), &mut casc);
+    if !casc.hide_any() {
+        return INLINE_NONE;
+    }
+    let mut ch = 0usize;
+    while ch < NHIDE {
+        let h = casc.hide[ch];
+        if h.set && hide_kind_on(dom, id, ch, h.kind) {
+            return INLINE_HIDDEN;
+        }
+        ch += 1;
+    }
+    INLINE_VISIBLE
 }
 
 /// Default page canvas when nothing opaque covers it: the engine's dark
@@ -657,7 +837,49 @@ struct Cascade {
     spec: [u16; NPROPS],
     ord: [u16; NPROPS],
     has: [bool; NPROPS],
+    hide: [HideState; NHIDE],
+    /// Winning `pointer-events` declaration.
+    pointer: KeywordState,
+    /// Winning `cursor` declaration (inert).
+    cursor: KeywordState,
 }
+
+/// Winning declaration of one non-`Prop` keyword property (`cursor`,
+/// `pointer-events`). `!important` declarations beat every normal one and the
+/// last of them wins; among normal declarations specificity and then source
+/// order decide.
+#[derive(Clone, Copy)]
+struct KeywordState {
+    set: bool,
+    kind: u8,
+    spec: u16,
+    ord: u16,
+    important: bool,
+}
+
+const KEYWORD_STATE_EMPTY: KeywordState = KeywordState {
+    set: false,
+    kind: 0,
+    spec: 0,
+    ord: 0,
+    important: false,
+};
+
+/// Winning visibility-only declaration of one [`Cascade`] channel.
+#[derive(Clone, Copy)]
+struct HideState {
+    set: bool,
+    kind: u8,
+    spec: u16,
+    ord: u16,
+}
+
+const HIDE_STATE_EMPTY: HideState = HideState {
+    set: false,
+    kind: HIDE_OFF,
+    spec: 0,
+    ord: 0,
+};
 
 impl Cascade {
     fn new() -> Self {
@@ -666,7 +888,75 @@ impl Cascade {
             spec: [0; NPROPS],
             ord: [0; NPROPS],
             has: [false; NPROPS],
+            hide: [HIDE_STATE_EMPTY; NHIDE],
+            pointer: KEYWORD_STATE_EMPTY,
+            cursor: KEYWORD_STATE_EMPTY,
         }
+    }
+
+    /// Offer a `keyword-kind` declaration (`cursor`, `pointer-events`).
+    /// `!important` beats every normal declaration; the last `!important`
+    /// wins, otherwise specificity and source order decide.
+    fn offer_key(&mut self, which: u8, kind: u8, spec: u16, order: u16, important: bool) {
+        let cur = if which == 0 {
+            self.cursor
+        } else {
+            self.pointer
+        };
+        let win = if !cur.set {
+            true
+        } else if important != cur.important {
+            important
+        } else {
+            spec > cur.spec || (spec == cur.spec && order >= cur.ord)
+        };
+        if !win {
+            return;
+        }
+        let st = KeywordState {
+            set: true,
+            kind,
+            spec,
+            ord: order,
+            important,
+        };
+        if which == 0 {
+            self.cursor = st;
+        } else {
+            self.pointer = st;
+        }
+    }
+
+    /// Offer a visibility-only declaration. Same precedence rule as
+    /// [`Cascade::offer`]: higher specificity wins, equal specificity means
+    /// the later declaration wins (an inline `visibility: visible` therefore
+    /// overrides a rule, but a rule cannot resurrect an attribute-hidden node).
+    fn offer_hide(&mut self, ch: usize, kind: u8, spec: u16, order: u16) {
+        if ch >= NHIDE {
+            return;
+        }
+        let cur = self.hide[ch];
+        if !cur.set || spec > cur.spec || (spec == cur.spec && order >= cur.ord) {
+            self.hide[ch] = HideState {
+                set: true,
+                kind,
+                spec,
+                ord: order,
+            };
+        }
+    }
+
+    /// `true` when any visibility-only declaration was seen (even one that
+    /// turned hiding back off, such as `visibility: visible`).
+    fn hide_any(&self) -> bool {
+        let mut ch = 0usize;
+        while ch < NHIDE {
+            if self.hide[ch].set {
+                return true;
+            }
+            ch += 1;
+        }
+        false
     }
 
     fn offer(&mut self, prop: Prop, val: Val, spec: u16, order: u16) {
@@ -710,7 +1000,7 @@ impl Cascade {
     }
 }
 
-const ALL_PROPS: [Prop; 30] = [
+const ALL_PROPS: [Prop; 35] = [
     Prop::Unknown,
     Prop::Color,
     Prop::BgColor,
@@ -741,9 +1031,16 @@ const ALL_PROPS: [Prop; 30] = [
     Prop::Height,
     Prop::MaxWidth,
     Prop::MinWidth,
+    // Out-of-flow positioning. Applied after the box properties so layout sees
+    // the final flow box alongside the offsets.
+    Prop::Position,
+    Prop::Top,
+    Prop::Right,
+    Prop::Bottom,
+    Prop::Left,
 ];
 
-const APPLY_ORDER: [Prop; 27] = [
+const APPLY_ORDER: [Prop; 32] = [
     Prop::Display,
     Prop::Color,
     Prop::BgColor,
@@ -771,6 +1068,11 @@ const APPLY_ORDER: [Prop; 27] = [
     Prop::Height,
     Prop::MaxWidth,
     Prop::MinWidth,
+    Prop::Position,
+    Prop::Top,
+    Prop::Right,
+    Prop::Bottom,
+    Prop::Left,
 ];
 
 fn apply_val(s: &mut Style, prop: Prop, val: Val, base_fs: i16, vw: i32, vh: i32) {
@@ -966,6 +1268,47 @@ fn apply_val(s: &mut Style, prop: Prop, val: Val, base_fs: i16, vw: i32, vh: i32
         },
         Prop::MaxWidth => s.max_width = box_px(val, fs, vw, vh),
         Prop::MinWidth => s.min_width = box_px(val, fs, vw, vh),
+        Prop::Position => {
+            if let Val::Kw(k) = val {
+                s.position = match k {
+                    KW_RELATIVE => 1,
+                    KW_ABSOLUTE => 2,
+                    KW_FIXED => 3,
+                    KW_STICKY => 4,
+                    _ => 0,
+                };
+            }
+        }
+        Prop::Top | Prop::Right | Prop::Bottom | Prop::Left => {
+            let i = match prop {
+                Prop::Top => 0,
+                Prop::Right => 1,
+                Prop::Bottom => 2,
+                _ => 3,
+            };
+            let bit = 1u8 << i;
+            match val {
+                // `auto` keeps the side out of the layout equations.
+                Val::None => {
+                    s.inset_auto |= bit;
+                    s.inset_pct &= !bit;
+                }
+                // Percentages are stored in the `i16` slot and flagged so
+                // layout resolves them against the containing block.
+                Val::Pct(p) => {
+                    s.inset[i] = p.clamp(-4096, 4096);
+                    s.inset_pct |= bit;
+                    s.inset_auto &= !bit;
+                }
+                _ => {
+                    if let Some(px) = len_px(val, fs, vw, vh) {
+                        s.inset[i] = clamp_range(px, -1_000, 1_000);
+                        s.inset_auto &= !bit;
+                        s.inset_pct &= !bit;
+                    }
+                }
+            }
+        }
         // Shorthands are expanded while parsing; they never reach this table.
         Prop::Margin | Prop::Padding | Prop::Unknown => {}
     }
@@ -1115,6 +1458,7 @@ fn match_selector(dom: &Dom, id: u16, sel: &Selector) -> bool {
     }
     if !compound_matches(
         dom,
+        id,
         &node,
         sel.tag,
         sel.id,
@@ -1133,6 +1477,7 @@ fn match_selector(dom: &Dom, id: u16, sel: &Selector) -> bool {
             if !pn.is_text
                 && compound_matches(
                     dom,
+                    p,
                     &pn,
                     sel.anc_tag,
                     sel.anc_id,
@@ -1154,6 +1499,7 @@ fn match_selector(dom: &Dom, id: u16, sel: &Selector) -> bool {
         !pn.is_text
             && compound_matches(
                 dom,
+                p,
                 &pn,
                 sel.anc_tag,
                 sel.anc_id,
@@ -1165,16 +1511,17 @@ fn match_selector(dom: &Dom, id: u16, sel: &Selector) -> bool {
 
 fn compound_matches(
     dom: &Dom,
+    id: u16,
     node: &Node,
     tag: Tag,
-    id: Str,
+    idv: Str,
     classes: &[Str; 3],
     nclass: u8,
 ) -> bool {
     if tag != Tag::Other && node.tag != tag {
         return false;
     }
-    if !id.is_empty() && !str_eq(dom, node.id, id) {
+    if !idv.is_empty() && !str_eq(dom, node.id, idv) {
         return false;
     }
     let n = (nclass as usize).min(3);
@@ -1183,6 +1530,10 @@ fn compound_matches(
         let entry = dom.bytes(classes[k]);
         let hit = if entry.first() == Some(&b'[') {
             attr_sel_matches(dom, node, classes[k])
+        } else if starts_ci(entry, b":not(") {
+            not_sel_matches(dom, id, node, entry)
+        } else if entry.first() == Some(&b':') {
+            pseudo_sel_matches(dom, id, node, entry)
         } else {
             class_list_has(dom, node.class, classes[k])
         };
@@ -1192,6 +1543,423 @@ fn compound_matches(
         k += 1;
     }
     true
+}
+
+/// Pseudo-classes that describe state this DOM cannot carry. They must never
+/// match: `a:visited { color: grey }` would otherwise grey out every link.
+fn is_never_pseudo(name: &[u8]) -> bool {
+    const NEVER: [&[u8]; 24] = [
+        b"visited",
+        b"hover",
+        b"active",
+        b"focus",
+        b"focus-visible",
+        b"focus-within",
+        b"target",
+        b"disabled",
+        b"invalid",
+        b"valid",
+        b"required",
+        b"optional",
+        b"placeholder-shown",
+        b"read-only",
+        b"read-write",
+        b"default",
+        b"indeterminate",
+        b"fullscreen",
+        b"popover-open",
+        b"user-invalid",
+        b"user-valid",
+        b"autofill",
+        b"defined",
+        b"open",
+    ];
+    let mut k = 0usize;
+    while k < NEVER.len() {
+        if name.eq_ignore_ascii_case(NEVER[k]) {
+            return true;
+        }
+        k += 1;
+    }
+    false
+}
+
+/// Match one pseudo-class token, stored as its raw source span `:name` or
+/// `:name(arg)`.
+fn pseudo_sel_matches(dom: &Dom, id: u16, node: &Node, tok: &[u8]) -> bool {
+    if tok.len() < 2 || tok[0] != b':' {
+        return false;
+    }
+    let mut i = 1usize;
+    let ns = i;
+    while i < tok.len() && tok[i] != b'(' {
+        i += 1;
+    }
+    let name = &tok[ns..i];
+    let mut arg: &[u8] = b"";
+    if i < tok.len() && tok[i] == b'(' {
+        let a0 = i + 1;
+        let mut e = tok.len();
+        if e > a0 && tok[e - 1] == b')' {
+            e -= 1;
+        }
+        arg = &tok[a0..e];
+    }
+    if name.eq_ignore_ascii_case(b"link") || name.eq_ignore_ascii_case(b"any-link") {
+        return node.tag == Tag::A && !node.href.is_empty();
+    }
+    if name.eq_ignore_ascii_case(b"root") {
+        return node.tag == Tag::Html || node.parent == NIL;
+    }
+    if name.eq_ignore_ascii_case(b"checked") {
+        return node.checked;
+    }
+    if name.eq_ignore_ascii_case(b"enabled") {
+        return matches!(
+            node.tag,
+            Tag::Input | Tag::Button | Tag::Select | Tag::Textarea | Tag::Option
+        );
+    }
+    if name.eq_ignore_ascii_case(b"empty") {
+        return node.first == NIL;
+    }
+    if is_never_pseudo(name) {
+        return false;
+    }
+    let of_type = name.eq_ignore_ascii_case(b"first-of-type")
+        || name.eq_ignore_ascii_case(b"last-of-type")
+        || name.eq_ignore_ascii_case(b"only-of-type")
+        || name.eq_ignore_ascii_case(b"nth-of-type")
+        || name.eq_ignore_ascii_case(b"nth-last-of-type");
+    let (pos, count) = sibling_pos(dom, id, of_type);
+    if name.eq_ignore_ascii_case(b"first-child") || name.eq_ignore_ascii_case(b"first-of-type") {
+        return pos == 1;
+    }
+    if name.eq_ignore_ascii_case(b"last-child") || name.eq_ignore_ascii_case(b"last-of-type") {
+        return count > 0 && pos == count;
+    }
+    if name.eq_ignore_ascii_case(b"only-child") || name.eq_ignore_ascii_case(b"only-of-type") {
+        return count == 1;
+    }
+    if name.eq_ignore_ascii_case(b"nth-child") || name.eq_ignore_ascii_case(b"nth-of-type")
+        || name.eq_ignore_ascii_case(b"nth-last-child")
+        || name.eq_ignore_ascii_case(b"nth-last-of-type")
+    {
+        let from_end = name.eq_ignore_ascii_case(b"nth-last-child")
+            || name.eq_ignore_ascii_case(b"nth-last-of-type");
+        let p = if from_end { count - pos + 1 } else { pos };
+        return nth_matches(arg, p);
+    }
+    // Any other pseudo-class is kept matching (zero specificity) rather than
+    // silently dropping the whole rule.
+    true
+}
+
+/// `:not(<simple>)`: matches when the simple selector argument does NOT match.
+/// The argument subset mirrors a compound: a tag, `.class`, `#id`, `[attr]`
+/// (presence only) and a single pseudo-class such as `:focus`.
+fn not_sel_matches(dom: &Dom, id: u16, node: &Node, tok: &[u8]) -> bool {
+    let arg = not_arg(tok);
+    if arg.is_empty() {
+        return false;
+    }
+    !simple_sel_matches(dom, id, node, arg)
+}
+
+/// Extract the argument of `:not(...)` from its stored token.
+fn not_arg(tok: &[u8]) -> &[u8] {
+    let mut i = 0usize;
+    while i < tok.len() && tok[i] != b'(' {
+        i += 1;
+    }
+    if i >= tok.len() {
+        return b"";
+    }
+    let a0 = i + 1;
+    let mut e = tok.len();
+    if e > a0 && tok[e - 1] == b')' {
+        e -= 1;
+    }
+    if a0 <= e {
+        trim_bytes(&tok[a0..e])
+    } else {
+        b""
+    }
+}
+
+/// Match one simple selector (no combinators) against a node.
+fn simple_sel_matches(dom: &Dom, id: u16, node: &Node, t: &[u8]) -> bool {
+    let mut x = t;
+    if !x.is_empty() && x[0] == b'*' {
+        x = &x[1..];
+    } else if !x.is_empty() && is_ident_start(x[0]) {
+        let mut i = 0usize;
+        while i < x.len() && is_ident_char(x[i]) {
+            i += 1;
+        }
+        let tag = Tag::parse(&x[..i]);
+        if tag == Tag::Other || node.tag != tag {
+            return false;
+        }
+        x = &x[i..];
+    }
+    let mut i = 0usize;
+    while i < x.len() {
+        let c = x[i];
+        if c == b'.' {
+            i += 1;
+            let st = i;
+            while i < x.len() && is_ident_char(x[i]) {
+                i += 1;
+            }
+            if i == st || !class_bytes_has(dom, node.class, &x[st..i]) {
+                return false;
+            }
+        } else if c == b'#' {
+            i += 1;
+            let st = i;
+            while i < x.len() && is_ident_char(x[i]) {
+                i += 1;
+            }
+            if i == st {
+                return false;
+            }
+            let nb = dom.bytes(node.id);
+            if nb.is_empty() || nb != &x[st..i] {
+                return false;
+            }
+        } else if c == b'[' {
+            let st = i;
+            let mut depth = 0i32;
+            while i < x.len() {
+                if x[i] == b'[' {
+                    depth += 1;
+                } else if x[i] == b']' {
+                    depth -= 1;
+                    i += 1;
+                    if depth == 0 {
+                        break;
+                    }
+                    continue;
+                }
+                i += 1;
+            }
+            if !attr_bytes_present(node, &x[st..i]) {
+                return false;
+            }
+        } else if c == b':' {
+            let st = i;
+            i += 1;
+            if i < x.len() && x[i] == b':' {
+                return false;
+            }
+            while i < x.len() && is_ident_char(x[i]) {
+                i += 1;
+            }
+            if i < x.len() && x[i] == b'(' {
+                let mut depth = 0i32;
+                while i < x.len() {
+                    if x[i] == b'(' {
+                        depth += 1;
+                    } else if x[i] == b')' {
+                        depth -= 1;
+                        i += 1;
+                        if depth == 0 {
+                            break;
+                        }
+                        continue;
+                    }
+                    i += 1;
+                }
+            }
+            if !pseudo_sel_matches(dom, id, node, &x[st..i]) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// Class presence without an arena `Str` (the argument is raw source bytes).
+fn class_bytes_has(dom: &Dom, class: Str, name: &[u8]) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let b = dom.bytes(class);
+    let mut i = 0usize;
+    while i < b.len() {
+        while i < b.len() && is_space_byte(b[i]) {
+            i += 1;
+        }
+        let st = i;
+        while i < b.len() && !is_space_byte(b[i]) {
+            i += 1;
+        }
+        if i > st && b[st..i] == *name {
+            return true;
+        }
+    }
+    false
+}
+
+/// Attribute presence for the attributes the parser stores on `Node`.
+/// Unknown attribute names report presence so `:not([unknown])` keeps the
+/// conservative "does not match" behaviour of older builds.
+fn attr_bytes_present(node: &Node, tok: &[u8]) -> bool {
+    let mut s = 1usize;
+    let mut e = tok.len();
+    if e > s && tok[e - 1] == b']' {
+        e -= 1;
+    }
+    while s < e && !is_ident_start(tok[s]) {
+        s += 1;
+    }
+    let mut k = s;
+    while k < e && (is_ident_char(tok[k]) || tok[k] == b'*') {
+        k += 1;
+    }
+    let name = &tok[s..k];
+    if name.is_empty() {
+        return true;
+    }
+    // Operators (`=`, `~=`, `*=`) are not evaluated; the value part is ignored.
+    if k < e && tok[k] == b'=' {
+        return true;
+    }
+    if name.eq_ignore_ascii_case(b"id") {
+        return !node.id.is_empty();
+    }
+    if name.eq_ignore_ascii_case(b"class") {
+        return !node.class.is_empty();
+    }
+    if name.eq_ignore_ascii_case(b"style") {
+        return !node.style.is_empty();
+    }
+    if name.eq_ignore_ascii_case(b"href") {
+        return !node.href.is_empty();
+    }
+    if name.eq_ignore_ascii_case(b"src") {
+        return !node.src.is_empty();
+    }
+    if name.eq_ignore_ascii_case(b"alt") {
+        return !node.alt.is_empty();
+    }
+    if name.eq_ignore_ascii_case(b"name") {
+        return !node.name.is_empty();
+    }
+    if name.eq_ignore_ascii_case(b"value") {
+        return !node.value.is_empty();
+    }
+    if name.eq_ignore_ascii_case(b"type") {
+        return !node.kind.is_empty();
+    }
+    if name.eq_ignore_ascii_case(b"width") {
+        return node.width > 0;
+    }
+    if name.eq_ignore_ascii_case(b"height") {
+        return node.height > 0;
+    }
+    if name.eq_ignore_ascii_case(b"checked") {
+        return node.checked;
+    }
+    if name.eq_ignore_ascii_case(b"hidden") {
+        return node.flags & FLAG_ATTR_HIDDEN != 0;
+    }
+    true
+}
+
+/// 1-based position among the element siblings and the sibling count. With
+/// `same_tag` only siblings with the same tag are counted (`-of-type` forms).
+fn sibling_pos(dom: &Dom, id: u16, same_tag: bool) -> (i32, i32) {
+    let node = *dom.node(id);
+    if node.parent == NIL || (node.parent as usize) >= dom.count {
+        return (1, 1);
+    }
+    let parent = *dom.node(node.parent);
+    let mut c = parent.first;
+    let mut pos = 0i32;
+    let mut count = 0i32;
+    let mut guard = 0usize;
+    while c != NIL && (c as usize) < dom.count && guard < 9100 {
+        let sib = *dom.node(c);
+        if !sib.is_text && (!same_tag || sib.tag == node.tag) {
+            count = count.saturating_add(1);
+            if c == id {
+                pos = count;
+            }
+        }
+        c = sib.next;
+        guard += 1;
+    }
+    (pos, count)
+}
+
+/// `:nth-child(an+b)` argument match, with `odd`/`even`/plain integers.
+fn nth_matches(expr: &[u8], pos: i32) -> bool {
+    if pos < 1 || expr.is_empty() {
+        return false;
+    }
+    let mut buf = [0u8; 16];
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < expr.len() && n < buf.len() {
+        let ch = expr[i];
+        if !is_space_byte(ch) {
+            buf[n] = ch.to_ascii_lowercase();
+            n += 1;
+        }
+        i += 1;
+    }
+    let b = &buf[..n];
+    if b == b"odd" {
+        return pos % 2 == 1;
+    }
+    if b == b"even" {
+        return pos % 2 == 0;
+    }
+    let mut i = 0usize;
+    let mut sign = 1i32;
+    if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+        if b[i] == b'-' {
+            sign = -1;
+        }
+        i += 1;
+    }
+    let mut a = 0i32;
+    let mut saw_digit = false;
+    while i < b.len() && b[i].is_ascii_digit() {
+        a = a.saturating_mul(10).saturating_add((b[i] - b'0') as i32);
+        saw_digit = true;
+        i += 1;
+    }
+    if i < b.len() && b[i] == b'n' {
+        i += 1;
+        let av = if saw_digit { sign * a } else { sign };
+        let mut bs = 1i32;
+        if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+            if b[i] == b'-' {
+                bs = -1;
+            }
+            i += 1;
+        }
+        let mut bb = 0i32;
+        while i < b.len() && b[i].is_ascii_digit() {
+            bb = bb.saturating_mul(10).saturating_add((b[i] - b'0') as i32);
+            i += 1;
+        }
+        let off = bs * bb;
+        if av == 0 {
+            return pos == off;
+        }
+        let d = pos - off;
+        return d % av == 0 && d / av >= 0;
+    }
+    if !saw_digit || i != b.len() {
+        return false;
+    }
+    pos == sign * a
 }
 
 fn str_eq(dom: &Dom, a: Str, b: Str) -> bool {
@@ -1648,16 +2416,32 @@ fn parse_decls(
             j += 1;
         }
         let (vs, ve) = trim_range(src, vs, j);
+        let raw_end = ve;
         let (vs, ve) = strip_important(src, vs, ve);
         if pe > ps && ve > vs {
+            let important = ve != raw_end;
             let mut tmp = Cascade::new();
-            parse_declaration(&src[ps..pe], &src[vs..ve], 0, 0, &mut tmp);
+            parse_declaration(&src[ps..pe], &src[vs..ve], 0, 0, important, &mut tmp);
             for &p in ALL_PROPS.iter() {
                 let k = p as usize;
                 if k < NPROPS && tmp.has[k] && n < MAX_DECLS {
                     decls[n] = Decl { prop: p, val: tmp.vals[k] };
                     n += 1;
                 }
+            }
+            // Visibility-only declarations ride along as Unknown + encoded Px;
+            // compute re-derives the channel and applies the node context.
+            let mut ch = 0usize;
+            while ch < NHIDE {
+                let h = tmp.hide[ch];
+                if h.set && n < MAX_DECLS {
+                    decls[n] = Decl {
+                        prop: Prop::Unknown,
+                        val: Val::Px(HIDE_BASE + (ch as i16) * 4 + h.kind as i16),
+                    };
+                    n += 1;
+                }
+                ch += 1;
             }
         }
         i = j;
@@ -1720,9 +2504,11 @@ fn parse_inline(src: &[u8], casc: &mut Cascade) {
             j += 1;
         }
         let (vs, ve) = trim_range(src, vs, j);
+        let raw_end = ve;
         let (vs, ve) = strip_important(src, vs, ve);
         if pe > ps && ve > vs {
-            parse_declaration(&src[ps..pe], &src[vs..ve], 1, order, casc);
+            let important = ve != raw_end;
+            parse_declaration(&src[ps..pe], &src[vs..ve], 1, order, important, casc);
             order = order.saturating_add(1);
         }
         i = j;
@@ -1732,8 +2518,680 @@ fn parse_inline(src: &[u8], casc: &mut Cascade) {
     }
 }
 
-fn parse_declaration(name: &[u8], value: &[u8], spec: u16, order: u16, c: &mut Cascade) {
+// ---------------------------------------------------------------------------
+// Visibility-only declarations
+// ---------------------------------------------------------------------------
+
+/// Parse one declaration that decides whether the box is painted at all.
+/// Returns `(channel, kind)`: `HIDE_OFF` explicitly turns hiding back on (an
+/// author `visibility: visible`, `opacity: .5`, `transform: rotate(...)`), so
+/// the caller must record it rather than skip it.
+fn parse_hide(name: &[u8], value: &[u8]) -> Option<(usize, u8)> {
+    if name.eq_ignore_ascii_case(b"visibility") {
+        let t = trim_bytes(value);
+        if t.eq_ignore_ascii_case(b"hidden") || t.eq_ignore_ascii_case(b"collapse") {
+            return Some((HIDE_VIS, HIDE_ON));
+        }
+        if t.eq_ignore_ascii_case(b"visible") {
+            return Some((HIDE_VIS, HIDE_OFF));
+        }
+        return None;
+    }
+    if name.eq_ignore_ascii_case(b"opacity") {
+        let t = trim_bytes(value);
+        if t.is_empty() {
+            return None;
+        }
+        let (h, used) = parse_num(t)?;
+        let tail = trim_bytes(&t[used..]);
+        if !tail.is_empty() && tail != b"%" {
+            return None;
+        }
+        // Only a literal zero makes the box invisible.
+        return Some((HIDE_OPACITY, if h == 0 { HIDE_ON } else { HIDE_OFF }));
+    }
+    if name.eq_ignore_ascii_case(b"transform") {
+        return Some((HIDE_TRANSFORM, transform_kind(value)));
+    }
+    if name.eq_ignore_ascii_case(b"left")
+        || name.eq_ignore_ascii_case(b"right")
+        || name.eq_ignore_ascii_case(b"top")
+        || name.eq_ignore_ascii_case(b"bottom")
+    {
+        // Only the off-canvas trick (`left: -9999px`) is a visibility hint.
+        // An ordinary offset MUST fall through to `Prop::Left`/`Right`/... or
+        // absolutely positioned boxes would never move (layout bug report).
+        if far_offset_value(value) == HIDE_ON {
+            return Some((HIDE_OFFSET, HIDE_ON));
+        }
+        return None;
+    }
+    if name.eq_ignore_ascii_case(b"text-indent") {
+        return Some((HIDE_INDENT, far_offset_value(value)));
+    }
+    // `clip` / `clip-path` that leave an empty rectangle paint nothing: this is
+    // the classic "screen reader only" pattern
+    // (`position:absolute; clip:rect(1px,1px,1px,1px)`), so the box is hidden
+    // exactly like `visibility: hidden`.
+    if name.eq_ignore_ascii_case(b"clip") {
+        let t = trim_bytes(value);
+        if t.is_empty() || t.eq_ignore_ascii_case(b"auto") {
+            return Some((HIDE_CLIP, HIDE_OFF));
+        }
+        let hidden = starts_ci(t, b"rect(") && clip_rect_empty(t);
+        return Some((HIDE_CLIP, if hidden { HIDE_ON } else { HIDE_OFF }));
+    }
+    if name.eq_ignore_ascii_case(b"clip-path") {
+        let t = trim_bytes(value);
+        if t.eq_ignore_ascii_case(b"none") {
+            return Some((HIDE_CLIP, HIDE_OFF));
+        }
+        let hidden = starts_ci(t, b"inset(") && clip_inset_empty(t);
+        return Some((HIDE_CLIP, if hidden { HIDE_ON } else { HIDE_OFF }));
+    }
+    None
+}
+
+/// `rect(top, right, bottom, left)`: true when the rectangle is empty, i.e.
+/// `top >= bottom` or `left >= right`. `auto` sides stay unconstrained.
+fn clip_rect_empty(value: &[u8]) -> bool {
+    let a0 = 5usize;
+    let mut e = value.len();
+    while e > a0 && value[e - 1] != b')' {
+        e -= 1;
+    }
+    let mut nums = [-1i32; 4];
+    let mut n = 0usize;
+    let mut i = a0;
+    while i < e && n < 4 {
+        while i < e && (is_space_byte(value[i]) || value[i] == b',') {
+            i += 1;
+        }
+        if i >= e {
+            break;
+        }
+        if starts_ci(&value[i..], b"auto") {
+            nums[n] = -1;
+            n += 1;
+            i += 4;
+            continue;
+        }
+        let (h, used) = match parse_num(&value[i..e]) {
+            Some(v) => v,
+            None => break,
+        };
+        nums[n] = h / 100;
+        n += 1;
+        i += used;
+        // Skip the unit suffix.
+        while i < e && (value[i] == b'%' || value[i].is_ascii_alphabetic()) {
+            i += 1;
+        }
+    }
+    if n == 0 {
+        return false;
+    }
+    let top = if nums[0] >= 0 { nums[0] } else { -1 };
+    let right = if n > 1 && nums[1] >= 0 { nums[1] } else { -1 };
+    let bottom = if n > 2 && nums[2] >= 0 { nums[2] } else { -1 };
+    let left = if n > 3 && nums[3] >= 0 { nums[3] } else { -1 };
+    if top >= 0 && bottom >= 0 && top >= bottom {
+        return true;
+    }
+    if left >= 0 && right >= 0 && left >= right {
+        return true;
+    }
+    false
+}
+
+/// `inset(50%)` (and anything that collapses both axes) hides the box.
+fn clip_inset_empty(value: &[u8]) -> bool {
+    let a0 = 6usize;
+    let mut e = value.len();
+    while e > a0 && value[e - 1] != b')' {
+        e -= 1;
+    }
+    let mut pct = [0i32; 4];
+    let mut known = [false; 4];
+    let mut n = 0usize;
+    let mut i = a0;
+    while i < e && n < 4 {
+        while i < e && (is_space_byte(value[i]) || value[i] == b',') {
+            i += 1;
+        }
+        if i >= e {
+            break;
+        }
+        if starts_ci(&value[i..], b"auto") {
+            i += 4;
+            n += 1;
+            continue;
+        }
+        let (h, used) = match parse_num(&value[i..e]) {
+            Some(v) => v,
+            None => break,
+        };
+        i += used;
+        let mut is_pct = false;
+        while i < e && value[i].is_ascii_alphabetic() {
+            if value[i] == b'%' {
+                is_pct = true;
+            }
+            i += 1;
+        }
+        if i < e && value[i] == b'%' {
+            is_pct = true;
+            i += 1;
+        }
+        if is_pct {
+            pct[n] = h / 100;
+            known[n] = true;
+        }
+        n += 1;
+    }
+    if n == 0 || !known[0] {
+        return false;
+    }
+    let top = pct[0];
+    let bottom = if n > 2 && known[2] { pct[2] } else { top };
+    top >= 50 && bottom >= 50
+}
+
+/// `translate`/`translateX`/`translate3d` with a far percentage offset hides
+/// the box. Pixel translates never do, so `translateX(2px)` stays visible.
+fn transform_kind(value: &[u8]) -> u8 {
+    let v = trim_bytes(value);
+    if v.is_empty() || v.eq_ignore_ascii_case(b"none") {
+        return HIDE_OFF;
+    }
+    let mut i = 0usize;
+    while i + 9 <= v.len() {
+        if !starts_ci(&v[i..], b"translate") {
+            i += 1;
+            continue;
+        }
+        let mut j = i + 9;
+        // Function-name suffix: translateX / translateY / translateZ /
+        // translate3d.
+        while j < v.len() && (v[j].is_ascii_alphabetic() || v[j].is_ascii_digit()) {
+            j += 1;
+        }
+        while j < v.len() && is_space_byte(v[j]) {
+            j += 1;
+        }
+        if j < v.len() && v[j] == b'(' {
+            let end = paren_end(v, j);
+            let kind = percent_offscreen(&v[j + 1..end]);
+            if kind != HIDE_OFF {
+                return kind;
+            }
+            i = end.saturating_add(1);
+        } else {
+            i = j;
+        }
+    }
+    HIDE_OFF
+}
+
+/// The first percentage argument that is more than 50% away from its origin.
+/// Negative values hide anywhere; positive ones only for a right-hand drawer,
+/// which the caller checks against "first child of body".
+fn percent_offscreen(args: &[u8]) -> u8 {
+    let mut i = 0usize;
+    while i < args.len() {
+        let c = args[i];
+        if c.is_ascii_digit() || c == b'-' || c == b'+' || c == b'.' {
+            let start = i;
+            let (h, used) = match parse_num(&args[start..]) {
+                Some(v) => v,
+                None => {
+                    i += 1;
+                    continue;
+                }
+            };
+            let mut j = start + used;
+            while j < args.len() && (is_space_byte(args[j]) || args[j] == b'/') {
+                j += 1;
+            }
+            if j < args.len() && args[j] == b'%' && round_h(h).saturating_abs() > 50 {
+                return if args[start] == b'-' {
+                    HIDE_ON
+                } else {
+                    HIDE_ON_FIRST_CHILD
+                };
+            }
+            i = if j > start { j } else { start + 1 };
+            continue;
+        }
+        i += 1;
+    }
+    HIDE_OFF
+}
+
+/// Index of the `)` matching the `(` at `open` (`b.len()` when unbalanced).
+fn paren_end(b: &[u8], open: usize) -> usize {
+    let mut depth = 0i32;
+    let mut i = open;
+    while i < b.len() {
+        if b[i] == b'(' {
+            depth += 1;
+        } else if b[i] == b')' {
+            depth -= 1;
+            if depth == 0 {
+                return i;
+            }
+        }
+        i += 1;
+    }
+    b.len()
+}
+
+/// The classic "screen reader off-screen" trick: `left: -9999px`,
+/// `right: -9999px`, `text-indent: -9999px`. Only magnitudes of 500px or more
+/// count, so ordinary negative margins and offsets stay visible.
+fn far_offset_value(value: &[u8]) -> u8 {
+    let t = trim_bytes(value);
+    if t.is_empty()
+        || t.eq_ignore_ascii_case(b"auto")
+        || t.eq_ignore_ascii_case(b"inherit")
+        || t.eq_ignore_ascii_case(b"initial")
+        || t.eq_ignore_ascii_case(b"unset")
+        || t.eq_ignore_ascii_case(b"normal")
+        || t.eq_ignore_ascii_case(b"none")
+    {
+        return HIDE_OFF;
+    }
+    let mut i = 0usize;
+    while i < t.len() && is_space_byte(t[i]) {
+        i += 1;
+    }
+    let (h, used) = match parse_num(&t[i..]) {
+        Some(v) => v,
+        None => return HIDE_OFF,
+    };
+    let unit = trim_bytes(&t[i + used..]);
+    let px = if unit.is_empty() || unit.eq_ignore_ascii_case(b"px") {
+        round_h(h)
+    } else if unit.eq_ignore_ascii_case(b"rem")
+        || unit.eq_ignore_ascii_case(b"em")
+        || unit.eq_ignore_ascii_case(b"ex")
+        || unit.eq_ignore_ascii_case(b"ch")
+    {
+        // The element's own font size is not known while parsing; 16px per em
+        // is close enough because only huge offsets qualify.
+        round_h(h).saturating_mul(16)
+    } else {
+        return HIDE_OFF;
+    };
+    if px.saturating_abs() >= 500 {
+        HIDE_ON
+    } else {
+        HIDE_OFF
+    }
+}
+
+/// Decode the rule encoding of a visibility-only declaration.
+fn hide_decl(val: Val) -> Option<(usize, u8)> {
+    let code = match val {
+        Val::Px(code) => code as i32,
+        _ => return None,
+    };
+    let rel = code - HIDE_BASE as i32;
+    if rel < 0 || rel >= (NHIDE as i32) * 4 {
+        return None;
+    }
+    Some(((rel / 4) as usize, (rel % 4) as u8))
+}
+
+/// Does the winning kind of `ch` hide this node?
+fn hide_kind_on(dom: &Dom, id: u16, ch: usize, kind: u8) -> bool {
+    if ch >= NHIDE {
+        return false;
+    }
+    match kind {
+        HIDE_ON => true,
+        HIDE_ON_FIRST_CHILD => first_child_of_body(dom, id),
+        _ => false,
+    }
+}
+
+/// `true` when `id` is the first meaningful child of `<body>` (leading
+/// whitespace text nodes and style/script elements are skipped).
+fn first_child_of_body(dom: &Dom, id: u16) -> bool {
+    if (id as usize) >= dom.count {
+        return false;
+    }
+    let node = *dom.node(id);
+    if node.parent == NIL {
+        return false;
+    }
+    let parent = *dom.node(node.parent);
+    if parent.tag != Tag::Body {
+        return false;
+    }
+    let mut c = parent.first;
+    let mut guard = 0usize;
+    while c != NIL && (c as usize) < dom.count && guard <= 64 {
+        if c == id {
+            return true;
+        }
+        let sib = *dom.node(c);
+        if sib.is_text {
+            let b = dom.bytes(sib.text);
+            let mut k = 0usize;
+            while k < b.len() {
+                if !is_space_byte(b[k]) {
+                    return false;
+                }
+                k += 1;
+            }
+        } else if !matches!(sib.tag, Tag::Style | Tag::Script) {
+            return false;
+        }
+        c = sib.next;
+        guard += 1;
+    }
+    false
+}
+
+/// `pointer-events` id for the keyword; `None` for anything unrecognised.
+fn pointer_kind(v: &[u8]) -> Option<u8> {
+    if v.eq_ignore_ascii_case(b"none") {
+        Some(POINTER_NONE)
+    } else if v.eq_ignore_ascii_case(b"auto") {
+        Some(POINTER_AUTO)
+    } else if v.eq_ignore_ascii_case(b"all") {
+        Some(POINTER_ALL)
+    } else {
+        None
+    }
+}
+
+/// `cursor` id for the value, in the order browsers reset it.
+fn cursor_kind(v: &[u8]) -> Option<u8> {
+    if v.eq_ignore_ascii_case(b"auto") {
+        Some(CURSOR_AUTO)
+    } else if v.eq_ignore_ascii_case(b"default") {
+        Some(CURSOR_DEFAULT)
+    } else if starts_ci(v, b"url(") {
+        Some(CURSOR_URL)
+    } else if v.eq_ignore_ascii_case(b"zoom-in") {
+        Some(CURSOR_ZOOM_IN)
+    } else if v.eq_ignore_ascii_case(b"zoom-out") {
+        Some(CURSOR_ZOOM_OUT)
+    } else if v.eq_ignore_ascii_case(b"progress") {
+        Some(CURSOR_PROGRESS)
+    } else if v.eq_ignore_ascii_case(b"grab") {
+        Some(CURSOR_GRAB)
+    } else if v.eq_ignore_ascii_case(b"grabbing") {
+        Some(CURSOR_GRABBING)
+    } else if v.eq_ignore_ascii_case(b"help") {
+        Some(CURSOR_HELP)
+    } else if v.eq_ignore_ascii_case(b"wait") {
+        Some(CURSOR_WAIT)
+    } else if v.eq_ignore_ascii_case(b"move") {
+        Some(CURSOR_MOVE)
+    } else if v.eq_ignore_ascii_case(b"none") {
+        Some(CURSOR_NONE)
+    } else if v.eq_ignore_ascii_case(b"not-allowed") {
+        Some(CURSOR_NOT_ALLOWED)
+    } else if v.eq_ignore_ascii_case(b"crosshair") {
+        Some(CURSOR_CROSSHAIR)
+    } else if v.eq_ignore_ascii_case(b"pointer") {
+        Some(CURSOR_POINTER)
+    } else {
+        None
+    }
+}
+
+/// Copy one computed property from `src` into `dst`.
+fn copy_prop(dst: &mut Style, p: Prop, src: &Style) {
+    match p {
+        Prop::Color => {
+            dst.color = src.color;
+            dst.color_auto = src.color_auto;
+        }
+        Prop::BgColor => {
+            dst.bg = src.bg;
+            dst.bg_alpha = src.bg_alpha;
+        }
+        Prop::FontSize => dst.font_size = src.font_size,
+        Prop::FontWeight => dst.bold = src.bold,
+        Prop::FontStyle => dst.italic = src.italic,
+        Prop::TextDecoration => dst.underline = src.underline,
+        Prop::TextAlign => dst.align = src.align,
+        Prop::Display => dst.display = src.display,
+        Prop::Margin => {
+            dst.margin = src.margin;
+            dst.margin_auto = src.margin_auto;
+        }
+        Prop::MarginTop => dst.margin.t = src.margin.t,
+        Prop::MarginRight => {
+            dst.margin.r = src.margin.r;
+            dst.margin_auto = (dst.margin_auto & !2) | (src.margin_auto & 2);
+        }
+        Prop::MarginBottom => dst.margin.b = src.margin.b,
+        Prop::MarginLeft => {
+            dst.margin.l = src.margin.l;
+            dst.margin_auto = (dst.margin_auto & !1) | (src.margin_auto & 1);
+        }
+        Prop::Padding => dst.padding = src.padding,
+        Prop::PaddingTop => dst.padding.t = src.padding.t,
+        Prop::PaddingRight => dst.padding.r = src.padding.r,
+        Prop::PaddingBottom => dst.padding.b = src.padding.b,
+        Prop::PaddingLeft => dst.padding.l = src.padding.l,
+        Prop::Border | Prop::BorderWidth => dst.border = src.border,
+        Prop::BorderColor => dst.border_color = src.border_color,
+        Prop::BorderRadius => dst.radius = src.radius,
+        Prop::LineHeight => dst.line_height = src.line_height,
+        Prop::WhiteSpace => dst.white = src.white,
+        Prop::ListStyle => dst.list = src.list,
+        Prop::Width => {
+            dst.width = src.width;
+            dst.width_pct = src.width_pct;
+        }
+        Prop::Height => {
+            dst.height = src.height;
+            dst.height_pct = src.height_pct;
+        }
+        Prop::MaxWidth => dst.max_width = src.max_width,
+        Prop::MinWidth => dst.min_width = src.min_width,
+        Prop::Position => dst.position = src.position,
+        Prop::Top | Prop::Right | Prop::Bottom | Prop::Left => {
+            let i = match p {
+                Prop::Top => 0,
+                Prop::Right => 1,
+                Prop::Bottom => 2,
+                _ => 3,
+            };
+            let bit = 1u8 << i;
+            dst.inset[i] = src.inset[i];
+            if src.inset_pct & bit != 0 {
+                dst.inset_pct |= bit;
+            } else {
+                dst.inset_pct &= !bit;
+            }
+            if src.inset_auto & bit != 0 {
+                dst.inset_auto |= bit;
+            } else {
+                dst.inset_auto &= !bit;
+            }
+        }
+        Prop::Unknown => {}
+    }
+}
+
+/// Resolve the `inherit` / `initial` keywords of the winning declarations.
+/// `inherit` copies the parent's computed value, `initial` (and `unset` /
+/// `revert`, which share the keyword) copies the UA base this node started
+/// from, so non-inherited properties fall back to their empty value.
+fn apply_keywords(s: &mut Style, c: &Cascade, parent: &Style, base: &Style) {
+    s.pointer = parent.pointer;
+    s.cursor = parent.cursor;
+    if c.pointer.set {
+        s.pointer = c.pointer.kind;
+    }
+    if c.cursor.set {
+        s.cursor = c.cursor.kind;
+    }
+    let mut k = 0usize;
+    while k < NPROPS {
+        if c.has[k] {
+            let kw = match c.vals[k] {
+                Val::Kw(kw) => kw,
+                _ => 0,
+            };
+            if kw == KW_INHERIT || kw == KW_INITIAL {
+                let mut p = Prop::Unknown;
+                let mut i = 0usize;
+                while i < ALL_PROPS.len() {
+                    if ALL_PROPS[i] as usize == k {
+                        p = ALL_PROPS[i];
+                        break;
+                    }
+                    i += 1;
+                }
+                if p != Prop::Unknown {
+                    if kw == KW_INHERIT {
+                        copy_prop(s, p, parent);
+                    } else {
+                        copy_prop(s, p, base);
+                    }
+                }
+            }
+        }
+        k += 1;
+    }
+}
+
+/// Resolve the `var(--name, fallback)` and `light-dark(light, dark)` forms
+/// into `out`. Nothing is stored for custom properties, so `var()` resolves to
+/// its fallback (a `var()` without a fallback invalidates the declaration,
+/// which returns `None`); the engine renders light, so `light-dark()` keeps its
+/// first argument. Expansion is repeated so nested fallbacks resolve too.
+fn expand_vars(v: &[u8], out: &mut [u8; 256], depth: u8) -> Option<usize> {
+    if depth > 8 {
+        return None;
+    }
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < v.len() {
+        let is_var = starts_ci(&v[i..], b"var(");
+        let is_ld = !is_var && starts_ci(&v[i..], b"light-dark(");
+        if is_var || is_ld {
+            let open = if is_var { i + 3 } else { i + 10 };
+            let close = paren_end(v, open);
+            if close >= v.len() {
+                return None;
+            }
+            let inner = &v[open + 1..close];
+            let pick = match top_comma(inner) {
+                Some(c) => {
+                    if is_var {
+                        &inner[c + 1..]
+                    } else {
+                        &inner[..c]
+                    }
+                }
+                None => {
+                    if is_var {
+                        return None;
+                    }
+                    inner
+                }
+            };
+            let pick = trim_bytes(pick);
+            if pick.is_empty() {
+                return None;
+            }
+            let mut sub = [0u8; 256];
+            let m = expand_vars(pick, &mut sub, depth + 1)?;
+            if n + m > out.len() {
+                return None;
+            }
+            out[n..n + m].copy_from_slice(&sub[..m]);
+            n += m;
+            i = close + 1;
+            continue;
+        }
+        if n >= out.len() {
+            return None;
+        }
+        out[n] = v[i];
+        n += 1;
+        i += 1;
+    }
+    Some(n)
+}
+
+/// Index of the first comma outside any `(...)` nesting, if there is one.
+fn top_comma(b: &[u8]) -> Option<usize> {
+    let mut depth = 0i32;
+    let mut i = 0usize;
+    while i < b.len() {
+        match b[i] {
+            b'(' => depth += 1,
+            b')' => depth = (depth - 1).max(0),
+            b',' if depth == 0 => return Some(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_declaration(name: &[u8], value: &[u8], spec: u16, order: u16, important: bool,
+ c: &mut Cascade) {
     if name.is_empty() || value.is_empty() {
+        return;
+    }
+    // Modern sheets express almost every colour and length as
+    // `var(--token, fallback)`. Custom properties are not stored, so only the
+    // fallback can be resolved; a `var()` without one invalidates the
+    // declaration exactly like a browser without a registered value.
+    let mut expanded = [0u8; 256];
+    let n = match expand_vars(value, &mut expanded, 0) {
+        Some(n) => n,
+        None => return,
+    };
+    let value: &[u8] = &expanded[..n];
+    // `inherit` / `initial` / `unset` / `revert`: no dedicated `Prop` slot and
+    // no sentinel tokens. They ride the ordinary property slot as the special
+    // keyword and `apply_keywords` performs the copy in `compute_ctx`, where
+    // the parent style is already final.
+    let vt = trim_bytes(value);
+    if vt.eq_ignore_ascii_case(b"inherit") || vt.eq_ignore_ascii_case(b"initial")
+        || vt.eq_ignore_ascii_case(b"unset") || vt.eq_ignore_ascii_case(b"revert") {
+        let p = prop_for_name(name);
+        if p != Prop::Unknown {
+            let kw = if vt.eq_ignore_ascii_case(b"inherit") {
+                KW_INHERIT
+            } else {
+                KW_INITIAL
+            };
+            c.offer(p, Val::Kw(kw), spec, order);
+        }
+        return;
+    }
+    // `pointer-events` has a consumer (engine hit testing) and `cursor` is
+    // kept as inert documentation; neither has a `Style` slot driven by
+    // `apply_val`, so they use the keyword channels.
+    if name.eq_ignore_ascii_case(b"pointer-events") {
+        if let Some(k) = pointer_kind(vt) {
+            c.offer_key(1, k, spec, order, important);
+        }
+        return;
+    }
+    if name.eq_ignore_ascii_case(b"cursor") {
+        if let Some(k) = cursor_kind(vt) {
+            c.offer_key(0, k, spec, order, important);
+        }
+        return;
+    }
+    // Visibility-only declarations have no `Prop` slot: track them separately
+    // and keep the rule's (specificity, order) for the real cascade.
+    if let Some((ch, kind)) = parse_hide(name, value) {
+        c.offer_hide(ch, kind, spec, order);
         return;
     }
     if name.eq_ignore_ascii_case(b"font") {
@@ -1861,6 +3319,24 @@ fn parse_declaration(name: &[u8], value: &[u8], spec: u16, order: u16, c: &mut C
             }
         }
         Prop::Width | Prop::Height | Prop::MaxWidth | Prop::MinWidth => {
+            let t = trim_bytes(value);
+            if t.eq_ignore_ascii_case(b"inherit") {
+                return;
+            }
+            if let Some(v) = parse_len(t) {
+                c.offer(prop, v, spec, order);
+            }
+        }
+        Prop::Position => {
+            if let Some(k) = keyword_bytes(trim_bytes(value)) {
+                if matches!(k, KW_STATIC | KW_RELATIVE | KW_ABSOLUTE | KW_FIXED | KW_STICKY) {
+                    c.offer(Prop::Position, Val::Kw(k), spec, order);
+                }
+            }
+        }
+        // `top`/`right`/`bottom`/`left`: a length goes into the matching inset
+        // slot, `auto` marks the side auto, a percentage is flagged for layout.
+        Prop::Top | Prop::Right | Prop::Bottom | Prop::Left => {
             let t = trim_bytes(value);
             if t.eq_ignore_ascii_case(b"inherit") {
                 return;
@@ -2108,6 +3584,16 @@ fn prop_for_name(name: &[u8]) -> Prop {
         Prop::MaxWidth
     } else if name.eq_ignore_ascii_case(b"min-width") {
         Prop::MinWidth
+    } else if name.eq_ignore_ascii_case(b"position") {
+        Prop::Position
+    } else if name.eq_ignore_ascii_case(b"top") {
+        Prop::Top
+    } else if name.eq_ignore_ascii_case(b"right") {
+        Prop::Right
+    } else if name.eq_ignore_ascii_case(b"bottom") {
+        Prop::Bottom
+    } else if name.eq_ignore_ascii_case(b"left") {
+        Prop::Left
     } else {
         Prop::Unknown
     }
@@ -2593,8 +4079,13 @@ fn parse_compound(src: &[u8], base: u32, s: usize, e: usize) -> Option<Compound>
             c.nclass = c.nclass.saturating_add(1);
             something = true;
         } else if ch == b':' {
+            // Pseudo-class constraints ride in the class slots of the compound
+            // exactly like attribute selectors: the token keeps its ':' prefix
+            // so the matcher can tell them apart from real class names.
+            let tok_start = i;
             i += 1;
             if i < e && src[i] == b':' {
+                // Pseudo elements are never rendered by this engine.
                 return None;
             }
             let st = i;
@@ -2605,12 +4096,13 @@ fn parse_compound(src: &[u8], base: u32, s: usize, e: usize) -> Option<Compound>
                 return None;
             }
             let pname = &src[st..i];
-            if pname.eq_ignore_ascii_case(b"not")
-                || pname.eq_ignore_ascii_case(b"before")
+            if pname.eq_ignore_ascii_case(b"before")
                 || pname.eq_ignore_ascii_case(b"after")
                 || pname.eq_ignore_ascii_case(b"first-line")
                 || pname.eq_ignore_ascii_case(b"first-letter")
             {
+                // Pseudo elements do not exist in this engine; the rule cannot
+                // match a real box, so drop it.
                 return None;
             }
             if i < e && src[i] == b'(' {
@@ -2629,6 +4121,11 @@ fn parse_compound(src: &[u8], base: u32, s: usize, e: usize) -> Option<Compound>
                     i += 1;
                 }
             }
+            if (c.nclass as usize) >= 3 {
+                return None;
+            }
+            c.classes[c.nclass as usize] = make_str(base, tok_start, i);
+            c.nclass = c.nclass.saturating_add(1);
             something = true;
         } else if ch == b'[' {
             // Attribute constraints ride in the class slots of the compound:
@@ -2695,13 +4192,41 @@ fn count_compound(src: &[u8], s: usize, e: usize) -> (u32, u32, u32) {
                 i += 1;
             }
         } else if c == b':' {
-            cls += 1;
+            // Pseudo-classes carry no specificity in this engine's subset, but
+            // `:not(...)` adds the specificity of its simple-selector argument.
+            // Its argument must not be read as ordinary tags/classes here.
             i += 1;
             if i < e && src[i] == b':' {
                 i += 1;
             }
+            let name_start = i;
             while i < e && is_ident_char(src[i]) {
                 i += 1;
+            }
+            let is_not = src[name_start..i].eq_ignore_ascii_case(b"not");
+            if i < e && src[i] == b'(' {
+                let a0 = i + 1;
+                let mut depth = 0i32;
+                while i < e {
+                    if src[i] == b'(' {
+                        depth += 1;
+                    } else if src[i] == b')' {
+                        depth -= 1;
+                        i += 1;
+                        if depth == 0 {
+                            break;
+                        }
+                        continue;
+                    }
+                    i += 1;
+                }
+                if is_not {
+                    let a1 = if i > a0 { i - 1 } else { a0 };
+                    let (i2, c2, t2) = count_compound(src, a0, a1);
+                    ids += i2;
+                    cls += c2;
+                    tags += t2;
+                }
             }
         } else if c == b'[' {
             cls += 1;
@@ -2918,6 +4443,198 @@ fn skip_block(src: &[u8], open: usize) -> usize {
     src.len()
 }
 
+/// True when any comma separated media query in `src` matches the viewport.
+fn media_matches(src: &[u8]) -> bool {
+    let n = src.len();
+    let mut s = 0usize;
+    while s <= n {
+        let mut e = s;
+        while e < n && src[e] != b',' {
+            e += 1;
+        }
+        if media_query_matches(&src[s..e]) {
+            return true;
+        }
+        if e >= n {
+            break;
+        }
+        s = e + 1;
+    }
+    false
+}
+
+/// One media query: optional `not`/`only`, a media type, then `and`-joined
+/// `(feature: value)` conditions. Unknown features are treated as not
+/// matching, which is what a browser does for features it cannot evaluate.
+fn media_query_matches(q: &[u8]) -> bool {
+    let (mut a, b) = trim_range(q, 0, q.len());
+    if b <= a {
+        return true;
+    }
+    let mut neg = false;
+    if starts_ci(&q[a..b], b"not ") {
+        neg = true;
+        a += 4;
+    } else if starts_ci(&q[a..b], b"only ") {
+        a += 5;
+    }
+    let mut ok = true;
+    let mut i = a;
+    while i < b && !is_space_byte(q[i]) && q[i] != b'(' {
+        i += 1;
+    }
+    if i > a {
+        ok = media_type_ok(trim_bytes(&q[a..i]));
+    }
+    let mut j = i;
+    while j < b {
+        if q[j] == b'(' {
+            let e = paren_end(q, j);
+            if e > j && !media_feature_ok(&q[j + 1..e.min(b)]) {
+                ok = false;
+            }
+            j = if e > j { e + 1 } else { j + 1 };
+            continue;
+        }
+        if q[j] == b'a' && starts_ci(&q[j..b], b"and ") {
+            j += 4;
+            continue;
+        }
+        j += 1;
+    }
+    if neg {
+        !ok
+    } else {
+        ok
+    }
+}
+
+/// `all`, `screen` and an empty type match this device; `print`, speech and
+/// anything unknown do not.
+fn media_type_ok(t: &[u8]) -> bool {
+    t.is_empty() || t.eq_ignore_ascii_case(b"all") || t.eq_ignore_ascii_case(b"screen")
+}
+
+/// Evaluate one `(name: value)` condition against `MEDIA_VW` x `MEDIA_VH`.
+fn media_feature_ok(f: &[u8]) -> bool {
+    let (a, b) = trim_range(f, 0, f.len());
+    if b <= a {
+        return true;
+    }
+    let mut c = a;
+    while c < b && f[c] != b':' {
+        c += 1;
+    }
+    let (na, nb) = trim_range(f, a, c);
+    let name = &f[na..nb];
+    if c >= b {
+        // Boolean feature: only the ones this device always provides.
+        return name.eq_ignore_ascii_case(b"color")
+            || name.eq_ignore_ascii_case(b"min-color")
+            || name.eq_ignore_ascii_case(b"grid")
+            || name.eq_ignore_ascii_case(b"scripting");
+    }
+    let (va, vb) = trim_range(f, c + 1, b);
+    let value = &f[va..vb];
+    if name.eq_ignore_ascii_case(b"min-width") {
+        return MEDIA_VW >= media_px(value);
+    }
+    if name.eq_ignore_ascii_case(b"max-width") || name.eq_ignore_ascii_case(b"width") {
+        return MEDIA_VW <= media_px(value);
+    }
+    if name.eq_ignore_ascii_case(b"min-height") {
+        return MEDIA_VH >= media_px(value);
+    }
+    if name.eq_ignore_ascii_case(b"max-height") || name.eq_ignore_ascii_case(b"height") {
+        return MEDIA_VH <= media_px(value);
+    }
+    if name.eq_ignore_ascii_case(b"orientation") {
+        let portrait = MEDIA_VH >= MEDIA_VW;
+        if value.eq_ignore_ascii_case(b"portrait") {
+            return portrait;
+        }
+        if value.eq_ignore_ascii_case(b"landscape") {
+            return !portrait;
+        }
+        return false;
+    }
+    if name.eq_ignore_ascii_case(b"prefers-color-scheme") {
+        if value.eq_ignore_ascii_case(b"dark") {
+            return false;
+        }
+        return value.eq_ignore_ascii_case(b"light");
+    }
+    if name.eq_ignore_ascii_case(b"prefers-reduced-motion") {
+        return value.eq_ignore_ascii_case(b"no-preference");
+    }
+    if name.eq_ignore_ascii_case(b"prefers-contrast") {
+        return value.eq_ignore_ascii_case(b"no-preference");
+    }
+    if name.eq_ignore_ascii_case(b"hover") || name.eq_ignore_ascii_case(b"any-hover") {
+        return value.eq_ignore_ascii_case(b"none");
+    }
+    if name.eq_ignore_ascii_case(b"pointer") || name.eq_ignore_ascii_case(b"any-pointer") {
+        return value.eq_ignore_ascii_case(b"coarse") || value.eq_ignore_ascii_case(b"none");
+    }
+    false
+}
+
+/// Pixels for a media feature length: `px`, `em`/`rem`, `pt`, `pc`, `in`,
+/// `cm`, `mm`, `vw`, `vh` and the `calc(A - B)` form used by modern sheets.
+fn media_px(v: &[u8]) -> i32 {
+    let t = trim_bytes(v);
+    if t.is_empty() {
+        return 0;
+    }
+    if starts_ci(t, b"calc(") {
+        let close = paren_end(t, 4);
+        let inner = trim_bytes(&t[5..close.min(t.len())]);
+        let mut op = 0usize;
+        while op < inner.len() {
+            if inner[op] == b'+' || inner[op] == b'-' {
+                break;
+            }
+            op += 1;
+        }
+        if op == 0 || op >= inner.len() {
+            return media_px(inner);
+        }
+        let first = media_px(&inner[..op]);
+        let second = media_px(&inner[op + 1..]);
+        return if inner[op] == b'+' {
+            first.saturating_add(second)
+        } else {
+            first.saturating_sub(second)
+        };
+    }
+    let (h, used) = match parse_num(t) {
+        Some(x) => x,
+        None => return 0,
+    };
+    let unit = trim_bytes(&t[used.min(t.len())..]);
+    let h = h as i64;
+    let px: i64 = if unit.is_empty() || unit.eq_ignore_ascii_case(b"px") {
+        h / 100
+    } else if unit.eq_ignore_ascii_case(b"em") || unit.eq_ignore_ascii_case(b"rem") {
+        h * 16 / 100
+    } else if unit.eq_ignore_ascii_case(b"pt") {
+        h * 4 / 300
+    } else if unit.eq_ignore_ascii_case(b"pc") || unit.eq_ignore_ascii_case(b"in") {
+        h * 16 / 100
+    } else if unit.eq_ignore_ascii_case(b"cm") {
+        h * 96 / 254
+    } else if unit.eq_ignore_ascii_case(b"mm") {
+        h * 96 / 2540
+    } else if unit.eq_ignore_ascii_case(b"vw") {
+        h * MEDIA_VW as i64 / 10000
+    } else if unit.eq_ignore_ascii_case(b"vh") {
+        h * MEDIA_VH as i64 / 10000
+    } else {
+        return 0;
+    };
+    px.clamp(-1_000_000, 1_000_000) as i32
+}
+
 fn skip_at_rule(src: &[u8], i: usize) -> usize {
     let mut j = i + 1;
     while j < src.len() && (src[j].is_ascii_alphanumeric() || src[j] == b'-') {
@@ -2935,11 +4652,19 @@ fn skip_at_rule(src: &[u8], i: usize) -> usize {
         } else if c == b'"' || c == b'\'' {
             q = c;
         } else if c == b'{' {
-            // `@media` / `@supports` wrap ordinary rules: ignoring the block
-            // costs the page its whole responsive stylesheet, so parse the
-            // rules inside instead of dropping them (the condition is treated
-            // as matching; mobile-first sheets put the useful part here).
-            if name.eq_ignore_ascii_case(b"media") || name.eq_ignore_ascii_case(b"supports") {
+            // `@media` / `@supports` wrap ordinary rules. `@supports` bodies
+            // are kept (we cannot prove a feature missing and silently losing
+            // a whole block is worse). `@media` bodies are filtered against
+            // the logical viewport: the useful part of a mobile-first sheet
+            // lives in a width query, and desktop-only blocks would otherwise
+            // stack a second header/search copy on a 440px-wide screen.
+            if name.eq_ignore_ascii_case(b"media") {
+                if media_matches(&src[j..k]) {
+                    return k + 1;
+                }
+                return skip_block(src, k);
+            }
+            if name.eq_ignore_ascii_case(b"supports") {
                 return k + 1;
             }
             return skip_block(src, k);

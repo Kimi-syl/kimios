@@ -1,0 +1,34 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>hidden</title>
+<style>
+body{margin:10px;background:#ffffff;color:#000000;font-size:15px}
+.op{opacity:0}
+.vis{visibility:hidden}
+.tr{transform:translateX(-100%)}
+.off{left:-9999px}
+.ti{text-indent:-9999px}
+.keep{visibility:hidden}
+.keep{visibility:visible}
+.ctrl{transform:translateX(2px);left:10px;text-indent:-60px}
+.reveal{visibility:hidden}
+.reveal{visibility:visible;color:#008800}
+.rev2{opacity:0}
+.rev2{opacity:1}
+h2{font-size:16px;margin:6px 0}
+p{margin:4px 0}
+</style></head>
+<body>
+<h2>VISIBLE TOP</h2>
+<div class="op">BAD opacity</div>
+<div class="vis">BAD visibility</div>
+<div class="tr">BAD transform</div>
+<div class="off">BAD offset left</div>
+<div class="ti">BAD text-indent</div>
+<div hidden>BAD hidden attr</div>
+<div aria-hidden="true">BAD aria-hidden</div>
+<div class="keep">GOOD keep visible</div>
+<div class="ctrl">GOOD control</div>
+<div class="reveal">GOOD reveal</div>
+<div class="rev2">GOOD rev2</div>
+<h2>VISIBLE BOTTOM</h2>
+</body></html>

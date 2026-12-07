@@ -312,7 +312,7 @@ impl Engine {
         let dx = x - content.x;
         let dy = y - content.y + self.vp.scroll_y;
         let id = super::link_at(&self.dom, &self.frags, &self.styles, dx, dy);
-        if id == NIL {
+        if id == NIL || !self.styles.clickable(id) {
             return None;
         }
         let href = self.dom.node(id).href;
@@ -367,7 +367,7 @@ impl Engine {
         let mut i = 0usize;
         while i < self.frags.count {
             let f = &self.frags.items[i];
-            if f.kind == FragKind::Field {
+            if f.kind == FragKind::Field && self.styles.clickable(f.node) {
                 let r = f.rect;
                 if x >= r.x && x < r.right() && y >= r.y && y < r.bottom() {
                     return f.node;
@@ -381,6 +381,9 @@ impl Engine {
     /// What a tap on a control does. The app decides whether to raise the
     /// keyboard; submission happens here because it needs the DOM.
     pub fn activate_field(&mut self, node: u16, width: i32, height: i32) -> u8 {
+        if !self.styles.clickable(node) {
+            return 0;
+        }
         let kind = self.control_kind(node);
         if kind == 0 {
             return 0;

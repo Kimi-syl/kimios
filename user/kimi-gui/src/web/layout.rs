@@ -76,6 +76,24 @@
 //!   box width plus a 4 px gap, wrap like a word and never paint an underline.
 //!   A button label is measured at the painter's 11 px label size; a hidden
 //!   input keeps a zero-size fragment.
+//! * `position: absolute/fixed/sticky` boxes leave the flow (no height, no
+//!   margins) and are laid out after the normal flow of their container, so
+//!   they paint on top of it. On such a box an explicit `height` is the EXACT
+//!   border-box height (children are laid out inside `height - padding -
+//!   border` and their fragments are clipped to the box), while in-flow boxes
+//!   keep treating `height` as a minimum. `fixed` resolves against the viewport (the
+//!   content rect: origin 0,0 in document coordinates, width = content width),
+//!   `absolute` against the nearest positioned ancestor (approximated by the
+//!   container that defers the box; when none is positioned the viewport is
+//!   used), `sticky` follows `fixed` for v1. `top`/`left` place the box,
+//!   `right`/`bottom` anchor it when the opposite side is `auto`, a
+//!   `left`+`right` pair with `auto` width stretches, and percentages resolve
+//!   against the containing block. A bottom-anchored box needs an explicit
+//!   `height`, and a `top`+`bottom` pair with `auto` height is not stretched
+//!   (the document height is unknown while laying out). Pinning fixed/sticky
+//!   boxes against scrolling is the painter's job, not layout's.
+//! * `position: relative` keeps its space and its in-flow position: it is not
+//!   offset by `top`/`left` yet, and there is no scroll-driven re-layout.
 
 use super::{
     Align, Display, Dom, Frag, FragKind, FragList, Rect, Str, Style, Styles, Tag, WhiteSpace,
@@ -100,6 +118,9 @@ const SIZE_CAP: i32 = 4096;
 /// Nested blocks the column sizing looks into before falling back to a share
 /// of the table width.
 const MAX_SIZE_DEPTH: u8 = 3;
+/// Out-of-flow (absolute/fixed/sticky) children deferred per container until
+/// the normal flow has been laid out and emitted (paint order: flow first).
+const MAX_OUT: usize = 16;
 
 // ---------------------------------------------------------------------------
 // Text measurement
@@ -361,6 +382,136 @@ fn is_block(d: Display) -> bool {
             | Display::TableCell
             | Display::InlineBlock
     )
+}
+
+/// True for boxes taken out of the normal flow. `relative` stays in flow (it
+/// keeps its space and is only shifted), while `sticky` is treated like
+/// `fixed` for v1 because there is no scroll-driven re-layout yet.
+fn is_out_of_flow(st: &Style) -> bool {
+    matches!(st.position, 2 | 3 | 4)
+}
+
+/// Resolve one `top`/`right`/`bottom`/`left` inset to px against the
+/// containing block size for its axis, or `None` for `auto`. The side index is
+/// the one css.rs uses: 0 = top, 1 = right, 2 = bottom, 3 = left.
+fn inset_px(st: &Style, side: usize, base: i32) -> Option<i32> {
+    let bit = 1u8 << side;
+    if st.inset_auto & bit != 0 {
+        return None;
+    }
+    let v = st.inset[side] as i32;
+    if st.inset_pct & bit != 0 {
+        // A percentage of a zero-sized base (the viewport height is unknown
+        // while laying out) behaves like `auto`.
+        if base <= 0 {
+            return None;
+        }
+        Some(v.saturating_mul(base) / 100)
+    } else {
+        Some(v)
+    }
+}
+
+/// Position an out-of-flow box: `cb_*` is the containing block's padding box,
+/// `static_w` the width it would get at its static position. Only the width is
+/// resolved here; the height always comes from the content.
+fn out_box(st: &Style, cb_x: i32, cb_y: i32, cb_w: i32, cb_h: i32, static_w: i32) -> (i32, i32, i32) {
+    let left = inset_px(st, 3, cb_w);
+    let right = inset_px(st, 1, cb_w);
+    let top = inset_px(st, 0, cb_h);
+    let bottom = inset_px(st, 2, cb_h);
+    let l = left.unwrap_or(0);
+    let r = right.unwrap_or(0);
+    // Width: `width` wins, then a percentage, then stretching between the two
+    // insets, then the space left from the used side, then the static width.
+    let w = if st.width > 0 {
+        st.width as i32
+    } else if st.width_pct > 0 {
+        ((cb_w.max(1) as i64) * (st.width_pct.clamp(0, 100) as i64) / 100) as i32
+    } else if left.is_some() && right.is_some() {
+        cb_w.saturating_sub(l).saturating_sub(r).max(1)
+    } else if left.is_some() {
+        cb_w.saturating_sub(l).max(1)
+    } else if right.is_some() {
+        cb_w.saturating_sub(r).max(1)
+    } else {
+        static_w.max(1)
+    };
+    let x = if left.is_some() {
+        cb_x.saturating_add(l)
+    } else if right.is_some() {
+        cb_x
+            .saturating_add(cb_w)
+            .saturating_sub(r)
+            .saturating_sub(w)
+    } else {
+        cb_x
+    };
+    // Vertically only `top` places the box up front; a bottom-anchored box
+    // needs a known height, so an explicit `height` is required for it.
+    let y = if let Some(t) = top {
+        cb_y.saturating_add(t)
+    } else if let (Some(b), true) = (bottom, st.height > 0) {
+        cb_y
+            .saturating_add(cb_h)
+            .saturating_sub(b)
+            .saturating_sub(st.height as i32)
+    } else {
+        cb_y
+    };
+    (x, y, w)
+}
+
+/// Clip the fragments emitted from index `from` on to the box `(y, h)`:
+/// fragments that start below the box are dropped, boxes that only cross its
+/// bottom are shortened, and content fragments (text, images, markers, fields)
+/// that do not fit in full are dropped, since a partially painted glyph cannot
+/// be clipped by the painter. This is how an exact-height out-of-flow box
+/// clips its overflowing content without a per-fragment clip rectangle.
+fn trim_to_box(frags: &mut FragList, styles: &Styles, from: usize, y: i32, h: i32) {
+    let bottom = y.saturating_add(h);
+    let mut i = from.min(frags.count);
+    while i < frags.count {
+        let mut drop = false;
+        {
+            let f = &mut frags.items[i];
+            let f_bottom = f.rect.y.saturating_add(f.rect.h);
+            if f.rect.y >= bottom {
+                drop = true;
+            } else if f_bottom > bottom {
+                if f.kind == FragKind::Bg || f.kind == FragKind::Border {
+                    f.rect.h = (bottom - f.rect.y).max(0);
+                } else {
+                    // Content: keep it while its em box fits inside the box
+                    // (the painter centres the em box in the line box), drop
+                    // it when only a sliver of a glyph line would remain.
+                    let size = {
+                        let s = styles.get(f.node).font_size;
+                        if s > 0 {
+                            s as i32
+                        } else {
+                            16
+                        }
+                    };
+                    let em_top = f.rect.y.saturating_add((f.rect.h - size).max(0) / 2);
+                    if em_top.saturating_add(size) > bottom && f.rect.h > 0 {
+                        drop = true;
+                    }
+                }
+            }
+        }
+        if drop {
+            // Drop this fragment by shifting the tail left by one.
+            let mut j = i;
+            while j + 1 < frags.count {
+                frags.items[j] = frags.items[j + 1];
+                j += 1;
+            }
+            frags.count = j;
+            continue;
+        }
+        i += 1;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -874,6 +1025,14 @@ impl<'a> Flow<'a> {
             }
             self.last_ch = ch;
             self.push_text(node, start, end, adv, lh, st, bg);
+            // `white-space: pre-wrap` and `pre-line` must still wrap; css.rs
+            // maps all three pre variants to WhiteSpace::Pre, and without this
+            // a container that asks for pre-wrap (common on wiki and code
+            // pages) paints one endless line clipped at the content edge.
+            self.word.wrap = true;
+            if self.line.pen.saturating_add(self.word.w) > self.line.right {
+                self.commit_word();
+            }
             return;
         }
         if super::is_space(ch) {
@@ -1186,7 +1345,7 @@ fn feed_text(flow: &mut Flow, node: u16, depth: u8) {
 
 /// Feed one inline subtree into the flow. Block boxes met inside an inline
 /// run are stacked as blocks after flushing the current line.
-fn feed_inline(flow: &mut Flow, node: u16, depth: u8) {
+fn feed_inline(flow: &mut Flow, node: u16, depth: u8, icb_w: i32) {
     if depth > MAX_DEPTH || flow.full() || node == NIL {
         return;
     }
@@ -1231,7 +1390,9 @@ fn feed_inline(flow: &mut Flow, node: u16, depth: u8) {
         let bx = flow.line.x.saturating_add(ml);
         let by = flow.y.saturating_add(mt);
         flow.y = by;
-        let bh = layout_block(dom, styles, flow.frags, node, bx, by, bw, depth + 1, 0, 0, 0);
+        let bh = layout_block(
+            dom, styles, flow.frags, node, bx, by, bw, depth + 1, 0, 0, 0, icb_w,
+        );
         flow.y = by.saturating_add(bh).saturating_add(mb);
         flow.wrap_reset();
         return;
@@ -1244,7 +1405,7 @@ fn feed_inline(flow: &mut Flow, node: u16, depth: u8) {
             break;
         }
         let next = dom.node(c).next;
-        feed_inline(flow, c, depth + 1);
+        feed_inline(flow, c, depth + 1, icb_w);
         c = next;
     }
 }
@@ -1274,6 +1435,7 @@ fn layout_children(
     y: i32,
     width: i32,
     depth: u8,
+    icb_w: i32,
 ) -> i32 {
     if depth > MAX_DEPTH || parent == NIL || (parent as usize) >= dom.count {
         return y;
@@ -1289,6 +1451,20 @@ fn layout_children(
     let mut guard = 0usize;
     let mut last_mb = 0i32;
     let mut saw_block = false;
+    // Out-of-flow children are remembered with their static position and laid
+    // out after the normal flow so they paint on top of it. Besides the static
+    // position we keep this container's content box: it is the containing
+    // block of `position: absolute` children when the container is positioned.
+    let mut out_nodes = [NIL; MAX_OUT];
+    let mut out_x = [0i32; MAX_OUT];
+    let mut out_y = [0i32; MAX_OUT];
+    let mut out_w = [0i32; MAX_OUT];
+    let mut out_cx = [0i32; MAX_OUT];
+    let mut out_cy = [0i32; MAX_OUT];
+    let mut out_cw = [0i32; MAX_OUT];
+    let mut out_pos = [false; MAX_OUT];
+    let mut out_n = 0usize;
+    let container_y = y;
     while child != NIL && guard < MAX_ITER {
         guard += 1;
         if (child as usize) >= dom.count {
@@ -1301,6 +1477,27 @@ fn layout_children(
         let st = styles.get(child);
         let disp = if is_text { Display::Inline } else { st.display };
         if disp != Display::None {
+            // Out-of-flow boxes (absolute/fixed/sticky) leave the normal
+            // sequence whatever their display is: they add no height, no
+            // margins and no margin gap, so siblings below them move up. They
+            // are blockified, laid out at their static position and emitted
+            // after the normal flow of this container.
+            if !is_text && is_out_of_flow(&st) {
+                if out_n < MAX_OUT {
+                    let ml = st.margin.l.max(0) as i32;
+                    out_nodes[out_n] = child;
+                    out_x[out_n] = x.saturating_add(ml);
+                    out_y[out_n] = flow.y;
+                    out_w[out_n] = (width - ml).max(1);
+                    out_cx[out_n] = x;
+                    out_cy[out_n] = container_y;
+                    out_cw[out_n] = width;
+                    out_pos[out_n] = pst.position != 0;
+                    out_n += 1;
+                }
+                child = next;
+                continue;
+            }
             if is_block(disp) {
                 flow.flush();
                 if flow.full() {
@@ -1363,6 +1560,7 @@ fn layout_children(
                         marker,
                         marker_index,
                         indent_extra,
+                        icb_w,
                     );
                     flow.y = by.saturating_add(bh);
                 }
@@ -1375,13 +1573,56 @@ fn layout_children(
                     last_mb = 0;
                     saw_block = false;
                 }
-                feed_inline(&mut flow, child, depth + 1);
+                feed_inline(&mut flow, child, depth + 1, icb_w);
             }
         }
         child = next;
     }
     flow.finish(line_h(&pst), parent);
-    let bottom = flow.y;
+    let flow_y = flow.y;
+    drop(flow);
+    // Second pass: out-of-flow boxes of this container are emitted after its
+    // normal flow (so they paint above it) and are still trimmed by the
+    // fragment capacity.
+    for k in 0..out_n {
+        let ost = styles.get(out_nodes[k]);
+        // The containing block: the viewport (the initial containing block,
+        // whose origin is the content rect's top-left and whose width is the
+        // content width) for `fixed`, the nearest positioned ancestor for
+        // `absolute` (approximated by this container when it is positioned) and
+        // the viewport again when no ancestor is positioned. `sticky` follows
+        // `fixed` for v1.
+        let (cbx, cby, cbw) = if ost.position == 3 || !out_pos[k] {
+            (0, 0, icb_w.max(1))
+        } else {
+            (out_cx[k], out_cy[k], out_cw[k].max(1))
+        };
+        let (mut ox, mut oy, ow) = out_box(&ost, cbx, cby, cbw, 0, out_w[k]);
+        // Without horizontal insets the box keeps its static position; the
+        // same goes vertically (inset bits: 0 top, 1 right, 2 bottom,
+        // 3 left).
+        if ost.inset_auto & 0b1010 == 0b1010 {
+            ox = out_x[k];
+        }
+        if ost.inset_auto & 0b0101 == 0b0101 {
+            oy = out_y[k];
+        }
+        let _ = layout_block(
+            dom,
+            styles,
+            frags,
+            out_nodes[k],
+            ox,
+            oy,
+            ow,
+            depth + 1,
+            0,
+            0,
+            0,
+            icb_w,
+        );
+    }
+    let bottom = flow_y;
     if saw_block {
         bottom.saturating_add(last_mb)
     } else {
@@ -1404,6 +1645,7 @@ fn layout_block(
     marker: u8,
     marker_index: i32,
     indent_extra: i32,
+    icb_w: i32,
 ) -> i32 {
     if depth > MAX_DEPTH || (node as usize) >= dom.count {
         return 0;
@@ -1584,6 +1826,7 @@ fn layout_block(
         });
     }
 
+    let first_child = frags.count;
     let body = if dom.node(node).tag == Tag::Table {
         content_y.saturating_add(layout_table(
             dom,
@@ -1594,23 +1837,51 @@ fn layout_block(
             content_y,
             content_w,
             depth + 1,
+            icb_w,
         ))
     } else {
-        layout_children(dom, styles, frags, node, content_x, content_y, content_w, depth + 1)
+        layout_children(
+            dom,
+            styles,
+            frags,
+            node,
+            content_x,
+            content_y,
+            content_w,
+            depth + 1,
+            icb_w,
+        )
     };
     let mut content_h = (body - content_y).max(0);
-    // `height` / `height="50%"` act as a minimum content height.
-    let min_h = if st.height > 0 {
-        st.height as i32
-    } else if st.height_pct > 0 {
-        (((avail as i64) * (st.height_pct.clamp(0, 100) as i64)) / 100) as i32
+    // Out-of-flow boxes take an explicit `height` as the EXACT border-box
+    // height (a browser clips their content to the box, and `height` includes
+    // padding and border); in-flow boxes keep treating it as a minimum so the
+    // flow maths of existing pages does not move.
+    let h = if st.height > 0 && is_out_of_flow(&st) {
+        let box_h = (st.height as i32).max(1);
+        // Children live inside `height - padding - border`.
+        let inner = box_h.saturating_sub(bt + bb + pt + pb).max(0);
+        if content_h > inner {
+            content_h = inner;
+        }
+        // Clip what the children emitted to the box, so an overflowing line
+        // cannot paint outside it.
+        trim_to_box(frags, styles, first_child, y, box_h);
+        box_h
     } else {
-        0
+        // `height` / `height="50%"` act as a minimum content height.
+        let min_h = if st.height > 0 {
+            st.height as i32
+        } else if st.height_pct > 0 {
+            (((avail as i64) * (st.height_pct.clamp(0, 100) as i64)) / 100) as i32
+        } else {
+            0
+        };
+        if min_h > content_h {
+            content_h = min_h;
+        }
+        (content_h + bt + bb + pt + pb).max(1)
     };
-    if min_h > content_h {
-        content_h = min_h;
-    }
-    let h = (content_h + bt + bb + pt + pb).max(1);
     if bg_at != usize::MAX && bg_at < frags.count {
         frags.items[bg_at].rect.h = h;
     }
@@ -2184,6 +2455,7 @@ fn layout_table(
     y: i32,
     width: i32,
     depth: u8,
+    icb_w: i32,
 ) -> i32 {
     if depth > MAX_DEPTH || (node as usize) >= dom.count {
         return 0;
@@ -2249,6 +2521,7 @@ fn layout_table(
                     0,
                     0,
                     0,
+                    icb_w,
                 );
                 if h > row_h {
                     row_h = h;
@@ -2344,16 +2617,22 @@ pub fn build(dom: &Dom, styles: &Styles, width: i32, frags: &mut FragList) {
     let mr = st.margin.r.max(0) as i32;
     let mt = st.margin.t.max(0) as i32;
     let mb = st.margin.b.max(0) as i32;
+    // The initial containing block is the content rect: its width is the layout
+    // width, its origin is the document origin (paint translates by the
+    // scroll offset, so document coordinates double as viewport coordinates at
+    // scroll 0). Its height is not known while laying out, so vertical
+    // percentages against it fall back to auto.
+    let icb_w = w;
     let bottom = if dom.node(start).is_text {
-        layout_children(dom, styles, frags, start, 0, 0, w, 0)
+        layout_children(dom, styles, frags, start, 0, 0, w, 0, icb_w)
     } else if is_block(st.display) {
         let sw = (w - ml - mr).max(1);
-        let h = layout_block(dom, styles, frags, start, ml, mt, sw, 0, 0, 0, 0);
+        let h = layout_block(dom, styles, frags, start, ml, mt, sw, 0, 0, 0, 0, icb_w);
         mt.saturating_add(h).saturating_add(mb)
     } else if st.display == Display::None {
         0
     } else {
-        layout_children(dom, styles, frags, start, 0, 0, w, 0)
+        layout_children(dom, styles, frags, start, 0, 0, w, 0, icb_w)
     };
     frags.height = bottom.max(0);
 }

@@ -38,7 +38,7 @@ pub const MAX_NODES: usize = 16384;
 /// Interned document text (tag text, attribute values, `<style>` bodies).
 pub const TEXT_CAP: usize = 1024 * 1024;
 /// Stylesheet rules after parsing.
-pub const MAX_RULES: usize = 1024;
+pub const MAX_RULES: usize = 4096;
 /// Declarations per rule (anything past this is dropped).
 pub const RULE_DECLS: usize = 8;
 /// Display-list fragments produced by layout.
@@ -762,6 +762,15 @@ pub struct Style {
     pub min_width: i16,
     /// Box auto margins: bit0 = margin-left auto, bit1 = margin-right auto.
     pub margin_auto: u8,
+    /// CSS `position`: 0 = static, 1 = relative, 2 = absolute, 3 = fixed,
+    /// 4 = sticky. Out-of-flow positions do not advance the parent's flow.
+    pub position: u8,
+    /// Offsets: [top, right, bottom, left] in CSS px. A side is auto when its
+    /// bit is set in `inset_auto`; a side is a percentage of the containing
+    /// block when its bit is set in `inset_pct` (layout resolves those).
+    pub inset: [i16; 4],
+    pub inset_pct: u8,
+    pub inset_auto: u8,
     /// `width` / `height` given as a percentage of the containing block,
     /// 0 when the size is not percentage based.
     pub width_pct: i16,
@@ -771,6 +780,19 @@ pub struct Style {
     /// cascade turns such a colour into black or white depending on the
     /// background it ends up on.
     pub color_auto: bool,
+    /// `true` when real browsers would not paint this node: `visibility:
+    /// hidden|collapse`, `opacity: 0`, a large percentage translate, a
+    /// far off-screen `left`/`right`/`text-indent`, or the `hidden` /
+    /// `aria-hidden="true"` attributes. The cascade also forces `display` to
+    /// `Display::None` for such a node, so descendants inherit invisibility.
+    pub hidden: bool,
+    /// Computed `pointer-events`: 0 = auto, 1 = none, 2 = all. Inherited by
+    /// descendants (a `none` ancestor disables the whole subtree); a child
+    /// declaring `auto` does not re-enable itself.
+    pub pointer: u8,
+    /// Inert `cursor` id (0 = auto). Nothing paints a cursor in this engine;
+    /// the cascade keeps the value so author declarations stay faithful.
+    pub cursor: u8,
 }
 
 impl Style {
@@ -799,9 +821,16 @@ impl Style {
         max_width: 0,
         min_width: 0,
         margin_auto: 0,
+        position: 0,
+        inset: [0; 4],
+        inset_pct: 0,
+        inset_auto: 0b1111,
         width_pct: 0,
         height_pct: 0,
         color_auto: true,
+        hidden: false,
+        pointer: 0,
+        cursor: 0,
     };
 
     pub fn line_px(&self) -> i32 {
@@ -880,6 +909,12 @@ pub enum Prop {
     /// `max-width` / `min-width` (px); `0` or `Val::None` clears.
     MaxWidth,
     MinWidth,
+    /// `position` and the four inset offsets (out-of-flow layout).
+    Position,
+    Top,
+    Right,
+    Bottom,
+    Left,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

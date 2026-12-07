@@ -18,6 +18,7 @@
 //! Document -> Html -> Head/Body, and returns `true` when the document has a
 //! body element.
 
+use super::css::FLAG_ATTR_HIDDEN;
 use super::{
     Display, Dom, Node, Str, Tag, CTL_BUTTON, CTL_CHECKBOX, CTL_HIDDEN, CTL_PASSWORD, CTL_RADIO,
     CTL_RESET, CTL_SELECT, CTL_SUBMIT, CTL_TEXT, CTL_TEXTAREA, NIL, TEXT_CAP,
@@ -97,6 +98,9 @@ pub fn parse(dom: &mut Dom, src: &[u8]) -> bool {
     // Raw text content is only complete once the tree is built, so the
     // initial values of textarea/select are filled in here.
     p.finish_controls();
+    // An img that lives in a <picture> may take its URL from a sibling
+    // <source srcset>; that needs the finished tree.
+    p.finish_pictures();
     // A document always has at least html/head/body, so an element exists
     // unless the arena refused the very first allocations (handled above).
     true
@@ -545,7 +549,20 @@ impl<'a> Parser<'a> {
         self.close_for_start(tag);
         let void = is_void_name(name) || is_void(tag);
         if void && tag == Tag::Other {
-            // A void element the layout engine does not know: nothing to show.
+            // `<source>` inside `<picture>` still has to be recorded: the img
+            // takes its URL from there. Every other unknown void tag has
+            // nothing to show.
+            if name.eq_ignore_ascii_case(b"source") {
+                let parent = self.cur();
+                if parent != NIL && kind_is(self.dom, &self.dom.nodes[parent as usize], b"picture") {
+                    let sid = self.dom.alloc(tag, false);
+                    if sid != NIL {
+                        self.dom.append(parent, sid);
+                        self.apply_attrs(sid, attrs);
+                        self.mark_wrapper(sid, name);
+                    }
+                }
+            }
             return;
         }
         if !self_closing && !void && self.sp >= MAX_STACK {
@@ -560,6 +577,11 @@ impl<'a> Parser<'a> {
         self.dom.append(parent, id);
         self.apply_attrs(id, attrs);
         self.apply_control(id, tag);
+        // `<picture>` / `<source>` are unknown to the Tag enum; a marker in
+        // `kind` lets `finish_pictures` resolve an img inside a picture.
+        if tag == Tag::Other {
+            self.mark_wrapper(id, name);
+        }
         if void || self_closing {
             return;
         }
@@ -725,6 +747,19 @@ impl<'a> Parser<'a> {
                 A_SRC => {
                     let v = self.intern_value(vs, ve);
                     self.dom.nodes[id as usize].src = v;
+                    // An explicit `src` always beats a `srcset` candidate,
+                    // regardless of attribute order.
+                    self.dom.nodes[id as usize].flags &= !SRC_SET_FLAG;
+                }
+                A_SRCSET => {
+                    let n = &self.dom.nodes[id as usize];
+                    if n.src.is_empty() {
+                        if let Some((s, e)) = srcset_pick(&src[vs..ve], SRCSET_VIEWPORT) {
+                            let v = self.intern_value(vs + s, vs + e);
+                            self.dom.nodes[id as usize].src = v;
+                            self.dom.nodes[id as usize].flags |= SRC_SET_FLAG;
+                        }
+                    }
                 }
                 A_ALT => {
                     let v = self.intern_value(vs, ve);
@@ -781,6 +816,18 @@ impl<'a> Parser<'a> {
                 A_SELECTED => {
                     if self.dom.nodes[id as usize].tag == Tag::Option {
                         self.dom.nodes[id as usize].checked = true;
+                    }
+                }
+                A_HIDDEN => {
+                    // `hidden` is presence only: `hidden="false"` still hides.
+                    self.dom.nodes[id as usize].flags |= FLAG_ATTR_HIDDEN;
+                }
+                A_ARIA_HIDDEN => {
+                    // Only the literal `true` hides; `aria-hidden="false"` is
+                    // the normal case on visible containers.
+                    let (ta, tb) = trim_range(src, vs, ve);
+                    if src[ta..tb].eq_ignore_ascii_case(b"true") {
+                        self.dom.nodes[id as usize].flags |= FLAG_ATTR_HIDDEN;
                     }
                 }
                 A_ACTION => {
@@ -872,6 +919,54 @@ impl<'a> Parser<'a> {
 
     /// Post-pass over the finished tree: initial values that depend on child
     /// text or on option order (`textarea`, `select`).
+    /// Name marker for wrapper tags that `Tag` does not model (`<picture>`,
+    /// `<source>`), stored in `Node.kind`.
+    fn mark_wrapper(&mut self, id: u16, name: &[u8]) {
+        let marker: &[u8] = if name.eq_ignore_ascii_case(b"picture") {
+            b"picture"
+        } else if name.eq_ignore_ascii_case(b"source") {
+            b"source"
+        } else {
+            return;
+        };
+        let v = self.dom.intern(marker);
+        self.dom.nodes[id as usize].kind = v;
+    }
+
+    /// `<picture>` support: an img with no `src`/`srcset` of its own takes the
+    /// first sibling `<source>` that produced a URL.
+    fn finish_pictures(&mut self) {
+        let count = self.dom.count;
+        let mut i = 0usize;
+        while i < count {
+            let n = self.dom.nodes[i];
+            i += 1;
+            if n.tag != Tag::Img || !n.src.is_empty() || n.parent == NIL {
+                continue;
+            }
+            let par = self.dom.nodes[n.parent as usize];
+            if !kind_is(self.dom, &par, b"picture") {
+                continue;
+            }
+            let mut c = par.first;
+            let mut guard = 0u16;
+            let mut picked = Str::EMPTY;
+            while c != NIL && guard < 64 {
+                guard += 1;
+                let cn = self.dom.nodes[c as usize];
+                if kind_is(self.dom, &cn, b"source") && !cn.src.is_empty() {
+                    picked = cn.src;
+                    break;
+                }
+                c = cn.next;
+            }
+            if !picked.is_empty() {
+                self.dom.nodes[i - 1].src = picked;
+                self.dom.nodes[i - 1].flags |= SRC_SET_FLAG;
+            }
+        }
+    }
+
     fn finish_controls(&mut self) {
         let count = self.dom.count;
         let mut i = 0usize;
@@ -1248,6 +1343,152 @@ const A_REL: u32 = 1 << 18;
 const A_ACTION: u32 = 1 << 19;
 const A_METHOD: u32 = 1 << 20;
 const A_SELECTED: u32 = 1 << 21;
+/// `hidden` (presence only) and `aria-hidden="true"` (value checked) mark the
+/// node as not painted; css::compute turns the flag into `display: none`.
+const A_HIDDEN: u32 = 1 << 22;
+const A_ARIA_HIDDEN: u32 = 1 << 23;
+/// `srcset`: the parser picks a candidate for the 440 px content viewport and
+/// stores it in `Node.src`, exactly like a plain `src` attribute.
+const A_SRCSET: u32 = 1 << 24;
+
+/// Set in `Node.flags` when `Node.src` came from `srcset` rather than `src`,
+/// so a later `src` attribute still wins (source order independent).
+const SRC_SET_FLAG: u8 = 1 << 6;
+
+/// Logical content width the engine lays out for (see `css::MEDIA_VW`).
+const SRCSET_VIEWPORT: i32 = 440;
+
+/// True when `Node.kind` holds `name` (wrapper markers, `css`, ...).
+fn kind_is(dom: &Dom, n: &Node, name: &[u8]) -> bool {
+    !n.kind.is_empty() && dom.bytes(n.kind) == name
+}
+
+// ---------------------------------------------------------------------------
+// srcset
+// ---------------------------------------------------------------------------
+
+/// Pick a candidate from a `srcset` value for the fixed content viewport.
+/// Returns byte offsets of the URL inside `set`. Candidates are comma
+/// separated; the URL is the part before the first whitespace and the optional
+/// descriptor is `640w` (intrinsic width) or `2x` (density, scaled by the
+/// viewport). The smallest candidate wide enough for the viewport wins,
+/// otherwise the widest one - the same outcome a desktop browser picks.
+fn srcset_pick(set: &[u8], target: i32) -> Option<(usize, usize)> {
+    let mut best_ge: i32 = -1;
+    let mut best_ge_s = 0usize;
+    let mut best_ge_e = 0usize;
+    let mut best_any: i32 = -1;
+    let mut best_any_s = 0usize;
+    let mut best_any_e = 0usize;
+    let mut i = 0usize;
+    while i < set.len() {
+        while i < set.len() && (is_space_byte(set[i]) || set[i] == b',') {
+            i += 1;
+        }
+        if i >= set.len() {
+            break;
+        }
+        let us = i;
+        while i < set.len() && !is_space_byte(set[i]) && set[i] != b',' {
+            i += 1;
+        }
+        let ue = i;
+        if ue <= us {
+            break;
+        }
+        // Descriptor text up to the next comma (urls with commas are rare and
+        // would be mis-split, which only costs fidelity, never correctness).
+        let ds = i;
+        let mut de = i;
+        while de < set.len() && set[de] != b',' {
+            de += 1;
+        }
+        let width = srcset_width(&set[ds..de], target);
+        if width >= 0 {
+            if width >= target {
+                if best_ge < 0 || width < best_ge {
+                    best_ge = width;
+                    best_ge_s = us;
+                    best_ge_e = ue;
+                }
+            } else if width > best_any {
+                best_any = width;
+                best_any_s = us;
+                best_any_e = ue;
+            }
+        }
+        i = de;
+    }
+    if best_ge >= 0 {
+        Some((best_ge_s, best_ge_e))
+    } else if best_any >= 0 {
+        Some((best_any_s, best_any_e))
+    } else {
+        None
+    }
+}
+
+/// Intrinsic width a srcset descriptor implies, in px; -1 when unusable.
+fn srcset_width(desc: &[u8], target: i32) -> i32 {
+    let mut i = 0usize;
+    while i < desc.len() && is_space_byte(desc[i]) {
+        i += 1;
+    }
+    if i >= desc.len() {
+        // No descriptor: the candidate counts as 1x, i.e. the viewport width.
+        return target;
+    }
+    let (h, used) = match parse_hundredths(&desc[i..]) {
+        Some(v) => v,
+        None => return -1,
+    };
+    let unit = if used < desc.len() - i {
+        desc[i + used]
+    } else {
+        0
+    };
+    let w = match unit {
+        b'w' => h / 100,
+        b'x' => (h.saturating_mul(target)) / 10000,
+        0 => h / 100,
+        _ => return -1,
+    };
+    if w < 0 {
+        -1
+    } else {
+        w
+    }
+}
+
+/// Parse `123`, `12.5` or `.5` into hundredths; returns the value and the
+/// number of bytes consumed. No signs, no exponents.
+fn parse_hundredths(b: &[u8]) -> Option<(i32, usize)> {
+    let mut i = 0usize;
+    let mut v: i32 = 0;
+    while i < b.len() && b[i].is_ascii_digit() {
+        if v < 100_000 {
+            v = v * 10 + (b[i] - b'0') as i32;
+        }
+        i += 1;
+    }
+    let mut frac: i32 = 0;
+    let mut scale: i32 = 1;
+    if i < b.len() && b[i] == b'.' {
+        i += 1;
+        while i < b.len() && b[i].is_ascii_digit() && scale < 1000 {
+            frac = frac * 10 + (b[i] - b'0') as i32;
+            scale *= 10;
+            i += 1;
+        }
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+    }
+    if i == 0 || (i == 1 && b[0] == b'.') {
+        return None;
+    }
+    Some(((v * 100).saturating_add(frac * 100 / scale), i))
+}
 
 /// Map an `<input type>` token to the `CTL_*` code layout/paint expects.
 fn input_ctl(kind: &[u8]) -> u8 {
@@ -1340,6 +1581,10 @@ fn attr_bit(name: &[u8]) -> u32 {
                 A_ACTION
             } else if name.eq_ignore_ascii_case(b"method") {
                 A_METHOD
+            } else if name.eq_ignore_ascii_case(b"hidden") {
+                A_HIDDEN
+            } else if name.eq_ignore_ascii_case(b"srcset") {
+                A_SRCSET
             } else {
                 0
             }
@@ -1365,6 +1610,8 @@ fn attr_bit(name: &[u8]) -> u32 {
                 A_CELLPAD
             } else if name.eq_ignore_ascii_case(b"cellspacing") {
                 A_CELLSPACE
+            } else if name.eq_ignore_ascii_case(b"aria-hidden") {
+                A_ARIA_HIDDEN
             } else {
                 0
             }

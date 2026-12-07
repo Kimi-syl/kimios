@@ -100,5 +100,13 @@ if [ -f "$HERE/harness_forms.c" ] && [ -f "$HERE/pages/form_submit.html" ]; then
     qemu-aarch64-static "$HOME/harness-out/forms" "$HERE/pages/form_submit.html" "$ROOT" || fail=1
 fi
 
+# Out-of-flow boxes: a fixed header must not move when the page scrolls.
+if [ -f "$HERE/harness_position.c" ] && [ -f "$HERE/pages/position_long.html" ]; then
+    $CC -o "$HOME/harness-out/position" "$HERE/harness_position.c" "$FS" "$STUB" "$LIB" \
+        -lpthread -lm -static || { echo "LINK FAILED: position"; fail=1; }
+    echo "--- position"
+    qemu-aarch64-static "$HOME/harness-out/position" "$HERE/pages/position_long.html" "$ROOT" || fail=1
+fi
+
 echo "HARNESS_EXIT=$fail"
 exit $fail
