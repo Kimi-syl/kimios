@@ -264,8 +264,23 @@ impl<'a> Parser<'a> {
                     n = self.put_byte(start, n, b' ');
                 }
             }
-            n = self.put_byte(start, n, b);
-            j += 1;
+            if b < 0x80 {
+                n = self.put_byte(start, n, b);
+                j += 1;
+                continue;
+            }
+            // Raw UTF-8 text takes the same font-coverage policy as character
+            // references, so a page's own curly quote or non-breaking space
+            // cannot end up drawn from the wrong atlas with a stray gap.
+            let (cp, used) = utf8_decode(&raw[j..]);
+            let mut tmp = [0u8; 8];
+            let m = push_cp(cp, &mut tmp);
+            let mut k = 0usize;
+            while k < m {
+                n = self.put_byte(start, n, tmp[k]);
+                k += 1;
+            }
+            j += used;
         }
         if pending_space && (n > 0 || !at_line_start) {
             n = self.put_byte(start, n, b' ');
@@ -1018,7 +1033,7 @@ impl<'a> Parser<'a> {
         if raw.len() > avail {
             return Str::EMPTY;
         }
-        if !raw.contains(&b'&') {
+        if !raw.contains(&b'&') && raw.iter().all(|b| *b < 0x80) {
             return self.dom.intern(raw);
         }
         let mut n = 0usize;
@@ -1037,8 +1052,25 @@ impl<'a> Parser<'a> {
                     continue;
                 }
             }
-            n = self.put_byte(start, n, b);
-            j += 1;
+            if b < 0x80 {
+                n = self.put_byte(start, n, b);
+                j += 1;
+                continue;
+            }
+            // Raw UTF-8 (a page's own curly quotes, non-breaking spaces, …)
+            // goes through the same policy as character references: keep what
+            // the fonts can draw, otherwise approximate in ASCII. Without this
+            // a typographic apostrophe is drawn from the CJK fallback and its
+            // full-width advance reads as a stray space.
+            let (cp, used) = utf8_decode(&raw[j..]);
+            let mut tmp = [0u8; 8];
+            let m = push_cp(cp, &mut tmp);
+            let mut k = 0usize;
+            while k < m {
+                n = self.put_byte(start, n, tmp[k]);
+                k += 1;
+            }
+            j += used;
         }
         if n == 0 {
             return Str::EMPTY;
@@ -1529,6 +1561,39 @@ fn find_raw_end(src: &[u8], from: usize, name: &[u8]) -> (usize, usize) {
     (src.len(), src.len())
 }
 
+/// Decode one UTF-8 sequence at the head of `bytes`.
+///
+/// Returns `(code point, bytes consumed)`. A malformed lead byte consumes one
+/// byte and decodes to U+FFFD, so callers can keep scanning.
+fn utf8_decode(bytes: &[u8]) -> (u32, usize) {
+    let b0 = bytes[0];
+    if b0 < 0x80 {
+        return (b0 as u32, 1);
+    }
+    let (need, mut cp) = if b0 & 0xe0 == 0xc0 {
+        (1usize, (b0 & 0x1f) as u32)
+    } else if b0 & 0xf0 == 0xe0 {
+        (2, (b0 & 0x0f) as u32)
+    } else if b0 & 0xf8 == 0xf0 {
+        (3, (b0 & 0x07) as u32)
+    } else {
+        return (0xfffd, 1);
+    };
+    if bytes.len() < need + 1 {
+        return (0xfffd, 1);
+    }
+    let mut i = 1usize;
+    while i <= need {
+        let b = bytes[i];
+        if b & 0xc0 != 0x80 {
+            return (0xfffd, 1);
+        }
+        cp = (cp << 6) | (b & 0x3f) as u32;
+        i += 1;
+    }
+    (cp, need + 1)
+}
+
 fn utf8_encode(cp: u32, out: &mut [u8; 4]) -> usize {
     if cp < 0x80 {
         out[0] = cp as u8;
@@ -1657,6 +1722,77 @@ fn decode_entity(raw: &[u8], amp: usize, out: &mut [u8; 8]) -> Option<(usize, us
         b"cent" => 0xa2,
         b"sect" => 0xa7,
         b"para" => 0xb6,
+        b"micro" => 0xb5,
+        // Latin-1 letters: the ASCII atlas has no accented glyphs, so push_cp
+        // strips the accent ("café" renders as "cafe").
+        b"Agrave" => 0xc0,
+        b"Aacute" => 0xc1,
+        b"Acirc" => 0xc2,
+        b"Atilde" => 0xc3,
+        b"Auml" => 0xc4,
+        b"Aring" => 0xc5,
+        b"AElig" => 0xc6,
+        b"Ccedil" => 0xc7,
+        b"Egrave" => 0xc8,
+        b"Eacute" => 0xc9,
+        b"Ecirc" => 0xca,
+        b"Euml" => 0xcb,
+        b"Igrave" => 0xcc,
+        b"Iacute" => 0xcd,
+        b"Icirc" => 0xce,
+        b"Iuml" => 0xcf,
+        b"ETH" => 0xd0,
+        b"Ntilde" => 0xd1,
+        b"Ograve" => 0xd2,
+        b"Oacute" => 0xd3,
+        b"Ocirc" => 0xd4,
+        b"Otilde" => 0xd5,
+        b"Ouml" => 0xd6,
+        b"Oslash" => 0xd8,
+        b"Ugrave" => 0xd9,
+        b"Uacute" => 0xda,
+        b"Ucirc" => 0xdb,
+        b"Uuml" => 0xdc,
+        b"Yacute" => 0xdd,
+        b"THORN" => 0xde,
+        b"szlig" => 0xdf,
+        b"agrave" => 0xe0,
+        b"aacute" => 0xe1,
+        b"acirc" => 0xe2,
+        b"atilde" => 0xe3,
+        b"auml" => 0xe4,
+        b"aring" => 0xe5,
+        b"aelig" => 0xe6,
+        b"ccedil" => 0xe7,
+        b"egrave" => 0xe8,
+        b"eacute" => 0xe9,
+        b"ecirc" => 0xea,
+        b"euml" => 0xeb,
+        b"igrave" => 0xec,
+        b"iacute" => 0xed,
+        b"icirc" => 0xee,
+        b"iuml" => 0xef,
+        b"eth" => 0xf0,
+        b"ntilde" => 0xf1,
+        b"ograve" => 0xf2,
+        b"oacute" => 0xf3,
+        b"ocirc" => 0xf4,
+        b"otilde" => 0xf5,
+        b"ouml" => 0xf6,
+        b"oslash" => 0xf8,
+        b"ugrave" => 0xf9,
+        b"uacute" => 0xfa,
+        b"ucirc" => 0xfb,
+        b"uuml" => 0xfc,
+        b"yacute" => 0xfd,
+        b"thorn" => 0xfe,
+        b"yuml" => 0xff,
+        b"OElig" => 0x152,
+        b"oelig" => 0x153,
+        b"Scaron" => 0x160,
+        b"scaron" => 0x161,
+        b"Yuml" => 0x178,
+        b"fnof" => 0x192,
         b"plusmn" => 0xb1,
         b"frac12" => 0xbd,
         b"frac14" => 0xbc,
@@ -1717,6 +1853,7 @@ fn push_cp(cp: u32, out: &mut [u8; 8]) -> usize {
         0xb2 => b"2",
         0xb3 => b"3",
         0xb6 => b"P",
+        0xb5 => b"u",
         0xb7 => b".",
         0xbb => b">>",
         0xbc => b"1/4",
@@ -1755,11 +1892,57 @@ fn push_cp(cp: u32, out: &mut [u8; 8]) -> usize {
         0x3c0 => b"pi",
         0x3c3 => b"sigma",
         0x3c9 => b"omega",
-        _ => b"?",
+        _ => match fold_latin(cp) {
+            Some(r) => r,
+            None => b"?",
+        },
     };
     let n = rep.len().min(out.len());
     out[..n].copy_from_slice(&rep[..n]);
     n
+}
+
+/// Latin-1 / Latin Extended-A fallback: strip the accent instead of printing
+/// `?`, so "café" stays readable as "cafe" on an ASCII atlas.
+fn fold_latin(cp: u32) -> Option<&'static [u8]> {
+    let r: &'static [u8] = match cp {
+        0xc0..=0xc5 | 0xe0..=0xe5 => b"a",
+        0xc6 | 0xe6 => b"ae",
+        0xc7 | 0xe7 => b"c",
+        0xc8..=0xcb | 0xe8..=0xeb => b"e",
+        0xcc..=0xcf | 0xec..=0xef => b"i",
+        0xd0 | 0xf0 => b"d",
+        0xd1 | 0xf1 => b"n",
+        0xd2..=0xd6 | 0xd8 | 0xf2..=0xf6 | 0xf8 => b"o",
+        0xd9..=0xdc | 0xf9..=0xfc => b"u",
+        0xdd | 0xfd | 0xff => b"y",
+        0xde | 0xfe => b"th",
+        0xdf => b"ss",
+        0x100..=0x105 => b"a",
+        0x106..=0x10d => b"c",
+        0x10e..=0x111 => b"d",
+        0x112..=0x11b => b"e",
+        0x11c..=0x123 => b"g",
+        0x124..=0x127 => b"h",
+        0x128..=0x131 => b"i",
+        0x134..=0x135 => b"j",
+        0x136..=0x137 => b"k",
+        0x139..=0x13a => b"l",
+        0x13d..=0x13e => b"l",
+        0x141..=0x142 => b"l",
+        0x143..=0x148 => b"n",
+        0x14c..=0x151 => b"o",
+        0x152 | 0x153 => b"oe",
+        0x154..=0x159 => b"r",
+        0x15a..=0x161 => b"s",
+        0x162..=0x167 => b"t",
+        0x168..=0x173 => b"u",
+        0x174..=0x175 => b"w",
+        0x176..=0x178 => b"y",
+        0x179..=0x17e => b"z",
+        _ => return None,
+    };
+    Some(r)
 }
 
 /// Kept so the unused-import lint stays quiet if `Node` ever stops being used
