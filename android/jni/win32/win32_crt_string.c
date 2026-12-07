@@ -274,6 +274,7 @@ KIMI_WINAPI w32_size shim_wcscspn(const uint16_t *s, const uint16_t *set)
 
 KIMI_WINAPI int32_t shim__wcsicmp(const uint16_t *a, const uint16_t *b)
 {
+
     if (!a || !b)
         return a ? 1 : (b ? -1 : 0);
     return kx_wicmp(a, b);
@@ -281,6 +282,7 @@ KIMI_WINAPI int32_t shim__wcsicmp(const uint16_t *a, const uint16_t *b)
 
 KIMI_WINAPI int32_t shim__wcsnicmp(const uint16_t *a, const uint16_t *b, w32_size n)
 {
+
     if (!a || !b)
         return a ? 1 : (b ? -1 : 0);
     return kx_wnicmp(a, b, (size_t)n);
@@ -1361,5 +1363,166 @@ KIMI_WINAPI int32_t shim__wstat(const uint16_t *path, void *out)
         v = (int32_t)st.st_ctime;
         memcpy(p + 32, &v, 4);
     }
+    return 0;
+}
+/* -------- plain (unchecked) wide copy helpers -------------------------
+   These are the pre-UCRT msvcrt entry points; the _s variants live in
+   win32_ucrt.c. */
+KIMI_WINAPI uint16_t *shim_wcscpy(uint16_t *dst, const uint16_t *src)
+{
+    uint16_t *d = dst;
+
+    if (!dst || !src)
+        return dst;
+    while ((*d++ = *src++) != 0)
+        ;
+    return dst;
+}
+
+KIMI_WINAPI uint16_t *shim_wcsncpy(uint16_t *dst, const uint16_t *src, size_t n)
+{
+    size_t i = 0;
+
+    if (!dst || !src)
+        return dst;
+    for (; i < n && src[i]; i++)
+        dst[i] = src[i];
+    for (; i < n; i++)
+        dst[i] = 0;
+    return dst;
+}
+
+KIMI_WINAPI uint16_t *shim_wcscat(uint16_t *dst, const uint16_t *src)
+{
+    size_t n;
+
+    if (!dst || !src)
+        return dst;
+    n = kx_wlen(dst);
+    (void)shim_wcscpy(dst + n, src);
+    return dst;
+}
+
+KIMI_WINAPI uint16_t *shim_wcsncat(uint16_t *dst, const uint16_t *src, size_t n)
+{
+    size_t at, i = 0;
+
+    if (!dst || !src)
+        return dst;
+    at = kx_wlen(dst);
+    for (; i < n && src[i]; i++)
+        dst[at + i] = src[i];
+    dst[at + i] = 0;
+    return dst;
+}
+
+KIMI_WINAPI void *shim_wmemcpy(void *dst, const void *src, size_t n)
+{
+    if (dst && src && n)
+        memcpy(dst, src, n);
+    return dst;
+}
+
+KIMI_WINAPI void *shim_wmemmove(void *dst, const void *src, size_t n)
+{
+    if (dst && src && n)
+        memmove(dst, src, n);
+    return dst;
+}
+
+KIMI_WINAPI void *shim_wmemset(void *dst, int c, size_t n)
+{
+    if (dst && n)
+        memset(dst, c, n);
+    return dst;
+}
+
+KIMI_WINAPI int32_t shim_wmemcmp(const void *a, const void *b, size_t n)
+{
+    return (a && b) ? memcmp(a, b, n) : 0;
+}
+
+KIMI_WINAPI uint16_t *shim_wmemchr(const uint16_t *s, uint16_t c, size_t n)
+{
+    size_t i;
+
+    if (!s)
+        return NULL;
+    for (i = 0; i < n; i++) {
+        if (s[i] == c)
+            return (uint16_t *)(s + i);
+    }
+    return NULL;
+}
+
+/* -------- wctype / iswctype ---------------------------------------------
+   iswalpha() and friends are compiled by the MinGW headers into
+   iswctype(c, <mask>), so the masks must be the MSVCRT ones, not a private
+   encoding of our own. */
+#define KXIS_UPPER 0x0001u
+#define KXIS_LOWER 0x0002u
+#define KXIS_DIGIT 0x0004u
+#define KXIS_SPACE 0x0008u
+#define KXIS_PUNCT 0x0010u
+#define KXIS_CONTROL 0x0020u
+#define KXIS_BLANK 0x0040u
+#define KXIS_HEX 0x0080u
+#define KXIS_ALPHA 0x0100u
+
+KIMI_WINAPI w32_dword shim_wctype(const uint16_t *name)
+{
+    static const struct {
+        const char *name;
+        w32_dword mask;
+    } table[] = {
+        {"alnum", KXIS_ALPHA | KXIS_DIGIT},
+        {"alpha", KXIS_ALPHA},
+        {"blank", KXIS_BLANK},
+        {"cntrl", KXIS_CONTROL},
+        {"digit", KXIS_DIGIT},
+        {"graph", KXIS_ALPHA | KXIS_DIGIT | KXIS_PUNCT},
+        {"lower", KXIS_LOWER},
+        {"print", KXIS_ALPHA | KXIS_DIGIT | KXIS_PUNCT | KXIS_BLANK},
+        {"punct", KXIS_PUNCT},
+        {"space", KXIS_SPACE},
+        {"upper", KXIS_UPPER},
+        {"xdigit", KXIS_HEX},
+    };
+    char tmp[16];
+    size_t i;
+
+    if (!name)
+        return 0;
+    if (kimi_utf16_to_utf8(name, (size_t)-1, tmp, sizeof(tmp)) == (size_t)-1)
+        return 0;
+    for (i = 0; i < sizeof(table) / sizeof(table[0]); i++) {
+        if (strcmp(tmp, table[i].name) == 0)
+            return table[i].mask;
+    }
+    return 0;
+}
+
+KIMI_WINAPI int32_t shim_iswctype(uint32_t c, w32_dword mask)
+{
+    if (!mask)
+        return 0;
+    if ((mask & KXIS_UPPER) && shim_iswupper(c))
+        return 1;
+    if ((mask & KXIS_LOWER) && shim_iswlower(c))
+        return 1;
+    if ((mask & KXIS_DIGIT) && shim_iswdigit(c))
+        return 1;
+    if ((mask & KXIS_SPACE) && shim_iswspace(c))
+        return 1;
+    if ((mask & KXIS_PUNCT) && shim_iswpunct(c))
+        return 1;
+    if ((mask & KXIS_CONTROL) && (c < 0x20 || c == 0x7f))
+        return 1;
+    if ((mask & KXIS_BLANK) && (c == ' ' || c == '	'))
+        return 1;
+    if ((mask & KXIS_HEX) && shim_iswxdigit(c))
+        return 1;
+    if ((mask & KXIS_ALPHA) && shim_iswalpha(c))
+        return 1;
     return 0;
 }

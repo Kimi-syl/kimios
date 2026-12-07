@@ -100,6 +100,7 @@
 #define FILE_ATTRIBUTE_READONLY  0x01
 #define FILE_TYPE_CHAR           0x0002
 #define FILE_TYPE_DISK           0x0001
+#define FILE_TYPE_PIPE           0x0003
 
 #define INVALID_SET_FILE_POINTER ((w32_dword)0xFFFFFFFFu)
 
@@ -192,6 +193,11 @@ typedef struct {
     uint64_t heap; /* owning heap handle, informational */
 } heap_hdr;
 
+/* Block registry (defined below; these are used by the allocator above). */
+int kimi_heap_owns(const void *ptr, size_t len);
+static int hblk_track(uintptr_t lo, uintptr_t hi);
+static int hblk_untrack(uintptr_t lo);
+
 /* -------------------------------------------------------- heap emulation */
 
 void *kimi_heap_alloc(size_t size, size_t align)
@@ -218,7 +224,93 @@ void *kimi_heap_alloc(size_t size, size_t align)
     h->raw = (uint64_t)(uintptr_t)raw;
     h->heap = 0;
     ret = (void *)r;
+    hblk_track(r, r + size);
     return ret;
+}
+
+/* Guest heap blocks live in host malloc()ed memory, so they sit outside every
+ * registered region.  Pointer validation still has to accept them, otherwise
+ * a guest that reads a file straight into a HeapAlloc()ed buffer (curl does)
+ * sees every write rejected.
+ *
+ * The set of blocks is tracked as a sorted array of [lo, hi) intervals: a
+ * block header can only be trusted once the address is known to be ours, and
+ * probing arbitrary guest pointers for a magic value is how you turn a bad
+ * pointer into a host segfault. */
+typedef struct {
+    uintptr_t lo;
+    uintptr_t hi;
+    int used;
+} heap_blk;
+
+static heap_blk *g_hblk;
+static size_t g_nhblk;
+static size_t g_chblk;
+
+
+static size_t hblk_lower_bound(uintptr_t a)
+{
+    size_t lo = 0, hi = g_nhblk;
+
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+
+        if (g_hblk[mid].lo < a)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
+static int hblk_track(uintptr_t lo, uintptr_t hi)
+{
+    size_t at;
+
+    if (!g_hblk || g_nhblk == g_chblk) {
+        size_t want = g_chblk ? g_chblk * 2 : 64;
+        heap_blk *p = (heap_blk *)realloc(g_hblk, want * sizeof(*p));
+
+        if (!p)
+            return 0;
+        g_hblk = p;
+        g_chblk = want;
+    }
+    at = hblk_lower_bound(lo);
+    memmove(&g_hblk[at + 1], &g_hblk[at], (g_nhblk - at) * sizeof(*g_hblk));
+    g_hblk[at].lo = lo;
+    g_hblk[at].hi = hi;
+    g_hblk[at].used = 1;
+    g_nhblk++;
+    return 1;
+}
+
+static int hblk_untrack(uintptr_t lo)
+{
+    size_t at = hblk_lower_bound(lo);
+
+    if (at < g_nhblk && g_hblk[at].lo == lo) {
+        g_hblk[at].used = 0;
+        return 1;
+    }
+    return 0;
+}
+
+int kimi_heap_owns(const void *ptr, size_t len)
+{
+    uintptr_t a = (uintptr_t)ptr;
+    size_t at;
+
+    if (!ptr || !g_nhblk)
+        return 0;
+    at = hblk_lower_bound(a + 1);
+    if (at > 0) {
+        const heap_blk *b = &g_hblk[at - 1];
+
+        if (b->used && a >= b->lo && a + len <= b->hi)
+            return 1;
+    }
+    return 0;
 }
 
 void kimi_heap_free(void *ptr)
@@ -227,10 +319,13 @@ void kimi_heap_free(void *ptr)
 
     if (!ptr)
         return;
+    if (!kimi_heap_owns(ptr, 0))
+        return; /* never dereference an address we did not hand out */
     h = (heap_hdr *)((uintptr_t)ptr - sizeof(heap_hdr));
     if (h->magic != HEAP_MAGIC)
         return; /* not ours: silently ignore (guest passed a bad pointer) */
     h->magic = 0;
+    hblk_untrack((uintptr_t)ptr);
     if (h->raw)
         free((void *)(uintptr_t)h->raw);
 }
@@ -240,6 +335,8 @@ size_t kimi_heap_size(const void *ptr)
     const heap_hdr *h;
 
     if (!ptr)
+        return 0;
+    if (!kimi_heap_owns(ptr, 0))
         return 0;
     h = (const heap_hdr *)((uintptr_t)ptr - sizeof(heap_hdr));
     if (h->magic != HEAP_MAGIC)
@@ -306,21 +403,25 @@ static void fill_systemtime(void *st, int local)
     time_t t = time(NULL);
     struct tm tmv;
     uint8_t *p = (uint8_t *)st;
+    uint16_t fields[8];
 
+    if (!p)
+        return;
     if (local)
         localtime_r(&t, &tmv);
     else
         gmtime_r(&t, &tmv);
-    if (!p)
-        return;
-    memset(p, 0, 16);
-    p[0] = (uint8_t)(tmv.tm_year + 1900);
-    p[2] = (uint8_t)(tmv.tm_mon + 1);
-    p[6] = (uint8_t)tmv.tm_wday;
-    p[8] = (uint8_t)tmv.tm_mday;
-    p[10] = (uint8_t)tmv.tm_hour;
-    p[12] = (uint8_t)tmv.tm_min;
-    p[14] = (uint8_t)tmv.tm_sec;
+    /* SYSTEMTIME: year, month, day-of-week, day, hour, minute, second, ms -
+       every field is a 16-bit little-endian value. */
+    fields[0] = (uint16_t)(tmv.tm_year + 1900);
+    fields[1] = (uint16_t)(tmv.tm_mon + 1);
+    fields[2] = (uint16_t)tmv.tm_wday;
+    fields[3] = (uint16_t)tmv.tm_mday;
+    fields[4] = (uint16_t)tmv.tm_hour;
+    fields[5] = (uint16_t)tmv.tm_min;
+    fields[6] = (uint16_t)tmv.tm_sec;
+    fields[7] = 0;
+    memcpy(p, fields, sizeof(fields));
 }
 
 /* ------------------------------------------------- find file enumeration */
@@ -452,7 +553,7 @@ static void find_reset(void)
 KIMI_WINAPI w32_handle shim_FindFirstFileW(const uint16_t *pattern, void *data)
 {
     kimi_w32_ctx *c = CX();
-    char utf8[2048], host[2048];
+    char utf8[2048], windir[2048];
     const char *base;
     char *slash;
     size_t i;
@@ -479,18 +580,20 @@ KIMI_WINAPI w32_handle shim_FindFirstFileW(const uint16_t *pattern, void *data)
     if (slash) {
         size_t dlen = (size_t)(slash - utf8);
 
-        if (dlen >= sizeof(g_finds[i].host_dir))
-            dlen = sizeof(g_finds[i].host_dir) - 1;
-        memcpy(g_finds[i].host_dir, utf8, dlen);
-        g_finds[i].host_dir[dlen] = '\0';
+        if (dlen >= sizeof(windir))
+            dlen = sizeof(windir) - 1;
+        memcpy(windir, utf8, dlen);
+        windir[dlen] = '\0';
     } else {
-        strcpy(g_finds[i].host_dir, ".");
+        strcpy(windir, ".");
     }
     snprintf(g_finds[i].pattern, sizeof(g_finds[i].pattern), "%.511s", base);
 
-    if (kimi_host_path(g_finds[i].host_dir, host, sizeof(host)) != 0)
+    /* The enumeration works on the host form of the directory: stat() below
+     * cannot resolve a "Z:\..." path. */
+    if (kimi_host_path(windir, g_finds[i].host_dir, sizeof(g_finds[i].host_dir)) != 0)
         return (fail(c, ERROR_PATH_NOT_FOUND), W32_INVALID_HANDLE);
-    dir = opendir(host);
+    dir = opendir(g_finds[i].host_dir);
     if (!dir)
         return (fail(c, errno_to_win(errno)), W32_INVALID_HANDLE);
     g_finds[i].dir = dir;
@@ -526,8 +629,9 @@ KIMI_WINAPI w32_bool shim_FindNextFileW(w32_handle h, void *data)
         if (!wild_match(s->pattern, de->d_name))
             continue;
         snprintf(full, sizeof(full), "%s/%s", s->host_dir, de->d_name);
-        if (stat(full, &st) != 0)
+        if (stat(full, &st) != 0) {
             continue;
+        }
         fill_find_data((uint8_t *)data, de->d_name, &st);
         return 1;
     }
@@ -870,12 +974,8 @@ KIMI_WINAPI w32_bool shim_ReadFile(w32_handle h, void *buf, w32_dword len,
     return 1;
 }
 
-KIMI_WINAPI w32_bool shim_ReadConsoleA(w32_handle h, void *buf, w32_dword len,
-                                       w32_dword *read, void *reserved)
-{
-    (void)reserved;
-    return shim_ReadFile(h, buf, len, read, NULL);
-}
+/* ReadConsoleA lives in win32_kernel_ext2.c together with ReadConsoleW: both
+   share the console input queue, which a plain ReadFile cannot model. */
 
 KIMI_WINAPI w32_bool shim_CloseHandle(w32_handle h)
 {
@@ -1009,6 +1109,12 @@ KIMI_WINAPI w32_dword shim_GetFileType(w32_handle h)
 
     if (!fp)
         return (fail(c, ERROR_INVALID_HANDLE), 0);
+    /* A redirected standard input is a pipe on the host, not a console, and
+       reporting it honestly is what makes console programs fall back to the
+       byte-stream path instead of polling for input events that will never
+       arrive (choice.exe is the motivating case). */
+    if (h == c->std_in && !isatty(fileno(stdin)))
+        return FILE_TYPE_PIPE;
     return cons ? FILE_TYPE_CHAR : FILE_TYPE_DISK;
 }
 
@@ -2019,10 +2125,15 @@ KIMI_WINAPI int32_t shim_MultiByteToWideChar(w32_dword cp, w32_dword flags, cons
     (void)flags;
     if (!in || !kimi_ptr_ok(in, 1))
         return 0;
+    /* Windows treats cchWideChar < 0 as "the string is NUL terminated and the
+     * terminator is part of the conversion", so the returned count includes
+     * it.  A positive length converts exactly that many characters and no
+     * terminator is counted.  Getting this wrong truncates the last byte of
+     * every command line argument - curl.exe's "option --versio" bug. */
     if (in_len < 0) {
         size_t units = kimi_utf8_to_utf16(in, out, out_cap > 0 ? (size_t)out_cap : 0);
 
-        return (int32_t)units;
+        return (int32_t)(units + 1);
     }
     {
         char tmp[4096];
@@ -2032,8 +2143,6 @@ KIMI_WINAPI int32_t shim_MultiByteToWideChar(w32_dword cp, w32_dword flags, cons
         memcpy(tmp, in, n);
         tmp[n] = '\0';
         units = kimi_utf8_to_utf16(tmp, out, out_cap > 0 ? (size_t)out_cap : 0);
-        if (units > 0 && out_cap > 0)
-            return (int32_t)(units - 1);
         return (int32_t)units;
     }
 }
@@ -2050,10 +2159,27 @@ KIMI_WINAPI int32_t shim_WideCharToMultiByte(w32_dword cp, w32_dword flags, cons
     (void)used_def;
     if (!in || !kimi_ptr_ok(in, 2))
         return 0;
-    bytes = kimi_utf16_to_utf8(in, in_len < 0 ? (size_t)-1 : (size_t)in_len, out,
+    if (in_len < 0) {
+        size_t len = 0;
+
+        while (in[len])
+            len++;
+        bytes = kimi_utf16_to_utf8(in, len, out, out_cap > 0 ? (size_t)out_cap : 0);
+        if (bytes == (size_t)-1)
+            return 0;
+        if (out) {
+            if ((size_t)out_cap <= bytes)
+                return 0; /* buffer too small for the terminator */
+            out[bytes] = '\0';
+        }
+        return (int32_t)(bytes + 1);
+    }
+    bytes = kimi_utf16_to_utf8(in, (size_t)in_len, out,
                                out_cap > 0 ? (size_t)out_cap : 0);
     if (bytes == (size_t)-1)
         return 0;
+    if (out && (size_t)out_cap > bytes)
+        out[bytes] = '\0';
     return (int32_t)bytes;
 }
 
@@ -2273,8 +2399,17 @@ KIMI_WINAPI w32_bool shim_GetConsoleMode(w32_handle h, w32_dword *mode)
         if (!handle_stream(c, h, &console) || !console)
             return (fail(c, ERROR_INVALID_HANDLE), 0);
     }
-    if (mode && kimi_ptr_ok(mode, 4))
-        *mode = 0x0003; /* ENABLE_PROCESSED_OUTPUT | ENABLE_WRAP_AT_EOL_OUTPUT */
+    /* The host hands the guest a pipe or a file for a redirected standard
+       input, so it is not a console handle and GetConsoleMode has to say so
+       (otherwise programs take the console-event path for piped input). */
+    if (h == c->std_in && !isatty(fileno(stdin)))
+        return (fail(c, ERROR_INVALID_HANDLE), 0);
+    if (mode && kimi_ptr_ok(mode, 4)) {
+        if (h == c->std_in)
+            *mode = 0x0006; /* ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT */
+        else
+            *mode = 0x0003; /* ENABLE_PROCESSED_OUTPUT | ENABLE_WRAP_AT_EOL_OUTPUT */
+    }
     return 1;
 }
 

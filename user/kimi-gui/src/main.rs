@@ -2017,6 +2017,38 @@ pub extern "C" fn kimi_test_page_dbg() -> u64 {
     v
 }
 
+/// Address-bar classification: 0 = open as an address, 1 = a search whose URL
+/// was written to `out`, 2 = the encoded query did not fit.
+///
+/// Returns `(written_len << 8) | kind` so a harness can check both the decision
+/// and the exact query URL in one call.
+#[no_mangle]
+pub extern "C" fn kimi_test_browser_target(text: u64, len: u64, out: u64, cap: u64) -> u64 {
+    if text == 0 || out == 0 {
+        return 2;
+    }
+    let bytes = unsafe { core::slice::from_raw_parts(text as *const u8, len as usize) };
+    let Ok(s) = core::str::from_utf8(bytes) else {
+        return 2;
+    };
+    let mut buf = [0u8; 320];
+    let kind = crate::apps::test_browser_target(s, &mut buf) as u64;
+    if kind != 1 {
+        return kind;
+    }
+    let mut n = 0usize;
+    while n < buf.len() && buf[n] != 0 {
+        n += 1;
+    }
+    if n as u64 > cap {
+        return 2;
+    }
+    unsafe {
+        core::ptr::copy_nonoverlapping(buf.as_ptr(), out as *mut u8, n);
+    }
+    (n as u64) << 8 | 1
+}
+
 /// Render one HTML document through the real Browser app and copy the
 /// 480x800 logical framebuffer out as `u32` XRGB pixels. Host render tests
 /// only; returns the number of bytes written (0 when `cap` is too small).

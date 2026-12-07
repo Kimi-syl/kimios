@@ -22,6 +22,21 @@ for src in "$here"/fixtures/*.c; do
         x86_64-w64-mingw32-dlltool -d "$here/fixtures/ws2_ordinal.def" \
             -l "$out/libws2ord.a"
         "$cc" -O1 -Wall -o "$out/$name.exe" "$src" -L"$out" -lws2ord
+    elif [ "$name" = missing_module ]; then
+        # The fixture must import from a DLL this layer does not support.
+        x86_64-w64-mingw32-dlltool -d "$here/fixtures/missing_module.def" \
+            -l "$out/libd3d11probe.a"
+        "$cc" -O1 -Wall -o "$out/$name.exe" "$src" -L"$out" -ld3d11probe
+    elif [ "$name" = versioninfo ]; then
+        # The binary must carry a VERSIONINFO resource for the version APIs.
+        x86_64-w64-mingw32-windres -O coff -i "$here/fixtures/versioninfo.rc" \
+            -o "$out/versioninfo.res.o"
+        "$cc" -O1 -Wall -o "$out/$name.exe" "$src" "$out/versioninfo.res.o" -lversion
+    elif [ "$name" = crt_ext ]; then
+        # LoadStringW needs a STRINGTABLE in the fixture image.
+        x86_64-w64-mingw32-windres -O coff -i "$here/fixtures/crt_res.rc" \
+            -o "$out/crt_ext.res.o"
+        "$cc" -O1 -Wall -o "$out/$name.exe" "$src" "$out/crt_ext.res.o" -lshlwapi
     elif [ "$name" = rng ]; then
         # BCryptGenRandom lives in bcrypt.dll.
         "$cc" -O1 -Wall -o "$out/$name.exe" "$src" -lbcrypt

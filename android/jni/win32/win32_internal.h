@@ -280,6 +280,12 @@ uint64_t kimi_now_ns(void);
 /* UTF-8 -> UTF-16LE.  Returns number of code units written (no terminator). */
 size_t kimi_utf8_to_utf16(const char *in, uint16_t *out, size_t out_cap);
 
+/* Blocks until a line of console input is available (or EOF) and returns 1
+   when at least one character can be consumed, 0 at end of input.  Used by
+   WaitForSingleObject on the standard input handle, which is how Windows
+   programs wait for console input. */
+int kimi_console_wait_stdin(void);
+
 /* UTF-16LE -> UTF-8.  Returns number of bytes written (no terminator). */
 size_t kimi_utf16_to_utf8(const uint16_t *in, size_t in_len, char *out, size_t out_cap);
 
@@ -376,6 +382,7 @@ void *kimi_heap_alloc(size_t size, size_t align);
 void *kimi_heap_realloc(void *ptr, size_t size);
 void kimi_heap_free(void *ptr);
 size_t kimi_heap_size(const void *ptr);
+int kimi_heap_owns(const void *ptr, size_t len);
 
 /* Terminate the guest like ExitProcess: unwinds back to kimi_process_enter. */
 void kimi_exit_guest(kimi_w32_ctx *c, uint32_t code) __attribute__((noreturn));

@@ -20,6 +20,7 @@
  */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdint.h>
@@ -526,6 +527,30 @@ static w32_dword wait_objects(kimi_w32_ctx *c, const w32_handle *handles, w32_dw
         return (fail(c, ERROR_INVALID_PARAMETER), WAIT_FAILED);
     if (!infinite)
         deadline_after(timeout, &deadline);
+
+    /* A wait on the standard input handle blocks until the stream is
+       readable.  poll() gives exactly that without consuming the byte the
+       guest is about to read, and a redirected stdin is a pipe or a file on
+       the host, so this is the honest equivalent of the console wait. */
+    for (i = 0; i < count; i++) {
+        if (handles[i] == (w32_handle)(uintptr_t)c->std_in ||
+            handles[i] == (w32_handle)(uintptr_t)-10) {
+            struct pollfd pfd;
+            int ready;
+
+            pfd.fd = fileno(stdin);
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            do {
+                ready = poll(&pfd, 1, infinite ? -1 : (int)(timeout > 100000u ? 100000u : timeout));
+            } while (ready < 0 && errno == EINTR);
+            if (ready > 0)
+                return WAIT_OBJECT_0; /* data available, or EOF (POLLHUP) */
+            if (ready == 0 && !infinite)
+                return WAIT_TIMEOUT;
+            return (fail(c, ERROR_INVALID_HANDLE), WAIT_FAILED);
+        }
+    }
 
     pthread_mutex_lock(&g_mu);
     for (;;) {

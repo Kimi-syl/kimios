@@ -100,13 +100,26 @@ int kimi_module_key(const char *dll_name, char *out, size_t cap)
     else if (strcmp(out, "kernelbase") == 0)
         strcpy(out, "kernel32");
 
-    if (strcmp(out, "kernel32") == 0 || strcmp(out, "msvcrt") == 0 ||
-        strcmp(out, "ucrt") == 0 || strcmp(out, "ws2") == 0 ||
-        strcmp(out, "bcrypt") == 0 || strcmp(out, "crypt32") == 0 ||
-        strcmp(out, "cryptoapi") == 0 || strcmp(out, "iphlpapi") == 0 ||
-        strcmp(out, "sspicli") == 0 || strcmp(out, "wldap32") == 0)
-        return 0;
-    return -1;
+    /* This function only canonicalises the module name.  Whether the layer
+     * actually binds the resulting key is decided in exactly one place,
+     * kimi_module_supported(), so the two lists cannot drift apart. */
+    return 0;
+}
+
+int kimi_module_supported(const char *key)
+{
+    static const char *const accepted[] = {
+        "kernel32", "msvcrt",  "ucrt",    "ws2",     "bcrypt",
+        "crypt32",  "cryptoapi", "iphlpapi", "sspicli", "wldap32",
+        "ntdll",    "ulib",    "advapi32", "user32", "version",
+        "shlwapi",
+    };
+    size_t i;
+
+    for (i = 0; i < sizeof(accepted) / sizeof(accepted[0]); i++)
+        if (strcmp(key, accepted[i]) == 0)
+            return 1;
+    return 0;
 }
 
 /* ------------------------------------------------------------ resolution */
@@ -186,11 +199,7 @@ int kimi_import_resolve(kimi_w32_ctx *c, kimi_pe_image *img)
         dll_name[sizeof(dll_name) - 1] = '\0';
         kimi_module_key(dll_name, key, sizeof(key));
 
-        if (strcmp(key, "kernel32") != 0 && strcmp(key, "msvcrt") != 0 &&
-            strcmp(key, "ucrt") != 0 && strcmp(key, "ws2") != 0 &&
-            strcmp(key, "bcrypt") != 0 && strcmp(key, "crypt32") != 0 &&
-            strcmp(key, "cryptoapi") != 0 && strcmp(key, "iphlpapi") != 0 &&
-            strcmp(key, "sspicli") != 0 && strcmp(key, "wldap32") != 0) {
+        if (!kimi_module_supported(key)) {
             /* Report every module the image needs in one pass instead of
              * dying on the first: a diagnostic that only names one missing
              * DLL per build/run cycle is useless.  The `!*` suffix marks the
@@ -224,14 +233,26 @@ int kimi_import_resolve(kimi_w32_ctx *c, kimi_pe_image *img)
                 }
                 import_name = (const char *)(img->base + rva + 2);
                 shim = kimi_shim_find(key, import_name);
+                /* msvcrt.dll is the pre-UCRT C runtime; ucrtbase.dll inherits
+                 * most of its exports.  Both import spellings land in the same
+                 * implementation here, so a name exported by msvcrt but
+                 * registered once under `ucrt` must not be reported missing.
+                 * Ordinals are not aliased: they were renumbered. */
+                if (!shim && strcmp(key, "msvcrt") == 0)
+                    shim = kimi_shim_find("ucrt", import_name);
                 if (!shim && !kimi_module_linked_stub(key))
                     add_missing(&missing, key, import_name, 0);
             }
             if (shim)
                 iat[j] = (uint64_t)(uintptr_t)shim->fn;
-            else if (kimi_module_linked_stub(key))
+            else if (kimi_module_linked_stub(key)) {
+                /* Debug-visible: a program that silently takes a different
+                 * path because an API is stubbed is the hardest failure to
+                 * diagnose, so name every stubbed import when tracing. */
+                kimi_dbg("stub %s!%s\n", key,
+                         import_name && *import_name ? import_name : "(ordinal)");
                 iat[j] = (uint64_t)(uintptr_t)kimi_linked_stub;
-            else
+            } else
                 iat[j] = 0;
         }
     }

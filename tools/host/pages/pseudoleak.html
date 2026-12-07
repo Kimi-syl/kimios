@@ -1,0 +1,13 @@
+<!DOCTYPE html>
+<html>
+<head>
+<title>pseudo leak</title>
+<style>
+html a.foo:after { content: "(x)"; display: inline-block; }
+p { color: #111; }
+</style>
+</head>
+<body>
+<p>before <a class="foo" href="#">foo link</a> middle <a class="bar" href="#">bar link</a> after</p>
+</body>
+</html>

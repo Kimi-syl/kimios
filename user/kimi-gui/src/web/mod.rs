@@ -793,6 +793,10 @@ pub struct Style {
     /// Inert `cursor` id (0 = auto). Nothing paints a cursor in this engine;
     /// the cascade keeps the value so author declarations stay faithful.
     pub cursor: u8,
+    /// Baseline shift for `vertical-align`, in hundredths of the
+    /// element's own font size; positive moves the baseline DOWN
+    /// (`<sub>` = +35, `<sup>` = -35).
+    pub valign: i8,
 }
 
 impl Style {
@@ -831,13 +835,26 @@ impl Style {
         hidden: false,
         pointer: 0,
         cursor: 0,
+        valign: 0,
     };
 
+    /// Line box height in CSS px.
+    ///
+    /// `line_height` holds a percentage of the element's own font size since
+    /// the cascade was fixed (0 = `normal`), so this converts it to pixels and
+    /// floors at the same 1.4em that `layout::line_h` uses — keep the two in
+    /// step or text spacing will disagree between measurement and paint.
     pub fn line_px(&self) -> i32 {
         if self.line_height > 0 {
-            self.line_height as i32
+            let px = (self.font_size as i32 * self.line_height as i32) / 100;
+            let floor = (self.font_size as i32 * 14) / 10;
+            if px > floor {
+                px
+            } else {
+                floor
+            }
         } else {
-            (self.font_size as i32 * 3) / 2
+            (self.font_size as i32 * 14) / 10
         }
     }
 }
@@ -928,6 +945,9 @@ pub enum Val {
     /// Viewport width/height in hundredths (2500 = 25vw / 25vh).
     Vw(i16),
     Vh(i16),
+    /// Length in hundredths of the ROOT element's font size (200 = 2rem),
+    /// resolved at cascade time so `html { font-size: 62.5% }` moves it.
+    Rem(i16),
     Color(u32),
     /// Keyword, meaning depends on `Prop` (see `css::keyword`).
     Kw(u8),

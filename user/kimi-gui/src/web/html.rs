@@ -63,6 +63,13 @@ struct Parser<'a> {
     head: u16,
     body: u16,
     in_body: bool,
+    /// Last text byte written anywhere in the document, as a line-start flag:
+    /// true when it is whitespace, when nothing was written yet, or when a
+    /// block (row/cell) boundary was crossed. Collapsing uses this instead of
+    /// the parent's last child, because a space that begins an inline element
+    /// (`<span class="sitebit"> (<a...>`) still separates it from the text
+    /// before the element.
+    doc_space: bool,
 }
 
 /// Parse `src` as an HTML document into `dom`.
@@ -92,6 +99,7 @@ pub fn parse(dom: &mut Dom, src: &[u8]) -> bool {
         head,
         body,
         in_body: false,
+        doc_space: true,
     };
     p.enter_head();
     p.run();
@@ -218,7 +226,9 @@ impl<'a> Parser<'a> {
         }
         let last = self.dom.nodes[parent as usize].last;
         let mut merge = NIL;
-        let mut at_line_start = last == NIL;
+        // "Start of a line" is a document-wide notion: the space that begins
+        // an inline element separates it from the text before that element.
+        let mut at_line_start = self.doc_space;
         if last != NIL && (last as usize) < self.dom.count {
             let nd = self.dom.nodes[last as usize];
             if nd.is_text {
@@ -292,6 +302,9 @@ impl<'a> Parser<'a> {
         if n == 0 {
             return;
         }
+        // Remember how this run ended so the next run's leading space knows
+        // whether it is at a line start.
+        self.doc_space = is_space_byte(self.dom.text.buf[start + n - 1]);
         if merge != NIL {
             let nd = &mut self.dom.nodes[merge as usize];
             nd.text.len = nd.text.len.saturating_add(n as u32);
@@ -515,6 +528,11 @@ impl<'a> Parser<'a> {
     }
 
     fn open_element(&mut self, ns: usize, ne: usize, tag: Tag, attrs: &[Attr], self_closing: bool) {
+        if block_display(tag) || matches!(tag, Tag::Br | Tag::Hr) {
+            // A block (or a row/cell) boundary starts a fresh line, so the
+            // space at its beginning collapses away.
+            self.doc_space = true;
+        }
         let src = self.src;
         let name = &src[ns..ne];
         match tag {
@@ -628,6 +646,9 @@ impl<'a> Parser<'a> {
     }
 
     fn close_element(&mut self, tag: Tag) {
+        if block_display(tag) {
+            self.doc_space = true;
+        }
         match tag {
             Tag::Body => {
                 self.enter_body();

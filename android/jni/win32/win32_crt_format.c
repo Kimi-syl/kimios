@@ -592,6 +592,137 @@ KIMI_WINAPI int32_t kimi_do_snwprintf(char *slots)
     return (int32_t)need;
 }
 
+/* swprintf: no size argument, so the caller guarantees the buffer is large
+ * enough.  Format unbounded and copy in. */
+KIMI_WINAPI int32_t kimi_do_swprintf(char *slots)
+{
+    uint16_t *buf = (uint16_t *)(uintptr_t)rd_slot(&slots);
+    const uint16_t *fmt = (const uint16_t *)(uintptr_t)rd_slot(&slots);
+    wb b = {NULL, 0, 0};
+    int n;
+
+    if (!buf || !fmt)
+        return -1;
+    n = wformat(&b, fmt, slots);
+    if (n < 0) {
+        free(b.p);
+        return -1;
+    }
+    memcpy(buf, b.p, ((size_t)n + 1) * sizeof(uint16_t));
+    free(b.p);
+    return n;
+}
+
+/* __stdio_common_vswprintf(options, buffer, capacity, format, locale, args) */
+KIMI_WINAPI int32_t shim___stdio_common_vswprintf(uint64_t options, uint16_t *buf, w32_size cap,
+                                                  const uint16_t *fmt, void *locale, char *va)
+{
+    int truncated = 0;
+    size_t need;
+
+    (void)options;
+    (void)locale;
+    if (!buf || cap == 0)
+        return -1;
+    need = wformat_into(buf, (size_t)cap, fmt, va, &truncated);
+    return truncated ? -1 : (int32_t)need;
+}
+
+/* __stdio_common_vfwprintf(options, stream, format, locale, args) */
+static int32_t do_stream_write_w(kimi_w32_ctx *c, w32_ptr stream, const uint16_t *s, size_t n,
+                                 FILE *fallback);
+
+/* vfwprintf(FILE *, const wchar_t *, va_list): the va_list is already a
+   pointer to the first vararg slot, so the same engine the variadic asm stub
+   uses applies. */
+KIMI_WINAPI int32_t shim_vfwprintf(w32_ptr stream, const uint16_t *fmt, void *va)
+{
+    kimi_w32_ctx *c = kimi_ctx();
+    wb b = {NULL, 0, 0};
+    int n;
+
+    if (!fmt)
+        return -1;
+    n = wformat(&b, fmt, (char *)va);
+    if (n < 0) {
+        free(b.p);
+        return -1;
+    }
+    (void)do_stream_write_w(c, stream, b.p, b.len, c ? c->out : NULL);
+    free(b.p);
+    return n;
+}
+
+/* _swab copies n bytes swapping each adjacent pair (an odd tail byte is
+   copied unchanged), matching the CRT. */
+KIMI_WINAPI void shim__swab(const char *src, char *dst, int32_t n)
+{
+    int32_t i;
+
+    if (!src || !dst || n <= 0)
+        return;
+    for (i = 0; i + 1 < n; i += 2) {
+        dst[i] = src[i + 1];
+        dst[i + 1] = src[i];
+    }
+    if (i < n)
+        dst[i] = src[i];
+}
+
+/* -------- minimal MSVC C++ runtime --------------------------------------
+   std::exception is a vftable pointer followed by the message pointer on
+   x64; the constructors below only need to store the message.  Programs that
+   throw still end in kimi_cxx_terminate, so this is the honest minimum. */
+KIMI_WINAPI void *shim__cxx_init_exception(void *self, const char *const *msg, int32_t code)
+{
+    uint8_t *p = (uint8_t *)self;
+
+    (void)code;
+    if (!p)
+        return NULL;
+    *(const char **)(p + 8) = (msg && kimi_ptr_ok(msg, sizeof(*msg))) ? *msg : "Unknown exception";
+    return self;
+}
+
+KIMI_WINAPI const char *shim__cxx_exception_what(void *self)
+{
+    const char *msg;
+
+    if (!self || !kimi_ptr_ok(self, 16))
+        return "Unknown exception";
+    msg = *(const char **)((uint8_t *)self + 8);
+    return msg ? msg : "Unknown exception";
+}
+
+/* operator delete(void *) */
+KIMI_WINAPI void shim__cxx_operator_delete(void *p)
+{
+    if (p)
+        kimi_heap_free(p);
+}
+
+KIMI_WINAPI int32_t shim___stdio_common_vfwprintf(uint64_t options, w32_ptr stream,
+                                                  const uint16_t *fmt, void *locale, char *va)
+{
+    kimi_w32_ctx *c = kimi_ctx();
+    wb b = {NULL, 0, 0};
+    int n;
+    int32_t rc;
+
+    (void)options;
+    (void)locale;
+    if (!fmt)
+        return -1;
+    n = wformat(&b, fmt, va);
+    if (n < 0) {
+        free(b.p);
+        return -1;
+    }
+    rc = do_stream_write_w(c, stream, b.p, b.len, c ? c->out : NULL);
+    free(b.p);
+    return rc < 0 ? -1 : n;
+}
+
 /* sprintf_s: narrow output buffer, guest format and arguments. */
 KIMI_WINAPI int32_t kimi_do_sprintf_s(char *slots)
 {
@@ -695,6 +826,7 @@ KIMI_WINAPI int32_t kimi_do_wprintf(char *slots)
 /* ------------------------------------------------- ms_abi variadic stubs */
 
 void kimi_stub_swprintf_s(void);
+void kimi_stub_swprintf(void);
 void kimi_stub_snwprintf(void);
 void kimi_stub_sprintf_s(void);
 void kimi_stub_fwprintf(void);
@@ -711,9 +843,20 @@ __asm__(
     "  movq %rdx, 16(%rsp)\n"
     "  movq %r8, 24(%rsp)\n"
     "  movq %r9, 32(%rsp)\n"
-    "  leaq 8(%rsp), %rcx\n"
+    "  leaq 8(%rsp), %rdi\n"
     "  jmp kimi_do_swprintf_s\n"
     ".size kimi_stub_swprintf_s, .-kimi_stub_swprintf_s\n"
+    "\n"
+    ".globl kimi_stub_swprintf\n"
+    ".type kimi_stub_swprintf,@function\n"
+    "kimi_stub_swprintf:\n"
+    "  movq %rcx, 8(%rsp)\n"
+    "  movq %rdx, 16(%rsp)\n"
+    "  movq %r8, 24(%rsp)\n"
+    "  movq %r9, 32(%rsp)\n"
+    "  leaq 8(%rsp), %rdi\n"
+    "  jmp kimi_do_swprintf\n"
+    ".size kimi_stub_swprintf, .-kimi_stub_swprintf\n"
     "\n"
     ".globl kimi_stub_snwprintf\n"
     ".type kimi_stub_snwprintf,@function\n"
@@ -722,7 +865,7 @@ __asm__(
     "  movq %rdx, 16(%rsp)\n"
     "  movq %r8, 24(%rsp)\n"
     "  movq %r9, 32(%rsp)\n"
-    "  leaq 8(%rsp), %rcx\n"
+    "  leaq 8(%rsp), %rdi\n"
     "  jmp kimi_do_snwprintf\n"
     ".size kimi_stub_snwprintf, .-kimi_stub_snwprintf\n"
     "\n"
@@ -733,7 +876,7 @@ __asm__(
     "  movq %rdx, 16(%rsp)\n"
     "  movq %r8, 24(%rsp)\n"
     "  movq %r9, 32(%rsp)\n"
-    "  leaq 8(%rsp), %rcx\n"
+    "  leaq 8(%rsp), %rdi\n"
     "  jmp kimi_do_sprintf_s\n"
     ".size kimi_stub_sprintf_s, .-kimi_stub_sprintf_s\n"
     "\n"
@@ -744,7 +887,7 @@ __asm__(
     "  movq %rdx, 16(%rsp)\n"
     "  movq %r8, 24(%rsp)\n"
     "  movq %r9, 32(%rsp)\n"
-    "  leaq 8(%rsp), %rcx\n"
+    "  leaq 8(%rsp), %rdi\n"
     "  jmp kimi_do_fwprintf\n"
     ".size kimi_stub_fwprintf, .-kimi_stub_fwprintf\n"
     "\n"
@@ -755,7 +898,7 @@ __asm__(
     "  movq %rdx, 16(%rsp)\n"
     "  movq %r8, 24(%rsp)\n"
     "  movq %r9, 32(%rsp)\n"
-    "  leaq 8(%rsp), %rcx\n"
+    "  leaq 8(%rsp), %rdi\n"
     "  jmp kimi_do_wprintf\n"
     ".size kimi_stub_wprintf, .-kimi_stub_wprintf\n");
 
@@ -852,10 +995,7 @@ KIMI_WINAPI int32_t shim___CxxFrameHandler4(void *rec, void *frame, void *ctx, v
     return 1;
 }
 
-KIMI_WINAPI int32_t shim___CxxFrameHandler3(void *rec, void *frame, void *ctx, void *disp)
-{
-    return shim___CxxFrameHandler4(rec, frame, ctx, disp);
-}
+
 
 KIMI_WINAPI int32_t shim___CxxFrameHandler(void *rec, void *frame, void *ctx, void *disp)
 {
@@ -886,7 +1026,7 @@ KIMI_WINAPI void *shim___dllonexit(void *fn, void *pbegin, void *pend)
     (void)pbegin;
     (void)pend;
     if (fn)
-        kimi_atexit_add((void (*)(void))(uintptr_t)fn);
+        kimi_onexit_register(NULL, (void *)(uintptr_t)fn);
     return fn;
 }
 

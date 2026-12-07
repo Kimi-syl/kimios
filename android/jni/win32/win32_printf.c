@@ -547,7 +547,7 @@ __asm__(".text\n"
         "movq %rdx, 16(%rsp)\n"
         "movq %r8, 24(%rsp)\n"
         "movq %r9, 32(%rsp)\n"
-        "leaq 8(%rsp), %rcx\n"
+        "leaq 8(%rsp), %rdi\n"
         "jmp kimi_do_printf\n"
         ".size kimi_stub_printf, .-kimi_stub_printf\n"
         ".globl kimi_stub_fprintf\n"
@@ -557,7 +557,7 @@ __asm__(".text\n"
         "movq %rdx, 16(%rsp)\n"
         "movq %r8, 24(%rsp)\n"
         "movq %r9, 32(%rsp)\n"
-        "leaq 8(%rsp), %rcx\n"
+        "leaq 8(%rsp), %rdi\n"
         "jmp kimi_do_fprintf\n"
         ".size kimi_stub_fprintf, .-kimi_stub_fprintf\n"
         ".globl kimi_stub_sprintf\n"
@@ -567,7 +567,7 @@ __asm__(".text\n"
         "movq %rdx, 16(%rsp)\n"
         "movq %r8, 24(%rsp)\n"
         "movq %r9, 32(%rsp)\n"
-        "leaq 8(%rsp), %rcx\n"
+        "leaq 8(%rsp), %rdi\n"
         "jmp kimi_do_sprintf\n"
         ".size kimi_stub_sprintf, .-kimi_stub_sprintf\n"
         ".globl kimi_stub_snprintf\n"
@@ -577,7 +577,7 @@ __asm__(".text\n"
         "movq %rdx, 16(%rsp)\n"
         "movq %r8, 24(%rsp)\n"
         "movq %r9, 32(%rsp)\n"
-        "leaq 8(%rsp), %rcx\n"
+        "leaq 8(%rsp), %rdi\n"
         "jmp kimi_do_snprintf\n"
         ".size kimi_stub_snprintf, .-kimi_stub_snprintf\n"
         ".globl kimi_stub__snprintf\n"
@@ -587,7 +587,7 @@ __asm__(".text\n"
         "movq %rdx, 16(%rsp)\n"
         "movq %r8, 24(%rsp)\n"
         "movq %r9, 32(%rsp)\n"
-        "leaq 8(%rsp), %rcx\n"
+        "leaq 8(%rsp), %rdi\n"
         "jmp kimi_do__snprintf\n"
         ".size kimi_stub__snprintf, .-kimi_stub__snprintf\n");
 #endif
@@ -647,9 +647,13 @@ KIMI_WINAPI w32_ptr shim___acrt_iob_func(uint32_t index)
 {
     kimi_w32_ctx *c = CX();
 
-    if (!c || !c->iob || index < 1 || index > 3)
+    /* UCRT indexes the standard streams from zero: __acrt_iob_func(0) is
+     * stdin, (1) stdout, (2) stderr.  Offsetting by one here hands a guest
+     * its stdin stream when it asks for stdout, which silently swallows
+     * every fputc/fwrite a program performs on "stdout". */
+    if (!c || !c->iob || index > 2)
         return NULL;
-    return (w32_ptr)(uintptr_t)&c->iob[index - 1];
+    return (w32_ptr)(uintptr_t)&c->iob[index];
 }
 
 KIMI_WINAPI w32_ptr shim___iob_func(void)

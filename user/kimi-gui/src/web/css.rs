@@ -45,6 +45,21 @@ use super::{
     parse_color, Align, Decl, Display, Dom, Edges, Node, Prop, Rule, Selector, Sheet, Str, Style,
     Styles, Tag, Val, WhiteSpace, MAX_RULES, NIL, RULE_DECLS,
 };
+use core::sync::atomic::{AtomicI32, Ordering};
+
+/// Root font size (px) used to resolve `rem` lengths. `compute_ctx` set it
+/// from the computed `<html>` font size before any `rem` value is applied; the
+/// viewport-driven `media_px` keeps the initial 16 px because media queries
+/// resolve `rem` against the initial font size.
+static REM_BASE: AtomicI32 = AtomicI32::new(16);
+
+fn rem_base() -> i32 {
+    REM_BASE.load(Ordering::Relaxed)
+}
+
+fn set_rem_base(px: i32) {
+    REM_BASE.store(px.clamp(8, 32), Ordering::Relaxed);
+}
 
 /// Number of slots in the per-property cascade (all `Prop` variants fit).
 const NPROPS: usize = 37;
@@ -357,6 +372,10 @@ pub fn default_style(tag: Tag, parent: Style) -> Style {
     s.white = parent.white;
     s.line_height = parent.line_height;
     s.list = parent.list;
+    // `vertical-align` is not inherited by the letter of CSS, but the box it
+    // shifts is; carrying it down keeps the text inside `<sup>` raised when
+    // the marker is wrapped in another inline element.
+    s.valign = parent.valign;
     s.margin = Edges::ZERO;
     s.padding = Edges::ZERO;
     s.border = Edges::ZERO;
@@ -364,7 +383,6 @@ pub fn default_style(tag: Tag, parent: Style) -> Style {
     match tag {
         Tag::Document | Tag::Html => {}
         Tag::Body => {
-            s.font_size = 16;
             s.color = 0x00e8_e8ec;
         }
         Tag::H1 => {
@@ -534,6 +552,16 @@ pub fn default_style(tag: Tag, parent: Style) -> Style {
                 l: 2,
             };
         }
+        // Superscript / subscript: 0.83 em and a baseline shift of +-0.35 em in
+        // hundredths of the element's own font size (positive = down).
+        Tag::Sup => {
+            s.font_size = clamp_font((s.font_size as i32 * 83) / 100);
+            s.valign = -35;
+        }
+        Tag::Sub => {
+            s.font_size = clamp_font((s.font_size as i32 * 83) / 100);
+            s.valign = 35;
+        }
         Tag::Br => s.display = Display::Inline,
         Tag::Svg => s.display = Display::None,
         _ => {}
@@ -603,6 +631,10 @@ fn apply_hints(dom: &Dom, node: &crate::web::Node, s: &mut Style) {
 pub fn compute_ctx(dom: &Dom, sheet: &Sheet, styles: &mut Styles, vw: i32, vh: i32) {
     let vw = vw.max(1);
     let vh = vh.max(1);
+    // `rem` resolves against the root font size. Until the `<html>` node has
+    // been computed, the initial 16 px applies (also correct for `rem` used on
+    // the root element itself, as CSS specifies).
+    set_rem_base(16);
     let base = base_style();
     let mut i = 0usize;
     while i < dom.count {
@@ -711,6 +743,13 @@ pub fn compute_ctx(dom: &Dom, sheet: &Sheet, styles: &mut Styles, vw: i32, vh: i
             s.display = Display::None;
         }
         s.link = if node.tag == Tag::A { id } else { parent_style.link };
+        // The root element's computed font size is the `rem` base for every
+        // later node (`html { font-size: 62.5% }` -> 10 px). It is only set
+        // once, so a `rem` value in the root's own declarations still saw the
+        // initial 16 px, exactly like a browser.
+        if node.tag == Tag::Html {
+            set_rem_base(s.font_size as i32);
+        }
         styles.set(id, s);
         i += 1;
     }
@@ -842,7 +881,28 @@ struct Cascade {
     pointer: KeywordState,
     /// Winning `cursor` declaration (inert).
     cursor: KeywordState,
+    /// Winning `vertical-align` declaration (`Style::valign`).
+    valign: ValignState,
 }
+
+/// Winning `vertical-align`: a signed baseline shift in hundredths of the
+/// element's own font size (positive = down, `sub` = +35, `super` = -35).
+#[derive(Clone, Copy)]
+struct ValignState {
+    set: bool,
+    val: Val,
+    spec: u16,
+    ord: u16,
+    important: bool,
+}
+
+const VALIGN_STATE_EMPTY: ValignState = ValignState {
+    set: false,
+    val: Val::Em(0),
+    spec: 0,
+    ord: 0,
+    important: false,
+};
 
 /// Winning declaration of one non-`Prop` keyword property (`cursor`,
 /// `pointer-events`). `!important` declarations beat every normal one and the
@@ -891,6 +951,7 @@ impl Cascade {
             hide: [HIDE_STATE_EMPTY; NHIDE],
             pointer: KEYWORD_STATE_EMPTY,
             cursor: KEYWORD_STATE_EMPTY,
+            valign: VALIGN_STATE_EMPTY,
         }
     }
 
@@ -925,6 +986,30 @@ impl Cascade {
         } else {
             self.pointer = st;
         }
+    }
+
+    /// Offer a `vertical-align` declaration. Same precedence as
+    /// [`Cascade::offer_key`]: `!important` beats normal, the last important
+    /// wins, otherwise specificity then source order.
+    fn offer_valign(&mut self, val: Val, spec: u16, order: u16, important: bool) {
+        let cur = self.valign;
+        let win = if !cur.set {
+            true
+        } else if important != cur.important {
+            important
+        } else {
+            spec > cur.spec || (spec == cur.spec && order >= cur.ord)
+        };
+        if !win {
+            return;
+        }
+        self.valign = ValignState {
+            set: true,
+            val,
+            spec,
+            ord: order,
+            important,
+        };
     }
 
     /// Offer a visibility-only declaration. Same precedence rule as
@@ -1112,6 +1197,8 @@ fn apply_val(s: &mut Style, prop: Prop, val: Val, base_fs: i16, vw: i32, vh: i32
             Val::Px(v) => s.font_size = clamp_font(v as i32),
             // `em`/`%` on font-size resolve against the parent's font size.
             Val::Em(e) => s.font_size = clamp_font((base_fs as i32 * e as i32) / 100),
+            // `rem` is the ROOT font size (set from the `<html>` node).
+            Val::Rem(r) => s.font_size = clamp_font((rem_base() * r as i32) / 100),
             Val::Pct(p) => s.font_size = clamp_font((base_fs as i32 * p as i32) / 100),
             Val::Vw(v) => s.font_size = clamp_font((vw * v as i32) / 10000),
             Val::Vh(v) => s.font_size = clamp_font((vh * v as i32) / 10000),
@@ -1227,17 +1314,19 @@ fn apply_val(s: &mut Style, prop: Prop, val: Val, base_fs: i16, vw: i32, vh: i32
             }
         }
         Prop::BorderRadius => s.radius = clamp_range(len_px(val, fs, vw, vh).unwrap_or(0), 0, 4096),
+        // Layout stores this as a percentage of the element's own font size
+        // (`layout.rs` feeds it to `pct_h(size, value)`), so every length form
+        // is converted back to a percentage here: 24px text on 16px font is
+        // 150, a unitless `1.4` is already 140.
         Prop::LineHeight => match val {
-            Val::Px(v) => s.line_height = clamp_range(v as i32, 0, 4096),
-            Val::Em(e) => {
-                s.line_height = clamp_range((fs as i32 * e as i32) / 100, 0, 4096)
+            Val::Px(v) => {
+                s.line_height = clamp_range((v as i32 * 100) / fs as i32, 0, 4096)
             }
-            Val::Pct(p) => {
-                s.line_height = clamp_range((s.font_size as i32 * p as i32) / 100, 0, 4096)
-            }
-            Val::Vw(_) | Val::Vh(_) => {
+            Val::Em(e) => s.line_height = clamp_range(e as i32, 0, 4096),
+            Val::Pct(p) => s.line_height = clamp_range(p as i32, 0, 4096),
+            Val::Vw(_) | Val::Vh(_) | Val::Rem(_) => {
                 if let Some(px) = len_px(val, fs, vw, vh) {
-                    s.line_height = clamp_range(px, 0, 4096);
+                    s.line_height = clamp_range((px * 100) / fs as i32, 0, 4096);
                 }
             }
             Val::Kw(k) => {
@@ -1331,6 +1420,7 @@ fn len_px(val: Val, fs: i16, vw: i32, vh: i32) -> Option<i32> {
     match val {
         Val::Px(v) => Some(v as i32),
         Val::Em(e) => Some((fs as i32 * e as i32) / 100),
+        Val::Rem(r) => Some((rem_base().saturating_mul(r as i32)) / 100),
         Val::Vw(v) => Some((vw.saturating_mul(v as i32)) / 10000),
         Val::Vh(v) => Some((vh.saturating_mul(v as i32)) / 10000),
         _ => None,
@@ -1553,7 +1643,7 @@ fn compound_matches(
 /// Pseudo-classes that describe state this DOM cannot carry. They must never
 /// match: `a:visited { color: grey }` would otherwise grey out every link.
 fn is_never_pseudo(name: &[u8]) -> bool {
-    const NEVER: [&[u8]; 24] = [
+    const NEVER: [&[u8]; 34] = [
         b"visited",
         b"hover",
         b"active",
@@ -1578,6 +1668,20 @@ fn is_never_pseudo(name: &[u8]) -> bool {
         b"autofill",
         b"defined",
         b"open",
+        // Shadow DOM and framework plumbing: these are not ordinary element
+        // states and must not match in a flat document. Keeping them matching
+        // let a single `:host { display: inline-flex }` rule restyle every
+        // element on MDN.
+        b"host",
+        b"host-context",
+        b"state",
+        b"part",
+        b"slotted",
+        b"has-slotted",
+        b"scope",
+        b"target-within",
+        b"local-link",
+        b"active-view-transition",
     ];
     let mut k = 0usize;
     while k < NEVER.len() {
@@ -2949,6 +3053,47 @@ fn pointer_kind(v: &[u8]) -> Option<u8> {
     }
 }
 
+/// `vertical-align` value, kept as a `Val` so a px length can be converted
+/// against the element's own font size when the cascade is applied.
+fn valign_value(v: &[u8]) -> Option<Val> {
+    let t = trim_bytes(v);
+    if t.is_empty() {
+        return None;
+    }
+    if t.eq_ignore_ascii_case(b"sub") {
+        // +0.35 em = +35 hundredths of the font size.
+        return Some(Val::Em(35));
+    }
+    if t.eq_ignore_ascii_case(b"super") {
+        return Some(Val::Em(-35));
+    }
+    if t.eq_ignore_ascii_case(b"baseline")
+        || t.eq_ignore_ascii_case(b"top")
+        || t.eq_ignore_ascii_case(b"bottom")
+        || t.eq_ignore_ascii_case(b"text-top")
+        || t.eq_ignore_ascii_case(b"text-bottom")
+        || t.eq_ignore_ascii_case(b"middle")
+        || t.eq_ignore_ascii_case(b"normal")
+    {
+        return Some(Val::Em(0));
+    }
+    parse_len(t)
+}
+
+/// Resolves a `vertical-align` `Val` to hundredths of the own font size
+/// (positive = down).
+fn shift_px(val: Val, fs: i16) -> i8 {
+    let f = fs.max(1) as i32;
+    let shift = match val {
+        Val::Em(e) => e as i32,
+        Val::Pct(p) => p as i32,
+        Val::Px(px) => (px as i32) * 100 / f,
+        Val::Rem(r) => (rem_base() * r as i32) / 100 * 100 / f,
+        _ => 0,
+    };
+    shift.clamp(-100, 100) as i8
+}
+
 /// `cursor` id for the value, in the order browsers reset it.
 fn cursor_kind(v: &[u8]) -> Option<u8> {
     if v.eq_ignore_ascii_case(b"auto") {
@@ -3075,6 +3220,10 @@ fn apply_keywords(s: &mut Style, c: &Cascade, parent: &Style, base: &Style) {
     }
     if c.cursor.set {
         s.cursor = c.cursor.kind;
+    }
+    // Baseline shift for `sup`/`sub` (and author `vertical-align`).
+    if c.valign.set {
+        s.valign = shift_px(c.valign.val, s.font_size);
     }
     let mut k = 0usize;
     while k < NPROPS {
@@ -3230,6 +3379,14 @@ fn parse_declaration(name: &[u8], value: &[u8], spec: u16, order: u16, important
         }
         return;
     }
+    // `vertical-align` has a `Style` slot (`Style::valign`) but no `Prop`
+    // variant: `sup`/`sub` need a baseline shift that layout applies.
+    if name.eq_ignore_ascii_case(b"vertical-align") {
+        if let Some(v) = valign_value(vt) {
+            c.offer_valign(v, spec, order, important);
+        }
+        return;
+    }
     // Visibility-only declarations have no `Prop` slot: track them separately
     // and keep the rule's (specificity, order) for the real cascade.
     if let Some((ch, kind)) = parse_hide(name, value) {
@@ -3332,20 +3489,18 @@ fn parse_declaration(name: &[u8], value: &[u8], spec: u16, order: u16, important
             }
         }
         Prop::ListStyle => {
+            // `list-style: <type> || <position> || <image>`, any order. The
+            // image and position are ignored; `none` clears the marker.
             let mut i = 0usize;
             while let Some((s, e, next)) = next_token(value, i) {
                 i = next;
                 let tok = &value[s..e];
-                if let Some(v) = keyword_bytes(tok) {
-                    if v == KW_DISC
-                        || v == KW_DECIMAL
-                        || v == KW_CIRCLE
-                        || v == KW_SQUARE
-                        || v == KW_NONE
-                    {
-                        c.offer(Prop::ListStyle, Val::Kw(v), spec, order);
-                        return;
-                    }
+                if starts_ci(tok, b"url(") {
+                    continue;
+                }
+                if let Some(v) = list_type_kw(tok) {
+                    c.offer(Prop::ListStyle, Val::Kw(v), spec, order);
+                    return;
                 }
             }
         }
@@ -3473,6 +3628,33 @@ fn parse_edges(name: &[u8], value: &[u8], spec: u16, order: u16, c: &mut Cascade
     c.offer(props[1], r, spec, order);
     c.offer(props[2], b, spec, order);
     c.offer(props[3], l, spec, order);
+}
+
+/// Maps a `list-style` / `list-style-type` token to the cascade keyword. Both
+/// the bullet kinds and the numbered kinds collapse onto the two shapes the
+/// layout can paint; `inside` / `outside` and unknown tokens return `None`.
+fn list_type_kw(tok: &[u8]) -> Option<u8> {
+    if let Some(k) = keyword_bytes(tok) {
+        match k {
+            KW_NONE => return Some(KW_NONE),
+            KW_DISC | KW_CIRCLE | KW_SQUARE => return Some(KW_DISC),
+            KW_DECIMAL => return Some(KW_DECIMAL),
+            _ => {}
+        }
+    }
+    let t = trim_bytes(tok);
+    if t.eq_ignore_ascii_case(b"decimal-leading-zero")
+        || t.eq_ignore_ascii_case(b"lower-alpha")
+        || t.eq_ignore_ascii_case(b"upper-alpha")
+        || t.eq_ignore_ascii_case(b"lower-latin")
+        || t.eq_ignore_ascii_case(b"upper-latin")
+        || t.eq_ignore_ascii_case(b"lower-roman")
+        || t.eq_ignore_ascii_case(b"upper-roman")
+        || t.eq_ignore_ascii_case(b"lower-greek")
+    {
+        return Some(KW_DECIMAL);
+    }
+    None
 }
 
 fn parse_border(value: &[u8], spec: u16, order: u16, c: &mut Cascade) {
@@ -3627,7 +3809,13 @@ fn prop_for_name(name: &[u8]) -> Prop {
         Prop::WhiteSpace
     } else if name.eq_ignore_ascii_case(b"list-style")
         || name.eq_ignore_ascii_case(b"list-style-type")
+        || name.eq_ignore_ascii_case(b"list-style-position")
+        || name.eq_ignore_ascii_case(b"list-style-image")
     {
+        // The full `list-style` shorthand: type || position || image, any
+        // order. Position and image are accepted and ignored (we only paint
+        // disc/circle/square and decimal counters), but a bare `none` must
+        // clear the marker just like a browser.
         Prop::ListStyle
     } else if name.eq_ignore_ascii_case(b"width") {
         Prop::Width
@@ -3741,7 +3929,7 @@ fn parse_len(v: &[u8]) -> Option<Val> {
     } else if unit.eq_ignore_ascii_case(b"em") {
         Some(Val::Em(clamp_em(h)))
     } else if unit.eq_ignore_ascii_case(b"rem") {
-        Some(Val::Px(clamp_len(round_h(h) * 16)))
+        Some(Val::Rem(clamp_em(h)))
     } else if unit.eq_ignore_ascii_case(b"ex") || unit.eq_ignore_ascii_case(b"ch") {
         // Half an em is a good enough approximation for the bitmap fonts.
         Some(Val::Em(clamp_em(h / 2)))
@@ -3818,7 +4006,7 @@ fn parse_font_size(v: &[u8]) -> Option<Val> {
     } else if unit == b"%" {
         Some(Val::Pct(clamp_pct(round_pct(h))))
     } else if unit.eq_ignore_ascii_case(b"rem") {
-        Some(Val::Px(clamp_len(round_h(h) * 16)))
+        Some(Val::Rem(clamp_em(h)))
     } else if unit.eq_ignore_ascii_case(b"ex") || unit.eq_ignore_ascii_case(b"ch") {
         Some(Val::Em(clamp_em(h / 2)))
     } else if unit.eq_ignore_ascii_case(b"vw") {
@@ -3849,8 +4037,10 @@ fn parse_line_height(v: &[u8]) -> Option<Val> {
         if h == 0 {
             return Some(Val::Px(0));
         }
-        // Unitless line-height is a multiplier of the font size.
-        return Some(Val::Pct(clamp_pct(round_pct(h))));
+        // Unitless line-height is a multiplier of the font size. `h` is in
+        // hundredths, which is exactly the percentage layout wants
+        // (`1.4` -> 140 percent), so it must NOT be divided by 100 again.
+        return Some(Val::Pct(clamp_pct(h)));
     }
     if unit.eq_ignore_ascii_case(b"px") {
         Some(Val::Px(clamp_len(round_h(h))))
@@ -3859,7 +4049,7 @@ fn parse_line_height(v: &[u8]) -> Option<Val> {
     } else if unit == b"%" {
         Some(Val::Pct(clamp_pct(round_pct(h))))
     } else if unit.eq_ignore_ascii_case(b"rem") {
-        Some(Val::Px(clamp_len(round_h(h) * 16)))
+        Some(Val::Rem(clamp_em(h)))
     } else if unit.eq_ignore_ascii_case(b"vw") {
         Some(Val::Vw(clamp_em(h)))
     } else if unit.eq_ignore_ascii_case(b"vh") {

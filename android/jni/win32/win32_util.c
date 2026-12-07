@@ -10,6 +10,8 @@
 #include <ctype.h>
 #include <errno.h>
 #include <stdarg.h>
+#include <stdio.h>
+#include <sys/stat.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -76,6 +78,35 @@ void kimi_dbg(const char *fmt, ...)
 
 /* ------------------------------------------------------------------ paths */
 
+/* Map a drive letter onto a host root.  Z: is always the host root (that is
+ * how WSL exposes Linux paths); C:, D:, ... become /mnt/c, /mnt/d, ... when
+ * that directory exists, which is where WSL mounts those drives.  On Android
+ * no /mnt/<letter> exists, so the path falls back to the host root and a
+ * Windows path simply loses its drive prefix. */
+static int drive_root(char letter, char *out, size_t cap)
+{
+    char probe[32];
+    struct stat st;
+
+    if (letter == 'z' || letter == 'Z') {
+        if (cap < 2)
+            return -1;
+        out[0] = '/';
+        out[1] = '\0';
+        return 0;
+    }
+    snprintf(probe, sizeof(probe), "/mnt/%c", (char)tolower((unsigned char)letter));
+    if (stat(probe, &st) == 0 && S_ISDIR(st.st_mode)) {
+        snprintf(out, cap, "%s", probe);
+        return 0;
+    }
+    if (cap < 2)
+        return -1;
+    out[0] = '/';
+    out[1] = '\0';
+    return 0;
+}
+
 int kimi_host_path(const char *win, char *out, size_t cap)
 {
     const char *p = win ? win : "";
@@ -92,18 +123,29 @@ int kimi_host_path(const char *win, char *out, size_t cap)
         p += 4; /* \\?\C:\... */
 
     if (p[0] && p[1] == ':') {
-        if (p[0] == 'z' || p[0] == 'Z') {
-            /* Z: is the host root, matching how WSL exposes Linux paths. */
-            out[j++] = '/';
-        } else {
-            out[j++] = (char)tolower((unsigned char)p[0]);
-            out[j++] = ':';
+        char root[16];
+
+        if (drive_root(p[0], root, sizeof(root)) == 0) {
+            size_t rl = strlen(root);
+
+            if (rl >= cap)
+                return -1;
+            memcpy(out, root, rl);
+            j = rl;
+            /* "C:relative" has no separator after the drive. */
+            if (*p && *p != '\\' && *p != '/' && j + 1 < cap) {
+                if (j && out[j - 1] != '/')
+                    out[j++] = '/';
+            }
         }
         p += 2;
     }
 
     for (; *p && j + 1 < cap; p++)
         out[j++] = (*p == '\\') ? '/' : *p;
+    /* "/mnt/c" + "Users" would otherwise glue together. */
+    if (j && out[j - 1] == '/' && j + 1 >= cap)
+        j--;
     out[j] = '\0';
     if (j == 0) {
         out[0] = '.';
@@ -208,9 +250,14 @@ int kimi_ptr_ok(const void *ptr, size_t len)
     if (a >= 0x0000800000000000ull)
         return 0;
     r = find_region(a);
+    if (r && a + len <= r->hi)
+        return 1;
+    /* Guest heap blocks are host malloc()ed, hence outside every region. */
+    if (kimi_heap_owns(ptr, len))
+        return 1;
     if (!r)
         return g_kimi_ctx.nregions == 0; /* before any mapping exists */
-    return a + len <= r->hi;
+    return 0;
 }
 
 size_t kimi_cstr_max(const char *s, size_t limit)
@@ -566,6 +613,8 @@ void kimi_env_free(void)
     g_env_count = 0;
 }
 
+static void env_add_defaults(void);
+
 void kimi_env_init(void)
 {
     int i;
@@ -590,6 +639,31 @@ void kimi_env_init(void)
         g_env[i] = strdup(e);
         if (!g_env[i])
             g_env[i] = strdup("");
+        /* Windows separates PATH entries with ';' and most guest programs
+         * split on that only.  Translate the host's ':' separators, leaving
+         * "C:\" style drive prefixes alone. */
+        if (g_env[i] && strncasecmp(g_env[i], "PATH=", 5) == 0) {
+            char *v = g_env[i] + 5;
+            size_t k;
+
+            for (k = 0; v[k]; k++) {
+                size_t start;
+
+                if (v[k] != ':')
+                    continue;
+                start = 0;
+                if (k >= 1) {
+                    size_t b = k;
+
+                    while (b > 0 && v[b - 1] != ';')
+                        b--;
+                    start = b;
+                }
+                if (k == start + 1 && isalpha((unsigned char)v[start]))
+                    continue; /* drive letter */
+                v[k] = ';';
+            }
+        }
     }
     g_env[g_env_count] = NULL;
     /* Drop the placeholders created above. */
@@ -605,6 +679,94 @@ void kimi_env_init(void)
         }
         g_env_count = w;
         g_env[w] = NULL;
+    }
+    env_add_defaults();
+}
+
+/* Variables Windows guarantees and guests expect.  They are only added when
+ * the host does not already provide them. */
+static const struct {
+    const char *name;
+    const char *value;
+} g_env_defaults[] = {
+    { "SystemRoot", "C:\\Windows" },
+    { "windir", "C:\\Windows" },
+    { "SystemDrive", "C:" },
+    { "ProgramData", "C:\\ProgramData" },
+    { "ALLUSERSPROFILE", "C:\\ProgramData" },
+    { "PUBLIC", "C:\\Users\\Public" },
+    { "TEMP", "C:\\Windows\\Temp" },
+    { "TMP", "C:\\Windows\\Temp" },
+    { "PATHEXT", ".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC" },
+    { "OS", "Windows_NT" },
+    { "COMPUTERNAME", "KIMI" },
+    { "USERNAME", "kimi" },
+    { "USERDOMAIN", "KIMI" },
+    { "HOMEDRIVE", "C:" },
+    { "HOMEPATH", "\\Users\\kimi" },
+    { "PROCESSOR_ARCHITECTURE", "AMD64" },
+    { "PROCESSOR_IDENTIFIER", "AMD64 Family 25 Model 1 Stepping 1, AuthenticAMD" },
+    { "PROCESSOR_LEVEL", "25" },
+    { "PROCESSOR_REVISION", "0101" },
+    { "NUMBER_OF_PROCESSORS", "1" },
+    { "COMSPEC", "C:\\Windows\\System32\\cmd.exe" },
+    { "LOGONSERVER", "\\\\KIMI" },
+    { "USERPROFILE", "" }, /* filled in from HOME below */
+};
+
+static void env_add_defaults(void)
+{
+    const char *home;
+    char profile[1024];
+    char entry[2048];
+    char **grown;
+    size_t i;
+
+    home = getenv("HOME");
+    if (home && *home) {
+        if (kimi_win_path(home, profile, sizeof(profile)) != 0)
+            snprintf(profile, sizeof(profile), "%s", home);
+    } else {
+        snprintf(profile, sizeof(profile), "C:\\Users\\kimi");
+    }
+    for (i = 0; i < sizeof(g_env_defaults) / sizeof(g_env_defaults[0]); i++) {
+        const char *value = g_env_defaults[i].value;
+
+        if (kimi_env_get(g_env_defaults[i].name))
+            continue;
+        if (!*value)
+            value = profile;
+        snprintf(entry, sizeof(entry), "%s=%s", g_env_defaults[i].name, value);
+        grown = (char **)realloc(g_env, sizeof(char *) * (size_t)(g_env_count + 2));
+        if (!grown)
+            return;
+        g_env = grown;
+        g_env[g_env_count] = strdup(entry);
+        if (!g_env[g_env_count])
+            return;
+        g_env_count++;
+        g_env[g_env_count] = NULL;
+    }
+    /* APPDATA and LOCALAPPDATA live under the profile. */
+    if (!kimi_env_get("APPDATA")) {
+        snprintf(entry, sizeof(entry), "APPDATA=%s\\AppData\\Roaming", profile);
+        grown = (char **)realloc(g_env, sizeof(char *) * (size_t)(g_env_count + 2));
+        if (grown) {
+            g_env = grown;
+            g_env[g_env_count] = strdup(entry);
+            if (g_env[g_env_count])
+                g_env[++g_env_count] = NULL;
+        }
+    }
+    if (!kimi_env_get("LOCALAPPDATA")) {
+        snprintf(entry, sizeof(entry), "LOCALAPPDATA=%s\\AppData\\Local", profile);
+        grown = (char **)realloc(g_env, sizeof(char *) * (size_t)(g_env_count + 2));
+        if (grown) {
+            g_env = grown;
+            g_env[g_env_count] = strdup(entry);
+            if (g_env[g_env_count])
+                g_env[++g_env_count] = NULL;
+        }
     }
 }
 

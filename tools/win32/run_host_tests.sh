@@ -158,7 +158,7 @@ check "hello_dyn output" "hello from windows" "$out"
 out=$(run "$bin/missing_module.exe")
 rc=$?
 check_rc "missing_module exit code" 1 $rc
-check_contains "missing_module diagnostic" "USER32" "$(cat "$work/stderr")"
+check_contains "missing_module diagnostic" "d3d11" "$(cat "$work/stderr")"
 
 # 12. unknown kernel32 export must be listed by name
 out=$(run "$bin/missing_name.exe")
@@ -302,6 +302,29 @@ ex=ok" "$out"
 out=$(run "$bin/toolhelp.exe")
 check_rc "toolhelp exit code" 0 $?
 check_contains "toolhelp modules" "exe=1 kernel32=1 err=18" "$out"
+
+# 32. versioninfo: VERSIONINFO resource parsing through version.dll
+out=$(run "$bin/versioninfo.exe")
+check_rc "versioninfo exit code" 0 $?
+check "versioninfo output" "size=1
+info=ok
+root-signature=feef04bd
+root-file-version=1.2.3.4
+translation=0409/1200
+description=KimiOS version fixture
+fileversion=1.2.3.4
+missing=cleared-1-0
+nokey=rejected" "$out"
+
+# 33. crt_ext: the extended CRT surface (wide strings, numbers, _s helpers,
+#     locale, FormatMessage, registry, IsTextUnicode, shlwapi, resources,
+#     file times)
+out=$(run "$bin/crt_ext.exe")
+check_rc "crt_ext exit code" 0 $?
+check_contains "crt_ext verdicts" "failures=0" "$out"
+check_contains "crt_ext numbers" "wcstol=-42 wcstol_end=ok wcstoul=4294967295" "$out"
+check_contains "crt_ext registry" "registry=ok" "$out"
+check_contains "crt_ext resources" "load_string=ok" "$out"
 
 echo
 echo "== $pass passed, $fail failed"

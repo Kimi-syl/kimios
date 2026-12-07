@@ -127,7 +127,15 @@ public class MainActivity extends Activity
         }
         final String w32exe = intent.getStringExtra("w32");
         if (w32exe != null) {
-            final String w32args = intent.getStringExtra("arg");
+            String w32args = intent.getStringExtra("arg");
+            final String w32multi = intent.getStringExtra("wargs");
+            if (w32multi != null) {
+                // "wargs" carries several arguments in one extra so that a
+                // single adb command can exercise multi-argument tools
+                // (`--es wargs "--version -v"`).
+                w32args = w32args == null ? w32multi : w32args + " " + w32multi;
+            }
+            final String w32argsF = w32args;
             final String w32out = intent.getStringExtra("dest");
             new Thread(new Runnable() {
                 @Override public void run() {
@@ -136,7 +144,7 @@ public class MainActivity extends Activity
                     String out = w32out == null ? "tmp/win32_out.txt" : w32out;
                     String outPath = out.startsWith("/") ? out
                             : new java.io.File(getFilesDir(), "disk/" + out).getAbsolutePath();
-                    int code = KimiWin32.run(exe, w32args == null ? "" : w32args, outPath);
+                    int code = KimiWin32.run(exe, w32argsF == null ? "" : w32argsF, outPath);
                     android.util.Log.i("KimiOS-guest", "win32_run " + exe + " exit=" + code);
                 }
             }, "kimi-win32").start();

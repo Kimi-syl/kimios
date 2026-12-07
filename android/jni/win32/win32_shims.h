@@ -184,7 +184,6 @@
     X(kernel32, SetFileTime, shim_SetFileTime)                 \
     X(kernel32, SystemTimeToFileTime, shim_SystemTimeToFileTime) \
     X(kernel32, MoveFileExW, shim_MoveFileExW)                 \
-    X(kernel32, GetSystemTimeAsFileTime, shim_GetSystemTimeAsFileTime) \
     /* ---- kernel32: modules ---- */                          \
     X(kernel32, LoadLibraryExA, shim_LoadLibraryExA)           \
     X(kernel32, LoadLibraryExW, shim_LoadLibraryExW)           \
@@ -408,8 +407,6 @@
     X(msvcrt, _get_invalid_parameter_handler, shim__get_invalid_parameter_handler) \
     X(ucrt, _set_invalid_parameter_handler, shim__set_invalid_parameter_handler) \
     X(ucrt, _get_invalid_parameter_handler, shim__get_invalid_parameter_handler) \
-    X(ucrt, _set_invalid_parameter_handler, shim__set_invalid_parameter_handler) \
-    X(ucrt, _get_invalid_parameter_handler, shim__get_invalid_parameter_handler) \
     /* ---- ucrt: startup tables / exit ---- */                \
     X(ucrt, _initialize_onexit_table, shim__initialize_onexit_table) \
     X(ucrt, _execute_onexit_table, shim__execute_onexit_table) \
@@ -459,6 +456,466 @@
     X(ucrt, puts, shim_puts)                                   \
     /* ---- bcrypt: real CSPRNG ---- */                         \
     X(bcrypt, BCryptGenRandom, shim_BCryptGenRandom)           \
+    /* ---- CRT: wide strings, classification, numbers (win32_crt_string.c) ---- */ \
+    X(msvcrt, wcschr, shim_wcschr)                             \
+    X(msvcrt, wcsrchr, shim_wcsrchr)                           \
+    X(msvcrt, wcspbrk, shim_wcspbrk)                           \
+    X(msvcrt, wcsstr, shim_wcsstr)                             \
+    X(msvcrt, wcstok, shim_wcstok)                             \
+    X(msvcrt, wcsspn, shim_wcsspn)                             \
+    X(msvcrt, wcscspn, shim_wcscspn)                           \
+    X(msvcrt, _wcsicmp, shim__wcsicmp)                         \
+    X(msvcrt, _wcsnicmp, shim__wcsnicmp)                       \
+    X(msvcrt, wcscoll, shim_wcscoll)                           \
+    X(msvcrt, _wcsicoll, shim__wcsicoll)                       \
+    X(msvcrt, _wcsncoll, shim__wcsncoll)                       \
+    X(msvcrt, _wcsnicoll, shim__wcsnicoll)                     \
+    X(msvcrt, _wcslwr, shim__wcslwr)                           \
+    X(msvcrt, _wcsupr, shim__wcsupr)                           \
+    X(msvcrt, wcsnlen, shim_wcsnlen)                           \
+    X(msvcrt, _memicmp, shim__memicmp)                         \
+    X(msvcrt, _strnicmp, shim__strnicmp)                       \
+    X(msvcrt, strcoll, shim_strcoll)                           \
+    X(msvcrt, _strcoll, shim__strcoll)                         \
+    X(msvcrt, _strncoll, shim__strncoll)                       \
+    X(msvcrt, _stricoll, shim_stricoll)                        \
+    X(msvcrt, _strnicoll, shim__strnicoll)                     \
+    X(msvcrt, _strlwr, shim__strlwr)                           \
+    X(msvcrt, _strupr, shim__strupr)                           \
+    X(msvcrt, strncat, shim_strncat)                           \
+    X(msvcrt, strnlen, shim_strnlen)                           \
+    X(msvcrt, isalnum, shim_isalnum)                           \
+    X(msvcrt, isalpha, shim_isalpha)                           \
+    X(msvcrt, isblank, shim_isblank)                           \
+    X(msvcrt, iscntrl, shim_iscntrl)                           \
+    X(msvcrt, isdigit, shim_isdigit)                           \
+    X(msvcrt, isgraph, shim_isgraph)                           \
+    X(msvcrt, islower, shim_islower)                           \
+    X(msvcrt, isprint, shim_isprint)                           \
+    X(msvcrt, ispunct, shim_ispunct)                           \
+    X(msvcrt, isspace, shim_isspace)                           \
+    X(msvcrt, isupper, shim_isupper)                           \
+    X(msvcrt, isxdigit, shim_isxdigit)                         \
+    X(msvcrt, iswalnum, shim_iswalnum)                         \
+    X(msvcrt, iswalpha, shim_iswalpha)                         \
+    X(msvcrt, iswdigit, shim_iswdigit)                         \
+    X(msvcrt, iswlower, shim_iswlower)                         \
+    X(msvcrt, iswprint, shim_iswprint)                         \
+    X(msvcrt, iswpunct, shim_iswpunct)                         \
+    X(msvcrt, iswspace, shim_iswspace)                         \
+    X(msvcrt, iswupper, shim_iswupper)                         \
+    X(msvcrt, iswxdigit, shim_iswxdigit)                       \
+    X(msvcrt, towupper, shim_towupper)                         \
+    X(msvcrt, towlower, shim_towlower)                         \
+    X(msvcrt, wcstol, shim_wcstol)                             \
+    X(msvcrt, wcstoul, shim_wcstoul)                           \
+    X(msvcrt, _wcstoi64, shim__wcstoi64)                       \
+    X(msvcrt, _wcstoui64, shim__wcstoui64)                     \
+    X(msvcrt, wcstod, shim_wcstod)                             \
+    X(msvcrt, wtoi, shim_wtoi)                                 \
+    X(msvcrt, wtol, shim_wtol)                                 \
+    X(msvcrt, _wtoi64, shim__wtoi64)                           \
+    X(msvcrt, strtol, shim_strtol)                             \
+    X(msvcrt, strtoul, shim_strtoul)                           \
+    X(msvcrt, strtod, shim_strtod)                             \
+    X(msvcrt, _splitpath_s, shim__splitpath_s)                 \
+    X(msvcrt, _splitpath, shim__splitpath)                     \
+    X(msvcrt, _itoa_s, shim__itoa_s)                           \
+    X(msvcrt, _itoa, shim__itoa)                               \
+    X(msvcrt, _ltoa, shim__ltoa)                               \
+    X(msvcrt, _ultoa, shim__ultoa)                             \
+    X(msvcrt, _itow, shim__itow)                               \
+    X(msvcrt, _ltow, shim__ltow)                               \
+    X(msvcrt, _ultow, shim__ultow)                             \
+    X(msvcrt, _i64toa_s, shim__i64toa_s)                       \
+    X(msvcrt, _wfopen, shim__wfopen)                           \
+    X(msvcrt, _wfopen_s, shim__wfopen_s)                       \
+    X(msvcrt, fgetws, shim_fgetws)                             \
+    X(msvcrt, fputws, shim_fputws)                             \
+    X(msvcrt, _wsetlocale, shim__wsetlocale)                   \
+    X(msvcrt, setlocale, shim_setlocale)                       \
+    X(msvcrt, _wgetenv, shim__wgetenv)                         \
+    X(msvcrt, _wputenv, shim__wputenv)                         \
+    X(msvcrt, localtime, shim_localtime)                       \
+    X(msvcrt, gmtime, shim_gmtime)                             \
+    X(msvcrt, asctime, shim_asctime)                           \
+    X(msvcrt, _wstat, shim__wstat)                             \
+    X(msvcrt, qsort, shim_qsort)                               \
+    X(msvcrt, bsearch, shim_bsearch)                           \
+    X(msvcrt, strcat_s, shim_strcat_s)                         \
+    X(msvcrt, strncat_s, shim_strncat_s)                       \
+    X(msvcrt, memcpy_s, shim_memcpy_s)                         \
+    X(msvcrt, memmove_s, shim_memmove_s)                       \
+    X(msvcrt, wcscat_s, shim_wcscat_s)                         \
+    X(msvcrt, sprintf_s, kimi_stub_sprintf_s)                       \
+    X(msvcrt, swprintf_s, kimi_stub_swprintf_s)                     \
+    X(msvcrt, swprintf, kimi_stub_swprintf)                         \
+    X(msvcrt, _vsnwprintf, shim__vsnwprintf)                   \
+    X(msvcrt, _set_terminate, shim_set_terminate)              \
+    X(msvcrt, _get_terminate, shim_get_terminate)              \
+    X(msvcrt, ?terminate@@YAXXZ, kimi_cxx_terminate)           \
+    X(msvcrt, _XcptFilter, shim__XcptFilter)                   \
+    X(msvcrt, _CxxThrowException, shim__CxxThrowException)     \
+    X(msvcrt, __CxxFrameHandler4, shim___CxxFrameHandler4)     \
+    X(msvcrt, _purecall, shim__purecall)                       \
+    X(msvcrt, _callnewh, shim__callnewh)                       \
+    X(msvcrt, ??1type_info@@UEAA@XZ, shim__type_info_dtor)     \
+    X(msvcrt, __dllonexit, shim___dllonexit)                   \
+    /* ---- UCRT: same surface under the api-ms-win-crt-* keys ---- */ \
+    X(ucrt, __stdio_common_vswprintf, shim___stdio_common_vswprintf) \
+    X(ucrt, __stdio_common_vfwprintf, shim___stdio_common_vfwprintf) \
+    X(ucrt, wcstol, shim_wcstol)                               \
+    X(ucrt, wcstoul, shim_wcstoul)                             \
+    X(ucrt, _wcstoi64, shim__wcstoi64)                         \
+    X(ucrt, _wcstoui64, shim__wcstoui64)                       \
+    X(ucrt, wcstod, shim_wcstod)                               \
+    X(ucrt, _wtoi, shim_wtoi)                                  \
+    X(ucrt, _wtoi64, shim__wtoi64)                             \
+    X(ucrt, strtol, shim_strtol)                               \
+    X(ucrt, strtoul, shim_strtoul)                             \
+    X(ucrt, _splitpath_s, shim__splitpath_s)                   \
+    X(ucrt, _splitpath, shim__splitpath)                       \
+    X(ucrt, _itoa_s, shim__itoa_s)                             \
+    X(ucrt, _itoa, shim__itoa)                                 \
+    X(ucrt, _ltoa, shim__ltoa)                                 \
+    X(ucrt, _ultoa, shim__ultoa)                               \
+    X(ucrt, _itow, shim__itow)                                 \
+    X(ucrt, _ltow, shim__ltow)                                 \
+    X(ucrt, _ultow, shim__ultow)                               \
+    X(ucrt, _memicmp, shim__memicmp)                           \
+    X(ucrt, _strnicmp, shim__strnicmp)                         \
+    X(ucrt, _strncoll, shim__strncoll)                         \
+    X(ucrt, _strnicoll, shim__strnicoll)                       \
+    X(ucrt, _stricoll, shim_stricoll)                          \
+    X(ucrt, _wcsicoll, shim__wcsicoll)                         \
+    X(ucrt, _wcsnicoll, shim__wcsnicoll)                       \
+    X(ucrt, wcscoll, shim_wcscoll)                             \
+    X(ucrt, _wcslwr, shim__wcslwr)                             \
+    X(ucrt, _wcsupr, shim__wcsupr)                             \
+    X(ucrt, _strlwr, shim__strlwr)                             \
+    X(ucrt, _strupr, shim__strupr)                             \
+    X(ucrt, strnlen, shim_strnlen)                             \
+    X(ucrt, wcsnlen, shim_wcsnlen)                             \
+    X(ucrt, strcat_s, shim_strcat_s)                           \
+    X(ucrt, strncat_s, shim_strncat_s)                         \
+    X(ucrt, memcpy_s, shim_memcpy_s)                           \
+    X(ucrt, memmove_s, shim_memmove_s)                         \
+    X(ucrt, _wsetlocale, shim__wsetlocale)                     \
+    X(ucrt, _wgetenv, shim__wgetenv)                           \
+    X(ucrt, _wfopen, shim__wfopen)                             \
+    X(ucrt, _wfopen_s, shim__wfopen_s)                         \
+    X(ucrt, fgetws, shim_fgetws)                               \
+    X(ucrt, fputws, shim_fputws)                               \
+    X(ucrt, localtime, shim_localtime)                         \
+    X(ucrt, gmtime, shim_gmtime)                               \
+    X(ucrt, _wstat, shim__wstat)                               \
+    X(ucrt, _wcmdln, &kimi_w32_wcmdln)                          \
+    /* ---- kernel32: console, locale, messages (win32_kernel_ext2.c) ---- */ \
+    X(kernel32, ReadConsoleW, shim_ReadConsoleW)               \
+    X(kernel32, FlushConsoleInputBuffer, shim_FlushConsoleInputBuffer) \
+    X(kernel32, PeekConsoleInputW, shim_PeekConsoleInputW)     \
+    X(kernel32, ReadConsoleInputW, shim_ReadConsoleInputW)     \
+    X(kernel32, GetNumberOfConsoleInputEvents, shim_GetNumberOfConsoleInputEvents) \
+    X(kernel32, Beep, shim_Beep)                               \
+    X(kernel32, SetConsoleTextAttribute, shim_SetConsoleTextAttribute) \
+    X(kernel32, SetConsoleCursorPosition, shim_SetConsoleCursorPosition) \
+    X(kernel32, GetConsoleCP, shim_GetConsoleCP)               \
+    X(kernel32, AllocConsole, shim_AllocConsole)               \
+    X(kernel32, FreeConsole, shim_FreeConsole)                 \
+    X(kernel32, GetConsoleWindow, shim_GetConsoleWindow)       \
+    X(kernel32, SetConsoleTitleW, shim_SetConsoleTitleW)       \
+    X(kernel32, SetConsoleTitleA, shim_SetConsoleTitleA)       \
+    X(kernel32, GetConsoleTitleW, shim_GetConsoleTitleW)       \
+    X(kernel32, GetThreadLocale, shim_GetThreadLocale)         \
+    X(kernel32, GetUserDefaultLCID, shim_GetUserDefaultLCID)   \
+    X(kernel32, GetSystemDefaultLCID, shim_GetSystemDefaultLCID) \
+    X(kernel32, GetUserDefaultUILanguage, shim_GetUserDefaultUILanguage) \
+    X(kernel32, GetSystemDefaultUILanguage, shim_GetSystemDefaultUILanguage) \
+    X(kernel32, GetSystemDefaultLangID, shim_GetSystemDefaultLangID) \
+    X(kernel32, GetUserDefaultLangID, shim_GetUserDefaultLangID) \
+    X(kernel32, SetThreadUILanguage, shim_SetThreadUILanguage) \
+    X(kernel32, SetThreadPreferredUILanguages, shim_SetThreadPreferredUILanguages) \
+    X(kernel32, LCIDToLocaleName, shim_LCIDToLocaleName)       \
+    X(kernel32, LocaleNameToLCID, shim_LocaleNameToLCID)       \
+    X(kernel32, IsValidLocale, shim_IsValidLocale)             \
+    X(kernel32, IsValidLocaleName, shim_IsValidLocaleName)     \
+    X(kernel32, GetLocaleInfoW, shim_GetLocaleInfoW)           \
+    X(kernel32, GetLocaleInfoEx, shim_GetLocaleInfoEx)         \
+    X(kernel32, CompareStringA, shim_CompareStringA)           \
+    X(kernel32, CompareStringW, shim_CompareStringW)           \
+    X(kernel32, CompareStringOrdinal, shim_CompareStringOrdinal) \
+    X(kernel32, FindStringOrdinal, shim_FindStringOrdinal)     \
+    X(kernel32, lstrcmpW, shim_lstrcmpW)                       \
+    X(kernel32, lstrcmpiW, shim_lstrcmpiW)                     \
+    X(kernel32, FoldStringW, shim_FoldStringW)                 \
+    X(kernel32, GetStringTypeW, shim_GetStringTypeW)           \
+    X(kernel32, FormatMessageW, shim_FormatMessageW)           \
+    X(kernel32, FileTimeToSystemTime, shim_FileTimeToSystemTime) \
+    X(kernel32, FileTimeToLocalFileTime, shim_FileTimeToLocalFileTime) \
+    X(kernel32, LocalFileTimeToFileTime, shim_LocalFileTimeToFileTime) \
+    X(kernel32, CompareFileTime, shim_CompareFileTime)         \
+    X(kernel32, GetSystemTimePreciseAsFileTime, shim_GetSystemTimePreciseAsFileTime) \
+    X(kernel32, HeapSetInformation, shim_HeapSetInformation)   \
+    X(kernel32, HeapValidate, shim_HeapValidate)               \
+    X(kernel32, GlobalMemoryStatusEx, shim_GlobalMemoryStatusEx) \
+    X(kernel32, GetNativeSystemInfo, shim_GetNativeSystemInfo) \
+    X(kernel32, GetComputerNameW, shim_GetComputerNameW)       \
+    X(kernel32, GetComputerNameExW, shim_GetComputerNameExW)   \
+    X(kernel32, GetSystemDirectoryW, shim_GetSystemDirectoryW) \
+    X(kernel32, GetSystemDirectoryA, shim_GetSystemDirectoryA) \
+    X(kernel32, GetWindowsDirectoryW, shim_GetWindowsDirectoryW) \
+    X(kernel32, QueryFullProcessImageNameW, shim_QueryFullProcessImageNameW) \
+    X(kernel32, GetProcessTimes, shim_GetProcessTimes)         \
+    X(kernel32, OpenProcess, shim_OpenProcess)                 \
+    X(kernel32, GetErrorMode, shim_GetErrorMode)               \
+    X(kernel32, SetErrorMode, shim_SetErrorMode)               \
+    X(kernel32, SetThreadErrorMode, shim_SetThreadErrorMode)   \
+    X(kernel32, GetThreadErrorMode, shim_GetThreadErrorMode)   \
+    X(kernel32, InitOnceExecuteOnce, shim_InitOnceExecuteOnce) \
+    X(kernel32, GetCurrentProcessorNumber, shim_GetCurrentProcessorNumber) \
+    X(kernel32, AreFileApisANSI, shim_AreFileApisANSI)         \
+    X(kernel32, SetFileApisToANSI, shim_SetFileApisToANSI)     \
+    X(kernel32, SetFileApisToOEM, shim_SetFileApisToOEM)       \
+    X(kernel32, IsDBCSLeadByte, shim_IsDBCSLeadByte)           \
+    X(kernel32, ApiSetQueryApiSetPresence, shim_ApiSetQueryApiSetPresence) \
+    X(kernel32, DebugBreak, shim_DebugBreak)                   \
+    X(kernel32, OutputDebugStringW, shim_OutputDebugStringW)   \
+    X(kernel32, GetProfileStringA, shim_GetProfileStringA)     \
+    X(kernel32, GetProfileStringW, shim_GetProfileStringW)     \
+    X(kernel32, CreateMutexW, shim_CreateMutexW)               \
+    X(kernel32, CreateMutexA, shim_CreateMutexA)               \
+    X(kernel32, ReleaseMutex, shim_ReleaseMutex)               \
+    X(kernel32, CreateSemaphoreW, shim_CreateSemaphoreW)       \
+    X(kernel32, CreateSemaphoreExW, shim_CreateSemaphoreExW)   \
+    X(kernel32, ReleaseSemaphore, shim_ReleaseSemaphore)       \
+    X(kernel32, OpenEventW, shim_OpenEventW)                   \
+    X(kernel32, OpenMutexW, shim_OpenMutexW)                   \
+    X(kernel32, PulseEvent, shim_PulseEvent)                   \
+    X(kernel32, CreateEventExW, shim_CreateEventExW)           \
+    X(kernel32, GetModuleFileNameW, shim_GetModuleFileNameW)   \
+    /* ---- kernel32: file system and mapping (win32_kernel_ext3.c) ---- */ \
+    X(kernel32, FindFirstFileA, shim_FindFirstFileA)           \
+    X(kernel32, FindFirstFileExA, shim_FindFirstFileExA)       \
+    X(kernel32, FindNextFileA, shim_FindNextFileA)             \
+    X(kernel32, GetTempPathW, shim_GetTempPathW)               \
+    X(kernel32, GetTempPathA, shim_GetTempPathA)               \
+    X(kernel32, GetTempPath2W, shim_GetTempPath2W)             \
+    X(kernel32, GetTempPath2A, shim_GetTempPath2A)             \
+    X(kernel32, GetTempFileNameA, shim_GetTempFileNameA)       \
+    X(kernel32, GetTempFileNameW, shim_GetTempFileNameW)       \
+    X(kernel32, GetFileAttributesW, shim_GetFileAttributesW)   \
+    X(kernel32, GetFileAttributesExA, shim_GetFileAttributesExA) \
+    X(kernel32, GetFileAttributesExW, shim_GetFileAttributesExW) \
+    X(kernel32, GetFileInformationByHandle, shim_GetFileInformationByHandle) \
+    X(kernel32, GetLongPathNameW, shim_GetLongPathNameW)       \
+    X(kernel32, GetLongPathNameA, shim_GetLongPathNameA)       \
+    X(kernel32, CreateDirectoryW, shim_CreateDirectoryW)       \
+    X(kernel32, RemoveDirectoryW, shim_RemoveDirectoryW)       \
+    X(kernel32, CopyFileW, shim_CopyFileW)                     \
+    X(kernel32, MoveFileW, shim_MoveFileW)                     \
+    X(kernel32, GetDriveTypeW, shim_GetDriveTypeW)             \
+    X(kernel32, GetDriveTypeA, shim_GetDriveTypeA)             \
+    X(kernel32, GetDiskFreeSpaceA, shim_GetDiskFreeSpaceA)     \
+    X(kernel32, GetDiskFreeSpaceExW, shim_GetDiskFreeSpaceExW) \
+    X(kernel32, CreateFileMappingA, shim_CreateFileMappingA)   \
+    X(kernel32, CreateFileMappingW, shim_CreateFileMappingW)   \
+    X(kernel32, MapViewOfFile, shim_MapViewOfFile)             \
+    X(kernel32, MapViewOfFileEx, shim_MapViewOfFileEx)         \
+    X(kernel32, UnmapViewOfFile, shim_UnmapViewOfFile)         \
+    X(kernel32, FlushViewOfFile, shim_FlushViewOfFile)         \
+    X(kernel32, GetOverlappedResult, shim_GetOverlappedResult) \
+    X(kernel32, LockFile, shim_LockFile)                       \
+    X(kernel32, UnlockFile, shim_UnlockFile)                   \
+    X(kernel32, ResolveDelayLoadedAPI, shim_ResolveDelayLoadedAPI) \
+    X(kernel32, DelayLoadFailureHook, shim_DelayLoadFailureHook) \
+    X(kernel32, GetVersionExW, shim_GetVersionExW)             \
+    X(kernel32, GetProcessId, shim_GetProcessId)               \
+    X(kernel32, GetExitCodeProcess, shim_GetExitCodeProcess)   \
+    X(kernel32, SetHandleCount, shim_SetHandleCount)           \
+    /* ---- ntdll: memory, version, heap and string helpers ---- */ \
+    X(ntdll, RtlZeroMemory, shim_RtlZeroMemory)                \
+    X(ntdll, RtlFillMemory, shim_RtlFillMemory2)               \
+    X(ntdll, RtlCopyMemory, shim_RtlCopyMemory)                \
+    X(ntdll, RtlMoveMemory, shim_RtlMoveMemory)                \
+    X(ntdll, RtlCompareMemory, shim_RtlCompareMemory)          \
+    X(ntdll, RtlCompareMemoryUlong, shim_RtlCompareMemoryUlong) \
+    X(ntdll, RtlEqualMemory, shim_RtlEqualMemory)              \
+    X(ntdll, RtlCaptureContext, shim_RtlCaptureContext)        \
+    X(ntdll, RtlLookupFunctionEntry, shim_RtlLookupFunctionEntry) \
+    X(ntdll, RtlVirtualUnwind, shim_RtlVirtualUnwind)          \
+    X(ntdll, RtlUnwindEx, shim_RtlUnwindEx)                    \
+    X(ntdll, RtlUnwind, shim_RtlUnwind)                        \
+    X(ntdll, RtlRestoreContext, shim_RtlRestoreContext)        \
+    X(ntdll, RtlImageNtHeader, shim_RtlImageNtHeader)          \
+    X(ntdll, RtlImageDirectoryEntryToData, shim_RtlImageDirectoryEntryToData) \
+    X(ntdll, RtlPcToFileHeader, shim_RtlPcToFileHeader)        \
+    X(ntdll, RtlGetVersion, shim_RtlGetVersion)                \
+    X(ntdll, RtlVerifyVersionInfo, shim_RtlVerifyVersionInfo)  \
+    X(ntdll, RtlAllocateHeap, shim_RtlAllocateHeap)            \
+    X(ntdll, RtlFreeHeap, shim_RtlFreeHeap)                    \
+    X(ntdll, RtlReAllocateHeap, shim_RtlReAllocateHeap)        \
+    X(ntdll, RtlSizeHeap, shim_RtlSizeHeap)                    \
+    X(ntdll, RtlGetLastWin32Error, shim_RtlGetLastWin32Error)  \
+    X(ntdll, RtlSetLastWin32Error, shim_RtlSetLastWin32Error)  \
+    X(ntdll, RtlRestoreLastWin32Error, shim_RtlRestoreLastWin32Error) \
+    X(ntdll, RtlInitUnicodeString, shim_RtlInitUnicodeString)  \
+    X(ntdll, RtlMultiByteToUnicodeN, shim_RtlMultiByteToUnicodeN) \
+    X(ntdll, RtlUnicodeToMultiByteN, shim_RtlUnicodeToMultiByteN) \
+    X(ntdll, RtlUnicodeToOemN, shim_RtlUnicodeToOemN)          \
+    X(ntdll, RtlOemStringToUnicodeString, shim_RtlOemStringToUnicodeString) \
+    X(ntdll, RtlTimeToSecondsSince1970, shim_RtlTimeToSecondsSince1970) \
+    X(ntdll, RtlNtStatusToDosError, shim_RtlNtStatusToDosError) \
+    X(ntdll, NtQuerySystemTime, shim_NtQuerySystemTime)        \
+    X(ntdll, NtQuerySystemInformationEx, shim_NtQuerySystemInformationEx) \
+    X(ntdll, NtQuerySystemInformation, shim_NtQuerySystemInformation) \
+    X(ntdll, NtQueryInformationProcess, shim_NtQueryInformationProcess) \
+    X(ntdll, NtClose, shim_NtClose)                            \
+    X(ntdll, NtCreateFile, shim_NtCreateFile)                  \
+    X(ntdll, NtOpenFile, shim_NtOpenFile)                      \
+    X(ntdll, NtQueryVolumeInformationFile, shim_NtQueryVolumeInformationFile) \
+    X(ntdll, NtQueryInformationFile, shim_NtQueryInformationFile) \
+    X(ntdll, NtQueryDirectoryFile, shim_NtQueryDirectoryFile)  \
+    X(ntdll, DbgPrint, shim_DbgPrint)                          \
+    X(ntdll, DbgPrintEx, shim_DbgPrintEx)                      \
+    X(ntdll, WinSqmIncrementDWORD, shim_WinSqmIncrementDWORD)  \
+    /* ---- sspicli: dispatch table with honest failures (win32_sspi.c) ---- */ \
+    X(sspicli, InitSecurityInterfaceW, shim_InitSecurityInterfaceW) \
+    X(sspicli, InitSecurityInterfaceA, shim_InitSecurityInterfaceA) \
+    X(sspicli, LsaOpenPolicy, shim_LsaOpenPolicy)              \
+    X(sspicli, LsaClose, shim_LsaClose)                        \
+    X(sspicli, LsaQueryInformationPolicy, shim_LsaQueryInformationPolicy) \
+    X(sspicli, LsaFreeMemory, shim_LsaFreeMemory)              \
+    X(sspicli, LsaEnumerateAccountRights, shim_LsaEnumerateAccountRights) \
+    X(sspicli, LsaAddAccountRights, shim_LsaAddAccountRights)  \
+    X(sspicli, LsaRemoveAccountRights, shim_LsaRemoveAccountRights) \
+    X(advapi32, RegOpenKeyExW, shim_RegOpenKeyExW) \
+    X(advapi32, RegOpenKeyExA, shim_RegOpenKeyExA) \
+    X(advapi32, RegOpenKeyW, shim_RegOpenKeyW) \
+    X(advapi32, RegOpenKeyA, shim_RegOpenKeyA) \
+    X(advapi32, RegCloseKey, shim_RegCloseKey) \
+    X(advapi32, RegQueryValueExW, shim_RegQueryValueExW) \
+    X(advapi32, RegQueryValueExA, shim_RegQueryValueExA) \
+    X(advapi32, RegQueryValueW, shim_RegQueryValueW) \
+    X(advapi32, RegQueryValueA, shim_RegQueryValueA) \
+    X(advapi32, RegSetValueExW, shim_RegSetValueExW) \
+    X(advapi32, RegSetValueW, shim_RegSetValueW) \
+    X(advapi32, RegCreateKeyExW, shim_RegCreateKeyExW) \
+    X(advapi32, RegCreateKeyExA, shim_RegCreateKeyExA) \
+    X(advapi32, RegDeleteKeyW, shim_RegDeleteKeyW) \
+    X(advapi32, RegDeleteValueW, shim_RegDeleteValueW) \
+    X(advapi32, RegEnumKeyExW, shim_RegEnumKeyExW) \
+    X(advapi32, RegEnumValueW, shim_RegEnumValueW) \
+    X(advapi32, RegQueryInfoKeyW, shim_RegQueryInfoKeyW) \
+    X(advapi32, RegGetValueW, shim_RegGetValueW) \
+    X(advapi32, IsTextUnicode, shim_IsTextUnicode) \
+    X(user32, CharUpperBuffW, shim_CharUpperBuffW) \
+    X(user32, CharLowerBuffW, shim_CharLowerBuffW) \
+    X(user32, CharUpperBuffA, shim_CharUpperBuffA) \
+    X(user32, CharLowerBuffA, shim_CharLowerBuffA) \
+    X(user32, LoadStringW, shim_LoadStringW) \
+    X(user32, LoadStringA, shim_LoadStringA) \
+    X(user32, MessageBoxW, shim_MessageBoxW) \
+    X(user32, MessageBoxA, shim_MessageBoxA) \
+    X(user32, MessageBeep, shim_MessageBeep) \
+    X(user32, GetDesktopWindow, shim_GetDesktopWindow) \
+    X(user32, GetSystemMetrics, shim_GetSystemMetrics) \
+    X(kernel32, GetEnvironmentVariableW, shim_GetEnvironmentVariableW) \
+    X(kernel32, GetCurrentDirectoryW, shim_GetCurrentDirectoryW) \
+    X(kernel32, FindFirstFileExW, shim_FindFirstFileExW) \
+    X(kernel32, GetTimeFormatW, shim_GetTimeFormatW) \
+    X(kernel32, GetDateFormatW, shim_GetDateFormatW) \
+    X(kernel32, CreateThreadpoolTimer, shim_CreateThreadpoolTimer) \
+    X(kernel32, SetThreadpoolTimer, shim_SetThreadpoolTimer) \
+    X(kernel32, WaitForThreadpoolTimerCallbacks, shim_WaitForThreadpoolTimerCallbacks) \
+    X(kernel32, CloseThreadpoolTimer, shim_CloseThreadpoolTimer) \
+    X(kernel32, IsThreadpoolTimerSet, shim_IsThreadpoolTimerSet) \
+    X(kernel32, CreateThreadpoolWait, shim_CreateThreadpoolWait) \
+    X(kernel32, SetThreadpoolWait, shim_SetThreadpoolWait) \
+    X(kernel32, WaitForThreadpoolWaitCallbacks, shim_WaitForThreadpoolWaitCallbacks) \
+    X(kernel32, CloseThreadpoolWait, shim_CloseThreadpoolWait) \
+    X(kernel32, CreateThreadpoolWork, shim_CreateThreadpoolWork) \
+    X(kernel32, SubmitThreadpoolWork, shim_SubmitThreadpoolWork) \
+    X(kernel32, WaitForThreadpoolWorkCallbacks, shim_WaitForThreadpoolWorkCallbacks) \
+    X(kernel32, CloseThreadpoolWork, shim_CloseThreadpoolWork) \
+    X(kernel32, TrySubmitThreadpoolCallback, shim_TrySubmitThreadpoolCallback) \
+    X(kernel32, CreateThreadpoolCleanupGroup, shim_CreateThreadpoolCleanupGroup) \
+    X(kernel32, CloseThreadpoolCleanupGroup, shim_CloseThreadpoolCleanupGroup) \
+    X(kernel32, CloseThreadpoolCleanupGroupMembers, shim_CloseThreadpoolCleanupGroupMembers) \
+    X(kernel32, SetThreadpoolCallbackCleanupGroup, shim_SetThreadpoolCallbackCleanupGroup) \
+    X(kernel32, CreateThreadpool, shim_CreateThreadpool) \
+    X(kernel32, CloseThreadpool, shim_CloseThreadpool) \
+    X(kernel32, FindFirstChangeNotificationW, shim_FindFirstChangeNotificationW) \
+    X(kernel32, FindNextChangeNotification, shim_FindNextChangeNotification) \
+    X(kernel32, FindCloseChangeNotification, shim_FindCloseChangeNotification) \
+    X(kernel32, OpenSemaphoreW, shim_OpenSemaphoreW) \
+    X(kernel32, OpenSemaphoreA, shim_OpenSemaphoreA) \
+    /* ---- version.dll (VS_VERSIONINFO reader, win32_version.c) ---- */ \
+    X(version, GetFileVersionInfoSizeW, shim_GetFileVersionInfoSizeW) \
+    X(version, GetFileVersionInfoSizeA, shim_GetFileVersionInfoSizeA) \
+    X(version, GetFileVersionInfoSizeExW, shim_GetFileVersionInfoSizeExW) \
+    X(version, GetFileVersionInfoSizeExA, shim_GetFileVersionInfoSizeExA) \
+    X(version, GetFileVersionInfoW, shim_GetFileVersionInfoW) \
+    X(version, GetFileVersionInfoA, shim_GetFileVersionInfoA) \
+    X(version, GetFileVersionInfoExW, shim_GetFileVersionInfoExW) \
+    X(version, GetFileVersionInfoExA, shim_GetFileVersionInfoExA) \
+    X(version, VerQueryValueW, shim_VerQueryValueW) \
+    X(version, VerQueryValueA, shim_VerQueryValueA) \
+    X(version, VerLanguageNameW, shim_VerLanguageNameW) \
+    /* ---- shlwapi.dll string helpers (win32_shlwapi.c) ---- */ \
+    X(shlwapi, StrTrimW, shim_StrTrimW) \
+    X(shlwapi, StrTrimA, shim_StrTrimA) \
+    X(shlwapi, StrCmpW, shim_StrCmpW) \
+    X(shlwapi, StrCmpIW, shim_StrCmpIW) \
+    X(shlwapi, StrCmpA, shim_StrCmpA) \
+    X(shlwapi, StrCmpIA, shim_StrCmpIA) \
+    X(shlwapi, PathFindFileNameW, shim_PathFindFileNameW) \
+    X(shlwapi, PathFindFileNameA, shim_PathFindFileNameA) \
+    /* ---- user32 character helpers (win32_user32.c) ---- */ \
+    X(user32, CharUpperW, shim_CharUpperW) \
+    X(user32, CharLowerW, shim_CharLowerW) \
+    X(user32, CharUpperA, shim_CharUpperA) \
+    X(user32, CharLowerA, shim_CharLowerA) \
+    X(user32, CharNextW, shim_CharNextW) \
+    X(user32, CharPrevW, shim_CharPrevW) \
+    X(user32, CharNextA, shim_CharNextA) \
+    X(user32, CharPrevA, shim_CharPrevA) \
+    /* ---- legacy kernel32 aliases of the registry entry points ---- */ \
+    X(kernel32, RegOpenKeyExW, shim_RegOpenKeyExW) \
+    X(kernel32, RegOpenKeyExA, shim_RegOpenKeyExA) \
+    X(kernel32, RegOpenKeyW, shim_RegOpenKeyW) \
+    X(kernel32, RegCloseKey, shim_RegCloseKey) \
+    X(kernel32, RegQueryValueExW, shim_RegQueryValueExW) \
+    X(kernel32, RegQueryValueExA, shim_RegQueryValueExA) \
+    X(kernel32, GenerateConsoleCtrlEvent, shim_GenerateConsoleCtrlEvent) \
+    /* ---- ntdll alias of the version mask helper ---- */ \
+    X(ntdll, VerSetConditionMask, shim_VerSetConditionMask) \
+    X(kernel32, FindResourceW, shim_FindResourceW) \
+    X(kernel32, FindResourceA, shim_FindResourceA) \
+    X(kernel32, FindResourceExW, shim_FindResourceExW) \
+    X(kernel32, FindResourceExA, shim_FindResourceExA) \
+    X(kernel32, LoadResource, shim_LoadResource) \
+    X(kernel32, LockResource, shim_LockResource) \
+    X(kernel32, SizeofResource, shim_SizeofResource) \
+    X(kernel32, FreeResource, shim_FreeResource) \
+    X(kernel32, CreateMutexExW, shim_CreateMutexExW) \
+    X(kernel32, K32GetProcessImageFileNameW, shim_K32GetProcessImageFileNameW) \
+    X(msvcrt, vfwprintf, shim_vfwprintf) \
+    X(msvcrt, _swab, shim__swab) \
+    X(msvcrt, ??0exception@@QEAA@AEBQEBDH@Z, shim__cxx_init_exception) \
+    X(msvcrt, ??0exception@@QEAA@AEBQEBD@Z, shim__cxx_init_exception) \
+    X(msvcrt, ?what@exception@@UEBAPEBDXZ, shim__cxx_exception_what) \
+    X(msvcrt, ??3@YAXPEAX@Z, shim__cxx_operator_delete) \
+    X(msvcrt, wcscpy, shim_wcscpy) \
+    X(msvcrt, wcsncpy, shim_wcsncpy) \
+    X(msvcrt, wcscat, shim_wcscat) \
+    X(msvcrt, wcsncat, shim_wcsncat) \
+    X(msvcrt, wmemcpy, shim_wmemcpy) \
+    X(msvcrt, wmemmove, shim_wmemmove) \
+    X(msvcrt, wmemset, shim_wmemset) \
+    X(msvcrt, wmemcmp, shim_wmemcmp) \
+    X(msvcrt, wmemchr, shim_wmemchr) \
+    X(msvcrt, wctype, shim_wctype) \
+    X(msvcrt, iswctype, shim_iswctype) \
     /* ---- honest-failure modules (see win32_unsupported.c) ---- */ \
     X(crypt32, CryptDecodeObjectEx, shim_CryptDecodeObjectEx)  \
     X(crypt32, CertFreeCertificateContext, shim_CertFreeCertificateContext) \
@@ -482,8 +939,7 @@
     X(cryptoapi, CryptHashData, shim_CryptHashData)            \
     X(cryptoapi, CryptReleaseContext, shim_CryptReleaseContext) \
     X(cryptoapi, CryptGetHashParam, shim_CryptGetHashParam)    \
-    X(iphlpapi, if_nametoindex, shim_if_nametoindex)           \
-    X(sspicli, InitSecurityInterfaceW, shim_InitSecurityInterfaceW)
+    X(iphlpapi, if_nametoindex, shim_if_nametoindex)
 
 /* Ordinal exports.  These entries are also consulted by name lookup, so a
  * binary that imports an ordinal and one that imports the same function by
@@ -1026,6 +1482,428 @@ KIMI_WINAPI void *shim_bsearch(const void *key, const void *base, w32_size n, w3
 KIMI_WINAPI int32_t shim_BCryptGenRandom(void *algorithm, uint8_t *buffer, uint32_t length,
                                          uint32_t flags);
 
+
+/* ---- CRT breadth (win32_crt_string.c / win32_crt_format.c) ---- */
+KIMI_WINAPI uint16_t *shim_wcschr(const uint16_t *s, int32_t ch);
+KIMI_WINAPI uint16_t *shim_wcsrchr(const uint16_t *s, int32_t ch);
+KIMI_WINAPI uint16_t *shim_wcspbrk(const uint16_t *s, const uint16_t *set);
+KIMI_WINAPI uint16_t *shim_wcsstr(const uint16_t *hay, const uint16_t *needle);
+KIMI_WINAPI uint16_t *shim_wcstok(uint16_t *str, const uint16_t *delim);
+KIMI_WINAPI w32_size shim_wcsspn(const uint16_t *s, const uint16_t *set);
+KIMI_WINAPI w32_size shim_wcscspn(const uint16_t *s, const uint16_t *set);
+KIMI_WINAPI int32_t shim__wcsicmp(const uint16_t *a, const uint16_t *b);
+KIMI_WINAPI int32_t shim__wcsnicmp(const uint16_t *a, const uint16_t *b, w32_size n);
+KIMI_WINAPI int32_t shim_wcscoll(const uint16_t *a, const uint16_t *b);
+KIMI_WINAPI int32_t shim__wcsicoll(const uint16_t *a, const uint16_t *b);
+KIMI_WINAPI int32_t shim__wcsncoll(const uint16_t *a, const uint16_t *b, w32_size n);
+KIMI_WINAPI int32_t shim__wcsnicoll(const uint16_t *a, const uint16_t *b, w32_size n);
+KIMI_WINAPI uint16_t *shim__wcslwr(uint16_t *s);
+KIMI_WINAPI uint16_t *shim__wcsupr(uint16_t *s);
+KIMI_WINAPI w32_size shim_wcsnlen(const uint16_t *s, w32_size cap);
+KIMI_WINAPI int32_t shim__memicmp(const void *a, const void *b, w32_size n);
+KIMI_WINAPI int32_t shim__strnicmp(const char *a, const char *b, w32_size n);
+KIMI_WINAPI int32_t shim__strnicoll(const char *a, const char *b, w32_size n);
+KIMI_WINAPI int32_t shim_strcoll(const char *a, const char *b);
+KIMI_WINAPI int32_t shim_strncoll(const char *a, const char *b, w32_size n);
+KIMI_WINAPI int32_t shim_stricoll(const char *a, const char *b);
+KIMI_WINAPI int32_t shim__strcoll(const char *a, const char *b);
+KIMI_WINAPI int32_t shim__strncoll(const char *a, const char *b, w32_size n);
+KIMI_WINAPI int32_t shim__stricoll(const char *a, const char *b);
+KIMI_WINAPI char *shim__strlwr(char *s);
+KIMI_WINAPI char *shim__strupr(char *s);
+KIMI_WINAPI char *shim_strncat(char *dst, const char *src, w32_size n);
+KIMI_WINAPI w32_size shim_strnlen(const char *s, w32_size cap);
+KIMI_WINAPI int32_t shim_strcat_s(char *dst, w32_size dstsz, const char *src);
+KIMI_WINAPI int32_t shim_strncat_s(char *dst, w32_size dstsz, const char *src, w32_size count);
+KIMI_WINAPI int32_t shim_memcpy_s(void *dst, w32_size dstsz, const void *src, w32_size n);
+KIMI_WINAPI int32_t shim_memmove_s(void *dst, w32_size dstsz, const void *src, w32_size n);
+KIMI_WINAPI int32_t shim_wcscat_s(uint16_t *dst, w32_size dstsz, const uint16_t *src);
+KIMI_WINAPI int32_t shim_isalpha(int32_t ch);
+KIMI_WINAPI int32_t shim_isdigit(int32_t ch);
+KIMI_WINAPI int32_t shim_isalnum(int32_t ch);
+KIMI_WINAPI int32_t shim_isxdigit(int32_t ch);
+KIMI_WINAPI int32_t shim_isupper(int32_t ch);
+KIMI_WINAPI int32_t shim_islower(int32_t ch);
+KIMI_WINAPI int32_t shim_isspace(int32_t ch);
+KIMI_WINAPI int32_t shim_ispunct(int32_t ch);
+KIMI_WINAPI int32_t shim_isprint(int32_t ch);
+KIMI_WINAPI int32_t shim_isgraph(int32_t ch);
+KIMI_WINAPI int32_t shim_iscntrl(int32_t ch);
+KIMI_WINAPI int32_t shim_isblank(int32_t ch);
+KIMI_WINAPI int32_t shim_iswalpha(uint32_t ch);
+KIMI_WINAPI int32_t shim_iswdigit(uint32_t ch);
+KIMI_WINAPI int32_t shim_iswalnum(uint32_t ch);
+KIMI_WINAPI int32_t shim_iswxdigit(uint32_t ch);
+KIMI_WINAPI int32_t shim_iswupper(uint32_t ch);
+KIMI_WINAPI int32_t shim_iswlower(uint32_t ch);
+KIMI_WINAPI int32_t shim_iswspace(uint32_t ch);
+KIMI_WINAPI int32_t shim_iswpunct(uint32_t ch);
+KIMI_WINAPI int32_t shim_iswprint(uint32_t ch);
+KIMI_WINAPI uint32_t shim_towupper(uint32_t ch);
+KIMI_WINAPI uint32_t shim_towlower(uint32_t ch);
+KIMI_WINAPI int32_t shim_wcstol(const uint16_t *s, uint16_t **end, int32_t base);
+KIMI_WINAPI w32_ulong shim_wcstoul(const uint16_t *s, uint16_t **end, int32_t base);
+KIMI_WINAPI int64_t shim__wcstoi64(const uint16_t *s, uint16_t **end, int32_t base);
+KIMI_WINAPI uint64_t shim__wcstoui64(const uint16_t *s, uint16_t **end, int32_t base);
+KIMI_WINAPI int32_t shim_wtoi(const uint16_t *s);
+KIMI_WINAPI w32_long shim_wtol(const uint16_t *s);
+KIMI_WINAPI int64_t shim__wtoi64(const uint16_t *s);
+KIMI_WINAPI double shim_wcstod(const uint16_t *s, uint16_t **end);
+KIMI_WINAPI w32_long shim_strtol(const char *s, char **end, int32_t base);
+KIMI_WINAPI w32_ulong shim_strtoul(const char *s, char **end, int32_t base);
+KIMI_WINAPI double shim_strtod(const char *s, char **end);
+KIMI_WINAPI int32_t shim__splitpath_s(const char *path, char *drive, w32_size drive_sz, char *dir, w32_size dir_sz, char *fname, w32_size fname_sz, char *ext, w32_size ext_sz);
+KIMI_WINAPI void shim__splitpath(const char *path, char *drive, char *dir, char *fname, char *ext);
+KIMI_WINAPI int32_t shim__itoa_s(int32_t value, char *buf, w32_size size, int32_t radix);
+KIMI_WINAPI char *shim__itoa(int32_t value, char *buf, int32_t radix);
+KIMI_WINAPI char *shim__ltoa(w32_long value, char *buf, int32_t radix);
+KIMI_WINAPI char *shim__ultoa(w32_ulong value, char *buf, int32_t radix);
+KIMI_WINAPI uint16_t *shim__itow(int32_t value, uint16_t *buf, int32_t radix);
+KIMI_WINAPI uint16_t *shim__ltow(w32_long value, uint16_t *buf, int32_t radix);
+KIMI_WINAPI uint16_t *shim__ultow(w32_ulong value, uint16_t *buf, int32_t radix);
+KIMI_WINAPI int32_t shim__i64toa_s(int64_t value, char *buf, w32_size size, int32_t radix);
+KIMI_WINAPI w32_ptr shim__wfopen(const uint16_t *path, const uint16_t *mode);
+KIMI_WINAPI int32_t shim__wfopen_s(w32_ptr *out, const uint16_t *path, const uint16_t *mode);
+KIMI_WINAPI uint16_t *shim_fgetws(uint16_t *buf, int32_t count, w32_ptr stream);
+KIMI_WINAPI int32_t shim_fputws(const uint16_t *s, w32_ptr stream);
+KIMI_WINAPI uint16_t *shim__wsetlocale(int32_t category, const uint16_t *locale);
+KIMI_WINAPI uint16_t *shim__wgetenv(const uint16_t *name);
+KIMI_WINAPI int32_t shim__wputenv(const uint16_t *kv);
+KIMI_WINAPI void *shim_localtime(const int64_t *when);
+KIMI_WINAPI void *shim_gmtime(const int64_t *when);
+KIMI_WINAPI void *shim__localtime64(const int64_t *when);
+KIMI_WINAPI void *shim__gmtime64(const int64_t *when);
+KIMI_WINAPI char *shim_asctime(const void *tmv);
+KIMI_WINAPI int32_t shim__wstat(const uint16_t *path, void *out);
+KIMI_WINAPI int32_t shim__vsnwprintf(uint16_t *buf, w32_size cap, const uint16_t *fmt, char *va);
+KIMI_WINAPI int32_t kimi_do_vsnwprintf(char *slots);
+KIMI_WINAPI int32_t kimi_do_swprintf_s(char *slots);
+KIMI_WINAPI int32_t kimi_do_snwprintf(char *slots);
+KIMI_WINAPI int32_t kimi_do_swprintf(char *slots);
+KIMI_WINAPI int32_t shim___stdio_common_vswprintf(uint64_t options, uint16_t *buf, w32_size cap, const uint16_t *fmt, void *locale, char *va);
+KIMI_WINAPI int32_t shim___stdio_common_vfwprintf(uint64_t options, w32_ptr stream, const uint16_t *fmt, void *locale, char *va);
+KIMI_WINAPI int32_t kimi_do_sprintf_s(char *slots);
+KIMI_WINAPI int32_t kimi_do_fwprintf(char *slots);
+KIMI_WINAPI int32_t kimi_do_wprintf(char *slots);
+KIMI_WINAPI void shim_set_terminate(void *fn);
+KIMI_WINAPI void *shim_get_terminate(void);
+KIMI_WINAPI void kimi_cxx_terminate(void);
+KIMI_WINAPI int32_t shim__XcptFilter(w32_ulong code, void *ptrs);
+KIMI_WINAPI void shim__purecall(void);
+KIMI_WINAPI void shim__CxxThrowException(void *object, void *type);
+KIMI_WINAPI int32_t shim___CxxFrameHandler4(void *rec, void *frame, void *ctx, void *disp);
+KIMI_WINAPI int32_t shim___CxxFrameHandler(void *rec, void *frame, void *ctx, void *disp);
+KIMI_WINAPI void shim___CxxUnhandledExceptionFilter(void *ptrs);
+KIMI_WINAPI void shim__type_info_dtor(void *self);
+KIMI_WINAPI int32_t shim__callnewh(w32_size size);
+KIMI_WINAPI void *shim___dllonexit(void *fn, void *pbegin, void *pend);
+KIMI_WINAPI w32_bool shim_ReadConsoleW(w32_handle h, void *buf, w32_dword units, w32_dword *read, void *control);
+KIMI_WINAPI w32_bool shim_FlushConsoleInputBuffer(w32_handle h);
+KIMI_WINAPI w32_bool shim_PeekConsoleInputW(w32_handle h, void *recs, w32_dword len, w32_dword *read);
+KIMI_WINAPI w32_bool shim_ReadConsoleInputW(w32_handle h, void *recs, w32_dword len, w32_dword *read);
+KIMI_WINAPI w32_bool shim_GetNumberOfConsoleInputEvents(w32_handle h, w32_dword *n);
+KIMI_WINAPI w32_bool shim_Beep(w32_dword freq, w32_dword dur);
+KIMI_WINAPI w32_bool shim_SetConsoleTextAttribute(w32_handle h, uint16_t attr);
+KIMI_WINAPI w32_bool shim_SetConsoleCursorPosition(w32_handle h, w32_dword pos);
+KIMI_WINAPI w32_dword shim_GetConsoleCP(void);
+KIMI_WINAPI w32_bool shim_AllocConsole(void);
+KIMI_WINAPI w32_bool shim_FreeConsole(void);
+KIMI_WINAPI w32_handle shim_GetConsoleWindow(void);
+KIMI_WINAPI w32_bool shim_SetConsoleTitleW(const uint16_t *title);
+KIMI_WINAPI w32_bool shim_SetConsoleTitleA(const char *title);
+KIMI_WINAPI w32_dword shim_GetConsoleTitleW(uint16_t *buf, w32_dword cap);
+KIMI_WINAPI w32_dword shim_GetThreadLocale(void);
+KIMI_WINAPI w32_dword shim_GetUserDefaultLCID(void);
+KIMI_WINAPI w32_dword shim_GetSystemDefaultLCID(void);
+KIMI_WINAPI w32_dword shim_GetUserDefaultUILanguage(void);
+KIMI_WINAPI w32_dword shim_GetSystemDefaultUILanguage(void);
+KIMI_WINAPI uint16_t shim_GetSystemDefaultLangID(void);
+KIMI_WINAPI uint16_t shim_GetUserDefaultLangID(void);
+KIMI_WINAPI w32_dword shim_SetThreadUILanguage(w32_dword lang);
+KIMI_WINAPI w32_bool shim_SetThreadPreferredUILanguages(w32_dword flags, const void *langs, w32_dword *count);
+KIMI_WINAPI int32_t shim_LCIDToLocaleName(w32_dword lcid, uint16_t *name, int32_t cap, w32_dword flags);
+KIMI_WINAPI w32_dword shim_LocaleNameToLCID(const uint16_t *name, w32_dword flags);
+KIMI_WINAPI w32_bool shim_IsValidLocale(w32_dword lcid, w32_dword flags);
+KIMI_WINAPI w32_bool shim_IsValidLocaleName(const uint16_t *name);
+KIMI_WINAPI int32_t shim_GetLocaleInfoW(w32_dword lcid, w32_dword lctype, uint16_t *buf, int32_t cap);
+KIMI_WINAPI int32_t shim_GetLocaleInfoEx(const uint16_t *name, w32_dword lctype, uint16_t *buf, int32_t cap);
+KIMI_WINAPI int32_t shim_CompareStringA(w32_dword lcid, w32_dword flags, const char *a, int32_t alen, const char *b, int32_t blen);
+KIMI_WINAPI int32_t shim_CompareStringW(w32_dword lcid, w32_dword flags, const uint16_t *a, int32_t alen, const uint16_t *b, int32_t blen);
+KIMI_WINAPI int32_t shim_CompareStringOrdinal(const uint16_t *a, int32_t alen, const uint16_t *b, int32_t blen, w32_bool ignore_case);
+KIMI_WINAPI int32_t shim_FindStringOrdinal(w32_dword flags, const uint16_t *hay, int32_t haylen, const uint16_t *needle, int32_t needlelen, w32_bool ignore_case);
+KIMI_WINAPI int32_t shim_lstrcmpW(const uint16_t *a, const uint16_t *b);
+KIMI_WINAPI int32_t shim_lstrcmpiW(const uint16_t *a, const uint16_t *b);
+KIMI_WINAPI w32_bool shim_FoldStringW(w32_dword flags, const uint16_t *src, int32_t srclen, uint16_t *dst, int32_t dstlen);
+KIMI_WINAPI w32_bool shim_GetStringTypeW(w32_dword type, const uint16_t *src, int32_t len, uint16_t *out);
+KIMI_WINAPI w32_dword shim_FormatMessageW(w32_dword flags, const void *source, w32_dword msgid, w32_dword langid, uint16_t *buf, w32_dword size, void *args);
+KIMI_WINAPI w32_bool shim_FileTimeToSystemTime(const void *ft, void *st);
+KIMI_WINAPI w32_bool shim_FileTimeToLocalFileTime(const void *ft, void *out);
+KIMI_WINAPI w32_bool shim_LocalFileTimeToFileTime(const void *ft, void *out);
+KIMI_WINAPI int32_t shim_CompareFileTime(const void *a, const void *b);
+KIMI_WINAPI void shim_GetSystemTimePreciseAsFileTime(void *ft);
+KIMI_WINAPI w32_dword shim_GetFileAttributesW(const uint16_t *path);
+KIMI_WINAPI w32_bool shim_GetFileAttributesExW(const uint16_t *path, w32_dword level, void *info);
+KIMI_WINAPI w32_bool shim_GetFileInformationByHandle(w32_handle h, void *info);
+KIMI_WINAPI w32_dword shim_GetLongPathNameW(const uint16_t *path, uint16_t *buf, w32_dword cap);
+KIMI_WINAPI w32_dword shim_GetLongPathNameA(const char *path, char *buf, w32_dword cap);
+KIMI_WINAPI w32_bool shim_HeapSetInformation(w32_handle heap, int32_t cls, void *info, w32_size len);
+KIMI_WINAPI w32_bool shim_HeapValidate(w32_handle heap, w32_dword flags, const void *ptr);
+KIMI_WINAPI w32_bool shim_GlobalMemoryStatusEx(void *info);
+KIMI_WINAPI void shim_GetNativeSystemInfo(void *info);
+KIMI_WINAPI w32_bool shim_GetComputerNameW(uint16_t *buf, w32_dword *size);
+KIMI_WINAPI w32_bool shim_GetComputerNameExW(int32_t fmt, uint16_t *buf, w32_dword *size);
+KIMI_WINAPI w32_dword shim_GetSystemDirectoryW(uint16_t *buf, w32_dword cap);
+KIMI_WINAPI w32_dword shim_GetSystemDirectoryA(char *buf, w32_dword cap);
+KIMI_WINAPI w32_dword shim_GetWindowsDirectoryW(uint16_t *buf, w32_dword cap);
+KIMI_WINAPI w32_bool shim_QueryFullProcessImageNameW(w32_handle proc, w32_dword flags, uint16_t *buf, w32_dword *size);
+KIMI_WINAPI w32_bool shim_GetProcessTimes(w32_handle proc, void *creation, void *exit_t, void *kernel_t, void *user_t);
+KIMI_WINAPI w32_handle shim_OpenProcess(w32_dword access, w32_bool inherit, w32_dword pid);
+KIMI_WINAPI w32_dword shim_GetErrorMode(void);
+KIMI_WINAPI w32_dword shim_SetErrorMode(w32_dword mode);
+KIMI_WINAPI w32_bool shim_SetThreadErrorMode(w32_dword mode, w32_dword *old);
+KIMI_WINAPI w32_dword shim_GetThreadErrorMode(void);
+KIMI_WINAPI w32_bool shim_InitOnceExecuteOnce(void *once, void *fn, void *param, void **ctx);
+KIMI_WINAPI w32_dword shim_GetCurrentProcessorNumber(void);
+KIMI_WINAPI w32_bool shim_AreFileApisANSI(void);
+KIMI_WINAPI void shim_SetFileApisToANSI(void);
+KIMI_WINAPI void shim_SetFileApisToOEM(void);
+KIMI_WINAPI w32_bool shim_IsDBCSLeadByte(uint8_t ch);
+KIMI_WINAPI w32_bool shim_ApiSetQueryApiSetPresence(const uint16_t *name, w32_bool *present);
+KIMI_WINAPI void shim_DebugBreak(void);
+KIMI_WINAPI void shim_OutputDebugStringW(const uint16_t *s);
+KIMI_WINAPI w32_dword shim_GetProfileStringA(const char *section, const char *key, const char *def, char *buf, w32_dword cap);
+KIMI_WINAPI w32_dword shim_GetProfileStringW(const uint16_t *section, const uint16_t *key, const uint16_t *def, uint16_t *buf, w32_dword cap);
+KIMI_WINAPI w32_handle shim_CreateMutexW(void *attrs, w32_bool initial_owner, const uint16_t *name);
+KIMI_WINAPI w32_handle shim_CreateMutexA(void *attrs, w32_bool initial_owner, const char *name);
+KIMI_WINAPI w32_bool shim_ReleaseMutex(w32_handle h);
+KIMI_WINAPI w32_handle shim_CreateSemaphoreW(void *attrs, w32_dword initial, w32_dword max, const uint16_t *name);
+KIMI_WINAPI w32_handle shim_CreateSemaphoreExW(void *attrs, w32_dword initial, w32_dword max, const uint16_t *name, w32_dword flags, w32_dword access);
+KIMI_WINAPI w32_bool shim_ReleaseSemaphore(w32_handle h, w32_dword count, w32_dword *prev);
+KIMI_WINAPI w32_handle shim_OpenEventW(w32_dword access, w32_bool inherit, const uint16_t *name);
+KIMI_WINAPI w32_handle shim_OpenMutexW(w32_dword access, w32_bool inherit, const uint16_t *name);
+KIMI_WINAPI w32_bool shim_PulseEvent(w32_handle h);
+KIMI_WINAPI w32_handle shim_CreateEventExW(void *attrs, const uint16_t *name, w32_dword flags, w32_dword access);
+KIMI_WINAPI w32_handle shim_FindFirstFileA(const char *pattern, void *data);
+KIMI_WINAPI w32_handle shim_FindFirstFileExA(const char *pattern, int32_t level, void *data, int32_t search_op, const void *filter, w32_dword flags);
+KIMI_WINAPI w32_bool shim_FindNextFileA(w32_handle h, void *data);
+KIMI_WINAPI w32_dword shim_GetTempPathW(w32_dword cap, uint16_t *buf);
+KIMI_WINAPI w32_dword shim_GetTempPathA(w32_dword cap, char *buf);
+KIMI_WINAPI w32_dword shim_GetTempPath2W(w32_dword cap, uint16_t *buf);
+KIMI_WINAPI w32_dword shim_GetTempPath2A(w32_dword cap, char *buf);
+KIMI_WINAPI w32_dword shim_GetTempFileNameA(const char *path, const char *prefix, w32_dword unique, char *out);
+KIMI_WINAPI w32_dword shim_GetTempFileNameW(const uint16_t *path, const uint16_t *prefix, w32_dword unique, uint16_t *out);
+KIMI_WINAPI w32_bool shim_GetFileAttributesExA(const char *path, w32_dword level, void *info);
+KIMI_WINAPI w32_bool shim_CreateDirectoryW(const uint16_t *path, void *sa);
+KIMI_WINAPI w32_bool shim_RemoveDirectoryW(const uint16_t *path);
+KIMI_WINAPI w32_bool shim_CopyFileW(const uint16_t *src, const uint16_t *dst, w32_bool fail_if);
+KIMI_WINAPI w32_bool shim_MoveFileW(const uint16_t *src, const uint16_t *dst);
+KIMI_WINAPI int32_t shim_GetDriveTypeW(const uint16_t *root);
+KIMI_WINAPI int32_t shim_GetDriveTypeA(const char *root);
+KIMI_WINAPI w32_bool shim_GetDiskFreeSpaceA(const char *root, w32_dword *spc, w32_dword *bps, w32_dword *free_clusters, w32_dword *total_clusters);
+KIMI_WINAPI w32_bool shim_GetDiskFreeSpaceExW(const uint16_t *root, void *free_to_caller, void *total, void *total_free);
+KIMI_WINAPI w32_handle shim_CreateFileMappingA(w32_handle file, void *attrs, w32_dword protect, w32_dword size_hi, w32_dword size_lo, const char *name);
+KIMI_WINAPI w32_handle shim_CreateFileMappingW(w32_handle file, void *attrs, w32_dword protect, w32_dword size_hi, w32_dword size_lo, const uint16_t *name);
+KIMI_WINAPI void *shim_MapViewOfFile(w32_handle h, w32_dword access, w32_dword off_hi, w32_dword off_lo, w32_size len);
+KIMI_WINAPI void *shim_MapViewOfFileEx(w32_handle h, w32_dword access, w32_dword off_hi, w32_dword off_lo, w32_size len, void *addr);
+KIMI_WINAPI w32_bool shim_UnmapViewOfFile(const void *addr);
+KIMI_WINAPI w32_bool shim_FlushViewOfFile(const void *addr, w32_size len);
+KIMI_WINAPI w32_bool shim_GetOverlappedResult(w32_handle h, const void *ov, w32_dword *moved, w32_bool wait);
+KIMI_WINAPI w32_bool shim_LockFile(w32_handle h, w32_dword lo, w32_dword hi, w32_dword nlo, w32_dword nhi);
+KIMI_WINAPI w32_bool shim_UnlockFile(w32_handle h, w32_dword lo, w32_dword hi, w32_dword nlo, w32_dword nhi);
+KIMI_WINAPI void *shim_CreateFileMappingFromApp(void *file, void *attrs, w32_dword protect, uint64_t size, const uint16_t *name);
+KIMI_WINAPI w32_bool shim_GetVersionExW(void *info);
+KIMI_WINAPI w32_dword shim_GetProcessId(w32_handle proc);
+KIMI_WINAPI w32_bool shim_GetExitCodeProcess(w32_handle proc, w32_dword *code);
+KIMI_WINAPI w32_dword shim_SetHandleCount(w32_dword n);
+KIMI_WINAPI void *shim_ResolveDelayLoadedAPI(void *base, const void *descr, void *failure_hook, void *null_hook, void *thunk_addr);
+KIMI_WINAPI void *shim_DelayLoadFailureHook(const char *dll, const char *proc);
+KIMI_WINAPI void shim_RtlZeroMemory(void *dst, w32_size len);
+KIMI_WINAPI void shim_RtlFillMemory(void *dst, w32_size len, uint8_t fill);
+KIMI_WINAPI void shim_RtlFillMemory2(void *dst, w32_size len, w32_dword fill);
+KIMI_WINAPI void shim_RtlCopyMemory(void *dst, const void *src, w32_size len);
+KIMI_WINAPI void shim_RtlMoveMemory(void *dst, const void *src, w32_size len);
+KIMI_WINAPI w32_size shim_RtlCompareMemory(const void *a, const void *b, w32_size len);
+KIMI_WINAPI w32_size shim_RtlCompareMemoryUlong(const void *a, w32_size len, w32_dword value);
+KIMI_WINAPI w32_bool shim_RtlEqualMemory(const void *a, const void *b, w32_size len);
+KIMI_WINAPI void *shim_RtlImageNtHeader(void *base);
+KIMI_WINAPI void *shim_RtlImageDirectoryEntryToData(void *base, w32_bool mapped, w32_dword dir, w32_dword *size);
+KIMI_WINAPI void *shim_RtlPcToFileHeader(void *pc, void **base);
+KIMI_WINAPI w32_dword shim_RtlGetVersion(void *info);
+KIMI_WINAPI w32_dword shim_RtlVerifyVersionInfo(const void *info, w32_dword type_mask, uint64_t cond_mask);
+KIMI_WINAPI void *shim_RtlAllocateHeap(w32_handle heap, w32_dword flags, w32_size size);
+KIMI_WINAPI w32_bool shim_RtlFreeHeap(w32_handle heap, w32_dword flags, void *ptr);
+KIMI_WINAPI void *shim_RtlReAllocateHeap(w32_handle heap, w32_dword flags, void *ptr, w32_size size);
+KIMI_WINAPI w32_size shim_RtlSizeHeap(w32_handle heap, w32_dword flags, const void *ptr);
+KIMI_WINAPI w32_dword shim_RtlGetLastWin32Error(void);
+KIMI_WINAPI void shim_RtlSetLastWin32Error(w32_dword err);
+KIMI_WINAPI void shim_RtlRestoreLastWin32Error(w32_dword err);
+KIMI_WINAPI void shim_RtlInitUnicodeString(void *dst, const uint16_t *src);
+KIMI_WINAPI w32_dword shim_RtlMultiByteToUnicodeN(uint16_t *dst, w32_dword max_bytes, w32_dword *written, const char *src, w32_dword src_bytes);
+KIMI_WINAPI w32_dword shim_RtlUnicodeToMultiByteN(char *dst, w32_dword max_bytes, w32_dword *written, const uint16_t *src, w32_dword src_bytes);
+KIMI_WINAPI w32_dword shim_RtlUnicodeToOemN(char *dst, w32_dword max_bytes, w32_dword *written, const uint16_t *src, w32_dword src_bytes);
+KIMI_WINAPI w32_dword shim_RtlOemStringToUnicodeString(void *dst, const char *src, uint8_t allocate);
+KIMI_WINAPI w32_bool shim_RtlTimeToSecondsSince1970(const uint64_t *nt_time, w32_dword *secs);
+KIMI_WINAPI w32_dword shim_NtQuerySystemTime(uint64_t *out);
+KIMI_WINAPI w32_dword shim_NtQuerySystemInformationEx(w32_dword cls, const void *in, w32_dword in_len, void *out, w32_dword out_len, w32_dword *ret_len);
+KIMI_WINAPI w32_dword shim_NtQuerySystemInformation(w32_dword cls, void *out, w32_dword out_len, w32_dword *ret_len);
+KIMI_WINAPI w32_dword shim_NtQueryInformationProcess(w32_handle proc, w32_dword cls, void *out, w32_dword out_len, w32_dword *ret_len);
+KIMI_WINAPI w32_dword shim_NtClose(w32_handle h);
+KIMI_WINAPI w32_dword shim_RtlNtStatusToDosError(w32_dword status);
+KIMI_WINAPI w32_dword shim_DbgPrint(void);
+KIMI_WINAPI w32_dword shim_DbgPrintEx(void);
+KIMI_WINAPI void shim_WinSqmIncrementDWORD(w32_dword data, w32_dword flag, w32_dword size);
+KIMI_WINAPI void shim_RtlUnwind(void);
+KIMI_WINAPI void shim_RtlRestoreContext(void);
+KIMI_WINAPI w32_dword shim_NtCreateFile(void);
+KIMI_WINAPI w32_dword shim_NtOpenFile(void);
+KIMI_WINAPI w32_dword shim_NtQueryVolumeInformationFile(void);
+KIMI_WINAPI w32_dword shim_NtQueryInformationFile(void);
+KIMI_WINAPI w32_dword shim_NtQueryDirectoryFile(void);
+KIMI_WINAPI void *shim_InitSecurityInterfaceW(void);
+KIMI_WINAPI void *shim_InitSecurityInterfaceA(void);
+KIMI_WINAPI w32_dword shim_LsaOpenPolicy(void);
+KIMI_WINAPI w32_dword shim_LsaClose(void);
+KIMI_WINAPI w32_dword shim_LsaQueryInformationPolicy(void);
+KIMI_WINAPI w32_dword shim_LsaFreeMemory(void);
+KIMI_WINAPI w32_dword shim_LsaEnumerateAccountRights(void);
+KIMI_WINAPI w32_dword shim_LsaAddAccountRights(void);
+KIMI_WINAPI w32_dword shim_LsaRemoveAccountRights(void);
+
+/* ---- variadic CRT stubs (asm spill+custom formatter, see win32_printf.c) ---- */
+void kimi_stub_printf(void);
+void kimi_stub_fprintf(void);
+void kimi_stub_sprintf(void);
+void kimi_stub_snprintf(void);
+void kimi_stub_sprintf_s(void);
+void kimi_stub_swprintf_s(void);
+void kimi_stub_fwprintf(void);
+void kimi_stub_wprintf(void);
+
+/* Implemented in win32_kernel32.c but never declared before. */
+KIMI_WINAPI w32_dword shim_GetModuleFileNameW(w32_handle mod, uint16_t *buf, w32_dword cap);
+
+/* ---- variadic wide printf stubs ---- */
+void kimi_stub_swprintf(void);
+void kimi_cxx_terminate(void);
+extern uint16_t *kimi_w32_wcmdln;
+
+/* ---- advapi32 / user32 / kernel32 ext4 (win32_advapi.c, win32_user32.c, win32_kernel_ext4.c) ---- */
+KIMI_WINAPI w32_dword shim_RegOpenKeyExW(w32_handle hkey, const uint16_t *sub, w32_dword options, w32_dword desired, w32_dword *result);
+KIMI_WINAPI w32_dword shim_RegOpenKeyExA(w32_handle hkey, const char *sub, w32_dword options, w32_dword desired, w32_dword *result);
+KIMI_WINAPI w32_dword shim_RegOpenKeyW(w32_handle hkey, const uint16_t *sub, w32_dword *result);
+KIMI_WINAPI w32_dword shim_RegOpenKeyA(w32_handle hkey, const char *sub, w32_dword *result);
+KIMI_WINAPI w32_dword shim_RegCloseKey(w32_handle hkey);
+KIMI_WINAPI w32_dword shim_RegQueryValueExW(w32_handle hkey, const uint16_t *name, w32_dword *reserved, w32_dword *type, unsigned char *data, w32_dword *cbData);
+KIMI_WINAPI w32_dword shim_RegQueryValueExA(w32_handle hkey, const char *name, w32_dword *reserved, w32_dword *type, unsigned char *data, w32_dword *cbData);
+KIMI_WINAPI w32_dword shim_RegQueryValueW(w32_handle hkey, const uint16_t *name, uint16_t *data, w32_dword *cbData);
+KIMI_WINAPI w32_dword shim_RegQueryValueA(w32_handle hkey, const char *name, char *data, w32_dword *cbData);
+KIMI_WINAPI w32_dword shim_RegSetValueExW(w32_handle hkey, const uint16_t *name, w32_dword reserved, w32_dword type, const unsigned char *data, w32_dword cbData);
+KIMI_WINAPI w32_dword shim_RegSetValueW(w32_handle hkey, const uint16_t *sub, w32_dword type, const uint16_t *data, w32_dword cbData);
+KIMI_WINAPI w32_dword shim_RegCreateKeyExW(w32_handle hkey, const uint16_t *sub, w32_dword reserved, uint16_t *cls, w32_dword options, w32_dword desired, void *sa, w32_dword *result, w32_dword *disposition);
+KIMI_WINAPI w32_dword shim_RegCreateKeyExA(w32_handle hkey, const char *sub, w32_dword reserved, char *cls, w32_dword options, w32_dword desired, void *sa, w32_dword *result, w32_dword *disposition);
+KIMI_WINAPI w32_dword shim_RegDeleteKeyW(w32_handle hkey, const uint16_t *sub);
+KIMI_WINAPI w32_dword shim_RegDeleteValueW(w32_handle hkey, const uint16_t *name);
+KIMI_WINAPI w32_dword shim_RegEnumKeyExW(w32_handle hkey, w32_dword index, uint16_t *name, w32_dword *cchName, w32_dword *reserved, uint16_t *cls, w32_dword *cchClass, void *lastWrite);
+KIMI_WINAPI w32_dword shim_RegEnumValueW(w32_handle hkey, w32_dword index, uint16_t *name, w32_dword *cchName, w32_dword *reserved, w32_dword *type, unsigned char *data, w32_dword *cbData);
+KIMI_WINAPI w32_dword shim_RegQueryInfoKeyW(w32_handle hkey, uint16_t *cls, w32_dword *cchClass, w32_dword *reserved, w32_dword *subKeys, w32_dword *maxSubKey, w32_dword *maxClass, w32_dword *values, w32_dword *maxValueName, w32_dword *maxValueData, w32_dword *secDesc, void *lastWrite);
+KIMI_WINAPI w32_dword shim_RegGetValueW(w32_handle hkey, const uint16_t *sub, const uint16_t *value, w32_dword flags, w32_dword *type, void *data, w32_dword *cbData);
+KIMI_WINAPI int32_t shim_IsTextUnicode(const void *buf, int32_t size, int32_t *flags);
+KIMI_WINAPI w32_dword shim_CharUpperBuffW(uint16_t *s, w32_dword n);
+KIMI_WINAPI w32_dword shim_CharLowerBuffW(uint16_t *s, w32_dword n);
+KIMI_WINAPI w32_dword shim_CharUpperBuffA(char *s, w32_dword n);
+KIMI_WINAPI w32_dword shim_CharLowerBuffA(char *s, w32_dword n);
+KIMI_WINAPI int32_t shim_LoadStringW(w32_handle instance, w32_dword id, uint16_t *buf, int32_t cap);
+KIMI_WINAPI int32_t shim_LoadStringA(w32_handle instance, w32_dword id, char *buf, int32_t cap);
+KIMI_WINAPI int32_t shim_MessageBoxW(w32_handle owner, const uint16_t *text, const uint16_t *caption, w32_dword type);
+KIMI_WINAPI int32_t shim_MessageBoxA(w32_handle owner, const char *text, const char *caption, w32_dword type);
+KIMI_WINAPI w32_bool shim_MessageBeep(w32_dword type);
+KIMI_WINAPI w32_ptr shim_GetDesktopWindow(void);
+KIMI_WINAPI int32_t shim_GetSystemMetrics(int32_t index);
+KIMI_WINAPI w32_dword shim_GetEnvironmentVariableW(const uint16_t *name, uint16_t *buf, w32_dword cap);
+KIMI_WINAPI w32_dword shim_GetCurrentDirectoryW(w32_dword cap, uint16_t *buf);
+KIMI_WINAPI w32_handle shim_FindFirstFileExW(const uint16_t *pattern, w32_dword level, void *data, w32_dword search_op, void *filter, w32_dword flags);
+KIMI_WINAPI int32_t shim_GetTimeFormatW(w32_dword locale, w32_dword flags, const void *systime, const uint16_t *pic, uint16_t *buf, int32_t cap);
+KIMI_WINAPI int32_t shim_GetDateFormatW(w32_dword locale, w32_dword flags, const void *systime, const uint16_t *pic, uint16_t *buf, int32_t cap);
+KIMI_WINAPI w32_ptr shim_CreateThreadpoolTimer(void *callback, void *ctx, void *environment);
+KIMI_WINAPI void shim_SetThreadpoolTimer(w32_ptr timer, void *due, w32_dword ms, w32_dword period);
+KIMI_WINAPI void shim_WaitForThreadpoolTimerCallbacks(w32_ptr timer, w32_bool cancel);
+KIMI_WINAPI void shim_CloseThreadpoolTimer(w32_ptr timer);
+KIMI_WINAPI w32_bool shim_IsThreadpoolTimerSet(w32_ptr timer);
+KIMI_WINAPI w32_ptr shim_CreateThreadpoolWait(void *callback, void *ctx, void *environment);
+KIMI_WINAPI void shim_SetThreadpoolWait(w32_ptr wait, w32_handle handle, void *timeout);
+KIMI_WINAPI void shim_WaitForThreadpoolWaitCallbacks(w32_ptr wait, w32_bool cancel);
+KIMI_WINAPI void shim_CloseThreadpoolWait(w32_ptr wait);
+KIMI_WINAPI w32_ptr shim_CreateThreadpoolWork(void *callback, void *ctx, void *environment);
+KIMI_WINAPI void shim_SubmitThreadpoolWork(w32_ptr work);
+KIMI_WINAPI void shim_WaitForThreadpoolWorkCallbacks(w32_ptr work, w32_bool cancel);
+KIMI_WINAPI void shim_CloseThreadpoolWork(w32_ptr work);
+KIMI_WINAPI w32_bool shim_TrySubmitThreadpoolCallback(void *callback, void *ctx, void *environment);
+KIMI_WINAPI w32_ptr shim_CreateThreadpoolCleanupGroup(void);
+KIMI_WINAPI void shim_CloseThreadpoolCleanupGroup(w32_ptr group);
+KIMI_WINAPI void shim_CloseThreadpoolCleanupGroupMembers(w32_ptr group, w32_bool cancel, void *ctx);
+KIMI_WINAPI void shim_SetThreadpoolCallbackCleanupGroup(void *environment, w32_ptr group, void *fn);
+KIMI_WINAPI w32_ptr shim_CreateThreadpool(void *environment);
+KIMI_WINAPI void shim_CloseThreadpool(w32_ptr pool);
+KIMI_WINAPI w32_handle shim_FindFirstChangeNotificationW(const uint16_t *path, w32_bool subtree, w32_dword filter);
+KIMI_WINAPI w32_bool shim_FindNextChangeNotification(w32_handle change);
+KIMI_WINAPI w32_bool shim_FindCloseChangeNotification(w32_handle change);
+KIMI_WINAPI w32_handle shim_OpenSemaphoreW(w32_dword access, w32_bool inherit, const uint16_t *name);
+KIMI_WINAPI w32_handle shim_OpenSemaphoreA(w32_dword access, w32_bool inherit, const char *name);
+/* ---- version.dll / shlwapi.dll / user32 character helpers ---- */
+KIMI_WINAPI w32_dword shim_GetFileVersionInfoSizeW(const uint16_t *wpath, w32_dword *handle);
+KIMI_WINAPI w32_dword shim_GetFileVersionInfoSizeA(const char *path, w32_dword *handle);
+KIMI_WINAPI w32_dword shim_GetFileVersionInfoSizeExW(w32_dword flags, const uint16_t *wpath, w32_dword *handle);
+KIMI_WINAPI w32_dword shim_GetFileVersionInfoSizeExA(w32_dword flags, const char *path, w32_dword *handle);
+KIMI_WINAPI w32_bool shim_GetFileVersionInfoW(const uint16_t *wpath, w32_dword handle, w32_dword len, void *block);
+KIMI_WINAPI w32_bool shim_GetFileVersionInfoA(const char *path, w32_dword handle, w32_dword len, void *block);
+KIMI_WINAPI w32_bool shim_GetFileVersionInfoExW(w32_dword flags, const uint16_t *wpath, w32_dword handle, w32_dword len, void *block);
+KIMI_WINAPI w32_bool shim_GetFileVersionInfoExA(w32_dword flags, const char *path, w32_dword handle, w32_dword len, void *block);
+KIMI_WINAPI w32_bool shim_VerQueryValueW(const void *block, const uint16_t *sub, void **buf, w32_dword *len);
+KIMI_WINAPI w32_bool shim_VerQueryValueA(const void *block, const char *sub, void **buf, w32_dword *len);
+KIMI_WINAPI w32_dword shim_VerLanguageNameW(w32_dword lang, uint16_t *buf, w32_dword cap);
+KIMI_WINAPI w32_bool shim_StrTrimW(uint16_t *s, const uint16_t *trim);
+KIMI_WINAPI w32_bool shim_StrTrimA(char *s, const char *trim);
+KIMI_WINAPI int32_t shim_StrCmpW(const uint16_t *a, const uint16_t *b);
+KIMI_WINAPI int32_t shim_StrCmpIW(const uint16_t *a, const uint16_t *b);
+KIMI_WINAPI int32_t shim_StrCmpA(const char *a, const char *b);
+KIMI_WINAPI int32_t shim_StrCmpIA(const char *a, const char *b);
+KIMI_WINAPI uint16_t *shim_PathFindFileNameW(uint16_t *path);
+KIMI_WINAPI char *shim_PathFindFileNameA(char *path);
+KIMI_WINAPI uint16_t *shim_CharUpperW(uint16_t *s);
+KIMI_WINAPI uint16_t *shim_CharLowerW(uint16_t *s);
+KIMI_WINAPI char *shim_CharUpperA(char *s);
+KIMI_WINAPI char *shim_CharLowerA(char *s);
+KIMI_WINAPI uint16_t *shim_CharNextW(uint16_t *s);
+KIMI_WINAPI uint16_t *shim_CharPrevW(uint16_t *start, uint16_t *cur);
+KIMI_WINAPI char *shim_CharNextA(char *s);
+KIMI_WINAPI char *shim_CharPrevA(char *start, char *cur);
+KIMI_WINAPI w32_bool shim_GenerateConsoleCtrlEvent(w32_dword event, w32_dword group);
+KIMI_WINAPI w32_handle shim_FindResourceW(w32_handle module, const uint16_t *name, const uint16_t *type);
+KIMI_WINAPI w32_handle shim_FindResourceA(w32_handle module, const char *name, const char *type);
+KIMI_WINAPI w32_handle shim_FindResourceExW(w32_handle module, const uint16_t *type, const uint16_t *name, w32_dword lang);
+KIMI_WINAPI w32_handle shim_FindResourceExA(w32_handle module, const char *type, const char *name, w32_dword lang);
+KIMI_WINAPI w32_ptr shim_LoadResource(w32_handle mod, w32_handle res);
+KIMI_WINAPI w32_ptr shim_LockResource(w32_ptr res);
+KIMI_WINAPI w32_dword shim_SizeofResource(w32_handle mod, w32_handle res);
+KIMI_WINAPI w32_bool shim_FreeResource(w32_handle res);
+KIMI_WINAPI w32_handle shim_CreateMutexExW(const void *attrs, const uint16_t *name, w32_dword flags, w32_dword access);
+KIMI_WINAPI w32_dword shim_K32GetProcessImageFileNameW(w32_handle proc, uint16_t *buf, w32_dword cap);
+KIMI_WINAPI int32_t shim_vfwprintf(w32_ptr stream, const uint16_t *fmt, void *va);
+KIMI_WINAPI void shim__swab(const char *src, char *dst, int32_t n);
+KIMI_WINAPI void *shim__cxx_init_exception(void *self, const char *const *msg, int32_t code);
+KIMI_WINAPI const char *shim__cxx_exception_what(void *self);
+KIMI_WINAPI void shim__cxx_operator_delete(void *p);
+KIMI_WINAPI uint16_t *shim_wcscpy(uint16_t *dst, const uint16_t *src);
+KIMI_WINAPI uint16_t *shim_wcsncpy(uint16_t *dst, const uint16_t *src, size_t n);
+KIMI_WINAPI uint16_t *shim_wcscat(uint16_t *dst, const uint16_t *src);
+KIMI_WINAPI uint16_t *shim_wcsncat(uint16_t *dst, const uint16_t *src, size_t n);
+KIMI_WINAPI void *shim_wmemcpy(void *dst, const void *src, size_t n);
+KIMI_WINAPI void *shim_wmemmove(void *dst, const void *src, size_t n);
+KIMI_WINAPI void *shim_wmemset(void *dst, int c, size_t n);
+KIMI_WINAPI int32_t shim_wmemcmp(const void *a, const void *b, size_t n);
+KIMI_WINAPI uint16_t *shim_wmemchr(const uint16_t *s, uint16_t c, size_t n);
+KIMI_WINAPI w32_dword shim_wctype(const uint16_t *name);
+KIMI_WINAPI int32_t shim_iswctype(uint32_t c, w32_dword mask);
 /* ---- honest-failure modules ---- */
 #define KIMI_UNSUP_PROTOS(name, ret) KIMI_WINAPI ret shim_##name(void);
 KIMI_UNSUP_PROTOS(CryptDecodeObjectEx, w32_bool)

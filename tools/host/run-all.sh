@@ -108,5 +108,13 @@ if [ -f "$HERE/harness_position.c" ] && [ -f "$HERE/pages/position_long.html" ];
     qemu-aarch64-static "$HOME/harness-out/position" "$HERE/pages/position_long.html" "$ROOT" || fail=1
 fi
 
+# Address-bar classification: a URL is opened, anything else becomes a search.
+if [ -f "$HERE/harness_browser_target.c" ]; then
+    $CC -o "$HOME/harness-out/browser_target" "$HERE/harness_browser_target.c" \
+        "$FS" "$STUB" "$LIB" -lpthread -lm -static || { echo "LINK FAILED: browser_target"; fail=1; }
+    echo "--- browser_target"
+    qemu-aarch64-static "$HOME/harness-out/browser_target" || fail=1
+fi
+
 echo "HARNESS_EXIT=$fail"
 exit $fail

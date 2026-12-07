@@ -229,6 +229,7 @@ KIMI_WINAPI char *shim_strpbrk(const char *s, const char *accept)
 
 KIMI_WINAPI int32_t shim__stricmp(const char *a, const char *b)
 {
+
     int ca, cb;
 
     for (;;) {
@@ -262,6 +263,7 @@ KIMI_WINAPI int32_t shim_wcsncmp(const uint16_t *a, const uint16_t *b, w32_size 
 
 KIMI_WINAPI int32_t shim_wcscmp(const uint16_t *a, const uint16_t *b)
 {
+
     return shim_wcsncmp(a, b, (w32_size)-1);
 }
 

@@ -73,8 +73,16 @@ UNSUP_BOOL(shim_CryptGetHashParam)
 /* ---- iphlpapi: the guest has no host adapter table ---- */
 UNSUP_DWORD(shim_if_nametoindex)
 
-/* ---- sspicli: no SSPI package table (returns NULL, never a fake vtable) ---- */
-UNSUP_PTR(shim_InitSecurityInterfaceW)
+/* ---- ulib.dll / ntdll.dll: machine-level helper surfaces ----
+ *
+ * ulib.dll is the Vista+ user-mode helper library that a few System32
+ * binaries (fc.exe, more.com) import wholesale for its C++ template
+ * helpers; there is no documented stable export set to implement.  ntdll is
+ * handled by win32_ntdll.c for the safe Rtl* primitives, and everything else
+ * it exports lands on the shared stub below.  Both modules are accepted as
+ * module keys so the loader can bind them; only the symbols that matter are
+ * real, and kimi_linked_stub reports the rest honestly.
+ */
 
 /* ---- wldap32: curl links LDAP but no program needs it on this OS ----
  *
@@ -92,5 +100,18 @@ KIMI_WINAPI uintptr_t kimi_linked_stub(void)
 
 int kimi_module_linked_stub(const char *key)
 {
-    return strcmp(key, "wldap32") == 0;
+    /* These modules are linked in by real System32 binaries without any of
+     * their exports being required for the program's primary job: whatever is
+     * not implemented below resolves to the honest-failure stub, which
+     * returns 0 and sets ERROR_CALL_NOT_IMPLEMENTED.
+     * crypt32/cryptoapi/iphlpapi/sspicli/bcrypt are honest-failure modules too:
+     * their UNSUP_* table covers the common entry points and everything else
+     * falls back to the same stub, so a program that touches one rare API
+     * still starts and can report a precise error. */
+    return strcmp(key, "wldap32") == 0 || strcmp(key, "ntdll") == 0 ||
+           strcmp(key, "ulib") == 0 || strcmp(key, "advapi32") == 0 ||
+           strcmp(key, "user32") == 0 || strcmp(key, "version") == 0 ||
+           strcmp(key, "shlwapi") == 0 || strcmp(key, "crypt32") == 0 ||
+           strcmp(key, "cryptoapi") == 0 || strcmp(key, "iphlpapi") == 0 ||
+           strcmp(key, "sspicli") == 0 || strcmp(key, "bcrypt") == 0;
 }

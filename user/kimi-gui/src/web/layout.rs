@@ -76,16 +76,19 @@
 //!   box width plus a 4 px gap, wrap like a word and never paint an underline.
 //!   A button label is measured at the painter's 11 px label size; a hidden
 //!   input keeps a zero-size fragment.
-//! * `position: absolute/fixed/sticky` boxes leave the flow (no height, no
-//!   margins) and are laid out after the normal flow of their container, so
-//!   they paint on top of it. On such a box an explicit `height` is the EXACT
-//!   border-box height (children are laid out inside `height - padding -
-//!   border` and their fragments are clipped to the box), while in-flow boxes
-//!   keep treating `height` as a minimum. `fixed` resolves against the viewport (the
+//! * `position: absolute/fixed` boxes leave the flow (no height, no margins)
+//!   and are laid out after the normal flow of their container, so they paint
+//!   on top of it. `relative` and `sticky` stay in flow: `sticky` keeps its
+//!   static box (reserved space) and is only pinned by the painter, so pages
+//!   that use sticky headers still lay out normally. On an out-of-flow box an
+//!   explicit `height` is the EXACT border-box height (children are laid out
+//!   inside `height - padding - border` and their fragments are clipped to the
+//!   box), while in-flow boxes keep treating `height` as a minimum. `fixed`
+//!   resolves against the viewport (the
 //!   content rect: origin 0,0 in document coordinates, width = content width),
 //!   `absolute` against the nearest positioned ancestor (approximated by the
 //!   container that defers the box; when none is positioned the viewport is
-//!   used), `sticky` follows `fixed` for v1. `top`/`left` place the box,
+//!   used). `top`/`left` place the box,
 //!   `right`/`bottom` anchor it when the opposite side is `auto`, a
 //!   `left`+`right` pair with `auto` width stretches, and percentages resolve
 //!   against the containing block. A bottom-anchored box needs an explicit
@@ -118,7 +121,7 @@ const SIZE_CAP: i32 = 4096;
 /// Nested blocks the column sizing looks into before falling back to a share
 /// of the table width.
 const MAX_SIZE_DEPTH: u8 = 3;
-/// Out-of-flow (absolute/fixed/sticky) children deferred per container until
+/// Out-of-flow (absolute/fixed) children deferred per container until
 /// the normal flow has been laid out and emitted (paint order: flow first).
 const MAX_OUT: usize = 16;
 /// "No definite containing-block height": a percentage height then behaves as
@@ -377,22 +380,25 @@ fn field_frag(dom: &Dom, node: u16, rect: Rect, line_start: bool) -> Frag {
 }
 
 /// True for displays the block flow stacks vertically.
+///
+/// `inline-block` is deliberately absent: it is an *inline-level* atomic box
+/// that sits on a line (see `feed_inline`), not a block that owns a line. The
+/// block box its content is laid out in is built by `layout_block` all the
+/// same, only its width comes from the shrink-to-fit measurement.
 fn is_block(d: Display) -> bool {
     matches!(
         d,
-        Display::Block
-            | Display::ListItem
-            | Display::TableRow
-            | Display::TableCell
-            | Display::InlineBlock
+        Display::Block | Display::ListItem | Display::TableRow | Display::TableCell
     )
 }
 
-/// True for boxes taken out of the normal flow. `relative` stays in flow (it
-/// keeps its space and is only shifted), while `sticky` is treated like
-/// `fixed` for v1 because there is no scroll-driven re-layout yet.
+/// True for boxes taken out of the normal flow. Only `absolute` and `fixed`
+/// leave the flow. `relative` keeps its space and is only shifted, and
+/// `sticky` also stays in flow: it reserves its space and is pinned later by
+/// the painter, so a page whose *every* box is sticky still has a normal
+/// static layout (treating sticky as fixed collapsed whole documents).
 fn is_out_of_flow(st: &Style) -> bool {
-    matches!(st.position, 2 | 3 | 4)
+    matches!(st.position, 2 | 3)
 }
 
 /// Resolve one `top`/`right`/`bottom`/`left` inset to px against the
@@ -1067,24 +1073,28 @@ impl<'a> Flow<'a> {
         let here = inline_box(self.dom, self.styles, node);
         let space = char_px(' ', size);
         let glue = ch.is_ascii_alphanumeric() && self.last_ch.is_ascii_alphanumeric();
-        if glue && self.word.n > 0 && self.word_box != here {
-            // The previous word is still pending: close it and keep the gap
-            // between the two boxes before the new word starts.
-            self.commit_word();
-            if self.line.any && self.line.pen > self.line.x {
-                self.line.pen = self.line.pen.saturating_add(space);
-                self.line.last = self.line.pen;
+        // Exactly one gap between two boxes that touch without whitespace: the
+        // pending word (if any) is closed first, then the gap is added once.
+        // Adding it in both branches below used to give a double gap whenever
+        // the previous word was still pending at the boundary.
+        let mut gap = false;
+        if glue && self.word_box != here && (self.word.n > 0 || here != self.last_box) {
+            if self.word.n > 0 {
+                self.commit_word();
             }
+            gap = true;
         }
         if self.word.n == 0 {
-            if glue && self.line.any && here != self.last_box {
-                let at = self.line.pen.saturating_add(space);
-                self.line.pen = at;
-                self.line.last = at;
-            }
             self.last_box = here;
         }
         self.word_box = here;
+        // A real space already on the line (`last_ch == ' '`) keeps the two
+        // boxes apart, so only a whitespace-free boundary gets the extra gap.
+        if gap && self.line.any && self.line.pen > self.line.x {
+            let at = self.line.pen.saturating_add(space);
+            self.line.pen = at;
+            self.line.last = at;
+        }
         self.last_ch = ch;
         self.push_text(node, start, end, adv, lh, st, bg);
         // Break opportunities: after a hyphen and between CJK characters.
@@ -1392,6 +1402,80 @@ fn feed_inline(flow: &mut Flow, node: u16, depth: u8, icb_w: i32, cb_h: i32) {
         flow.push_image(node);
         return;
     }
+    if st.display == Display::InlineBlock {
+        // An inline-block is an inline-level atomic box: it sits on the current
+        // line, shrinks to fit its content, and wraps like a word when the line
+        // is already full. The content inside is laid out as an ordinary block
+        // of the shrink-to-fit width, so nested blocks, padding and borders all
+        // work, and the box contributes its height to the line box.
+        // The box follows the text already on the line, so only the pending
+        // word is committed here (a full `flush` would start a new line).
+        flow.commit_word();
+        let mt = st.margin.t.max(0) as i32;
+        let mb = st.margin.b.max(0) as i32;
+        let ml = st.margin.l.max(0) as i32;
+        let mr = st.margin.r.max(0) as i32;
+        let edge = st.padding.l.max(0) as i32
+            + st.padding.r.max(0) as i32
+            + st.border.l.max(0) as i32
+            + st.border.r.max(0) as i32;
+        // Shrink-to-fit: the max-content width of the content, clamped to what
+        // the line can offer. `layout_block` takes the BORDER-box width, so the
+        // padding and border are added around the content width here.
+        let mut content_w = if st.width > 0 {
+            (st.width as i32).saturating_sub(edge).max(1)
+        } else {
+            let mut m = Measure::new();
+            // "max-content" is the width the content would use on one endless
+            // line. `measure_box` applies its own depth guard, so no extra limit
+            // is needed here (MAX_SIZE_DEPTH only bounds column sizing).
+            measure_box(dom, styles, node, depth.saturating_add(1), 0, &mut m);
+            let (cmax, _cmin) = m.finish();
+            cmax
+        };
+        if st.min_width > 0 {
+            content_w = content_w.max((st.min_width as i32).saturating_sub(edge).max(1));
+        }
+        let line_w = (flow.line.right - flow.line.x).max(1);
+        let avail = (line_w - ml - mr - edge).max(1);
+        if st.max_width > 0 {
+            let mw = (st.max_width as i32).saturating_sub(edge).max(1);
+            content_w = content_w.min(mw);
+        }
+        content_w = content_w.clamp(1, avail);
+        let box_w = content_w.saturating_add(edge);
+        // Wrap before the box when it no longer fits behind the current pen.
+        if flow.line.any
+            && flow.line.pen > flow.line.x
+            && flow.line.pen.saturating_add(ml).saturating_add(box_w) > flow.line.right
+        {
+            flow.emit_line();
+        }
+        let bx = flow.line.pen.max(flow.line.x).saturating_add(ml);
+        let by = flow.y;
+        let bh = layout_block(
+            dom,
+            styles,
+            flow.frags,
+            node,
+            bx,
+            by,
+            box_w,
+            depth.saturating_add(1),
+            0,
+            0,
+            0,
+            icb_w,
+            cb_h,
+        );
+        flow.line.pen = bx.saturating_add(box_w).saturating_add(mr);
+        flow.line.last = flow.line.pen;
+        flow.line.any = true;
+        flow.line.h = flow.line.h.max(bh.saturating_add(mt).saturating_add(mb));
+        flow.wrap_reset();
+        flow.last_ch = ' ';
+        return;
+    }
     if is_block(st.display) {
         // Block inside an inline run: flush the text, then stack the box.
         flow.flush();
@@ -1507,7 +1591,7 @@ fn layout_children(
         let st = styles.get(child);
         let disp = if is_text { Display::Inline } else { st.display };
         if disp != Display::None {
-            // Out-of-flow boxes (absolute/fixed/sticky) leave the normal
+            // Out-of-flow boxes (absolute/fixed) leave the normal
             // sequence whatever their display is: they add no height, no
             // margins and no margin gap, so siblings below them move up. They
             // are blockified, laid out at their static position and emitted
@@ -1621,8 +1705,7 @@ fn layout_children(
         // whose origin is the content rect's top-left and whose width is the
         // content width) for `fixed`, the nearest positioned ancestor for
         // `absolute` (approximated by this container when it is positioned) and
-        // the viewport again when no ancestor is positioned. `sticky` follows
-        // `fixed` for v1.
+        // the viewport again when no ancestor is positioned.
         let (cbx, cby, cbw) = if ost.position == 3 || !out_pos[k] {
             (0, 0, icb_w.max(1))
         } else {

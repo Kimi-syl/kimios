@@ -106,7 +106,12 @@ int kimi_win32_run(const char *exe, int argc, char **argv, FILE *out, char *err,
                       signame, c->fatal_sig, (unsigned long long)c->fatal_addr,
                       (unsigned long long)c->fatal_pc);
     } else {
-        rc = (int)r;
+        /* Windows process exit codes are stored as a DWORD but a shell can
+         * only observe the low 8 bits (a POSIX wait status).  Tools such as
+         * fc.exe deliberately exit with -1 to mean "invalid argument"; taking
+         * the value verbatim would turn that into a negative code that looks
+         * like one of the loader error values below. */
+        rc = (int)((w32_dword)r & 0xFFu);
     }
 
 done:
