@@ -4994,15 +4994,15 @@ fn browser_tap(apps: &mut Apps, point: (i64, i64), osk: bool) {
         return;
     }
     if point.1 >= 152 && point.1 <= 188 {
-        if point.0 >= 20 && point.0 <= 76 {
+        if point.0 >= 20 && point.0 <= 80 {
             browser.back();
             return;
         }
-        if point.0 >= 84 && point.0 <= 140 {
+        if point.0 >= 84 && point.0 <= 144 {
             browser.forward();
             return;
         }
-        if point.0 >= 148 && point.0 <= 204 {
+        if point.0 >= 148 && point.0 <= 224 {
             browser.reload();
             return;
         }
@@ -5051,12 +5051,12 @@ fn draw_browser(screen: &Screen, browser: &mut Browser, osk: bool) {
     screen.text_centered(width - 52, 116, "GO", 2, TEXT());
 
     // Navigation row.
-    nav_button(screen, 20, 152, 56, 36, "<", browser.can_back);
-    nav_button(screen, 84, 152, 56, 36, ">", browser.can_fwd);
-    nav_button(screen, 148, 152, 56, 36, "R", true);
+    nav_button(screen, 20, 152, 60, 36, "Back", browser.can_back);
+    nav_button(screen, 84, 152, 60, 36, "Next", browser.can_fwd);
+    nav_button(screen, 148, 152, 76, 36, "Reload", true);
     let title = slice_str(&browser.title[..browser.title_len]);
-    let tn = title.len().min(22);
-    screen.text(216, 164, &title[..tn], 1, TEXT());
+    let tn = title.len().min(20);
+    screen.text(232, 164, &title[..tn], 1, TEXT());
 
     // Page content.
     let rect = browser.content();
@@ -5074,8 +5074,20 @@ fn draw_browser(screen: &Screen, browser: &mut Browser, osk: bool) {
             screen.round_rect(WEB_X1 - 6, WEB_Y0 + 4 + pos, 4, bar, 2, 0x0040_4048);
         }
     } else {
-        screen.text_centered(width / 2, 380, "Nothing loaded", 2, MUTED());
-        screen.text_centered(width / 2, 412, "Type an address and press GO", 1, 0x0050_505a);
+        // An empty page is either "you have not typed anything yet" or the
+        // report of the last failed navigation; say which.
+        let st = slice_str(&browser.status[..browser.status_len]);
+        let failed = st.starts_with("HTTP ")
+            || st.starts_with("Could not")
+            || st.starts_with("Timed out");
+        if failed {
+            let n = st.len().min(40);
+            screen.text_centered(width / 2, 380, &st[..n], 2, 0x00e0_8a8a);
+            screen.text_centered(width / 2, 412, "Tap the address bar to try again", 1, 0x0050_505a);
+        } else {
+            screen.text_centered(width / 2, 380, "Nothing loaded", 2, MUTED());
+            screen.text_centered(width / 2, 412, "Type an address and press GO", 1, 0x0050_505a);
+        }
     }
 
     // Status strip.

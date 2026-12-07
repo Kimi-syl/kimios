@@ -722,14 +722,69 @@ impl<'a> Parser<'a> {
                 }
                 A_WIDTH => {
                     let v = parse_dim(&src[vs..ve]);
-                    self.dom.nodes[id as usize].width = v;
+                    let n = &mut self.dom.nodes[id as usize];
+                    if v > 0 {
+                        n.width = v;
+                    } else {
+                        n.hint_w_pct = parse_pct(&src[vs..ve]);
+                    }
                 }
                 A_HEIGHT => {
                     let v = parse_dim(&src[vs..ve]);
-                    self.dom.nodes[id as usize].height = v;
+                    let n = &mut self.dom.nodes[id as usize];
+                    if v > 0 {
+                        n.height = v;
+                    } else {
+                        n.hint_h_pct = parse_pct(&src[vs..ve]);
+                    }
                 }
                 A_CHECKED => {
                     self.dom.nodes[id as usize].checked = true;
+                }
+                A_BGCOLOR => {
+                    if let Some(c) = parse_color(&src[vs..ve]) {
+                        let n = &mut self.dom.nodes[id as usize];
+                        n.hint_bg = c;
+                        n.flags |= crate::web::HINT_BG;
+                    }
+                }
+                A_COLOR => {
+                    if let Some(c) = parse_color(&src[vs..ve]) {
+                        let n = &mut self.dom.nodes[id as usize];
+                        n.hint_fg = c;
+                        n.flags |= crate::web::HINT_FG;
+                    }
+                }
+                A_ALIGN => {
+                    let v = &src[vs..ve];
+                    let a = if v.eq_ignore_ascii_case(b"center") {
+                        2
+                    } else if v.eq_ignore_ascii_case(b"right") {
+                        3
+                    } else if v.eq_ignore_ascii_case(b"left") {
+                        1
+                    } else {
+                        0
+                    };
+                    self.dom.nodes[id as usize].hint_align = a;
+                }
+                A_BORDER => {
+                    let v = parse_dim(&src[vs..ve]);
+                    let n = &mut self.dom.nodes[id as usize];
+                    n.hint_border = v.min(8) as u8;
+                    n.flags |= crate::web::HINT_BORDER;
+                }
+                A_CELLPAD => {
+                    let v = parse_dim(&src[vs..ve]);
+                    let n = &mut self.dom.nodes[id as usize];
+                    n.hint_pad = v.min(32) as u8;
+                    n.flags |= crate::web::HINT_PAD;
+                }
+                A_CELLSPACE => {
+                    let v = parse_dim(&src[vs..ve]);
+                    let n = &mut self.dom.nodes[id as usize];
+                    n.hint_space = v.min(32) as u8;
+                    n.flags |= crate::web::HINT_SPACE;
                 }
                 _ => {}
             }
@@ -945,6 +1000,12 @@ const A_TYPE: u32 = 1 << 8;
 const A_WIDTH: u32 = 1 << 9;
 const A_HEIGHT: u32 = 1 << 10;
 const A_CHECKED: u32 = 1 << 11;
+const A_BGCOLOR: u32 = 1 << 12;
+const A_COLOR: u32 = 1 << 13;
+const A_ALIGN: u32 = 1 << 14;
+const A_BORDER: u32 = 1 << 15;
+const A_CELLPAD: u32 = 1 << 16;
+const A_CELLSPACE: u32 = 1 << 17;
 
 fn attr_bit(name: &[u8]) -> u32 {
     match name.len() {
@@ -984,6 +1045,10 @@ fn attr_bit(name: &[u8]) -> u32 {
                 A_VALUE
             } else if name.eq_ignore_ascii_case(b"width") {
                 A_WIDTH
+            } else if name.eq_ignore_ascii_case(b"align") {
+                A_ALIGN
+            } else if name.eq_ignore_ascii_case(b"color") {
+                A_COLOR
             } else {
                 0
             }
@@ -991,6 +1056,8 @@ fn attr_bit(name: &[u8]) -> u32 {
         6 => {
             if name.eq_ignore_ascii_case(b"height") {
                 A_HEIGHT
+            } else if name.eq_ignore_ascii_case(b"border") {
+                A_BORDER
             } else {
                 0
             }
@@ -998,6 +1065,17 @@ fn attr_bit(name: &[u8]) -> u32 {
         7 => {
             if name.eq_ignore_ascii_case(b"checked") {
                 A_CHECKED
+            } else if name.eq_ignore_ascii_case(b"bgcolor") {
+                A_BGCOLOR
+            } else {
+                0
+            }
+        }
+        11 => {
+            if name.eq_ignore_ascii_case(b"cellpadding") {
+                A_CELLPAD
+            } else if name.eq_ignore_ascii_case(b"cellspacing") {
+                A_CELLSPACE
             } else {
                 0
             }
@@ -1032,6 +1110,107 @@ fn parse_dim(b: &[u8]) -> i16 {
     } else {
         0
     }
+}
+
+/// Parse `"85%"` (or `"85"`) into a percentage; 0 when there is no number.
+fn parse_pct(b: &[u8]) -> u8 {
+    let mut v: i32 = 0;
+    let mut any = false;
+    let mut k = 0usize;
+    while k < b.len() {
+        let c = b[k];
+        if c.is_ascii_digit() {
+            any = true;
+            v = (v * 10 + (c - b'0') as i32).min(1000);
+        } else if c == b' ' || c == b'\t' || c == b'%' {
+            // ignore
+        } else {
+            break;
+        }
+        k += 1;
+    }
+    if any {
+        v.min(255) as u8
+    } else {
+        0
+    }
+}
+
+/// Legacy colour attributes: `#rgb`, `#rrggbb`, `rgb(r,g,b)` and the sixteen
+/// HTML 4 colour names. Returns `0x00RRGGBB`.
+fn parse_color(b: &[u8]) -> Option<u32> {
+    let mut t = b;
+    while let Some((first, rest)) = t.split_first() {
+        if *first == b' ' || *first == b'\t' || *first == b'#' {
+            t = rest;
+        } else {
+            break;
+        }
+    }
+    if t.is_empty() {
+        return None;
+    }
+    let hex = |c: u8| -> Option<u32> {
+        match c {
+            b'0'..=b'9' => Some((c - b'0') as u32),
+            b'a'..=b'f' => Some((c - b'a' + 10) as u32),
+            b'A'..=b'F' => Some((c - b'A' + 10) as u32),
+            _ => None,
+        }
+    };
+    if t[0].is_ascii_digit() || hex(t[0]).is_some() {
+        // Hex triples / sextuples.
+        if t.len() >= 6 {
+            if let (Some(a), Some(b2), Some(c), Some(d), Some(e), Some(f)) = (
+                hex(t[0]),
+                hex(t[1]),
+                hex(t[2]),
+                hex(t[3]),
+                hex(t[4]),
+                hex(t[5]),
+            ) {
+                return Some((a << 20) | (b2 << 16) | (c << 12) | (d << 8) | (e << 4) | f);
+            }
+        }
+        if t.len() >= 3 {
+            if let (Some(a), Some(b2), Some(c)) = (hex(t[0]), hex(t[1]), hex(t[2])) {
+                return Some((a * 17) << 16 | (b2 * 17) << 8 | (c * 17));
+            }
+        }
+        return None;
+    }
+    const NAMES: [(&[u8], u32); 16] = [
+        (b"black", 0x000000),
+        (b"silver", 0xc0c0c0),
+        (b"gray", 0x808080),
+        (b"grey", 0x808080),
+        (b"white", 0xffffff),
+        (b"maroon", 0x800000),
+        (b"red", 0xff0000),
+        (b"purple", 0x800080),
+        (b"fuchsia", 0xff00ff),
+        (b"green", 0x008000),
+        (b"lime", 0x00ff00),
+        (b"olive", 0x808000),
+        (b"yellow", 0xffff00),
+        (b"navy", 0x000080),
+        (b"blue", 0x0000ff),
+        (b"teal", 0x008080),
+    ];
+    let mut k = 0usize;
+    while k < NAMES.len() {
+        if t.eq_ignore_ascii_case(NAMES[k].0) {
+            return Some(NAMES[k].1);
+        }
+        k += 1;
+    }
+    if t.eq_ignore_ascii_case(b"aqua") {
+        return Some(0x00ffff);
+    }
+    if t.eq_ignore_ascii_case(b"orange") {
+        return Some(0xffa500);
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------

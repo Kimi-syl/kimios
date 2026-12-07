@@ -226,6 +226,7 @@ pub fn default_style(tag: Tag, parent: Style) -> Style {
     } else {
         parent.color
     };
+    s.color_auto = parent.color_auto;
     // Inheritable properties. UA rules for the tag may override them below.
     s.bold = parent.bold;
     s.italic = parent.italic;
@@ -410,6 +411,58 @@ pub fn compute(dom: &Dom, sheet: &Sheet, styles: &mut Styles) {
     compute_ctx(dom, sheet, styles, 440, 504);
 }
 
+/// Fold the legacy presentational attributes (`bgcolor`, `align`, `border`,
+/// `cellpadding`, percentage sizes — see [`crate::web::Node`]) into a style.
+///
+/// They are applied before the author cascade, which is what a browser does:
+/// a presentational hint loses to any real CSS declaration.
+fn apply_hints(dom: &Dom, node: &crate::web::Node, s: &mut Style) {
+    use crate::web::{HINT_BG, HINT_BORDER, HINT_FG, HINT_PAD};
+    if node.flags & HINT_BG != 0 {
+        s.bg = node.hint_bg;
+        s.bg_alpha = 255;
+    }
+    if node.flags & HINT_FG != 0 {
+        s.color = node.hint_fg;
+        s.color_auto = false;
+    }
+    if node.flags & HINT_BORDER != 0 {
+        let n = node.hint_border as i16;
+        s.border = Edges::all(n);
+        if n > 0 && s.border_color == 0 {
+            s.border_color = 0x0080_8080;
+        }
+    }
+    match node.hint_align {
+        1 => s.align = Align::Left,
+        2 => s.align = Align::Center,
+        3 => s.align = Align::Right,
+        _ => {}
+    }
+    if node.hint_w_pct > 0 {
+        s.width_pct = node.hint_w_pct as i16;
+    }
+    if node.hint_h_pct > 0 {
+        s.height_pct = node.hint_h_pct as i16;
+    }
+    // `cellpadding` is written on the table but pads its cells.
+    if matches!(node.tag, Tag::Td | Tag::Th) {
+        let mut p = node.parent;
+        let mut steps = 0;
+        while p != NIL && steps < 8 {
+            let pn = dom.node(p);
+            if pn.tag == Tag::Table {
+                if pn.flags & HINT_PAD != 0 {
+                    s.padding = Edges::all(pn.hint_pad as i16);
+                }
+                break;
+            }
+            p = pn.parent;
+            steps += 1;
+        }
+    }
+}
+
 /// [`compute`] with an explicit viewport (CSS px) for `vw`/`vh`/`vmin`/`vmax`.
 pub fn compute_ctx(dom: &Dom, sheet: &Sheet, styles: &mut Styles, vw: i32, vh: i32) {
     let vw = vw.max(1);
@@ -443,6 +496,7 @@ pub fn compute_ctx(dom: &Dom, sheet: &Sheet, styles: &mut Styles, vw: i32, vh: i
             default_style(node.tag, parent_style)
         };
         if !node.is_text {
+            apply_hints(dom, &node, &mut s);
             let mut casc = Cascade::new();
             let mut r = 0usize;
             while r < sheet.count && r < MAX_RULES {
@@ -486,6 +540,57 @@ pub fn compute_ctx(dom: &Dom, sheet: &Sheet, styles: &mut Styles, vw: i32, vh: i
         }
         s.link = if node.tag == Tag::A { id } else { parent_style.link };
         styles.set(id, s);
+        i += 1;
+    }
+    adaptive_text(dom, styles);
+}
+
+/// Default page canvas when nothing opaque covers it: the engine's dark
+/// surface (`engine.rs` fills the page with this colour).
+pub const PAGE_BG: u32 = 0x0010_1114;
+
+/// Relative luminance, 0..255.
+fn luminance(c: u32) -> i32 {
+    let r = ((c >> 16) & 0xff) as i32;
+    let g = ((c >> 8) & 0xff) as i32;
+    let b = (c & 0xff) as i32;
+    (299 * r + 587 * g + 114 * b) / 1000
+}
+
+/// Give text whose colour nobody set a readable colour for the background it
+/// actually sits on. This is what lets a page that only says
+/// `<table bgcolor="#f6f6ef">` come out as dark-on-beige instead of
+/// white-on-beige, without inventing a colour for pages that do set one.
+fn adaptive_text(dom: &Dom, styles: &mut Styles) {
+    let mut i = 0usize;
+    while i < dom.count {
+        let node = *dom.node(i as u16);
+        let mut s = styles.get(i as u16);
+        if s.color_auto {
+            // Nearest opaque background above this node (its own counts).
+            let mut bg = PAGE_BG;
+            if s.bg_alpha == 255 {
+                bg = s.bg;
+            } else {
+                let mut p = node.parent;
+                let mut guard = 0;
+                while p != NIL && guard < 64 {
+                    let ps = styles.get(p);
+                    if ps.bg_alpha == 255 {
+                        bg = ps.bg;
+                        break;
+                    }
+                    p = dom.node(p).parent;
+                    guard += 1;
+                }
+            }
+            s.color = if luminance(bg) > 140 {
+                0x0000_0000
+            } else {
+                0x00e6_e6ea
+            };
+            styles.set(i as u16, s);
+        }
         i += 1;
     }
 }
@@ -658,6 +763,7 @@ fn apply_val(s: &mut Style, prop: Prop, val: Val, base_fs: i16, vw: i32, vh: i32
         Prop::Color => {
             if let Val::Color(c) = val {
                 s.color = c;
+                s.color_auto = false;
             }
         }
         Prop::BgColor => match val {

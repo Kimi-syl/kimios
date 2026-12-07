@@ -433,7 +433,26 @@ pub struct Node {
     pub width: i16,
     pub height: i16,
     pub checked: bool,
+    /// Presentational hints: legacy attributes such as `bgcolor`, `align`,
+    /// `border`, `cellpadding`, `cellspacing` and percentage `width`/`height`.
+    /// They enter the cascade below author rules, exactly like a browser.
+    pub hint_bg: u32,
+    pub hint_fg: u32,
+    pub flags: u8,
+    pub hint_align: u8,
+    pub hint_w_pct: u8,
+    pub hint_h_pct: u8,
+    pub hint_pad: u8,
+    pub hint_space: u8,
+    pub hint_border: u8,
 }
+
+/// `Node::flags`: `bgcolor` / `<font color>` / `border` were present.
+pub const HINT_BG: u8 = 1 << 0;
+pub const HINT_FG: u8 = 1 << 1;
+pub const HINT_BORDER: u8 = 1 << 2;
+pub const HINT_PAD: u8 = 1 << 3;
+pub const HINT_SPACE: u8 = 1 << 4;
 
 impl Node {
     pub const EMPTY: Node = Node {
@@ -457,6 +476,15 @@ impl Node {
         width: 0,
         height: 0,
         checked: false,
+        hint_bg: 0,
+        hint_fg: 0,
+        flags: 0,
+        hint_align: 0,
+        hint_w_pct: 0,
+        hint_h_pct: 0,
+        hint_pad: 0,
+        hint_space: 0,
+        hint_border: 0,
     };
 
     pub fn is_element(&self) -> bool {
@@ -720,6 +748,15 @@ pub struct Style {
     pub min_width: i16,
     /// Box auto margins: bit0 = margin-left auto, bit1 = margin-right auto.
     pub margin_auto: u8,
+    /// `width` / `height` given as a percentage of the containing block,
+    /// 0 when the size is not percentage based.
+    pub width_pct: i16,
+    pub height_pct: i16,
+    /// `true` while the text colour is still the user agent default, i.e. no
+    /// rule, inline declaration or presentational attribute picked one. The
+    /// cascade turns such a colour into black or white depending on the
+    /// background it ends up on.
+    pub color_auto: bool,
 }
 
 impl Style {
@@ -748,6 +785,9 @@ impl Style {
         max_width: 0,
         min_width: 0,
         margin_auto: 0,
+        width_pct: 0,
+        height_pct: 0,
+        color_auto: true,
     };
 
     pub fn line_px(&self) -> i32 {

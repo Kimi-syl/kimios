@@ -150,12 +150,25 @@ impl Engine {
 
     /// Paint the page into `content` (app-space screen rect).
     pub fn draw(&self, screen: &Screen, content: Rect) {
+        // The page canvas is the `<body>` (or `<html>`) background when the
+        // page paints one; otherwise the engine's own surface colour.
+        let mut bg = crate::web::css::PAGE_BG;
+        let mut id = self.dom.find(self.dom.root, crate::web::Tag::Body);
+        if id == crate::web::NIL {
+            id = self.dom.find(self.dom.root, crate::web::Tag::Html);
+        }
+        if id != crate::web::NIL {
+            let s = self.styles.get(id);
+            if s.bg_alpha == 255 {
+                bg = s.bg;
+            }
+        }
         screen.fill(
             content.x as i64,
             content.y as i64,
             content.w as i64,
             content.h as i64,
-            0x0010_1114,
+            bg,
         );
         paint::draw(
             screen,
