@@ -121,6 +121,10 @@ const MAX_SIZE_DEPTH: u8 = 3;
 /// Out-of-flow (absolute/fixed/sticky) children deferred per container until
 /// the normal flow has been laid out and emitted (paint order: flow first).
 const MAX_OUT: usize = 16;
+/// "No definite containing-block height": a percentage height then behaves as
+/// `auto`, exactly like a browser resolving `height: 100%` inside a box whose
+/// height comes from its content.
+const CB_H_INDEFINITE: i32 = -1;
 
 // ---------------------------------------------------------------------------
 // Text measurement
@@ -652,6 +656,10 @@ struct Flow<'a> {
     /// Character pushed last; tells a box boundary apart from a break in the
     /// middle of a sentence (`<a>x</a>new` vs `(<a>y</a>`).
     last_ch: char,
+    /// Width cap from the innermost inline ancestor that has a `max-width`
+    /// (0 = none). A percentage width inside an inline box resolves against
+    /// the box's used width, which is the line width clamped by that cap.
+    cap: i32,
 }
 
 impl<'a> Flow<'a> {
@@ -678,6 +686,7 @@ impl<'a> Flow<'a> {
             last_box: NIL,
             word_box: NIL,
             last_ch: ' ',
+            cap: 0,
         }
     }
 
@@ -1136,7 +1145,12 @@ impl<'a> Flow<'a> {
         self.commit_word();
         let n = self.dom.node(node);
         let st = self.styles.get(node);
-        let avail = (self.line.right - self.line.x).max(1);
+        let mut avail = (self.line.right - self.line.x).max(1);
+        if self.cap > 0 {
+            // An inline ancestor with a `max-width` (the classic floated logo
+            // container) bounds the box; `width:100%` then means this width.
+            avail = avail.min(self.cap);
+        }
         // A CSS width/height wins over the width/height attributes; when only
         // one of them is set the other is scaled by the attribute ratio (or
         // left at the 200x150 default). The painter rescales the decoded
@@ -1345,7 +1359,7 @@ fn feed_text(flow: &mut Flow, node: u16, depth: u8) {
 
 /// Feed one inline subtree into the flow. Block boxes met inside an inline
 /// run are stacked as blocks after flushing the current line.
-fn feed_inline(flow: &mut Flow, node: u16, depth: u8, icb_w: i32) {
+fn feed_inline(flow: &mut Flow, node: u16, depth: u8, icb_w: i32, cb_h: i32) {
     if depth > MAX_DEPTH || flow.full() || node == NIL {
         return;
     }
@@ -1391,11 +1405,25 @@ fn feed_inline(flow: &mut Flow, node: u16, depth: u8, icb_w: i32) {
         let by = flow.y.saturating_add(mt);
         flow.y = by;
         let bh = layout_block(
-            dom, styles, flow.frags, node, bx, by, bw, depth + 1, 0, 0, 0, icb_w,
+            dom, styles, flow.frags, node, bx, by, bw, depth + 1, 0, 0, 0, icb_w, cb_h,
         );
         flow.y = by.saturating_add(bh).saturating_add(mb);
         flow.wrap_reset();
         return;
+    }
+    // An inline box with a `max-width` bounds the percentage widths of what it
+    // contains (a floated logo container with `img{width:100%}` resolves the
+    // image against the cap, not against the whole line).
+    let cap = if st.max_width > 0 && !is_block(st.display) {
+        let bl = st.border.l.max(0) as i32 + st.border.r.max(0) as i32;
+        let bp = st.padding.l.max(0) as i32 + st.padding.r.max(0) as i32;
+        (st.max_width as i32).saturating_sub(bl + bp).max(1)
+    } else {
+        0
+    };
+    let outer_cap = flow.cap;
+    if cap > 0 && (outer_cap <= 0 || cap < outer_cap) {
+        flow.cap = cap;
     }
     let mut c = n.first;
     let mut guard = 0usize;
@@ -1405,9 +1433,10 @@ fn feed_inline(flow: &mut Flow, node: u16, depth: u8, icb_w: i32) {
             break;
         }
         let next = dom.node(c).next;
-        feed_inline(flow, c, depth + 1, icb_w);
+        feed_inline(flow, c, depth + 1, icb_w, cb_h);
         c = next;
     }
+    flow.cap = outer_cap;
 }
 
 impl<'a> Flow<'a> {
@@ -1436,6 +1465,7 @@ fn layout_children(
     width: i32,
     depth: u8,
     icb_w: i32,
+    cb_h: i32,
 ) -> i32 {
     if depth > MAX_DEPTH || parent == NIL || (parent as usize) >= dom.count {
         return y;
@@ -1561,6 +1591,7 @@ fn layout_children(
                         marker_index,
                         indent_extra,
                         icb_w,
+                        cb_h,
                     );
                     flow.y = by.saturating_add(bh);
                 }
@@ -1573,7 +1604,7 @@ fn layout_children(
                     last_mb = 0;
                     saw_block = false;
                 }
-                feed_inline(&mut flow, child, depth + 1, icb_w);
+                feed_inline(&mut flow, child, depth + 1, icb_w, cb_h);
             }
         }
         child = next;
@@ -1620,6 +1651,7 @@ fn layout_children(
             0,
             0,
             icb_w,
+            CB_H_INDEFINITE,
         );
     }
     let bottom = flow_y;
@@ -1646,6 +1678,7 @@ fn layout_block(
     marker_index: i32,
     indent_extra: i32,
     icb_w: i32,
+    cb_h: i32,
 ) -> i32 {
     if depth > MAX_DEPTH || (node as usize) >= dom.count {
         return 0;
@@ -1736,6 +1769,27 @@ fn layout_block(
         .saturating_add(shift);
     let content_w = (box_w - bl - brw - pl - pr - shift).max(1);
     let content_y = y.saturating_add(bt).saturating_add(pt);
+    // A percentage height resolves against the containing block's content
+    // height ONLY when that height is definite (the parent has an explicit
+    // height, or is itself resolved from one); otherwise it is `auto`. Using
+    // the line width here (the old code did) made `<div height:100%>` as tall
+    // as the page is wide.
+    let pct_h = if st.height > 0 || st.height_pct <= 0 || cb_h < 0 {
+        0
+    } else {
+        (((cb_h as i64) * (st.height_pct.clamp(0, 100) as i64)) / 100) as i32
+    };
+    // The definite content height this box offers to its children, or
+    // `CB_H_INDEFINITE` when its height comes from its content.
+    let def_h = if st.height > 0 {
+        (st.height as i32)
+            .saturating_sub(bt + bb + pt + pb)
+            .max(0)
+    } else if pct_h > 0 {
+        pct_h.saturating_sub(bt + bb + pt + pb).max(0)
+    } else {
+        CB_H_INDEFINITE
+    };
 
     // Background and border boxes go first (children paint on top); their
     // height is patched once the content height is known.
@@ -1850,6 +1904,7 @@ fn layout_block(
             content_w,
             depth + 1,
             icb_w,
+            def_h,
         )
     };
     let mut content_h = (body - content_y).max(0);
@@ -1857,13 +1912,8 @@ fn layout_block(
     // height (a browser clips their content to the box, and `height` includes
     // padding and border); in-flow boxes keep treating it as a minimum so the
     // flow maths of existing pages does not move.
-    let h = if st.height > 0 && is_out_of_flow(&st) {
-        let box_h = (st.height as i32).max(1);
-        // Children live inside `height - padding - border`.
-        let inner = box_h.saturating_sub(bt + bb + pt + pb).max(0);
-        if content_h > inner {
-            content_h = inner;
-        }
+    let h = if is_out_of_flow(&st) && (st.height > 0 || pct_h > 0) {
+        let box_h = if st.height > 0 { st.height as i32 } else { pct_h }.max(1);
         // Clip what the children emitted to the box, so an overflowing line
         // cannot paint outside it.
         trim_to_box(frags, styles, first_child, y, box_h);
@@ -1872,10 +1922,8 @@ fn layout_block(
         // `height` / `height="50%"` act as a minimum content height.
         let min_h = if st.height > 0 {
             st.height as i32
-        } else if st.height_pct > 0 {
-            (((avail as i64) * (st.height_pct.clamp(0, 100) as i64)) / 100) as i32
         } else {
-            0
+            pct_h
         };
         if min_h > content_h {
             content_h = min_h;
@@ -2522,6 +2570,7 @@ fn layout_table(
                     0,
                     0,
                     icb_w,
+                    CB_H_INDEFINITE,
                 );
                 if h > row_h {
                     row_h = h;
@@ -2624,15 +2673,29 @@ pub fn build(dom: &Dom, styles: &Styles, width: i32, frags: &mut FragList) {
     // percentages against it fall back to auto.
     let icb_w = w;
     let bottom = if dom.node(start).is_text {
-        layout_children(dom, styles, frags, start, 0, 0, w, 0, icb_w)
+        layout_children(dom, styles, frags, start, 0, 0, w, 0, icb_w, CB_H_INDEFINITE)
     } else if is_block(st.display) {
         let sw = (w - ml - mr).max(1);
-        let h = layout_block(dom, styles, frags, start, ml, mt, sw, 0, 0, 0, 0, icb_w);
+        let h = layout_block(
+            dom,
+            styles,
+            frags,
+            start,
+            ml,
+            mt,
+            sw,
+            0,
+            0,
+            0,
+            0,
+            icb_w,
+            CB_H_INDEFINITE,
+        );
         mt.saturating_add(h).saturating_add(mb)
     } else if st.display == Display::None {
         0
     } else {
-        layout_children(dom, styles, frags, start, 0, 0, w, 0, icb_w)
+        layout_children(dom, styles, frags, start, 0, 0, w, 0, icb_w, CB_H_INDEFINITE)
     };
     frags.height = bottom.max(0);
 }
