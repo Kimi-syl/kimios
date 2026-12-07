@@ -192,6 +192,17 @@ pub fn collect(dom: &Dom, sheet: &mut Sheet) -> usize {
     sheet.count
 }
 
+/// Parse an external stylesheet (`<link rel=stylesheet>`) into `sheet`.
+///
+/// `bytes` must already be interned in the document's text arena at
+/// `base`, because selectors and values are stored as offsets into it.
+/// Returns the new rule count.
+pub fn add_external(sheet: &mut Sheet, bytes: &[u8], base: u32) -> usize {
+    let mut order = sheet.count as u16;
+    parse_stylesheet(bytes, base, sheet, &mut order);
+    sheet.count
+}
+
 /// Parse an inline `style="..."` block over `out`.
 ///
 /// Call this after UA defaults and matched rules; inline values win. `em` and
@@ -927,8 +938,16 @@ fn apply_val(s: &mut Style, prop: Prop, val: Val, base_fs: i16, vw: i32, vh: i32
             Val::None => s.list = 0,
             _ => {}
         },
-        Prop::Width => s.width = box_px(val, fs, vw, vh),
-        Prop::Height => s.height = box_px(val, fs, vw, vh),
+        // A percentage size has to stay a percentage: layout resolves it
+        // against the containing block, which the cascade cannot know here.
+        Prop::Width => match val {
+            Val::Pct(p) => s.width_pct = p,
+            _ => s.width = box_px(val, fs, vw, vh),
+        },
+        Prop::Height => match val {
+            Val::Pct(p) => s.height_pct = p,
+            _ => s.height = box_px(val, fs, vw, vh),
+        },
         Prop::MaxWidth => s.max_width = box_px(val, fs, vw, vh),
         Prop::MinWidth => s.min_width = box_px(val, fs, vw, vh),
         // Shorthands are expanded while parsing; they never reach this table.
@@ -2600,6 +2619,7 @@ fn skip_at_rule(src: &[u8], i: usize) -> usize {
     while j < src.len() && (src[j].is_ascii_alphanumeric() || src[j] == b'-') {
         j += 1;
     }
+    let name = &src[i + 1..j];
     let mut k = j;
     let mut q = 0u8;
     while k < src.len() {
@@ -2611,6 +2631,13 @@ fn skip_at_rule(src: &[u8], i: usize) -> usize {
         } else if c == b'"' || c == b'\'' {
             q = c;
         } else if c == b'{' {
+            // `@media` / `@supports` wrap ordinary rules: ignoring the block
+            // costs the page its whole responsive stylesheet, so parse the
+            // rules inside instead of dropping them (the condition is treated
+            // as matching; mobile-first sheets put the useful part here).
+            if name.eq_ignore_ascii_case(b"media") || name.eq_ignore_ascii_case(b"supports") {
+                return k + 1;
+            }
             return skip_block(src, k);
         } else if c == b';' {
             return k + 1;

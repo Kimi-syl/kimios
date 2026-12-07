@@ -1765,6 +1765,63 @@ pub extern "C" fn kimi_test_image(path: u64) -> u64 {
     ((w as u64) << 32) | ((hh as u64) << 16) | (lit.min(0xffff))
 }
 
+/// Diagnostic for the CSS cascade: render `html` as if it lived at `base`
+/// (which also makes relative `<link rel=stylesheet>` hrefs resolve on disk),
+/// then report the resolved bits of the first `<a>` element as
+/// `underline | bold << 1 | italic << 2 | (rules << 8) | (found << 24)`.
+#[no_mangle]
+pub extern "C" fn kimi_test_decoration(html: u64, len: u64, base: u64, baselen: u64) -> u64 {
+    let n = len as usize;
+    let bytes = unsafe { core::slice::from_raw_parts(html as *const u8, n) };
+    let Ok(base) = (unsafe {
+        core::str::from_utf8(core::slice::from_raw_parts(base as *const u8, baselen as usize))
+    }) else {
+        return 0x1_0000_0000;
+    };
+    let eng = crate::web::engine::engine();
+    eng.load_bytes(bytes, base, 440, 504);
+    let mut i = 0usize;
+    let mut found = 0u64;
+    let mut bits = 0u64;
+    while i < eng.dom.count {
+        let node = *eng.dom.node(i as u16);
+        if node.tag == crate::web::Tag::A {
+            let st = eng.styles.get(i as u16);
+            bits |= st.underline as u64;
+            bits |= (st.bold as u64) << 1;
+            bits |= (st.italic as u64) << 2;
+            found = 1;
+            break;
+        }
+        i += 1;
+    }
+    bits | ((eng.sheet.count as u64) << 8) | (found << 24)
+}
+
+/// Inspect the first `<a>` of whatever the engine currently holds (used after
+/// `kimi_test_render_page` to compare the render path against a fresh load).
+#[no_mangle]
+pub extern "C" fn kimi_test_anchor_bits() -> u64 {
+    let eng = crate::web::engine::engine();
+    let mut i = 0usize;
+    let mut found = 0u64;
+    let mut bits = 0u64;
+    while i < eng.dom.count {
+        let node = *eng.dom.node(i as u16);
+        if node.tag == crate::web::Tag::A {
+            let st = eng.styles.get(i as u16);
+            bits |= st.underline as u64;
+            bits |= (st.bold as u64) << 1;
+            bits |= (st.italic as u64) << 2;
+            bits |= (st.link as u64 & 0xffff) << 4;
+            found = 1;
+            break;
+        }
+        i += 1;
+    }
+    bits | ((eng.sheet.count as u64) << 8) | (found << 24)
+}
+
 /// Numbers describing the last page rendered by `kimi_test_render_page`:
 /// `(decoded_images << 32) | (frags << 16) | image_frags_with_pixels`.
 #[no_mangle]

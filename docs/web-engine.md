@@ -90,6 +90,35 @@ why Japanese VRoid Hub names and Japanese pages render instead of blank boxes.
 Named HTML entities outside the CJK range are mapped to ASCII approximations
 (`&mdash;` → `--`, `&copy;` → `(c)`) by `html::decode_entity`.
 
+## Colours, the page canvas and legacy attributes
+
+Three pieces work together so that pages which were written for a 1999 browser
+still come out readable:
+
+* **Presentational attributes.** `html.rs` parses the legacy presentational
+  attributes — `bgcolor`, `color`, `align`, `border`, `cellpadding`,
+  `cellspacing`, and percentage `width`/`height` — into `Node::hint_*` fields.
+  `css::apply_hints` folds them into the style *before* the author cascade, so any
+  real CSS declaration still wins, exactly like a browser.
+* **The page canvas.** `engine::draw` fills the content rect with the `<body>`
+  (or `<html>`) background when the page paints one, else `css::PAGE_BG`.
+* **Adaptive default text colour.** A style whose colour nobody set keeps
+  `color_auto = true`; after the cascade, `css::adaptive_text` walks the
+  document and picks black or white from the nearest opaque background. Without
+  it a page that only says `<table bgcolor="#f6f6ef">` would be white-on-beige.
+
+## External stylesheets
+
+`engine::load_stylesheets` runs between `css::collect` and the cascade: it walks
+`<link rel=stylesheet>` nodes (up to six, 128 KiB each), resolves the `href`,
+fetches it with `fetch_ex` — or reads it from disk when the page is local, which
+is how the offline harness renders a page with its real stylesheet — interns the
+bytes into the document text arena (selectors are stored as arena offsets) and
+appends the rules with `css::add_external`.
+
+`@media` and `@supports` blocks are parsed as if they matched instead of being
+skipped: dropping them loses the whole responsive stylesheet of a modern site.
+
 ## Offline render harness
 
 `tools/host/` builds the *same* engine code for an aarch64 Linux host and dumps
@@ -104,18 +133,19 @@ python tools/host/ppm2png.py tools/host/out/page_test.ppm out.png
 
 `tools/host/pages/` holds the fixtures (`example.html`, `page_test.html`,
 `page_test2.html` for tables/`<pre>`/entities, `page_img.html` +
-`page_img2.html` for the decoders) and `tools/host/kimiroot/` holds the
-matching images. `tools/host/kimi_host_fs.c` is the syscall bridge and must stay
-byte-compatible with `android/jni/kimios_jni.c` (notably `stat` returns
-`(kind, size)`).
+`page_img2.html` for the decoders, `page_css.html` + `kimiroot/style.css` for an
+external stylesheet, and `hn.html`/`hn.css` for a real-world table layout) and
+`tools/host/kimiroot/` holds the matching images and stylesheets.
+`tools/host/kimi_host_fs.c` is the syscall bridge and must stay byte-compatible
+with `android/jni/kimios_jni.c` (notably `stat` returns `(kind, size)`).
 
 ## Known limitations
 
 * No JavaScript, no DOM APIs, no forms/submission, no cookies.
 * No CSS floats, flexbox or grid (they degrade to block), no pseudo-elements,
   no `%`-based box widths, no `calc()`, no custom properties.
-* No CSS animations/transitions, no web fonts, no `@media` other than the
-  stylesheet being parsed linearly (the last matching rule wins by specificity).
+* No CSS animations/transitions, no web fonts; `@media` conditions are ignored
+  (the rules inside are applied unconditionally).
 * Images: no progressive JPEG, no WebP/AVIF/SVG, no animated GIF (first frame
   only), no lazy loading of more than 24 images, no HTTP caching.
 * TLS, redirects, gzip and connection reuse are handled by the Android host

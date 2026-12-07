@@ -77,5 +77,20 @@ if [ -f "$HERE/harness_page_render.c" ] && [ -f "$PAGE" ]; then
     qemu-aarch64-static "$HOME/harness-out/render" "$PAGE" "$OUT" "$ROOT" || fail=1
 fi
 
+# Cascade checks: the same declaration must resolve the same way whether it
+# comes from <style>, style="" or an external stylesheet.
+if [ -f "$HERE/harness_decoration.c" ]; then
+    $CC -o "$HOME/harness-out/decoration" "$HERE/harness_decoration.c" "$FS" "$STUB" "$LIB" \
+        -lpthread -lm -static || { echo "LINK FAILED: decoration"; fail=1; }
+    echo "--- decoration"
+    printf '<html><head><style>a.sty{text-decoration:none}</style></head><body>' > "$HOME/deco.html"
+    printf '<p><a class="sty" href="s">style</a> <a style="text-decoration:none" href="i">attr</a>' \
+        >> "$HOME/deco.html"
+    printf ' <a href="p">plain</a></p></body></html>' >> "$HOME/deco.html"
+    qemu-aarch64-static "$HOME/harness-out/decoration" "$HOME/deco.html" "$ROOT" || fail=1
+    # The last <a> is plain, so the first one (the <style> case) must be the
+    # reported one: underline=0 means the cascade worked.
+fi
+
 echo "HARNESS_EXIT=$fail"
 exit $fail

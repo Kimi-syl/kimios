@@ -717,8 +717,21 @@ impl<'a> Parser<'a> {
                     self.dom.nodes[id as usize].value = v;
                 }
                 A_TYPE => {
+                    // `<link rel="stylesheet" type="text/css">` is the common
+                    // shape, and the MIME type must not clobber the `rel`
+                    // tokens kept in `kind` - those decide whether we fetch.
+                    if self.dom.nodes[id as usize].tag != Tag::Link {
+                        let v = self.intern_value(vs, ve);
+                        self.dom.nodes[id as usize].kind = v;
+                    }
+                }
+                A_REL => {
+                    // `<link rel>` decides whether a stylesheet is fetched;
+                    // `<link type>` is the MIME type, also kept in `kind`.
                     let v = self.intern_value(vs, ve);
-                    self.dom.nodes[id as usize].kind = v;
+                    if self.dom.nodes[id as usize].tag == Tag::Link {
+                        self.dom.nodes[id as usize].kind = v;
+                    }
                 }
                 A_WIDTH => {
                     let v = parse_dim(&src[vs..ve]);
@@ -1006,6 +1019,7 @@ const A_ALIGN: u32 = 1 << 14;
 const A_BORDER: u32 = 1 << 15;
 const A_CELLPAD: u32 = 1 << 16;
 const A_CELLSPACE: u32 = 1 << 17;
+const A_REL: u32 = 1 << 18;
 
 fn attr_bit(name: &[u8]) -> u32 {
     match name.len() {
@@ -1021,6 +1035,8 @@ fn attr_bit(name: &[u8]) -> u32 {
                 A_ALT
             } else if name.eq_ignore_ascii_case(b"src") {
                 A_SRC
+            } else if name.eq_ignore_ascii_case(b"rel") {
+                A_REL
             } else {
                 0
             }

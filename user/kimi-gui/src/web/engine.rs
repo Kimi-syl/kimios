@@ -74,6 +74,9 @@ impl Engine {
         self.sheet.clear();
         self.ok = html::parse(&mut self.dom, bytes);
         css::collect(&self.dom, &mut self.sheet);
+        // External stylesheets are what make modern pages look like
+        // themselves; fetch the first few before the cascade runs.
+        self.load_stylesheets();
         // Resolve vw/vh/vmin/vmax against the real viewport.
         css::compute_ctx(
             &self.dom,
@@ -91,6 +94,55 @@ impl Engine {
         let n = tb.len().min(self.title.len());
         self.title[..n].copy_from_slice(&tb[..n]);
         self.title_len = n;
+    }
+
+    /// Fetch and apply the document's `<link rel=stylesheet>` sheets.
+    ///
+    /// Best effort, like images: a sheet that cannot be fetched is skipped.
+    /// Local pages (`file://`/`/disk/`) read the sheet from disk, which is what
+    /// lets the offline harness render a page with its real stylesheet.
+    fn load_stylesheets(&mut self) {
+        let mut wanted = [(NIL, crate::web::Str::EMPTY); MAX_SHEETS];
+        let mut n = 0usize;
+        let mut node = 0u16;
+        while node != NIL && n < MAX_SHEETS {
+            let nd = self.dom.node(node);
+            if nd.tag == Tag::Link && !nd.href.is_empty() {
+                // `rel` may hold several tokens ("alternate stylesheet").
+                let rel = self.dom.str(nd.kind);
+                if contains_word_ci(rel, "stylesheet") {
+                    wanted[n] = (node, nd.href);
+                    n += 1;
+                }
+            }
+            node = self.dom.next_in_tree(node);
+        }
+        let mut s = 0usize;
+        while s < n {
+            let href = wanted[s].1;
+            let mut path = [0u8; 512];
+            let plen = self.resolve(href, &mut path);
+            if plen > 1 {
+                let target = core::str::from_utf8(&path[..plen]).unwrap_or("");
+                let buf = css_buf();
+                let got = if let Some(local) = local_path(target) {
+                    read_local(local, buf)
+                } else if k::fetch_ex("GET", target, CSS_TMP, "", &[], true, "").is_some() {
+                    read_local(CSS_TMP, buf)
+                } else {
+                    0
+                };
+                if got > 0 {
+                    // Selectors and values are stored as offsets into the
+                    // document text arena, so the sheet has to live there.
+                    let text = self.dom.text.intern(&buf[..got]);
+                    if !text.is_empty() {
+                        css::add_external(&mut self.sheet, &buf[..got], text.off);
+                    }
+                }
+            }
+            s += 1;
+        }
     }
 
     pub fn set_url(&mut self, url: &str) {
@@ -374,6 +426,43 @@ pub fn image_buf() -> &'static mut [u8] {
 
 /// Where asynchronous page fetches land before they are rendered.
 pub const PAGE_TMP: &str = "/disk/tmp/web_page.bin";
+
+/// Bytes of an external stylesheet we are willing to read.
+pub const CSS_BUF_LEN: usize = 131_072;
+static mut CSS_BUF: [u8; CSS_BUF_LEN] = [0; CSS_BUF_LEN];
+
+fn css_buf() -> &'static mut [u8] {
+    unsafe { &mut *core::ptr::addr_of_mut!(CSS_BUF) }
+}
+
+/// Does `haystack` contain `needle` as a whole lower-case-ish token?
+fn contains_word_ci(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i + n.len() <= h.len() {
+        if h[i..i + n.len()].eq_ignore_ascii_case(n) {
+            let before_ok = i == 0 || !(h[i - 1].is_ascii_alphanumeric() || h[i - 1] == b'-');
+            let after = i + n.len();
+            let after_ok =
+                after == h.len() || !(h[after].is_ascii_alphanumeric() || h[after] == b'-');
+            if before_ok && after_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Where downloaded stylesheets land (one file, reused).
+const CSS_TMP: &str = "/disk/tmp/web_style.css";
+
+/// `<link rel=stylesheet>` hrefs plus the node they belong to.
+const MAX_SHEETS: usize = 6;
 
 fn img_tmp_name(index: usize) -> &'static str {
     const NAMES: [&str; 8] = [
