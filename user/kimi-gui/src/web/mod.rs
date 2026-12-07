@@ -954,6 +954,13 @@ pub enum Prop {
     MaxHeight,
     /// `float`: keyword `left` / `right`, anything else clears it.
     Float,
+    /// Per-side borders. The value carries the width and, when the shorthand
+    /// spells one out, the colour: `border-bottom: 1px solid #ccc` only sets
+    /// the bottom edge, leaving the other three alone.
+    BorderTop,
+    BorderRight,
+    BorderBottom,
+    BorderLeft,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

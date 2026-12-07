@@ -62,7 +62,7 @@ fn set_rem_base(px: i32) {
 }
 
 /// Number of slots in the per-property cascade (all `Prop` variants fit).
-const NPROPS: usize = 37;
+const NPROPS: usize = 41;
 
 /// Declarations buffered per selector before they are split into rules. A
 /// single CSS block can hold many longhands once shorthands are expanded
@@ -1142,7 +1142,7 @@ impl Cascade {
     }
 }
 
-const ALL_PROPS: [Prop; 35] = [
+const ALL_PROPS: [Prop; 41] = [
     Prop::Unknown,
     Prop::Color,
     Prop::BgColor,
@@ -1180,9 +1180,18 @@ const ALL_PROPS: [Prop; 35] = [
     Prop::Right,
     Prop::Bottom,
     Prop::Left,
+    // Box constraints and floats.
+    Prop::MaxHeight,
+    Prop::Float,
+    // Per-side border longhands. Applied after the `border` shorthands so
+    // `border` followed by `border-bottom: none` clears just that edge.
+    Prop::BorderTop,
+    Prop::BorderRight,
+    Prop::BorderBottom,
+    Prop::BorderLeft,
 ];
 
-const APPLY_ORDER: [Prop; 32] = [
+const APPLY_ORDER: [Prop; 38] = [
     Prop::Display,
     Prop::Color,
     Prop::BgColor,
@@ -1215,6 +1224,12 @@ const APPLY_ORDER: [Prop; 32] = [
     Prop::Right,
     Prop::Bottom,
     Prop::Left,
+    Prop::MaxHeight,
+    Prop::Float,
+    Prop::BorderTop,
+    Prop::BorderRight,
+    Prop::BorderBottom,
+    Prop::BorderLeft,
 ];
 
 fn apply_val(s: &mut Style, prop: Prop, val: Val, base_fs: i16, vw: i32, vh: i32) {
@@ -1371,6 +1386,27 @@ fn apply_val(s: &mut Style, prop: Prop, val: Val, base_fs: i16, vw: i32, vh: i32
             }
         }
         Prop::BorderRadius => s.radius = clamp_range(len_px(val, fs, vw, vh).unwrap_or(0), 0, 4096),
+        // Per-side border longhands: touch exactly one edge of `Style.border`.
+        Prop::BorderTop | Prop::BorderRight | Prop::BorderBottom | Prop::BorderLeft => {
+            let w = match val {
+                Val::Px(v) => clamp_border(v as i32),
+                Val::None => 0,
+                Val::Kw(k) => {
+                    if k == KW_NONE || k == KW_NORMAL || k == KW_INITIAL {
+                        0
+                    } else {
+                        kw_border(k)
+                    }
+                }
+                _ => len_px(val, fs, vw, vh).map(clamp_border).unwrap_or(0),
+            };
+            match prop {
+                Prop::BorderTop => s.border.t = w,
+                Prop::BorderRight => s.border.r = w,
+                Prop::BorderBottom => s.border.b = w,
+                _ => s.border.l = w,
+            }
+        }
         // Layout stores this as a percentage of the element's own font size
         // (`layout.rs` feeds it to `pct_h(size, value)`), so every length form
         // is converted back to a percentage here: 24px text on 16px font is
@@ -1572,6 +1608,25 @@ fn kw_border(k: u8) -> i16 {
 }
 
 fn clamp_range(v: i32, lo: i32, hi: i32) -> i16 {
+    if v < lo {
+        lo as i16
+    } else if v > hi {
+        hi as i16
+    } else {
+        v as i16
+    }
+}
+
+/// A percentage stored in a `u8` Style slot (0..=100).
+fn clamp_u8(v: i16) -> u8 {
+    if v < 0 {
+        0
+    } else if v > 100 {
+        100
+    } else {
+        v as u8
+    }
+}
 
 fn clamp_font(v: i32) -> i16 {
     clamp_range(v, 1, 200)
@@ -1606,7 +1661,11 @@ fn text_style(parent: Style) -> Style {
     s.width = 0;
     s.height = 0;
     s.max_width = 0;
+    s.max_width_pct = 0;
+    s.max_height = 0;
+    s.max_height_pct = 0;
     s.min_width = 0;
+    s.float = 0;
     s.margin_auto = 0;
     s
 }
@@ -3237,6 +3296,10 @@ fn copy_prop(dst: &mut Style, p: Prop, src: &Style) {
         Prop::PaddingBottom => dst.padding.b = src.padding.b,
         Prop::PaddingLeft => dst.padding.l = src.padding.l,
         Prop::Border | Prop::BorderWidth => dst.border = src.border,
+        Prop::BorderTop => dst.border.t = src.border.t,
+        Prop::BorderRight => dst.border.r = src.border.r,
+        Prop::BorderBottom => dst.border.b = src.border.b,
+        Prop::BorderLeft => dst.border.l = src.border.l,
         Prop::BorderColor => dst.border_color = src.border_color,
         Prop::BorderRadius => dst.radius = src.radius,
         Prop::LineHeight => dst.line_height = src.line_height,
@@ -3250,8 +3313,16 @@ fn copy_prop(dst: &mut Style, p: Prop, src: &Style) {
             dst.height = src.height;
             dst.height_pct = src.height_pct;
         }
-        Prop::MaxWidth => dst.max_width = src.max_width,
+        Prop::MaxWidth => {
+            dst.max_width = src.max_width;
+            dst.max_width_pct = src.max_width_pct;
+        }
         Prop::MinWidth => dst.min_width = src.min_width,
+        Prop::MaxHeight => {
+            dst.max_height = src.max_height;
+            dst.max_height_pct = src.max_height_pct;
+        }
+        Prop::Float => dst.float = src.float,
         Prop::Position => dst.position = src.position,
         Prop::Top | Prop::Right | Prop::Bottom | Prop::Left => {
             let i = match p {
@@ -3471,6 +3542,9 @@ fn parse_declaration(name: &[u8], value: &[u8], spec: u16, order: u16, important
         Prop::Unknown => {}
         Prop::Margin | Prop::Padding => parse_edges(name, value, spec, order, c),
         Prop::Border => parse_border(value, spec, order, c),
+        Prop::BorderTop | Prop::BorderRight | Prop::BorderBottom | Prop::BorderLeft => {
+            parse_side_border(value, prop, spec, order, c)
+        }
         Prop::BorderWidth => {
             if let Some((s, e, _)) = next_token(value, 0) {
                 let tok = &value[s..e];
@@ -3789,6 +3863,63 @@ fn parse_border(value: &[u8], spec: u16, order: u16, c: &mut Cascade) {
     }
 }
 
+/// `border-top` / `border-right` / `border-bottom` / `border-left`.
+///
+/// Same token grammar as the `border` shorthand, but only the named edge is
+/// affected: the width goes to that edge, a spelled colour updates the shared
+/// border colour, and `none` (or `hidden`) zeroes just that edge. Style
+/// keywords are accepted and ignored, matching `parse_border`.
+fn parse_side_border(value: &[u8], side: Prop, spec: u16, order: u16, c: &mut Cascade) {
+    let mut width: Option<Val> = None;
+    let mut color: Option<u32> = None;
+    let mut none = false;
+    let mut transparent = false;
+    let mut i = 0usize;
+    while let Some((s, e, next)) = next_token(value, i) {
+        i = next;
+        let tok = &value[s..e];
+        if starts_ci(tok, b"url(") {
+            continue;
+        }
+        if tok.eq_ignore_ascii_case(b"hidden") {
+            none = true;
+            continue;
+        }
+        if let Some(k) = keyword_bytes(tok) {
+            if k == KW_NONE || k == KW_NORMAL || k == KW_INITIAL {
+                none = true;
+                continue;
+            }
+            if k == KW_THIN || k == KW_MEDIUM || k == KW_THICK {
+                width = Some(Val::Px(kw_border(k)));
+                continue;
+            }
+            if k == KW_SOLID || k == KW_DASHED || k == KW_DOTTED {
+                continue;
+            }
+        }
+        if tok.eq_ignore_ascii_case(b"transparent") {
+            transparent = true;
+            continue;
+        }
+        if let Some(v) = parse_len(tok) {
+            width = Some(v);
+            continue;
+        }
+        if let Some(col) = parse_color_bytes(tok) {
+            color = Some(col);
+        }
+    }
+    if none || transparent {
+        c.offer(side, Val::Px(0), spec, order);
+    } else if let Some(w) = width {
+        c.offer(side, w, spec, order);
+    }
+    if let Some(col) = color {
+        c.offer(Prop::BorderColor, Val::Color(col), spec, order);
+    }
+}
+
 fn parse_font_shorthand(value: &[u8], spec: u16, order: u16, c: &mut Cascade) {
     let mut i = 0usize;
     let mut size_seen = false;
@@ -3885,6 +4016,14 @@ fn prop_for_name(name: &[u8]) -> Prop {
         Prop::BorderColor
     } else if name.eq_ignore_ascii_case(b"border-radius") {
         Prop::BorderRadius
+    } else if name.eq_ignore_ascii_case(b"border-top") {
+        Prop::BorderTop
+    } else if name.eq_ignore_ascii_case(b"border-right") {
+        Prop::BorderRight
+    } else if name.eq_ignore_ascii_case(b"border-bottom") {
+        Prop::BorderBottom
+    } else if name.eq_ignore_ascii_case(b"border-left") {
+        Prop::BorderLeft
     } else if name.eq_ignore_ascii_case(b"line-height") {
         Prop::LineHeight
     } else if name.eq_ignore_ascii_case(b"white-space") {
@@ -3907,6 +4046,10 @@ fn prop_for_name(name: &[u8]) -> Prop {
         Prop::MaxWidth
     } else if name.eq_ignore_ascii_case(b"min-width") {
         Prop::MinWidth
+    } else if name.eq_ignore_ascii_case(b"max-height") {
+        Prop::MaxHeight
+    } else if name.eq_ignore_ascii_case(b"float") || name.eq_ignore_ascii_case(b"css-float") {
+        Prop::Float
     } else if name.eq_ignore_ascii_case(b"position") {
         Prop::Position
     } else if name.eq_ignore_ascii_case(b"top") {
