@@ -604,6 +604,16 @@ impl Browser {
         engine.vp.scroll_y = self.scroll_px as i32;
     }
 
+    /// Test hook: is a page control currently holding the keyboard focus?
+    pub fn field_active(&self) -> bool {
+        self.field_focus
+    }
+
+    /// Test hook: the address currently shown, as text.
+    pub fn url_str(&self) -> &str {
+        core::str::from_utf8(&self.url[..self.url_len]).unwrap_or("")
+    }
+
     fn set_scroll_px(&mut self, px: i64) {
         let engine = crate::web::engine::engine();
         let max = engine.max_scroll() as i64;
@@ -3631,7 +3641,10 @@ pub fn field_hit(apps: &Apps, app: AppKind, point: (i64, i64), _osk: bool) -> bo
         AppKind::Terminal => !apps.terminal.tui && point.1 > 96 && point.1 < 770,
         AppKind::AiStudio => point.1 > 420 && point.1 < 452,
         AppKind::OpenCode => point.1 > 420 && point.1 < 452,
-        AppKind::Browser => point.0 >= 20 && point.0 < 390 && point.1 >= 104 && point.1 <= 148,
+        AppKind::Browser => {
+            (point.0 >= 20 && point.0 < 390 && point.1 >= 104 && point.1 <= 148)
+                || (apps.browser.field_focus && in_web_content(point))
+        }
         AppKind::Files => {
             (apps.files.editor.is_some() && point.1 >= 160 && point.1 <= 614)
                 || (apps.files.prompt != 0 && point.1 >= 300 && point.1 <= 480)
@@ -5142,13 +5155,18 @@ fn browser_tap(apps: &mut Apps, point: (i64, i64), osk: bool) {
             return;
         }
     }
-    browser.editing = false;
+    // A page control keeps the keyboard; a tap on the page background
+    // clears the address-bar focus only.
+    if !browser.field_focus {
+        browser.editing = false;
+    }
     browser.sync_engine();
 }
 
 fn browser_go(apps: &mut Apps) {
     let browser = &mut apps.browser;
     browser.editing = false;
+    browser.field_focus = false;
     if browser.url_len == 0 {
         browser.set_status("Enter an address");
         return;

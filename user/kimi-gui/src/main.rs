@@ -1895,6 +1895,94 @@ pub extern "C" fn kimi_test_form_submit(
     0
 }
 
+/// Tap the first text control of a page through the real input path and
+/// report what the shell made of it:
+/// `field_focus | editing<<1 | osk<<2 | (focus != NIL)<<3 | typed<<4`.
+///
+/// This covers the part that only the shell can get wrong: whether a tap
+/// inside the page reaches `browser_touch_up`, whether the keyboard gate at
+/// the end of `tap_event` raises the keyboard for a page field (it keys off
+/// `field_hit`, not off the address bar), and whether a following key event
+/// lands in the page field rather than the address bar.
+#[no_mangle]
+pub extern "C" fn kimi_test_browser_field(
+    html: u64,
+    len: u64,
+    base: u64,
+    baselen: u64,
+) -> u64 {
+    static mut FIELD_FB: [u32; 1080 * 1920] = [0; 1080 * 1920];
+    let bytes = unsafe { core::slice::from_raw_parts(html as *const u8, len as usize) };
+    let base = unsafe { core::slice::from_raw_parts(base as *const u8, baselen as usize) };
+    let Ok(base) = core::str::from_utf8(base) else {
+        return 1;
+    };
+    let screen = Screen::new(core::ptr::addr_of_mut!(FIELD_FB) as u64, 1080, 1920, 1080 * 4);
+    let mut ui = Ui::new(screen.width(), screen.height());
+    ui.scene = Scene::App(AppKind::Browser);
+    apps::test_seed(&mut ui.apps, AppKind::Browser);
+    ui.apps.browser.preview(bytes, base);
+    let eng = crate::web::engine::engine();
+    let mut px = 0i64;
+    let mut py = 0i64;
+    let mut found = false;
+    let mut i = 0usize;
+    while i < eng.frags.count {
+        let f = &eng.frags.items[i];
+        if f.kind == crate::web::FragKind::Field {
+            let kind = eng.control_kind(f.node) & 0xff;
+            if kind == crate::web::CTL_TEXT || kind == crate::web::CTL_PASSWORD {
+                px = 20 + (f.rect.x + f.rect.w / 2) as i64;
+                py = 196 + (f.rect.y + f.rect.h / 2) as i64;
+                found = true;
+                break;
+            }
+        }
+        i += 1;
+    }
+    if !found {
+        return 5;
+    }
+    // The shell maps an absolute axis value onto app space, so undo that.
+    let raw_x = (px * 32767 / 479) as u32;
+    let raw_y = ((py * 853 / 800) * 32767 / 852) as u32;
+    let clock = [0, 2026, 1, 1, 0, 0, 0];
+    let events = [
+        k::InputEvent { kind: k::EV_ABS, code: k::ABS_X, value: raw_x },
+        k::InputEvent { kind: k::EV_ABS, code: k::ABS_Y, value: raw_y },
+        k::InputEvent { kind: k::EV_KEY, code: k::BTN_TOUCH, value: 1 },
+        k::InputEvent { kind: k::EV_KEY, code: k::BTN_TOUCH, value: 0 },
+    ];
+    for event in events {
+        handle(&screen, &mut ui, event, clock);
+    }
+    // A key event must reach the page field, not the address bar.
+    handle(
+        &screen,
+        &mut ui,
+        k::InputEvent { kind: k::EV_KEY, code: 16, value: 1 },
+        clock,
+    );
+    let eng = crate::web::engine::engine();
+    let mut flags = 0u64;
+    if ui.apps.browser.field_active() {
+        flags |= 1;
+    }
+    if apps::text_focused(&ui.apps, AppKind::Browser) {
+        flags |= 2;
+    }
+    if ui.osk {
+        flags |= 4;
+    }
+    if eng.focus != crate::web::NIL {
+        flags |= 8;
+    }
+    if eng.url_str() == ui.apps.browser.url_str() {
+        flags |= 16;
+    }
+    flags
+}
+
 /// Numbers describing the last page rendered by `kimi_test_render_page`:
 /// `(decoded_images << 32) | (frags << 16) | image_frags_with_pixels`.
 #[no_mangle]
