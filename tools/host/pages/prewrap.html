@@ -1,0 +1,15 @@
+<!doctype html>
+<html><head><title>prewrap</title><style>
+  .pw { white-space: pre-wrap; width: 300px; border: 1px solid #888; }
+  .pl { white-space: pre-line; width: 300px; border: 1px solid #888; }
+  .pn { white-space: nowrap; width: 300px; overflow: hidden; border: 1px solid #888; }
+</style></head><body>
+<div class="pw">pre-wrap   keeps    spaces but wraps this long line once it runs past the 300px box edge here and keeps going a bit more.</div>
+<div class="pl">pre-line  keeps lines
+but   collapses   spaces inside each
+line and wraps when the box edge is reached, a long line should wrap here.</div>
+<pre>pre block   spaces
+  indented line
+third line</pre>
+<div class="pn">nowrap   keeps spaces and never wraps no matter how long this line becomes inside the narrow box</div>
+</body></html>

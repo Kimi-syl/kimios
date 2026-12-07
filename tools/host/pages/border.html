@@ -1,0 +1,22 @@
+<!doctype html>
+<html><head><title>border</title><style>
+  body { margin: 8px; font-size: 14px; }
+  table.grid { border: 1px solid #333333; }
+  table.grid th, table.grid td { border: 1px solid #aa3333; padding: 3px 6px; }
+  table.rows { width: 300px; }
+  table.rows td { border-bottom: 1px solid #cccccc; padding: 3px 4px; }
+</style></head><body>
+<p>grid with full cell frames</p>
+<table class="grid">
+<tr><th>Name</th><th>Value</th><th>Note</th></tr>
+<tr><td>alpha</td><td>1</td><td>first</td></tr>
+<tr><td>beta</td><td>22</td><td>second</td></tr>
+<tr><td>gamma</td><td>333</td><td>third</td></tr>
+</table>
+<p>row separators only</p>
+<table class="rows">
+<tr><td>one</td><td>two</td></tr>
+<tr><td>three</td><td>four</td></tr>
+<tr><td>five</td><td>six</td></tr>
+</table>
+</body></html>

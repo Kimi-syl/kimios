@@ -697,6 +697,15 @@ pub fn compute_ctx(dom: &Dom, sheet: &Sheet, styles: &mut Styles, vw: i32, vh: i
             if !node.style.is_empty() {
                 inline_apply(dom.str(node.style), &mut s, &parent_style, &ua_base, vw, vh);
             }
+            // `text-decoration` is propagated, not inherited: a decoration
+            // painted by an ancestor reaches every in-flow descendant and a
+            // descendant cannot cancel it (`text-decoration: none` on a span
+            // inside an underlined paragraph still paints underlined). Only an
+            // ancestor's decoration of the same kind remains visible, so ORing
+            // the parent's flag in is the whole rule.
+            if parent_style.underline {
+                s.underline = true;
+            }
             // Visibility-only declarations decide whether the box exists at
             // all. Mirroring them with `display: none` is what layout already
             // honours (it skips the whole subtree).
@@ -736,6 +745,20 @@ pub fn compute_ctx(dom: &Dom, sheet: &Sheet, styles: &mut Styles, vw: i32, vh: i
                 }
                 if !has_align {
                     s.align = Align::Left;
+                }
+                // Border collapse: adjacent cells keep their own border boxes,
+                // so each shared edge would paint in two adjacent pixel
+                // columns (a 2 px mesh). When a cell carries a full frame,
+                // drop the edges shared with the following cell/row and let
+                // the neighbour's left/top draw that line once. Partial-border
+                // tables (row separators only) are left untouched.
+                if s.border.t > 0 && s.border.r > 0 && s.border.b > 0 && s.border.l > 0 {
+                    if has_next_cell(dom, id) {
+                        s.border.r = 0;
+                    }
+                    if has_next_row(dom, id) {
+                        s.border.b = 0;
+                    }
                 }
             }
         }
@@ -847,6 +870,40 @@ fn is_hidden_tag(tag: Tag) -> bool {
         tag,
         Tag::None | Tag::Svg | Tag::Script | Tag::Style | Tag::Title | Tag::Meta | Tag::Link | Tag::Head
     )
+}
+
+/// True when `id` has a `td`/`th` sibling that follows it in the same row.
+fn has_next_cell(dom: &Dom, id: u16) -> bool {
+    let mut n = dom.node(id).next;
+    let mut steps = 0usize;
+    while n != NIL && steps < 64 {
+        steps += 1;
+        let node = dom.node(n);
+        if !node.is_text && matches!(node.tag, Tag::Td | Tag::Th) {
+            return true;
+        }
+        n = node.next;
+    }
+    false
+}
+
+/// True when the row owning `id` has another row after it in the same table.
+fn has_next_row(dom: &Dom, id: u16) -> bool {
+    let tr = dom.node(id).parent;
+    if tr == NIL {
+        return false;
+    }
+    let mut n = dom.node(tr).next;
+    let mut steps = 0usize;
+    while n != NIL && steps < 256 {
+        steps += 1;
+        let node = dom.node(n);
+        if node.tag == Tag::Tr {
+            return true;
+        }
+        n = node.next;
+    }
+    false
 }
 
 /// The document `<title>` text, if any.

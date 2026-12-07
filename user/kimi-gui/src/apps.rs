@@ -5498,6 +5498,25 @@ fn draw_browser(screen: &Screen, browser: &mut Browser, osk: bool) {
             let pos = (track - bar) * browser.scroll_px / max;
             screen.round_rect(WEB_X1 - 6, WEB_Y0 + 4 + pos, 4, bar, 2, 0x0040_4048);
         }
+    } else if browser.pending {
+        // First navigation away from the start page: say that something is
+        // happening instead of redrawing chips that look tappable while a
+        // request is already in flight.
+        let st = slice_str(&browser.status[..browser.status_len]);
+        let n = st.len().min(44);
+        let dots = ["", ".", "..", "..."][((k::uptime_ms() / 350) % 4) as usize];
+        let mut label = [0u8; 16];
+        let mut ln = 0usize;
+        for &b in b"Loading" {
+            label[ln] = b;
+            ln += 1;
+        }
+        for &b in dots.as_bytes() {
+            label[ln] = b;
+            ln += 1;
+        }
+        screen.text_centered(width / 2, 360, slice_str(&label[..ln]), 2, TEXT());
+        screen.text_centered(width / 2, 396, &st[..n], 1, 0x0050_505a);
     } else {
         // An empty page is either "you have not typed anything yet" or the
         // report of the last failed navigation; say which.

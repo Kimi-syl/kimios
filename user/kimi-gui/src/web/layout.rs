@@ -934,9 +934,28 @@ impl<'a> Flow<'a> {
                 w = w.saturating_add(q.w);
                 j += 1;
             }
+            // `vertical-align` (`Style::valign`, hundredths of the run's own
+            // font size, positive = baseline down; `<sup>`/`<sub>` use -35/+35
+            // with an 83% font) shifts this run's glyphs inside the line box.
+            // The painter centres the em box in `rect.h`, so moving `rect.y`
+            // is enough; the shift is clamped so the em box stays inside the
+            // line and the next line can never be hit.
+            let vst = self.styles.get(r.node);
+            let mut dy = 0i32;
+            if vst.valign != 0 {
+                let size = if vst.font_size > 0 {
+                    vst.font_size as i32
+                } else {
+                    16
+                };
+                let room = (h - size).max(0);
+                let base = room / 2;
+                let want = base.saturating_add((vst.valign as i32).saturating_mul(size) / 100);
+                dy = want.clamp(0, room) - base;
+            }
             let rect = Rect {
                 x: r.x.saturating_add(off),
-                y,
+                y: y.saturating_add(dy),
                 w,
                 h,
             };
@@ -1161,19 +1180,26 @@ impl<'a> Flow<'a> {
             // container) bounds the box; `width:100%` then means this width.
             avail = avail.min(self.cap);
         }
-        // A CSS width/height wins over the width/height attributes; when only
-        // one of them is set the other is scaled by the attribute ratio (or
-        // left at the 200x150 default). The painter rescales the decoded
-        // image into this rect keeping its own aspect, so a slightly wrong
-        // ratio here only changes the box size, never the picture.
+        // A CSS width/height wins over the width/height attributes, which win
+        // over the 200x150 placeholder. A single known axis is completed from
+        // the attribute ratio (or the 4:3 placeholder ratio when the author
+        // gave no attributes at all), so an image can never collapse to a
+        // hairline box. `max-width` then shrinks the box keeping the aspect,
+        // and the containing block is the hard limit for every image.
         let aw = if n.width > 0 { n.width as i32 } else { 0 };
         let ah = if n.height > 0 { n.height as i32 } else { 0 };
-        // A `width="0"` (or `height="0"`) attribute is an explicit zero-size
-        // spacer, as done by HN. html.rs stores "0" as `width == 0`, which
-        // looks like a missing attribute, so only honour it when the other
-        // axis carries a real value.
-        let zero_w = n.width <= 0 && n.hint_w_pct == 0 && ah > 0;
-        let zero_h = n.height <= 0 && n.hint_h_pct == 0 && aw > 0;
+        // A `width="0"`/`height="0"` next to a 1-2 px counter axis is a
+        // deliberate sizing spacer (HN uses `<img width="0" height="1">`).
+        // html.rs stores "0" as `width == 0`, which looks like a missing
+        // attribute, so the small counter axis is what identifies the case.
+        let zero_w = n.width <= 0 && n.hint_w_pct == 0 && ah > 0 && ah <= 2;
+        let zero_h = n.height <= 0 && n.hint_h_pct == 0 && aw > 0 && aw <= 2;
+        // height/width ratio in 1/1000 units.
+        let ratio = if aw > 0 && ah > 0 {
+            (((ah as i64) * 1000) / (aw as i64)) as i32
+        } else {
+            750
+        };
         let mut iw = if st.width > 0 {
             st.width as i32
         } else if st.width_pct > 0 {
@@ -1193,18 +1219,22 @@ impl<'a> Flow<'a> {
         } else if zero_h {
             0
         } else {
-            150
+            (((iw as i64) * (ratio as i64)) / 1000) as i32
         };
         if iw <= 0 && !zero_w {
             iw = 200;
         }
         if ih <= 0 && !zero_h {
-            ih = 150;
+            ih = (((iw as i64) * (ratio as i64)) / 1000).max(1) as i32;
         }
-        if (st.width > 0 || st.width_pct > 0) && st.height <= 0 && aw > 0 && ah > 0 {
-            ih = (((iw as i64) * (ah as i64)) / (aw as i64)).max(1) as i32;
-        } else if st.height > 0 && st.width <= 0 && aw > 0 && ah > 0 {
-            iw = (((ih as i64) * (aw as i64)) / (ah as i64)).max(1) as i32;
+        if (st.width > 0 || st.width_pct > 0) && st.height <= 0 {
+            ih = (((iw as i64) * (ratio as i64)) / 1000).max(1) as i32;
+        } else if st.height > 0 && st.width <= 0 && st.width_pct <= 0 {
+            iw = (((ih as i64) * 1000) / (ratio.max(1) as i64)).max(1) as i32;
+        }
+        if st.max_width > 0 && iw > st.max_width as i32 {
+            ih = (((ih as i64) * (st.max_width as i64)) / (iw.max(1) as i64)).max(1) as i32;
+            iw = st.max_width as i32;
         }
         if iw > avail {
             ih = ((ih as i64 * avail as i64) / iw as i64).max(1) as i32;

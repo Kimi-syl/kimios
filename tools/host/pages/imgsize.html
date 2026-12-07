@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html>
+<head>
+<title>image sizing</title>
+<style>
+body { margin: 0; font-size: 16px; }
+p { margin: 8px 0; }
+img { max-width: 100%; }
+.plain { display: block; }
+.cap { color: #666; font-size: 12px; }
+</style>
+</head>
+<body>
+<p class="cap">1: intrinsic 400x250, max-width 100% (must clamp to the 440 column)</p>
+<img src="/img/big.png" width="400" height="250" alt="big">
+<p class="cap">2: width attribute 200 only</p>
+<img src="/img/big.png" width="200" alt="half">
+<p class="cap">3: width 50%</p>
+<img src="/img/big.png" style="width:50%" alt="pct">
+<p class="cap">4: no size at all (200x150 fallback)</p>
+<img src="/img/big.png" alt="auto">
+<p class="cap">5: block image with max-width 100% and a caption</p>
+<div class="plain"><img src="/img/big.png" width="400" height="250" alt="block"></div>
+<p>Text after the images, so the flow position is visible.</p>
+</body>
+</html>
