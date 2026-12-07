@@ -120,17 +120,58 @@ cookies are invisible and a login can never survive a redirect.
 
 | Limit | Value | Where |
 | --- | --- | --- |
-| DOM nodes | 4096 | `mod.rs: MAX_NODES` |
-| CSS rules | 1024 | `MAX_RULES` |
-| Fragments | 8192 | `MAX_FRAGS` |
-| Images per page | 24 | `MAX_IMAGES` |
+| DOM nodes | 16384 | `mod.rs: MAX_NODES` |
+| Text arena | 1 MiB | `mod.rs: TEXT_CAP` |
+| CSS rules | 4096 | `mod.rs: MAX_RULES` |
+| Fragments | 32768 | `mod.rs: MAX_FRAGS` |
+| Images per page | 32 | `MAX_IMAGES` |
 | Image pixels | 512K | `MAX_IMG_PX` |
-| Page HTML | 256 KiB | `engine::PAGE_BUF_LEN` |
-| Image file | 256 KiB | `engine::IMG_BUF_LEN` |
+| Page HTML | 1 MiB | `engine::PAGE_BUF_LEN` |
+| Stylesheet | 256 KiB | `engine::CSS_BUF_LEN` |
+| Image file | 512 KiB | `engine::IMG_BUF_LEN` |
+| Out-of-flow children per container | 16 | `layout::MAX_OUT` |
 | Document height | `MAX_DOC_HEIGHT` | `mod.rs` |
 
 Pages larger than the buffers are truncated rather than rejected. Images beyond
 the budget keep their placeholder box.
+
+## Positioning and off-canvas content
+
+`position: absolute`, `fixed` and `sticky` boxes leave the normal flow: they add
+no height, no margins and no sequence slot to their parent, are blockified, and
+are laid out after the container's flow so they paint above it. `fixed` and
+`sticky` resolve their insets against the initial containing block (the content
+rect), `absolute` against the nearest positioned ancestor and otherwise against
+the same containing block. `left`/`right`/`top`/`bottom` accept px, `em`/`rem`,
+`ex`/`ch`, `vw`/`vh`, `%` and `auto`, and a pair of opposite insets stretches the
+box when no width is given.
+
+Because those boxes are already expressed in viewport coordinates, the painter
+skips the scroll offset for them *and for everything nested inside them*, so a
+site header built as `position: fixed` stays on screen while the page scrolls.
+Out-of-flow boxes treat an explicit `height` as the border-box height and their
+overflowing content is trimmed at the box edge.
+
+Hidden content is detected rather than guessed: `visibility: hidden`,
+`opacity: 0`, a `translate` that moves a box more than half a viewport away,
+`left`/`right` offsets of 500 px or more, `clip: rect(...)` / `clip-path:
+inset(50%)`, `hidden` and `aria-hidden="true"` all stop a subtree from painting.
+`pointer-events: none` additionally removes it from link and control hit
+testing.
+
+## Images: `srcset`, `<picture>` and the background queue
+
+`srcset` is parsed into the existing `Node.src` (smallest candidate at least as
+wide as the viewport, otherwise the widest one); a `src` attribute always wins.
+An `<img>` inside `<picture>` inherits the first `<source srcset>` when it has
+neither of its own. `loading`, `decoding`, `sizes` and `fetchpriority` are
+ignored.
+
+Remote pictures are not fetched during parsing: `Engine::step_images()` starts
+one asynchronous download at a time, decodes it into the image store and
+remaps the fragments, so a page with twenty photographs appears immediately and
+fills in as the pictures arrive. Stylesheets work the same way through
+`Engine::step_styles()`, and the engine recomputes the cascade when one lands.
 
 ## Text rendering
 
@@ -195,16 +236,25 @@ with `android/jni/kimios_jni.c` (notably `stat` returns `(kind, size)`).
 
 ## Known limitations
 
-* No JavaScript and no DOM APIs.
+* No JavaScript and no DOM APIs, so nothing that needs it (menus driven by
+  `:checked` siblings, infinite scroll, most single-page apps) behaves.
 * Forms: no `enctype`/multipart, no `<input type=file>`, no validation, no
   autocomplete, no `disabled`/`readonly`, no `rows`/`cols`/`size`.
 * Cookies: no expiry, path or Secure handling; the jar is global, not per site
   profile.
 * No CSS floats, flexbox or grid (they degrade to block), no pseudo-elements,
-  no `%`-based box widths, no `calc()`, no custom properties.
-* No CSS animations/transitions, no web fonts; `@media` conditions are ignored
-  (the rules inside are applied unconditionally).
+  no `calc()` beyond simple `+`/`-`, no `position: sticky` stickiness (it is
+  treated as `fixed`), no `z-index` ordering beyond "out-of-flow paints above
+  the flow".
+* Selectors: descendant and child combinators, class/id/tag/attribute and
+  `:not(simple)`; no sibling combinators (`+`, `~`), no `:is`/`:where`/`:has`,
+  no pseudo-elements, no `:hover`/`:focus` live state.
+* Custom properties work only through `var(--token, fallback)` expansion at parse
+  time; a variable set by a script can never change. `@media` is evaluated
+  against the real viewport for `min-width`/`max-width`; other media features are
+  treated as matching.
+* No CSS animations/transitions, no web fonts.
 * Images: no progressive JPEG, no WebP/AVIF/SVG, no animated GIF (first frame
-  only), no lazy loading of more than 24 images, no HTTP caching.
+  only), no HTTP caching.
 * TLS, redirects, gzip and connection reuse are handled by the Android host
   (`HttpURLConnection`) on libOS; the bare-metal build only speaks plain HTTP.
