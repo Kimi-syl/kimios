@@ -139,10 +139,14 @@ A Nothing-OS × Material-3 phone shell, all software-rendered in Rust at
 - **Browser** is a real renderer written for this kernel — no WebView, no
   borrowed engine: HTML tokenizer/tree builder, CSS cascade (selectors,
   specificity, units, the `font` shorthand, max/min-width, `margin:auto`,
-  attribute selectors, external stylesheets), block/inline/table flow, a
-  painter for backgrounds, borders, text and images, form controls you can
-  type into and submit, and a cookie jar. PNG, baseline JPEG, GIF and BMP
-  decode in-process ([docs/web-engine.md](docs/web-engine.md)).
+  attribute selectors, external stylesheets, presentational attributes,
+  off-canvas and hidden-content detection), block/inline/table flow with
+  content-sized table columns, a painter for backgrounds, borders, text and
+  images, form controls you can type into and submit, and a cookie jar.
+  Navigation never blocks the UI: the page, its stylesheets and its pictures
+  download in the background and restyle or repaint as they arrive. PNG,
+  baseline JPEG, GIF and BMP decode in-process
+  ([docs/web-engine.md](docs/web-engine.md)).
 - **Runs other people's software**: a PE32+ x86_64 loader with a
   kernel32/msvcrt shim executes real Windows console programs
   (`win32 app.exe`, or **Run** from Files,
@@ -263,7 +267,7 @@ Full per-phase history: **[docs/phases.md](docs/phases.md)**.
   see [docs/pet-avatars.md](docs/pet-avatars.md#4-which-models-work).
 - **Browser and compatibility layers have honest limits.** The page engine has no
   JavaScript, floats/flex/grid, `calc()`, animations or web fonts, caps a page at
-  256 KiB, and renders only what it can lay out; forms cover text/password/
+  1 MiB, and renders only what it can lay out; forms cover text/password/
   textarea/select/checkbox/radio/submit with GET and URL-encoded POST but no
   `file` inputs, validation or autocomplete, and cookies have no expiry or path
   scoping; progressive JPEG, WebP, SVG and animated GIF are unsupported
