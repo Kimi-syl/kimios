@@ -1320,6 +1320,12 @@ pub fn resolve_url(base: &[u8], href: &[u8], out: &mut [u8; 512]) -> usize {
             }
             i += 1;
         }
+        // The authority copy above keeps the "/" that ends the host, and an
+        // href starting with "/" brings its own: "https://host" + "/x" must not
+        // become "https://host//x".
+        if n > 0 && out[n - 1] == b'/' && href[0] == b'/' {
+            n -= 1;
+        }
         let m = href.len().min(out.len() - n);
         out[n..n + m].copy_from_slice(&href[..m]);
         return n + m;
