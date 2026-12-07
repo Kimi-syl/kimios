@@ -10,6 +10,8 @@ p { margin: 6px 0; }
 .clear { clear: both; }
 .cap { color: #555; font-size: 12px; }
 .clampbox { float: left; width: 140px; max-height: 48px; overflow: hidden; margin: 0 8px 4px 0; background: #fdd; border: 1px solid #c88; }
+.sq { float: right; width: 120px; height: 120px; margin: 0 0 6px 8px; background: #cdf; border: 1px solid #88a; }
+.painted { background: #f4f1ea; border: 1px solid #888; padding: 6px; margin: 6px 0; }
 </style>
 </head>
 <body>
@@ -26,6 +28,10 @@ p { margin: 6px 0; }
 <p class="cap">A left float clamped by max-height (48 px) must reserve only its clamped height.</p>
 <div class="clampbox">clamped float text that needs more than three lines to overflow the forty-eight pixel maximum height and be clipped.</div>
 <p>This paragraph must wrap beside the float only for the first forty-eight pixels of height and then return to the full column width instead of being pushed down by the unclipped content height of the floated box.</p>
+<p class="cap">A painted block (background + border) that follows a 120x120 float keeps its own box beside the float instead of painting over it.</p>
+<div class="sq"></div>
+<div class="painted"><p>This painted block starts while the square float is still active, so its background box is narrowed to the space beside the float and its text uses that narrower measure.</p></div>
+<p>Full width again after the painted block and the float have been passed.</p>
 <p class="cap">End.</p>
 </body>
 </html>

@@ -173,6 +173,14 @@ pub const KW_RELATIVE: u8 = 42;
 pub const KW_ABSOLUTE: u8 = 43;
 pub const KW_FIXED: u8 = 44;
 pub const KW_STICKY: u8 = 45;
+/// `display: flex` / `display: inline-flex`: block-level boxes that also start
+/// a row flex container. web-layout approximates flex with inline rows, so the
+/// display value stays block/inline-block.
+pub const KW_FLEX: u8 = 46;
+pub const KW_INLINE_FLEX: u8 = 47;
+/// `flex-direction` keywords.
+pub const KW_ROW: u8 = 48;
+pub const KW_COLUMN: u8 = 49;
 
 // Logical viewport the style sheets are filtered for. The engine renders into
 // a 480x800 framebuffer minus its chrome and calls `compute_ctx` with the
@@ -232,8 +240,12 @@ pub fn keyword(name: &str) -> Option<u8> {
         b"-webkit-left" => KW_LEFT,
         b"-webkit-right" => KW_RIGHT,
         b"justify" => KW_JUSTIFY,
-        b"flex" | b"grid" | b"flow-root" => KW_BLOCK,
-        b"inline-flex" => KW_INLINE_BLOCK,
+        b"flex" => KW_FLEX,
+        b"inline-flex" => KW_INLINE_FLEX,
+        b"grid" | b"flow-root" => KW_BLOCK,
+        b"row" | b"row-reverse" => KW_ROW,
+        b"column" | b"column-reverse" => KW_COLUMN,
+        b"flex-end" => KW_RIGHT,
         b"pre" => KW_PRE,
         b"pre-wrap" | b"break-spaces" => KW_PRE_WRAP,
         b"pre-line" => KW_PRE_LINE,
@@ -1234,7 +1246,7 @@ impl Cascade {
     }
 }
 
-const ALL_PROPS: [Prop; 41] = [
+const ALL_PROPS: [Prop; 43] = [
     Prop::Unknown,
     Prop::Color,
     Prop::BgColor,
@@ -1275,6 +1287,11 @@ const ALL_PROPS: [Prop; 41] = [
     // Box constraints and floats.
     Prop::MaxHeight,
     Prop::Float,
+    // Flex-row approximation for web-layout: `display: flex` sets `flex = 1`,
+    // `flex-direction: column` narrows it to 2, `justify-content` positions
+    // the row items.
+    Prop::FlexDir,
+    Prop::Justify,
     // Per-side border longhands. Applied after the `border` shorthands so
     // `border` followed by `border-bottom: none` clears just that edge.
     Prop::BorderTop,
@@ -1283,8 +1300,12 @@ const ALL_PROPS: [Prop; 41] = [
     Prop::BorderLeft,
 ];
 
-const APPLY_ORDER: [Prop; 38] = [
+const APPLY_ORDER: [Prop; 40] = [
     Prop::Display,
+    // `flex-direction` and `justify-content` apply after `display` so a
+    // `display: flex; flex-direction: column` pair ends with `flex = 2`.
+    Prop::FlexDir,
+    Prop::Justify,
     Prop::Color,
     Prop::BgColor,
     Prop::FontSize,
@@ -1333,6 +1354,12 @@ fn apply_val(s: &mut Style, prop: Prop, val: Val, base_fs: i16, vw: i32, vh: i32
             Val::Kw(k) => {
                 if let Some(d) = display_of(k) {
                     s.display = d;
+                }
+                // `display: flex` keeps its block-level display but also turns
+                // on web-layout's row approximation; `flex-direction` can then
+                // switch it to column.
+                if k == KW_FLEX || k == KW_INLINE_FLEX {
+                    s.flex = 1;
                 }
             }
             Val::None => s.display = Display::None,
@@ -1578,6 +1605,23 @@ fn apply_val(s: &mut Style, prop: Prop, val: Val, base_fs: i16, vw: i32, vh: i32
                 s.float = if v >= 2 { 2 } else if v == 1 { 1 } else { 0 };
             }
         }
+        // `flex-direction` only means something inside a flex container, and
+        // layout ignores `flex` unless `display` made one. Row (and every
+        // unknown value, since row is the initial value) is 1, column is 2.
+        Prop::FlexDir => {
+            s.flex = match val {
+                Val::Kw(KW_COLUMN) => 2,
+                _ => 1,
+            };
+        }
+        // `justify-content` on a row container: 1 = centre, 2 = end.
+        Prop::Justify => {
+            s.justify = match val {
+                Val::Kw(KW_CENTER) => 1,
+                Val::Kw(KW_RIGHT) => 2,
+                _ => 0,
+            };
+        }
         Prop::Position => {
             if let Val::Kw(k) = val {
                 s.position = match k {
@@ -1682,6 +1726,10 @@ fn display_of(k: u8) -> Option<Display> {
         KW_TABLE | KW_TABLE_ROW_GROUP | KW_TABLE_HEADER_GROUP => Display::Block,
         KW_TABLE_ROW => Display::TableRow,
         KW_TABLE_CELL => Display::TableCell,
+        // Flex containers are still block/inline-block boxes in layout; the
+        // `Style::flex` flag carries the row-flow approximation.
+        KW_FLEX => Display::Block,
+        KW_INLINE_FLEX => Display::InlineBlock,
         _ => return None,
     })
 }
@@ -3439,6 +3487,8 @@ fn copy_prop(dst: &mut Style, p: Prop, src: &Style) {
             dst.max_height_pct = src.max_height_pct;
         }
         Prop::Float => dst.float = src.float,
+        Prop::FlexDir => dst.flex = src.flex,
+        Prop::Justify => dst.justify = src.justify,
         Prop::Position => dst.position = src.position,
         Prop::Top | Prop::Right | Prop::Bottom | Prop::Left => {
             let i = match p {
@@ -3876,6 +3926,18 @@ fn parse_declaration(name: &[u8], value: &[u8], spec: u16, order: u16, important
             };
             c.offer(Prop::Float, Val::Px(v), spec, order);
         }
+        // `flex-direction`: column/column-reverse mean column, row/row-reverse
+        // and anything unknown mean row (the initial value).
+        Prop::FlexDir => {
+            let k = keyword_bytes(trim_bytes(value)).unwrap_or(KW_ROW);
+            c.offer(Prop::FlexDir, Val::Kw(k), spec, order);
+        }
+        // `justify-content`: centre or end; `flex-end`/`right` both map to end,
+        // everything else (start, flex-start, space-between ...) is start.
+        Prop::Justify => {
+            let k = keyword_bytes(trim_bytes(value)).unwrap_or(KW_LEFT);
+            c.offer(Prop::Justify, Val::Kw(k), spec, order);
+        }
         Prop::Position => {
             if let Some(k) = keyword_bytes(trim_bytes(value)) {
                 if matches!(k, KW_STATIC | KW_RELATIVE | KW_ABSOLUTE | KW_FIXED | KW_STICKY) {
@@ -4254,6 +4316,10 @@ fn prop_for_name(name: &[u8]) -> Prop {
         Prop::MaxHeight
     } else if name.eq_ignore_ascii_case(b"float") || name.eq_ignore_ascii_case(b"css-float") {
         Prop::Float
+    } else if name.eq_ignore_ascii_case(b"flex-direction") {
+        Prop::FlexDir
+    } else if name.eq_ignore_ascii_case(b"justify-content") {
+        Prop::Justify
     } else if name.eq_ignore_ascii_case(b"position") {
         Prop::Position
     } else if name.eq_ignore_ascii_case(b"top") {

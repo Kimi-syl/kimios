@@ -1,7 +1,7 @@
 //! Box layout: DOM + computed styles -> a flat display list.
 //!
-//! Contract: `layout::build(&dom, &styles, viewport_width, &mut frags)` walks
-//! the tree, applies the CSS box model (block flow, inline text with line
+//! Contract: `layout::build(&dom, &styles, &images, viewport_width, &mut frags)`
+//! walks the tree, applies the CSS box model (block flow, inline text with line
 //! breaking, images, list markers, `<hr>`) and emits `Frag`s in paint order
 //! (parents before children, backgrounds before text). `frags.height` is the
 //! full document height.
@@ -26,8 +26,10 @@
 //!   rect.h = line height. Inline elements with a background get a `Bg` frag
 //!   with the same rect just before their text.
 //! * `Image` = the `<img>` node in `node`, `img` left 0 for the engine to fill
-//!   with the image store key; rect = the reserved box (width/height attrs, or
-//!   200x150, clamped to the line width keeping the ratio).
+//!   with the image store key; rect = the reserved box (CSS width/height, the
+//!   width/height attributes, the decoded bitmap's intrinsic size, or a 200x150
+//!   placeholder), clamped to the line width and by max-width/max-height while
+//!   keeping the ratio.
 //! * `Hr` = a 1 px rule, rect is the rule's box.
 //! * `Marker`: `node` is the list item, `img` encodes the marker: 0 = disc,
 //!   n > 0 = decimal number n. (The painter formats it into a stack buffer.)
@@ -38,8 +40,15 @@
 //! * `line_start` = true on the first fragment of a line.
 //!
 //! Simplifications (v1):
-//! * `inline-block` and `table-cell` are laid out as full-width blocks; a
-//!   `<table>` gets a content-based grid: one row per `<tr>`, cells side by
+//! * `inline-block` is an inline-level atomic box: shrink-to-fit width from its
+//!   max-content measurement (CSS `width` wins), placed in the current line,
+//!   wrapped like a word and aligned on the line's baseline box.
+//! * `table-row` boxes lay their cells side by side (max-content columns,
+//!   proportional shrink to min-content, cells stretched to the row height).
+//!   Consecutive `table-cell` siblings with no row parent form anonymous rows:
+//!   cells are packed while their max-content widths fit the containing block
+//!   and the overflow starts a new anonymous row.
+//! * A `<table>` gets a content-based grid: one row per `<tr>`, cells side by
 //!   side in columns sized from the widest cell of the column (max-content),
 //!   shrinking to min-content plus a proportional share when the table does
 //!   not fit. `<img>` boxes count at their reserved size and nested blocks are
@@ -69,7 +78,10 @@
 //!   once (`adv_64` / `text_width_px`), matching the painter's fractional pen;
 //!   rounding per character drifts a pixel or two on long words.
 //! * `white-space: pre` keeps everything (including tabs and newlines) and does
-//!   not wrap; `nowrap` collapses but never wraps.
+//!   not wrap (`nowrap` collapses but never wraps). `pre-wrap` keeps spaces and
+//!   newlines but breaks after spaces like normal text, so long code lines wrap
+//!   instead of running past the border. `pre-line` collapses runs of spaces and
+//!   tabs but keeps every newline as a forced break.
 //! * Line boxes are at least 1.4 em tall (`line_h`) so ascenders, descenders and
 //!   underlines of neighbouring lines never touch.
 //! * Form controls are inline-level atomic boxes (`Field`) that advance by their
@@ -104,10 +116,14 @@
 //! * `float: left/right` is a bounded float: one float at a time. A floated box
 //!   is taken out of the flow, placed at the left/right edge of the next line
 //!   with its shrink-to-fit width (CSS width/percent, else max-content, tables
-//!   from their column widths), and it narrows the lines of the following
-//!   inline content and the boxes of following block children until its bottom
-//!   edge is passed; after that the full width resumes. Floats are not stacked
-//!   side by side and there is no `clear` (the property is not modelled).
+//!   from their column widths), and it narrows the lines that follow until its
+//!   bottom edge is passed; after that the full width resumes. An unpainted
+//!   block child keeps its full-width box and wraps its own lines beside the
+//!   float line by line; a block that paints (background or border) is instead
+//!   narrowed to sit beside the float so its background cannot cover it. Floats
+//!   are not stacked side by side and there is no `clear` (the property is not
+//!   modelled). A `max-height` clamp is what a float reserves: content that
+//!   overflows the clamped box does not push the following flow down.
 //! * An `<img>` with no size attribute and no CSS size is laid out at the
 //!   decoded bitmap's intrinsic size (`ImageStore`, matched by the tail of the
 //!   URL) instead of a 200x150 placeholder; a bitmap ratio replaces the 4:3
@@ -890,6 +906,97 @@ impl<'a> Flow<'a> {
 
     fn full(&self) -> bool {
         self.frags.count >= MAX_FRAGS
+    }
+
+    /// Place `node` on the current line as an inline-level atomic box: the
+    /// shrink-to-fit width of its content plus its padding and border, its
+    /// margins, and a wrap to the next line first when it no longer fits.
+    /// Used for `display: inline-block` boxes and for the children of a flex
+    /// row (`display: flex` with the row direction).
+    fn place_box(&mut self, node: u16, depth: u8, icb_w: i32, cb_h: i32) {
+        if depth > MAX_DEPTH || self.full() || node == NIL {
+            return;
+        }
+        let dom = self.dom;
+        if (node as usize) >= dom.count {
+            return;
+        }
+        let styles = self.styles;
+        let st = styles.get(node);
+        // The box follows the text already on the line, so only the pending
+        // word is committed here (a full `flush` would start a new line).
+        self.commit_word();
+        let mt = st.margin.t.max(0) as i32;
+        let mb = st.margin.b.max(0) as i32;
+        let ml = st.margin.l.max(0) as i32;
+        let mr = st.margin.r.max(0) as i32;
+        let edge = st.padding.l.max(0) as i32
+            + st.padding.r.max(0) as i32
+            + st.border.l.max(0) as i32
+            + st.border.r.max(0) as i32;
+        // Shrink-to-fit: the max-content width of the content, clamped to what
+        // the line can offer. `layout_block` takes the BORDER-box width, so the
+        // padding and border are added around the content width here.
+        let mut content_w = if st.width > 0 {
+            (st.width as i32).saturating_sub(edge).max(1)
+        } else {
+            let mut m = Measure::new();
+            // "max-content" is the width the content would use on one endless
+            // line. `measure_box` applies its own depth guard, so no extra limit
+            // is needed here (MAX_SIZE_DEPTH only bounds column sizing).
+            measure_box(dom, styles, node, depth.saturating_add(1), 0, &mut m);
+            let (cmax, _cmin) = m.finish();
+            cmax
+        };
+        if st.min_width > 0 {
+            content_w = content_w.max((st.min_width as i32).saturating_sub(edge).max(1));
+        }
+        let line_w = (self.line.right - self.line.x).max(1);
+        let avail = (line_w - ml - mr - edge).max(1);
+        if st.max_width > 0 {
+            let mw = (st.max_width as i32).saturating_sub(edge).max(1);
+            content_w = content_w.min(mw);
+        }
+        content_w = content_w.clamp(1, avail);
+        let box_w = content_w.saturating_add(edge);
+        // Wrap before the box when it no longer fits behind the current pen.
+        if self.line.any
+            && self.line.pen > self.line.x
+            && self.line.pen.saturating_add(ml).saturating_add(box_w) > self.line.right
+        {
+            self.emit_line();
+        }
+        let bx = self.line.pen.max(self.line.x).saturating_add(ml);
+        let by = self.y;
+        let fbox = FloatBox {
+            side: self.float_side,
+            x: self.float_x,
+            w: self.float_w,
+            bottom: self.float_bottom,
+        };
+        let bh = layout_block(
+            dom,
+            styles,
+            self.images,
+            self.frags,
+            node,
+            bx,
+            by,
+            box_w,
+            depth.saturating_add(1),
+            0,
+            0,
+            0,
+            icb_w,
+            cb_h,
+            fbox,
+        );
+        self.line.pen = bx.saturating_add(box_w).saturating_add(mr);
+        self.line.last = self.line.pen;
+        self.line.any = true;
+        self.line.h = self.line.h.max(bh.saturating_add(mt).saturating_add(mb));
+        self.wrap_reset();
+        self.last_ch = ' ';
     }
 
     fn push(&mut self, f: Frag) {
@@ -1748,85 +1855,10 @@ fn feed_inline(flow: &mut Flow, node: u16, depth: u8, icb_w: i32, cb_h: i32) {
         return;
     }
     if st.display == Display::InlineBlock {
-        // An inline-block is an inline-level atomic box: it sits on the current
-        // line, shrinks to fit its content, and wraps like a word when the line
-        // is already full. The content inside is laid out as an ordinary block
-        // of the shrink-to-fit width, so nested blocks, padding and borders all
-        // work, and the box contributes its height to the line box.
-        // The box follows the text already on the line, so only the pending
-        // word is committed here (a full `flush` would start a new line).
-        flow.commit_word();
-        let mt = st.margin.t.max(0) as i32;
-        let mb = st.margin.b.max(0) as i32;
-        let ml = st.margin.l.max(0) as i32;
-        let mr = st.margin.r.max(0) as i32;
-        let edge = st.padding.l.max(0) as i32
-            + st.padding.r.max(0) as i32
-            + st.border.l.max(0) as i32
-            + st.border.r.max(0) as i32;
-        // Shrink-to-fit: the max-content width of the content, clamped to what
-        // the line can offer. `layout_block` takes the BORDER-box width, so the
-        // padding and border are added around the content width here.
-        let mut content_w = if st.width > 0 {
-            (st.width as i32).saturating_sub(edge).max(1)
-        } else {
-            let mut m = Measure::new();
-            // "max-content" is the width the content would use on one endless
-            // line. `measure_box` applies its own depth guard, so no extra limit
-            // is needed here (MAX_SIZE_DEPTH only bounds column sizing).
-            measure_box(dom, styles, node, depth.saturating_add(1), 0, &mut m);
-            let (cmax, _cmin) = m.finish();
-            cmax
-        };
-        if st.min_width > 0 {
-            content_w = content_w.max((st.min_width as i32).saturating_sub(edge).max(1));
-        }
-        let line_w = (flow.line.right - flow.line.x).max(1);
-        let avail = (line_w - ml - mr - edge).max(1);
-        if st.max_width > 0 {
-            let mw = (st.max_width as i32).saturating_sub(edge).max(1);
-            content_w = content_w.min(mw);
-        }
-        content_w = content_w.clamp(1, avail);
-        let box_w = content_w.saturating_add(edge);
-        // Wrap before the box when it no longer fits behind the current pen.
-        if flow.line.any
-            && flow.line.pen > flow.line.x
-            && flow.line.pen.saturating_add(ml).saturating_add(box_w) > flow.line.right
-        {
-            flow.emit_line();
-        }
-        let bx = flow.line.pen.max(flow.line.x).saturating_add(ml);
-        let by = flow.y;
-        let fbox = FloatBox {
-            side: flow.float_side,
-            x: flow.float_x,
-            w: flow.float_w,
-            bottom: flow.float_bottom,
-        };
-        let bh = layout_block(
-            flow.dom,
-            flow.styles,
-            flow.images,
-            flow.frags,
-            node,
-            bx,
-            by,
-            box_w,
-            depth.saturating_add(1),
-            0,
-            0,
-            0,
-            icb_w,
-            cb_h,
-            fbox,
-        );
-        flow.line.pen = bx.saturating_add(box_w).saturating_add(mr);
-        flow.line.last = flow.line.pen;
-        flow.line.any = true;
-        flow.line.h = flow.line.h.max(bh.saturating_add(mt).saturating_add(mb));
-        flow.wrap_reset();
-        flow.last_ch = ' ';
+        // An inline-block is an inline-level atomic box: `Flow::place_box`
+        // lays it out on the current line at its shrink-to-fit width, and the
+        // content inside becomes an ordinary block of that width.
+        flow.place_box(node, depth.saturating_add(1), icb_w, cb_h);
         return;
     }
     if is_block(st.display) {
@@ -1939,6 +1971,52 @@ fn layout_children(
     flow.float_w = flt.w;
     flow.float_bottom = flt.bottom;
     flow.begin_line();
+    // A flex row (`display: flex` with the row direction) packs its direct
+    // children as inline-level boxes on one line. When they all fit,
+    // `justify-content` shifts the packed row: 1 centres it, 2 pushes it to the
+    // end. Wrapped rows are not shifted.
+    let flex_row = pst.flex == 1;
+    if flex_row && pst.justify != 0 {
+        let mut row_w = 0i32;
+        let mut c = dom.node(parent).first;
+        let mut g = 0usize;
+        while c != NIL && g < MAX_ITER && (c as usize) < dom.count {
+            g += 1;
+            let cn = dom.node(c);
+            let cst = styles.get(c);
+            if cn.is_text || cst.display != Display::None {
+                let mut m = Measure::new();
+                if cn.is_text {
+                    measure_leaf(dom, styles, c, &mut m);
+                } else {
+                    measure_box(dom, styles, c, depth.saturating_add(1), 0, &mut m);
+                }
+                let (mx, _mn) = m.finish();
+                // The packed width is what `place_box` will consume: the
+                // shrink-to-fit content, the box's own padding and border, and
+                // the horizontal margins.
+                let cedge = cst.padding.l.max(0) as i32
+                    + cst.padding.r.max(0) as i32
+                    + cst.border.l.max(0) as i32
+                    + cst.border.r.max(0) as i32;
+                row_w = row_w
+                    .saturating_add(mx)
+                    .saturating_add(cedge)
+                    .saturating_add(cst.margin.l.max(0) as i32)
+                    .saturating_add(cst.margin.r.max(0) as i32);
+            }
+            c = cn.next;
+        }
+        if row_w > 0 && row_w < width {
+            let off = match pst.justify {
+                2 => width - row_w,
+                1 => (width - row_w) / 2,
+                _ => 0,
+            };
+            flow.base_x = x.saturating_add(off);
+            flow.begin_line();
+        }
+    }
     // Markers follow the list's own style (`list == 0` means none).
     let parent_pad_l = pst.padding.l.max(0) as i32;
     let mut li_index = 0i32;
@@ -2052,6 +2130,24 @@ fn layout_children(
                     continue;
                 }
             }
+            // A flex row places its direct children as inline-level boxes on
+            // the current line, so the row wraps like text when it is full.
+            // Images and controls keep their own fragment kinds instead of
+            // becoming empty block boxes.
+            if flex_row && !is_text {
+                let cn = dom.node(child);
+                if cn.tag == Tag::Img {
+                    flow.push_image(child);
+                } else if cn.tag == Tag::Br {
+                    flow.flush();
+                } else if cn.ctl != 0 {
+                    flow.push_control(child);
+                } else {
+                    flow.place_box(child, depth + 1, icb_w, cb_h);
+                }
+                child = next;
+                continue;
+            }
             if is_block(disp) {
                 flow.flush();
                 if flow.full() {
@@ -2149,6 +2245,19 @@ fn layout_children(
                             icb_w,
                         )
                     } else {
+                        // A block whose box was already narrowed to sit beside
+                        // the float must not narrow its lines a second time,
+                        // so it gets no float context of its own.
+                        let child_flt = if paints && flow.y < float_bottom {
+                            FloatBox::NONE
+                        } else {
+                            FloatBox {
+                                side: float_side,
+                                x: float_x,
+                                w: float_w,
+                                bottom: float_bottom,
+                            }
+                        };
                         layout_block(
                         dom,
                         styles,
@@ -2164,12 +2273,7 @@ fn layout_children(
                         indent_extra,
                         icb_w,
                         cb_h,
-                        FloatBox {
-                            side: float_side,
-                            x: float_x,
-                            w: float_w,
-                            bottom: float_bottom,
-                        },
+                        child_flt,
                     )
                     };
                     flow.y = by.saturating_add(bh);

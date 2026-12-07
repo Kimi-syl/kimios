@@ -814,6 +814,13 @@ pub struct Style {
     /// element's own font size; positive moves the baseline DOWN
     /// (`<sub>` = +35, `<sup>` = -35).
     pub valign: i8,
+    /// `display: flex` container: 0 = not a flex container, 1 = row,
+    /// 2 = column. Only the row case changes layout (children flow
+    /// inline and wrap like inline-block boxes); column is normal flow.
+    pub flex: u8,
+    /// `justify-content` on a row container: 0 = start, 1 = centre,
+    /// 2 = end. Ignored elsewhere.
+    pub justify: u8,
 }
 
 impl Style {
@@ -857,6 +864,8 @@ impl Style {
         pointer: 0,
         cursor: 0,
         valign: 0,
+        flex: 0,
+        justify: 0,
     };
 
     /// Line box height in CSS px.
@@ -957,6 +966,12 @@ pub enum Prop {
     MaxHeight,
     /// `float`: keyword `left` / `right`, anything else clears it.
     Float,
+    /// `flex-direction`: `column` / `column-reverse` select the column
+    /// mode, everything else the row mode. `display: flex` sets the row
+    /// mode by itself; this only refines it.
+    FlexDir,
+    /// `justify-content`: `center` / `end` / `flex-end` / `right`.
+    Justify,
     /// Per-side borders. The value carries the width and, when the shorthand
     /// spells one out, the colour: `border-bottom: 1px solid #ccc` only sets
     /// the bottom edge, leaving the other three alone.
