@@ -40,6 +40,10 @@ for src in "$here"/fixtures/*.c; do
     elif [ "$name" = rng ]; then
         # BCryptGenRandom lives in bcrypt.dll.
         "$cc" -O1 -Wall -o "$out/$name.exe" "$src" -lbcrypt
+    elif [ "$name" = shadowspace ]; then
+        # Its own PE entry point: the CRT is bypassed so the fixture writes the
+        # caller shadow space at the exact %rsp the loader hands over.
+        "$cc" -O1 -Wall -nostartfiles -Wl,--entry,entry -o "$out/$name.exe" "$src"
     else
         "$cc" -O1 -Wall -o "$out/$name.exe" "$src" -lws2_32
     fi

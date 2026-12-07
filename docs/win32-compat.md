@@ -8,7 +8,7 @@ CPU. On an x86_64 Android build this is the same "map and jump" trick already
 used for musl ELF binaries; no emulation is involved.
 
 Status: the loader and shims run every fixture in `tools/win32/fixtures`
-correctly on an x86_64 Linux host (49/49 checks), including relocatable images
+correctly on an x86_64 Linux host (89/89 checks), including relocatable images
 loaded away from their preferred base, CRT startup with real `argc`/`argv`,
 environment inheritance, file I/O, directory enumeration, loopback TCP through
 winsock, `getaddrinfo`, guest crashes contained by the loader, and clear
@@ -38,6 +38,25 @@ rather than "the program returned 8".
 Staging a binary: `adb push app.exe /data/local/tmp/` then
 `adb shell "run-as com.kimios.libos cp /data/local/tmp/app.exe files/disk/apps/"`
 — the app's own `files/` directory is the only place it may read from.
+
+The capture file is opened when the guest starts and flushed when it exits, so
+an automation script that reads it the instant after `am start` sees an empty
+file (or no file at all) even though the program is still running; wait for the
+`KimiOS-guest: win32_run <exe> exit=<code>` log line, or a few seconds, before
+reading it. Guest *arguments* are Windows paths: the layer maps `Z:` to the host
+root and passes POSIX paths through unchanged, so on the device an argument like
+`/disk/tmp/t_a.txt` means the device's own `/disk` (which does not exist), while
+the app's disk directory is reachable as
+`Z:\data\user\0\com.kimios.libos\files\disk\tmp\t_a.txt`.
+
+Only one guest runs at a time: `kimi_win32_run` takes a process-wide lock,
+because the loader context, the guest address space, the TEB and the CRT
+stream table are all process globals. Android starts a thread per intent and
+an intent is routinely delivered while an earlier guest is still running, so
+without the lock the second run resets the first one's context and truncates
+its capture file: the first program's writes land in the second program's
+output and its own file stays empty even though it exited 0 (the host suite
+reproduces this in `--concurrent` mode: 10 of 10 pairs fail un-serialized).
 
 ## Layout
 
@@ -163,12 +182,12 @@ expects.
   pointer is 16-byte aligned, has a zero return address at the entry `%rsp` and
   keeps 0x100 bytes of headroom below `StackBase`. The headroom is not optional:
   a Windows x64 callee owns the 32-byte shadow space above its caller's return
-  address, so the first instructions of `main` (Windows 10 `sort.exe` does it at
-  `+0x114a`) store into `8/10h/18h/20h(%rsp)` of the frame they were called
-  with. Starting the guest flush against the top of the mapping makes those
-  stores fault where the page above the stack is unmapped (bionic, where they
-  recorded as `Segmentation fault at 0x<stack top>`, `pc` inside the guest's
-  CRT prologue) and silently corrupt the neighbouring mapping where something
+  address, so the first instructions of a guest (Windows 10 `sort.exe` does it
+  in its CRT startup at `+0x114a`) store into `8/10h/18h/20h(%rsp)` of the
+  frame they were called with. Starting the guest flush against the top of the
+  mapping makes those stores fault where the page above the stack is unmapped
+  (bionic: `Segmentation fault at 0x<stack top>`, `pc` inside the guest's CRT
+  prologue) and silently corrupt the neighbouring mapping where something
   happens to be mapped there (glibc).
 * TEB at `%gs:0` with the x64 layout the CRT reads: `ExceptionList` (0),
   `StackBase` 0x08, `StackLimit` 0x10, `Self` 0x30, `ClientId` pid/tid at

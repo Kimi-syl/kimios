@@ -8,9 +8,21 @@
 #include <stdlib.h>
 #include <string.h>
 #include <signal.h>
+#include <pthread.h>
 
 #include "win32.h"
 #include "win32_internal.h"
+
+/* One guest at a time.  The loader context, the guest address space, the CRT
+ * stream table and the TEB are process globals, so two overlapping runs would
+ * reset each other's kimi_w32_ctx and tear down the other guest's arena while
+ * it is still executing.  Android starts a fresh thread per intent, and a
+ * second intent (or a retried automation command) often arrives while the
+ * first guest is still running, so overlapping runs are the normal case, not
+ * an exotic one: the second run truncates the capture file the first one is
+ * writing to and the first program's output is lost.  Serializing here makes
+ * each run's capture complete and deterministic. */
+static pthread_mutex_t g_run_lock = PTHREAD_MUTEX_INITIALIZER;
 
 const char *kimi_win32_strerror(int code)
 {
@@ -43,7 +55,7 @@ const char *kimi_win32_strerror(int code)
 int kimi_win32_run(const char *exe, int argc, char **argv, FILE *out, char *err,
                    size_t errlen)
 {
-    kimi_w32_ctx *c = kimi_ctx();
+    kimi_w32_ctx *c;
     char **full = NULL;
     int i, rc = 0;
     long r;
@@ -53,6 +65,8 @@ int kimi_win32_run(const char *exe, int argc, char **argv, FILE *out, char *err,
     if (!exe || !*exe)
         return KIMI_W32_ERR_ARG;
 
+    pthread_mutex_lock(&g_run_lock);
+    c = kimi_ctx();
     memset(c, 0, sizeof(*c));
     c->out = out ? out : stdout;
     c->err = err;
@@ -64,6 +78,7 @@ int kimi_win32_run(const char *exe, int argc, char **argv, FILE *out, char *err,
     full = (char **)calloc((size_t)argc + 2, sizeof(char *));
     if (!full) {
         kimi_env_free();
+        pthread_mutex_unlock(&g_run_lock);
         return KIMI_W32_ERR_SETUP;
     }
     full[0] = (char *)exe;
@@ -126,5 +141,6 @@ done:
     kimi_process_teardown(c);
     kimi_env_free();
     free(full);
+    pthread_mutex_unlock(&g_run_lock);
     return rc;
 }

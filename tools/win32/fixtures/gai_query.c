@@ -66,6 +66,11 @@ int main(int argc, char **argv)
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
+    /* "ac" asks for AI_ADDRCONFIG, which is what real Windows clients pass:
+     * it is also the one flag whose meaning differs most between the host
+     * resolver and the Windows one. */
+    if (argc > 2 && strcmp(argv[2], "ac") == 0)
+        hints.ai_flags = AI_ADDRCONFIG;
     rc = getaddrinfo(name, "80", &hints, &res);
     if (rc != 0) {
         printf("gai failed: %s rc=%d\n", name, rc);

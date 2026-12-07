@@ -756,7 +756,14 @@ void kimi_gs_restore(kimi_w32_ctx *c)
 /* Call Windows x64 code on the guest stack.  The Windows ABI requires the
  * callee to preserve rbx, rbp, rdi, rsi, r12-r15, so the host frame only has
  * to give itself a fresh stack and put rbx back.  When the guest faults, the
- * signal handler longjmps out and never returns here. */
+ * signal handler longjmps out and never returns here.
+ *
+ * Every register the Windows ABI treats as volatile has to be named as
+ * clobbered: the asm "calls into" guest code, and the compiler cannot know
+ * that the guest overwrites rax, rcx, rdx, rsi, rdi, r8-r11 and xmm0-xmm15.
+ * Leaving them out let the compiler keep a live pointer (the kimi_w32_ctx) in
+ * rcx across the call, so a guest that returned normally instead of exiting
+ * made the layer write through whatever the guest had left in rcx. */
 static long call_guest(uint64_t entry, uint64_t sp)
 {
     long ret;
@@ -769,7 +776,10 @@ static long call_guest(uint64_t entry, uint64_t sp)
                          "popq %%rbx\n\t"
                          : "=a"(ret)
                          : [sp] "r"(sp), [ep] "r"(entry)
-                         : "memory", "cc", "rbx");
+                         : "memory", "cc", "rbx", "rcx", "rdx", "rsi", "rdi", "r8", "r9",
+                           "r10", "r11", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5",
+                           "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12",
+                           "xmm13", "xmm14", "xmm15");
     return ret;
 }
 #endif

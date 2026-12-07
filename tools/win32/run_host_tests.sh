@@ -65,7 +65,7 @@ check_contains() {
 
 echo "== building host driver"
 mkdir -p "$bin" || exit 1
-"$hostcc" -O1 -g -std=c11 -Wall -Wextra -Wno-unused-parameter -I"$core" \
+"$hostcc" -O1 -g -std=c11 -Wall -Wextra -Wno-unused-parameter -pthread -I"$core" \
     -o "$bin/host" "$here/host_main.c" "$core"/*.c || exit 1
 
 echo "== building fixtures"
@@ -325,6 +325,44 @@ check_contains "crt_ext verdicts" "failures=0" "$out"
 check_contains "crt_ext numbers" "wcstol=-42 wcstol_end=ok wcstoul=4294967295" "$out"
 check_contains "crt_ext registry" "registry=ok" "$out"
 check_contains "crt_ext resources" "load_string=ok" "$out"
+
+# 34. shadowspace: the guest starts with the Windows x64 caller shadow space
+#     inside its stack mapping, and a guest that *returns* from its entry point
+#     does not take the layer down with it (Windows sort.exe stores 0x18(%rsp)
+#     from its CRT prologue before main runs).
+out=$(run "$bin/shadowspace.exe")
+check_rc "shadowspace exit code" 0 $?
+check_contains "shadowspace headroom" "entry headroom ok" "$out"
+check_contains "shadowspace gap" "entry rsp gap=0x1" "$out"
+
+# 35. gai_query: getaddrinfo through the ws2_32 shim, ADDRINFOA translation
+out=$(run "$bin/gai_query.exe")
+check_rc "gai_query exit code" 0 $?
+check_contains "gai_query localhost" "gai localhost family=2 127.0.0.1" "$out"
+
+# 36. curl: a large, console-aware guest.  It asks for stdout through
+#     __acrt_iob_func(1), queries GetStdHandle(STD_OUTPUT_HANDLE)/GetFileType
+#     and may format for a console, so this is the regression that catches a
+#     stdout path which silently swallows writes for such a program.
+out=$(run "$bin/curl.exe" --version)
+check_rc "curl --version exit code" 0 $?
+check_contains "curl --version capture" "libcurl/" "$out"
+check_contains "curl --version protocols" "Protocols:" "$out"
+
+# 37. curl: diagnostics go to stderr, which shares the one capture file with
+#     stdout; nothing in the guest may depend on the host being a tty.
+out=$(run "$bin/curl.exe" --badoption)
+check_rc "curl bad option exit code" 2 $?
+check_contains "curl stderr capture" "curl: option --badoption: is unknown" "$out"
+
+# 38. two guests at the same time: the loader context and the guest address
+#     space are process globals, so runs are serialized.  Both captures must be
+#     complete (an un-serialized run truncates the other one's file) and this
+#     driver must survive long enough to check them.
+out=$(run --concurrent "$bin/hello.exe" "$work/c1.txt" "$bin/fmt.exe" "$work/c2.txt")
+check_rc "concurrent runs exit code" 0 $?
+check "concurrent hello capture" "hello from windows" "$(cat "$work/c1.txt" 2>/dev/null)"
+check_contains "concurrent fmt capture" "d=-42" "$(cat "$work/c2.txt" 2>/dev/null)"
 
 echo
 echo "== $pass passed, $fail failed"
