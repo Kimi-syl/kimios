@@ -60,6 +60,14 @@
     X(kernel32, SetCurrentDirectoryA, shim_SetCurrentDirectoryA) \
     X(kernel32, GetFileAttributesA, shim_GetFileAttributesA)   \
     X(kernel32, GetFullPathNameA, shim_GetFullPathNameA)       \
+    X(kernel32, GetFullPathNameW, shim_GetFullPathNameW)       \
+    X(kernel32, SetStdHandle, shim_SetStdHandle)               \
+    X(kernel32, GetConsoleScreenBufferInfo, shim_GetConsoleScreenBufferInfo) \
+    X(kernel32, SearchPathW, shim_SearchPathW)                 \
+    X(kernel32, FindFirstFileW, shim_FindFirstFileW)           \
+    X(kernel32, FindNextFileW, shim_FindNextFileW)             \
+    X(kernel32, FindClose, shim_FindClose)                     \
+    X(kernel32, GetFileTime, shim_GetFileTime)                 \
     X(kernel32, VirtualProtect, shim_VirtualProtect)           \
     X(kernel32, VirtualQuery, shim_VirtualQuery)               \
     X(kernel32, IsDBCSLeadByteEx, shim_IsDBCSLeadByteEx)       \
@@ -314,6 +322,52 @@
     X(ucrt, _getpid, shim__getpid)                             \
     X(ucrt, _beginthreadex, shim__beginthreadex)
 
+/* Ordinal exports.  These entries are also consulted by name lookup, so a
+ * binary that imports an ordinal and one that imports the same function by
+ * name both resolve.  ws2_32's ordinals 1..23 are the classic BSD socket set;
+ * 57/111/112/115/116/151 are the other ordinals Microsoft's curl.exe imports.
+ * Keep this table in sync with the comment at the top of win32_ws2.c. */
+#define KIMI_W32_ORDINALS(O)                                      \
+    O(ws2, 1, accept, shim_ws2_accept)                             \
+    O(ws2, 2, bind, shim_ws2_bind)                                 \
+    O(ws2, 3, closesocket, shim_ws2_closesocket)                   \
+    O(ws2, 4, connect, shim_ws2_connect)                           \
+    O(ws2, 5, getpeername, shim_ws2_getpeername)                   \
+    O(ws2, 6, getsockname, shim_ws2_getsockname)                   \
+    O(ws2, 7, getsockopt, shim_ws2_getsockopt)                     \
+    O(ws2, 8, htonl, shim_ws2_htonl)                               \
+    O(ws2, 9, htons, shim_ws2_htons)                               \
+    O(ws2, 10, ioctlsocket, shim_ws2_ioctlsocket)                  \
+    O(ws2, 11, inet_addr, shim_ws2_inet_addr)                      \
+    O(ws2, 12, inet_ntoa, shim_ws2_inet_ntoa)                      \
+    O(ws2, 13, listen, shim_ws2_listen)                            \
+    O(ws2, 14, ntohl, shim_ws2_ntohl)                              \
+    O(ws2, 15, ntohs, shim_ws2_ntohs)                              \
+    O(ws2, 16, recv, shim_ws2_recv)                                \
+    O(ws2, 17, recvfrom, shim_ws2_recvfrom)                        \
+    O(ws2, 18, select, shim_ws2_select)                            \
+    O(ws2, 19, send, shim_ws2_send)                                \
+    O(ws2, 20, sendto, shim_ws2_sendto)                            \
+    O(ws2, 21, setsockopt, shim_ws2_setsockopt)                    \
+    O(ws2, 22, shutdown, shim_ws2_shutdown)                        \
+    O(ws2, 23, socket, shim_ws2_socket)                            \
+    O(ws2, 57, gethostname, shim_ws2_gethostname)                  \
+    O(ws2, 111, WSAGetLastError, shim_ws2_WSAGetLastError)         \
+    O(ws2, 112, WSASetLastError, shim_ws2_WSASetLastError)         \
+    O(ws2, 115, WSAStartup, shim_ws2_WSAStartup)                   \
+    O(ws2, 116, WSACleanup, shim_ws2_WSACleanup)                   \
+    O(ws2, 151, __WSAFDIsSet, shim_ws2___WSAFDIsSet)               \
+    /* name-only exports */                                       \
+    O(ws2, 0, WSAIoctl, shim_ws2_WSAIoctl)                         \
+    O(ws2, 0, WSAEnumNetworkEvents, shim_ws2_WSAEnumNetworkEvents) \
+    O(ws2, 0, WSAWaitForMultipleEvents, shim_ws2_WSAWaitForMultipleEvents) \
+    O(ws2, 0, WSAResetEvent, shim_ws2_WSAResetEvent)               \
+    O(ws2, 0, WSAEventSelect, shim_ws2_WSAEventSelect)             \
+    O(ws2, 0, WSACreateEvent, shim_ws2_WSACreateEvent)             \
+    O(ws2, 0, WSACloseEvent, shim_ws2_WSACloseEvent)               \
+    O(ws2, 0, getaddrinfo, shim_ws2_getaddrinfo)                   \
+    O(ws2, 0, freeaddrinfo, shim_ws2_freeaddrinfo)
+
 /* --------------------------------------------------------- prototypes */
 
 /* kernel32 - console and process. */
@@ -371,6 +425,18 @@ KIMI_WINAPI w32_dword shim_GetCurrentDirectoryA(w32_dword cap, char *buf);
 KIMI_WINAPI w32_bool shim_SetCurrentDirectoryA(const char *path);
 KIMI_WINAPI w32_dword shim_GetFileAttributesA(const char *path);
 KIMI_WINAPI w32_dword shim_GetFullPathNameA(const char *path, w32_dword cap, char *buf, char **file_part);
+KIMI_WINAPI w32_bool shim_SetStdHandle(w32_dword which, w32_handle h);
+KIMI_WINAPI w32_bool shim_GetConsoleScreenBufferInfo(w32_handle h, void *info);
+KIMI_WINAPI w32_dword shim_SearchPathW(const uint16_t *path, const uint16_t *file,
+                                       const uint16_t *ext, w32_dword cap,
+                                       uint16_t *buf, uint16_t **file_part);
+KIMI_WINAPI w32_handle shim_FindFirstFileW(const uint16_t *pattern, void *data);
+KIMI_WINAPI w32_bool shim_FindNextFileW(w32_handle h, void *data);
+KIMI_WINAPI w32_bool shim_FindClose(w32_handle h);
+KIMI_WINAPI w32_bool shim_GetFileTime(w32_handle h, void *creation, void *access,
+                                      void *write_time);
+KIMI_WINAPI w32_dword shim_GetFullPathNameW(const uint16_t *path, w32_dword cap,
+                                            uint16_t *buf, uint16_t **file_part);
 KIMI_WINAPI w32_bool shim_VirtualProtect(void *addr, w32_size size, w32_dword prot, w32_dword *old);
 KIMI_WINAPI w32_size shim_VirtualQuery(const void *addr, void *info, w32_size len);
 KIMI_WINAPI w32_bool shim_IsDBCSLeadByteEx(w32_dword cp, uint8_t ch);
@@ -606,5 +672,57 @@ KIMI_WINAPI int64_t shim__atoi64(const char *s);
 KIMI_WINAPI double shim_atof(const char *s);
 KIMI_WINAPI int32_t shim_toupper(int32_t ch);
 KIMI_WINAPI int32_t shim_tolower(int32_t ch);
+
+/* ws2 - Winsock 2 on top of the host's BSD sockets. */
+KIMI_WINAPI int32_t shim_ws2_WSAStartup(w32_word requested, void *data);
+KIMI_WINAPI int32_t shim_ws2_WSACleanup(void);
+KIMI_WINAPI int32_t shim_ws2_WSAGetLastError(void);
+KIMI_WINAPI void shim_ws2_WSASetLastError(int32_t err);
+KIMI_WINAPI w32_handle shim_ws2_socket(int32_t af, int32_t type, int32_t proto);
+KIMI_WINAPI int32_t shim_ws2_bind(w32_handle s, const void *addr, int32_t len);
+KIMI_WINAPI int32_t shim_ws2_connect(w32_handle s, const void *addr, int32_t len);
+KIMI_WINAPI int32_t shim_ws2_listen(w32_handle s, int32_t backlog);
+KIMI_WINAPI w32_handle shim_ws2_accept(w32_handle s, void *addr, int32_t *len);
+KIMI_WINAPI int32_t shim_ws2_send(w32_handle s, const void *buf, int32_t len, int32_t flags);
+KIMI_WINAPI int32_t shim_ws2_recv(w32_handle s, void *buf, int32_t len, int32_t flags);
+KIMI_WINAPI int32_t shim_ws2_sendto(w32_handle s, const void *buf, int32_t len,
+                                    int32_t flags, const void *to, int32_t tolen);
+KIMI_WINAPI int32_t shim_ws2_recvfrom(w32_handle s, void *buf, int32_t len,
+                                      int32_t flags, void *from, int32_t *fromlen);
+KIMI_WINAPI int32_t shim_ws2_shutdown(w32_handle s, int32_t how);
+KIMI_WINAPI int32_t shim_ws2_closesocket(w32_handle s);
+KIMI_WINAPI int32_t shim_ws2_getsockname(w32_handle s, void *addr, int32_t *len);
+KIMI_WINAPI int32_t shim_ws2_getpeername(w32_handle s, void *addr, int32_t *len);
+KIMI_WINAPI int32_t shim_ws2_getsockopt(w32_handle s, int32_t level, int32_t opt,
+                                        void *val, int32_t *len);
+KIMI_WINAPI int32_t shim_ws2_setsockopt(w32_handle s, int32_t level, int32_t opt,
+                                        const void *val, int32_t len);
+KIMI_WINAPI int32_t shim_ws2_ioctlsocket(w32_handle s, int32_t cmd, w32_ulong *argp);
+KIMI_WINAPI int32_t shim_ws2_select(int32_t nfds, void *readfds, void *writefds,
+                                    void *exceptfds, const void *timeout);
+KIMI_WINAPI int32_t shim_ws2_gethostname(char *name, int32_t len);
+KIMI_WINAPI w32_word shim_ws2_htons(w32_word v);
+KIMI_WINAPI w32_word shim_ws2_ntohs(w32_word v);
+KIMI_WINAPI w32_ulong shim_ws2_htonl(w32_ulong v);
+KIMI_WINAPI w32_ulong shim_ws2_ntohl(w32_ulong v);
+KIMI_WINAPI w32_ulong shim_ws2_inet_addr(const char *cp);
+KIMI_WINAPI char *shim_ws2_inet_ntoa(w32_ulong in);
+KIMI_WINAPI int32_t shim_ws2_getaddrinfo(const char *node, const char *service,
+                                         const void *hints, void **res);
+KIMI_WINAPI void shim_ws2_freeaddrinfo(void *res);
+KIMI_WINAPI w32_handle shim_ws2_WSACreateEvent(void);
+KIMI_WINAPI w32_bool shim_ws2_WSACloseEvent(w32_handle ev);
+KIMI_WINAPI w32_bool shim_ws2_WSAResetEvent(w32_handle ev);
+KIMI_WINAPI int32_t shim_ws2_WSAEventSelect(w32_handle s, w32_handle ev, int32_t mask);
+KIMI_WINAPI int32_t shim_ws2_WSAEnumNetworkEvents(w32_handle s, w32_handle ev, void *ne);
+KIMI_WINAPI w32_dword shim_ws2_WSAWaitForMultipleEvents(w32_dword count,
+                                                        const w32_handle *events,
+                                                        w32_bool wait_all,
+                                                        w32_dword timeout,
+                                                        w32_bool alertable);
+KIMI_WINAPI int32_t shim_ws2_WSAIoctl(w32_handle s, w32_dword code, void *inbuf,
+                                      w32_dword inlen, void *outbuf, w32_dword outlen,
+                                      w32_dword *bytes, void *ov, void *cb);
+KIMI_WINAPI w32_bool shim_ws2___WSAFDIsSet(w32_handle s, void *set);
 
 #endif /* KIMI_WIN32_SHIMS_H */

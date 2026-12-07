@@ -172,6 +172,7 @@ typedef struct kimi_w32_ctx {
     w32_handle process_heap;
     w32_handle console_out;
     uint32_t last_error;
+    uint32_t wsa_last_error; /* Winsock error state, set by ws2 shims */
     uint32_t pid;
     uint32_t tid;
     int tty; /* out is a terminal (affects nothing today, kept for shims) */
@@ -321,6 +322,11 @@ uint16_t *kimi_guest_cmdline_w(kimi_w32_ctx *c);
 /* Per-DLL attach hooks, the moral equivalent of DllMain(DLL_PROCESS_ATTACH). */
 void kimi_kernel32_attach(kimi_w32_ctx *c);
 void kimi_msvcrt_attach(kimi_w32_ctx *c);
+void kimi_ws2_attach(kimi_w32_ctx *c);
+
+/* Close every host socket/event the ws2 shim still owns.  Called when the
+ * guest process is torn down; winsock objects must not outlive a run. */
+void kimi_ws2_term(kimi_w32_ctx *c);
 
 /* Enter the image at its entry point on the guest stack.  Returns the value
  * left in rax, or -1 after a longjmp (check c->jump_reason). */

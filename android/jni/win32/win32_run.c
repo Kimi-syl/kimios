@@ -113,6 +113,10 @@ done:
         fflush(c->out);
     if (rc < 0 && err && errlen && !err[0])
         snprintf(err, errlen, "%s\n", kimi_win32_strerror(rc));
+    /* Winsock fds/events live in the host, not the guest address space, so
+     * they are not covered by process teardown; close them here even when
+     * the load failed before the guest ever ran. */
+    kimi_ws2_term(c);
     kimi_process_teardown(c);
     kimi_env_free();
     free(full);

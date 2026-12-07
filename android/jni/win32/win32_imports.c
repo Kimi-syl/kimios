@@ -14,8 +14,10 @@
 #include <string.h>
 
 #define X(mod, name, fn) {#mod, #name, (void *)(fn), 0},
-const kimi_shim kimi_shims[] = {KIMI_W32_SHIMS(X)};
+#define O(mod, ord, name, fn) {#mod, #name, (void *)(fn), (uint16_t)(ord)},
+const kimi_shim kimi_shims[] = {KIMI_W32_SHIMS(X) KIMI_W32_ORDINALS(O)};
 #undef X
+#undef O
 
 const size_t kimi_shim_count = sizeof(kimi_shims) / sizeof(kimi_shims[0]);
 
@@ -75,29 +77,29 @@ int kimi_module_key(const char *dll_name, char *out, size_t cap)
      * Modern MSVC binaries never import kernel32/ucrtbase directly: the
      * linker emits API-set names such as `api-ms-win-core-file-l1-1-0.dll`
      * or `api-ms-win-crt-stdio-l1-1-0.dll`.  Wine resolves an API set to the
-     * real module that implements it; we only implement the kernel32 and UCRT
-     * surfaces, so fold every `api-ms-win-core-*` set onto kernel32 and every
-     * `api-ms-win-crt-*` set onto ucrt.  A symbol that turns out not to exist
-     * is reported by name by the missing-import list, which is far more
-     * useful than refusing the whole image at load time. */
-    if (strncmp(out, "api-ms-win-crt", 14) == 0)
+     * real module that implements it; we only implement the kernel32, UCRT
+     * and ws2 surfaces, so fold `api-ms-win-core-winsock-*` and ws2_32 onto
+     * ws2, every other `api-ms-win-core-*` set onto kernel32 and every
+     * `api-ms-win-crt-*` set onto ucrt.  The winsock test comes first because
+     * api-ms-win-core-winsock-* is also api-ms-win-core*.
+     *
+     * Every other module is left alone: folding, say, user32 onto kernel32
+     * would only rename the missing imports and lie about which DLL is
+     * needed.  The missing list below names the real module instead. */
+    if (strncmp(out, "api-ms-win-core-winsock", 23) == 0 ||
+        strcmp(out, "ws2_32") == 0 || strcmp(out, "wsock32") == 0)
+        strcpy(out, "ws2");
+    else if (strncmp(out, "api-ms-win-crt", 14) == 0)
         strcpy(out, "ucrt");
     else if (strncmp(out, "api-ms-win-core", 15) == 0)
         strcpy(out, "kernel32");
     else if (strcmp(out, "ucrtbase") == 0)
         strcpy(out, "ucrt");
-    else if (strcmp(out, "kernelbase") == 0 || strcmp(out, "ntdll") == 0 ||
-             strcmp(out, "ws2_32") == 0 || strcmp(out, "secur32") == 0 ||
-             strcmp(out, "sspicli") == 0 || strcmp(out, "crypt32") == 0 ||
-             strcmp(out, "bcrypt") == 0 || strcmp(out, "advapi32") == 0 ||
-             strcmp(out, "iphlpapi") == 0 || strcmp(out, "user32") == 0 ||
-             strcmp(out, "ole32") == 0 || strcmp(out, "shell32") == 0 ||
-             strcmp(out, "psapi") == 0 || strcmp(out, "shlwapi") == 0 ||
-             strcmp(out, "vcruntime140") == 0 || strcmp(out, "msvcp140") == 0)
+    else if (strcmp(out, "kernelbase") == 0)
         strcpy(out, "kernel32");
 
     if (strcmp(out, "kernel32") == 0 || strcmp(out, "msvcrt") == 0 ||
-        strcmp(out, "ucrt") == 0)
+        strcmp(out, "ucrt") == 0 || strcmp(out, "ws2") == 0)
         return 0;
     return -1;
 }
@@ -180,7 +182,7 @@ int kimi_import_resolve(kimi_w32_ctx *c, kimi_pe_image *img)
         kimi_module_key(dll_name, key, sizeof(key));
 
         if (strcmp(key, "kernel32") != 0 && strcmp(key, "msvcrt") != 0 &&
-            strcmp(key, "ucrt") != 0) {
+            strcmp(key, "ucrt") != 0 && strcmp(key, "ws2") != 0) {
             /* Report every module the image needs in one pass instead of
              * dying on the first: a diagnostic that only names one missing
              * DLL per build/run cycle is useless.  The `!*` suffix marks the
@@ -255,7 +257,7 @@ int kimi_import_attach(kimi_w32_ctx *c, kimi_pe_image *img)
 {
     const uint8_t *desc;
     size_t i, remaining;
-    char seen[8][64];
+    char seen[16][64];
     int nseen = 0;
 
     if (img->dir_count <= DIR_IMPORT || img->dirs[DIR_IMPORT].rva == 0)
@@ -293,13 +295,15 @@ int kimi_import_attach(kimi_w32_ctx *c, kimi_pe_image *img)
         }
         if (already)
             continue;
-        if (nseen < 8)
+        if (nseen < 16)
             strcpy(seen[nseen++], key);
 
         if (strcmp(key, "kernel32") == 0)
             kimi_kernel32_attach(c);
         else if (strcmp(key, "msvcrt") == 0 || strcmp(key, "ucrt") == 0)
             kimi_msvcrt_attach(c);
+        else if (strcmp(key, "ws2") == 0)
+            kimi_ws2_attach(c);
     }
     return 0;
 }

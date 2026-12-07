@@ -2,16 +2,17 @@
 
 KimiOS can run real Windows console programs. A PE32+ x86_64 image is mapped
 into the KimiOS process, its imports are resolved against a kernel32/msvcrt/UCRT
-shim, a TEB/PEB and a Windows command line are synthesized, and the image entry
-point (the MinGW or MSVC CRT startup) is called directly on the host CPU. On an
-x86_64 Android build this is the same "map and jump" trick already used for musl
-ELF binaries; no emulation is involved.
+and ws2_32 shim, a TEB/PEB and a Windows command line are synthesized, and the
+image entry point (the MinGW or MSVC CRT startup) is called directly on the host
+CPU. On an x86_64 Android build this is the same "map and jump" trick already
+used for musl ELF binaries; no emulation is involved.
 
 Status: the loader and shims run every fixture in `tools/win32/fixtures`
-correctly on an x86_64 Linux host (39/39 checks), including relocatable images
+correctly on an x86_64 Linux host (49/49 checks), including relocatable images
 loaded away from their preferred base, CRT startup with real `argc`/`argv`,
-environment inheritance, file I/O, guest crashes contained by the loader, and
-clear failures for images that import unsupported DLLs or exports.
+environment inheritance, file I/O, directory enumeration, loopback TCP through
+winsock, `getaddrinfo`, guest crashes contained by the loader, and clear
+failures for images that import unsupported DLLs or exports.
 
 Not a security boundary. Guest code executes in-process with the app's
 privileges. The pointer validation described below catches accidental bad
@@ -28,6 +29,7 @@ pointers and malformed images; it does not stop hostile code.
 | `android/jni/win32/win32_imports.c` | Import directory walk, name/ordinal resolution, module folding, missing-import diagnostics. |
 | `android/jni/win32/win32_process.c` | Guest stack, TEB, PEB, LDR, process parameters, TLS block, signal containment, the jump into guest code. |
 | `android/jni/win32/win32_kernel32.c` | kernel32 shims plus the guest heap (`kimi_heap_*`). |
+| `android/jni/win32/win32_ws2.c` | ws2_32 (winsock) shims: sockets over host BSD sockets, select, WSA event objects, `getaddrinfo`, byte order. |
 | `android/jni/win32/win32_msvcrt.c` | FILE\* emulation, stdio, CRT startup (`__getmainargs`, `_initterm`, `exit`), malloc, string helpers. |
 | `android/jni/win32/win32_printf.c` | Variadic ABI stubs and the `printf` family formatter. |
 | `android/jni/win32/win32_shims.h` | The shim table (`KIMI_W32_SHIMS(X)`) and every `shim_*` prototype. |
@@ -96,14 +98,21 @@ pointers cheaply and so `VirtualFree(MEM_RELEASE)` can find the mapping again.
 
 The import directory is walked descriptor by descriptor. Module names are folded
 case-insensitively: `kernel32.dll` and `kernelbase.dll` -> `kernel32`,
-`msvcrt.dll` -> `msvcrt`, `ucrtbase.dll` and every `api-ms-win-crt-*` -> `ucrt`.
-Any other module is refused immediately with a one-line diagnostic naming the
-module and listing what is provided.
+`msvcrt.dll` -> `msvcrt`, `ucrtbase.dll` and every `api-ms-win-crt-*` -> `ucrt`,
+`ws2_32.dll`/`wsock32.dll` and every `api-ms-win-core-winsock-*` -> `ws2`.
+Unrelated DLLs are deliberately *not* folded: a program that imports `user32`,
+`crypt32` or `bcrypt` is reported as needing that DLL instead of being handed a
+kernel32 stand-in that cannot honour the call.
+
+Resolution is one pass: a missing module does not stop the walk. Every module
+and every symbol the image needs is collected first, then the loader fails once
+with `KIMI_W32_ERR_IMPORT` and a diagnostic that names all of them (up to 48
+entries, plus a count of the rest), so a single run reveals the whole gap
+instead of only the first missing import.
 
 Each thunk is resolved by name (case-sensitive, like Windows) or by ordinal
 (`IMAGE_ORDINAL_FLAG64`, looked up in the shim's ordinal table). The IAT slot is
-patched with the shim address. If anything is missing, the loader collects up to
-48 names and fails with `KIMI_W32_ERR_IMPORT` and a message like:
+patched with the shim address. If anything is missing, the message looks like:
 
 ```
 3 unresolved imports (kernel32.dll!CreateProcessA, msvcrt.dll!__p__environ, ...):
@@ -178,19 +187,31 @@ The same window is what a guest's own `va_list` points at, so
 
 ## kernel32 shims
 
-Handles: `GetStdHandle` returns `-10/-11/-12` for stdin/stdout/stderr; real
-file and heap handles are guest-mapped descriptors validated by magic and pointer
-check.
+Handles: `GetStdHandle` returns the handles recorded in the process context
+(initially `-10/-11/-12`); `SetStdHandle` replaces one of them and
+`GetStdHandle` reflects the change, so a guest can redirect its own stdout.
+Real file, find and heap handles are guest-mapped descriptors validated by magic
+and pointer check.
 
 * Console: `WriteFile`, `WriteConsoleA/W`, `ReadFile`, `ReadConsoleA`,
   `GetConsoleMode`, `SetConsoleMode`, `GetConsoleOutputCP`, `SetConsoleOutputCP`,
   `GetFileType`, `FlushFileBuffers`, `SetConsoleCtrlHandler` (no-op),
+  `GetConsoleScreenBufferInfo` (always fails with
+  `ERROR_INVALID_HANDLE` - stdout is a redirected file, not a console, and
+  callers such as `curl` correctly fall back to plain writes),
   `OutputDebugStringA`, `GetStartupInfoA/W`.
 * Files: `CreateFileA/W`, `CloseHandle`, `SetFilePointer(Ex)`, `GetFileSize(Ex)`,
   `SetEndOfFile`, `DeleteFileA/W`, `MoveFileA`, `CopyFileA`, `CreateDirectoryA`,
   `RemoveDirectoryA`, `GetCurrentDirectoryA`, `SetCurrentDirectoryA`,
-  `GetFileAttributesA`, `GetFullPathNameA`. `CONOUT$`/`CON` map to the console,
-  `NUL` to `/dev/null`, everything else through the drive-letter/path mapper.
+  `GetFileAttributesA`, `GetFullPathNameA/W`,
+  `FindFirstFileW`/`FindNextFileW`/`FindClose` (real host directory enumeration
+  filling `WIN32_FIND_DATAW`, case-insensitive `*`/`?` matching, `"."`/`".."`
+  skipped, `ERROR_FILE_NOT_FOUND` when nothing matches),
+  `GetFileTime` (host `st_ctime`/`st_atime`/`st_mtime` as FILETIMEs),
+  `SearchPathW` (guest cwd first, then the explicit path argument or host
+  `PATH`, appending the extension only when the name has none).
+  `CONOUT$`/`CON` map to the console, `NUL` to `/dev/null`, everything else
+  through the drive-letter/path mapper.
 * Process: `ExitProcess`, `TerminateProcess`,
   `GetCurrentProcess`, `GetCurrentThread`, `GetCurrentProcessId`,
   `GetCurrentThreadId`, `GetLastError`/`SetLastError`, `IsDebuggerPresent`,
@@ -213,7 +234,8 @@ check.
   `RaiseException`.
 
 `GetProcAddress` only knows the shim table and the three synthetic module
-handles; `LoadLibraryA` does not load guest DLLs, it only maps module names to
+handles that `GetModuleHandle`/`LoadLibraryA` can return (kernel32, msvcrt,
+ucrt); `LoadLibraryA` does not load guest DLLs, it only maps module names to
 those handles.
 
 ## msvcrt / UCRT shims
@@ -258,6 +280,79 @@ both end up in one captured file, in order.
 Semantics are Windows's, not the host's: `long` is 32-bit, `wchar_t` is 16-bit,
 `%s` in the wide `wprintf` family is wide, text files are opened in binary
 translation-free mode, and the CRT's `errno` lives in a guest-visible int.
+
+## ws2_32 shims
+
+Winsock lives in its own module, `win32_ws2.c`, and is registered in the shim
+table under the key `ws2`. `ws2_32.dll`, `wsock32.dll` and every
+`api-ms-win-core-winsock-*` API set fold onto it in `kimi_module_key`; winsock
+symbols are never added to the kernel32 table. Both name and ordinal lookups
+work.
+
+Ordinal table (the real export ordinals of Microsoft's `ws2_32.dll`; the API-set
+names are aliases for the same functions):
+
+| Ordinal | Function | Ordinal | Function |
+| --- | --- | --- | --- |
+| 1 | `accept` | 13 | `listen` |
+| 2 | `bind` | 14 | `ntohl` |
+| 3 | `closesocket` | 15 | `ntohs` |
+| 4 | `connect` | 16 | `recv` |
+| 5 | `getpeername` | 17 | `recvfrom` |
+| 6 | `getsockname` | 18 | `select` |
+| 7 | `getsockopt` | 19 | `send` |
+| 8 | `htonl` | 20 | `sendto` |
+| 9 | `htons` | 21 | `setsockopt` |
+| 10 | `ioctlsocket` | 22 | `shutdown` |
+| 11 | `inet_addr` | 23 | `socket` |
+| 12 | `inet_ntoa` | 57 | `gethostname` |
+
+plus 111 `WSAGetLastError`, 112 `WSASetLastError`, 115 `WSAStartup`,
+116 `WSACleanup`, 151 `__WSAFDIsSet`. `WSAIoctl`, `WSAEnumNetworkEvents`,
+`WSAWaitForMultipleEvents`, `WSAResetEvent`, `WSAEventSelect`, `WSACreateEvent`,
+`WSACloseEvent`, `getaddrinfo` and `freeaddrinfo` are name-only imports (they do
+not have ordinals in the real DLL's low range).
+
+Sockets are opaque 64-bit handles (`WS2_SOCK_BASE + slot`) mapped to host BSD
+file descriptors; guest code never sees a host fd, and `kimi_ptr_ok` never has to
+accept one. `WSAStartup` refcounts and fills a genuine 408-byte `WSADATA`
+(`wVersion`, `wHighVersion`, description, status, `iMaxSockets`, `iMaxUdpDg`,
+`lpVendorInfo`); socket calls before startup fail with
+`WSANOTINITIALISED`. `AF_INET`/`AF_INET6`, `SOCK_STREAM`/`SOCK_DGRAM`, bind,
+listen, accept, connect, send/recv/sendto/recvfrom, shutdown, closesocket,
+getsockname/getpeername, `htons`/`htonl`/`ntohs`/`ntohl`, `inet_addr`/
+`inet_ntoa` and `gethostname` are real host calls; `connect` that would block
+returns `WSAEWOULDBLOCK` and later reports writability through
+`select`/`WSAEventSelect`.
+
+`select` copies the Windows `fd_set` layout (`u_int fd_count`, padding, then
+`SOCKET fd_array[]`) and polls `POLLIN`/`POLLOUT`, reporting `POLLERR`/`POLLHUP`
+in the read set. `ioctlsocket` answers `FIONBIO` and `FIONREAD`; anything else
+returns `WSAENOTSUP`. `getsockopt`/`setsockopt` handle `SO_ERROR`,
+`SO_REUSEADDR`, `SO_KEEPALIVE`, `SO_BROADCAST`, `SO_SNDBUF`, `SO_RCVBUF`,
+`SO_TYPE` and `TCP_NODELAY`; unsupported *gets* fail with `WSAENOPROTOOPT` and
+unsupported *sets* are accepted as no-ops, which is what callers expect from a
+tuning option the host ignores.
+
+`WSAEventSelect`/`WSACreateEvent`/`WSAResetEvent`/`WSAEnumNetworkEvents`/
+`WSAWaitForMultipleEvents` use real event objects backed by non-blocking pipes,
+not staged success: `WSAEnumNetworkEvents` polls the socket without blocking,
+fills `NETWORK_EVENTS` (`lNetworkEvents`, `iErrorCode[FD_*_BIT]`), records
+connect completion once, and drains the event; `WSAWaitForMultipleEvents` polls
+the pipes and returns `WAIT_OBJECT_0 + index`, `WAIT_TIMEOUT` (258) or
+`WSA_INVALID_HANDLE`. `WSAIoctl` answers only `FIONREAD`/`FIONBIO` and returns
+`WSAENOTSUP` for every other control code, so a caller sees an honest failure
+instead of a fake success that makes it spin.
+
+`getaddrinfo`/`freeaddrinfo` return the Windows `ADDRINFOA` layout (`ai_flags`,
+`ai_family`, `ai_socktype`, `ai_protocol`, 8-byte `ai_addrlen`, `ai_canonname`,
+`ai_addr`, `ai_next`) with `AF_INET`/`AF_INET6` sockaddrs, using the host
+resolver. Errors are mapped from `errno` to WSA codes (`WSAEWOULDBLOCK`,
+`WSAEINPROGRESS`, `WSAEALREADY`, `WSAENOTSOCK`, `WSAEADDRINUSE`,
+`WSAECONNRESET`, `WSAENOTCONN`, `WSAETIMEDOUT`, ...), stored per process in
+`kimi_w32_ctx.wsa_last_error`. `kimi_ws2_attach`/`kimi_ws2_term` bracket a guest
+run: sockets and event pipes are host resources, not guest memory, so they are
+closed even when the image fails to load.
 
 ## Error contract
 
@@ -345,12 +440,15 @@ tools/win32/run_host_tests.sh
 ```
 
 builds `bin/host` from the same core, cross builds the fixtures with
-`x86_64-w64-mingw32-gcc`, and asserts output plus exit codes for 16 test groups
-(39 checks) covering hello, hello with relocations, arguments, exit codes, guest
-files, kernel32 file APIs, raw `GetCommandLineA`/`WriteFile`, the printf
-formatter, CRT startup with `atexit` and `getenv`, heap/VirtualAlloc/time, a
-guest `SIGSEGV`, and both missing-import diagnostics. `KIMI_WIN32_BLOCK_BASE=1`
-forces the rebase path; `KIMI_WIN32_DEBUG=1` traces the loader.
+`x86_64-w64-mingw32-gcc`, and asserts output plus exit codes for 21 test groups
+(49 checks) covering hello, hello with relocations, arguments, exit codes, guest
+files, kernel32 file/console APIs, directory enumeration, raw
+`GetCommandLineA`/`WriteFile`, the printf formatter, CRT startup with `atexit`
+and `getenv`, heap/VirtualAlloc/time, a loopback TCP echo of 64 KiB across
+`send`/`recv`/`select`/`ioctlsocket`, `getaddrinfo`, a winsock import resolved
+purely by ordinal, `SetStdHandle`/`GetStdHandle`, a guest `SIGSEGV`, and both
+missing-import diagnostics. `KIMI_WIN32_BLOCK_BASE=1` forces the rebase path;
+`KIMI_WIN32_DEBUG=1` traces the loader.
 
 ## Limitations
 
@@ -360,8 +458,13 @@ forces the rebase path; `KIMI_WIN32_DEBUG=1` traces the loader.
   JIT; the loader returns `KIMI_W32_ERR_UNSUP` there instead of crashing.
 * One guest at a time: the loader keeps its state in a single process-wide
   context, so `kimi_win32_run` is not reentrant. Serialize calls from Java.
-* No guest DLL loading: imports must come from kernel32/msvcrt/UCRT, and
+* No guest DLL loading: imports must come from kernel32/msvcrt/UCRT/ws2, and
   `LoadLibraryA` only resolves those synthetic handles.
+* Winsock covers the blocking BSD-usable surface. There is no `WSAAsyncSelect`,
+  no overlapped I/O or completion ports, no `WSARecv`/`WSASend` scatter-gather,
+  no raw sockets and no IPv6 socket-option tuning beyond what the host passes
+  through; `WSAIoctl` returns `WSAENOTSUP` for anything except `FIONBIO` and
+  `FIONREAD`. `select` is limited to 64 sockets per set, like the Windows one.
 * No threads (`CreateThread`, `_beginthreadex` returns 0) and therefore no
   real synchronization primitives; critical sections are no-ops, which is safe
   only because the guest is single-threaded.

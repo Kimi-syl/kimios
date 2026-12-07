@@ -198,6 +198,33 @@ heapfree=1" "$out"
 check_contains "mem time" "tick=ok time=ok" "$out"
 check_contains "mem qpc" "qpc=ok" "$out"
 
+# 17. winsock loopback echo: socket/bind/listen/accept/connect, send/recv,
+#     select, ioctlsocket(FIONBIO/FIONREAD)
+out=$(run "$bin/ws2_echo.exe")
+check_rc "ws2_echo exit code" 0 $?
+check "ws2_echo output" "ws2 echo ok 65536" "$out"
+
+# 18. getaddrinfo returns a Windows ADDRINFOA
+out=$(run "$bin/ws2_gai.exe")
+check_rc "ws2_gai exit code" 0 $?
+check_contains "ws2_gai output" "gai ok family=2 port=80" "$out"
+
+# 19. FindFirstFileW/FindNextFileW/FindClose/GetFileTime/SearchPathW/
+#     GetFullPathNameW over the host filesystem
+out=$(run "$bin/find_files.exe")
+check_rc "find_files exit code" 0 $?
+check "find_files output" "find ok exe=2" "$out"
+
+# 20. SetStdHandle/GetStdHandle round trip
+out=$(run "$bin/std_handle.exe")
+check_rc "std_handle exit code" 0 $?
+check "std_handle output" "stdhandle ok" "$out"
+
+# 21. ws2_32 imports resolved by ordinal (#2 bind, #3 closesocket, #23 socket)
+out=$(run "$bin/ws2_ordinal.exe")
+check_rc "ws2_ordinal exit code" 0 $?
+check "ws2_ordinal output" "ordinal ok #2 #3 #23" "$out"
+
 echo
 echo "== $pass passed, $fail failed"
 rm -rf "$work"

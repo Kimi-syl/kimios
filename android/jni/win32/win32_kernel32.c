@@ -15,6 +15,8 @@
  * Anything else is invalid and makes the shim fail with ERROR_INVALID_HANDLE.
  */
 #define _GNU_SOURCE
+#include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -50,6 +52,8 @@
 #define H_HEAP_BASE       ((w32_handle)0x50000000)
 #define H_FILE_BASE       ((w32_handle)0x40000000)
 #define H_EVENT_BASE      ((w32_handle)0x10000000)
+#define H_FIND_BASE       ((w32_handle)0x30000000)
+#define H_FIND_SLOTS      16
 
 #define ERROR_SUCCESS            0
 #define ERROR_INVALID_FUNCTION   1
@@ -59,6 +63,7 @@
 #define ERROR_INVALID_HANDLE     6
 #define ERROR_NOT_ENOUGH_MEMORY  8
 #define ERROR_BAD_LENGTH         24
+#define ERROR_NO_MORE_FILES      18
 #define ERROR_WRITE_FAULT        29
 #define ERROR_READ_FAULT         30
 #define ERROR_FILE_EXISTS        80
@@ -90,6 +95,7 @@
 
 #define FILE_ATTRIBUTE_DIRECTORY 0x10
 #define FILE_ATTRIBUTE_NORMAL    0x80
+#define FILE_ATTRIBUTE_READONLY  0x01
 #define FILE_TYPE_CHAR           0x0002
 #define FILE_TYPE_DISK           0x0001
 
@@ -315,6 +321,253 @@ static void fill_systemtime(void *st, int local)
     p[14] = (uint8_t)tmv.tm_sec;
 }
 
+/* ------------------------------------------------- find file enumeration */
+
+static FILE *handle_stream(kimi_w32_ctx *c, w32_handle h, int *is_console);
+KIMI_WINAPI w32_bool shim_FindNextFileW(w32_handle h, void *data);
+
+typedef struct find_slot {
+    DIR *dir;
+    char pattern[512];
+    char host_dir[2048];
+} find_slot;
+
+static find_slot g_finds[H_FIND_SLOTS];
+
+static void put_u32(uint8_t *p, w32_dword v)
+{
+    p[0] = (uint8_t)(v & 0xFF);
+    p[1] = (uint8_t)((v >> 8) & 0xFF);
+    p[2] = (uint8_t)((v >> 16) & 0xFF);
+    p[3] = (uint8_t)((v >> 24) & 0xFF);
+}
+
+static uint64_t unix_to_filetime(time_t t)
+{
+    /* 100 ns ticks since 1601-01-01; Unix epoch offset 11644473600 s. */
+    return ((uint64_t)(int64_t)t + 11644473600ull) * 10000000ull;
+}
+
+static void put_filetime(uint8_t *p, time_t t)
+{
+    uint64_t ft = unix_to_filetime(t);
+
+    put_u32(p, (w32_dword)(ft & 0xFFFFFFFFu));
+    put_u32(p + 4, (w32_dword)(ft >> 32));
+}
+
+/* Case-insensitive Windows wildcard match, including the "*.*" == "*" quirk. */
+static int wild_match(const char *pat, const char *name)
+{
+    if (strcmp(pat, "*.*") == 0)
+        return 1;
+    while (*pat) {
+        if (*pat == '*') {
+            while (*pat == '*')
+                pat++;
+            if (!*pat)
+                return 1;
+            for (;;) {
+                if (wild_match(pat, name))
+                    return 1;
+                if (!*name)
+                    break;
+                name++;
+            }
+            return 0;
+        }
+        if (*pat == '?') {
+            if (!*name)
+                return 0;
+            pat++;
+            name++;
+            continue;
+        }
+        if (tolower((unsigned char)*pat) != tolower((unsigned char)*name))
+            return 0;
+        pat++;
+        name++;
+    }
+    return *name == '\0';
+}
+
+/* WIN32_FIND_DATAW is 592 bytes on x64 (all fields natural alignment). */
+static void fill_find_data(uint8_t *d, const char *name, const struct stat *st)
+{
+    uint16_t *uni = (uint16_t *)(void *)(d + 44);
+    size_t i;
+
+    memset(d, 0, 592);
+    put_u32(d + 0, S_ISDIR(st->st_mode) ? FILE_ATTRIBUTE_DIRECTORY
+                                        : (FILE_ATTRIBUTE_NORMAL |
+                                           ((st->st_mode & S_IWUSR) ? 0
+                                                                    : FILE_ATTRIBUTE_READONLY)));
+    put_filetime(d + 4, st->st_ctime);
+    put_filetime(d + 12, st->st_atime);
+    put_filetime(d + 20, st->st_mtime);
+    put_u32(d + 28, (w32_dword)((uint64_t)st->st_size >> 32));
+    put_u32(d + 32, (w32_dword)((uint64_t)st->st_size & 0xFFFFFFFFu));
+    for (i = 0; i + 1 < 260 && name[i]; i++)
+        uni[i] = (uint16_t)(unsigned char)name[i];
+    uni[i] = 0;
+}
+
+static find_slot *find_slot_for(w32_handle h)
+{
+    uintptr_t idx;
+
+    if (h < H_FIND_BASE || h >= H_FIND_BASE + H_FIND_SLOTS)
+        return NULL;
+    idx = (uintptr_t)(h - H_FIND_BASE);
+    if (!g_finds[idx].dir)
+        return NULL;
+    return &g_finds[idx];
+}
+
+static w32_bool find_close(w32_handle h)
+{
+    find_slot *s = find_slot_for(h);
+
+    if (!s)
+        return fail(CX(), ERROR_INVALID_HANDLE);
+    closedir(s->dir);
+    memset(s, 0, sizeof(*s));
+    return 1;
+}
+
+static void find_reset(void)
+{
+    size_t i;
+
+    for (i = 0; i < H_FIND_SLOTS; i++) {
+        if (g_finds[i].dir) {
+            closedir(g_finds[i].dir);
+            memset(&g_finds[i], 0, sizeof(g_finds[i]));
+        }
+    }
+}
+
+KIMI_WINAPI w32_handle shim_FindFirstFileW(const uint16_t *pattern, void *data)
+{
+    kimi_w32_ctx *c = CX();
+    char utf8[2048], host[2048];
+    const char *base;
+    char *slash;
+    size_t i;
+    DIR *dir;
+
+    if (!pattern || !kimi_ptr_ok(pattern, 2) || !data || !kimi_ptr_ok(data, 592))
+        return (fail(c, ERROR_INVALID_PARAMETER), W32_INVALID_HANDLE);
+    if (kimi_utf16_to_utf8(pattern, (size_t)-1, utf8, sizeof(utf8)) == (size_t)-1)
+        return (fail(c, ERROR_INVALID_PARAMETER), W32_INVALID_HANDLE);
+
+    base = utf8;
+    slash = strrchr(utf8, '\\');
+    if (slash)
+        base = slash + 1;
+    if (!*base)
+        return (fail(c, ERROR_FILE_NOT_FOUND), W32_INVALID_HANDLE);
+
+    for (i = 0; i < H_FIND_SLOTS; i++)
+        if (!g_finds[i].dir)
+            break;
+    if (i == H_FIND_SLOTS)
+        return (fail(c, ERROR_NOT_ENOUGH_MEMORY), W32_INVALID_HANDLE);
+
+    if (slash) {
+        size_t dlen = (size_t)(slash - utf8);
+
+        if (dlen >= sizeof(g_finds[i].host_dir))
+            dlen = sizeof(g_finds[i].host_dir) - 1;
+        memcpy(g_finds[i].host_dir, utf8, dlen);
+        g_finds[i].host_dir[dlen] = '\0';
+    } else {
+        strcpy(g_finds[i].host_dir, ".");
+    }
+    snprintf(g_finds[i].pattern, sizeof(g_finds[i].pattern), "%.511s", base);
+
+    if (kimi_host_path(g_finds[i].host_dir, host, sizeof(host)) != 0)
+        return (fail(c, ERROR_PATH_NOT_FOUND), W32_INVALID_HANDLE);
+    dir = opendir(host);
+    if (!dir)
+        return (fail(c, errno_to_win(errno)), W32_INVALID_HANDLE);
+    g_finds[i].dir = dir;
+    if (!shim_FindNextFileW(H_FIND_BASE + (w32_handle)i, data)) {
+        w32_dword err = c->last_error;
+
+        closedir(dir);
+        memset(&g_finds[i], 0, sizeof(g_finds[i]));
+        /* Windows reports "no matching file" (not "no more files") here. */
+        if (err == ERROR_NO_MORE_FILES)
+            err = ERROR_FILE_NOT_FOUND;
+        return (fail(c, err), W32_INVALID_HANDLE);
+    }
+    return H_FIND_BASE + (w32_handle)i;
+}
+
+KIMI_WINAPI w32_bool shim_FindNextFileW(w32_handle h, void *data)
+{
+    kimi_w32_ctx *c = CX();
+    find_slot *s = find_slot_for(h);
+    struct dirent *de;
+
+    if (!s)
+        return fail(c, ERROR_INVALID_HANDLE);
+    if (!data || !kimi_ptr_ok(data, 592))
+        return fail(c, ERROR_INVALID_PARAMETER);
+    while ((de = readdir(s->dir)) != NULL) {
+        char full[4096];
+        struct stat st;
+
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
+            continue;
+        if (!wild_match(s->pattern, de->d_name))
+            continue;
+        snprintf(full, sizeof(full), "%s/%s", s->host_dir, de->d_name);
+        if (stat(full, &st) != 0)
+            continue;
+        fill_find_data((uint8_t *)data, de->d_name, &st);
+        return 1;
+    }
+    return fail(c, ERROR_NO_MORE_FILES);
+}
+
+KIMI_WINAPI w32_bool shim_FindClose(w32_handle h)
+{
+    return find_close(h);
+}
+
+KIMI_WINAPI w32_bool shim_GetFileTime(w32_handle h, void *creation, void *access,
+                                      void *write_time)
+{
+    kimi_w32_ctx *c = CX();
+    FILE *fp;
+    struct stat st;
+    int cons = 0;
+
+    fp = handle_stream(c, h, &cons);
+    if (!fp)
+        return fail(c, ERROR_INVALID_HANDLE);
+    if (cons || fstat(fileno(fp), &st) != 0)
+        return fail(c, ERROR_INVALID_HANDLE);
+    if (creation) {
+        if (!kimi_ptr_ok(creation, 8))
+            return fail(c, ERROR_INVALID_PARAMETER);
+        put_filetime((uint8_t *)creation, st.st_ctime);
+    }
+    if (access) {
+        if (!kimi_ptr_ok(access, 8))
+            return fail(c, ERROR_INVALID_PARAMETER);
+        put_filetime((uint8_t *)access, st.st_atime);
+    }
+    if (write_time) {
+        if (!kimi_ptr_ok(write_time, 8))
+            return fail(c, ERROR_INVALID_PARAMETER);
+        put_filetime((uint8_t *)write_time, st.st_mtime);
+    }
+    return 1;
+}
+
 /* ---------------------------------------------------------- files/streams */
 
 KIMI_WINAPI w32_handle shim_GetStdHandle(w32_dword n)
@@ -322,13 +575,47 @@ KIMI_WINAPI w32_handle shim_GetStdHandle(w32_dword n)
     kimi_w32_ctx *c = CX();
 
     switch (n) {
-    case (w32_dword)-10: return W32_STD_INPUT_HANDLE;
-    case (w32_dword)-11: return W32_STD_OUTPUT_HANDLE;
-    case (w32_dword)-12: return W32_STD_ERROR_HANDLE;
+    case (w32_dword)-10:
+        return c->std_in ? c->std_in : W32_STD_INPUT_HANDLE;
+    case (w32_dword)-11:
+        return c->std_out ? c->std_out : W32_STD_OUTPUT_HANDLE;
+    case (w32_dword)-12:
+        return c->std_err ? c->std_err : W32_STD_ERROR_HANDLE;
     default:
         fail(c, ERROR_INVALID_HANDLE);
         return W32_INVALID_HANDLE;
     }
+}
+
+KIMI_WINAPI w32_bool shim_SetStdHandle(w32_dword which, w32_handle h)
+{
+    kimi_w32_ctx *c = CX();
+
+    switch (which) {
+    case (w32_dword)-10:
+        c->std_in = h;
+        return 1;
+    case (w32_dword)-11:
+        c->std_out = h;
+        return 1;
+    case (w32_dword)-12:
+        c->std_err = h;
+        return 1;
+    default:
+        return fail(c, ERROR_INVALID_HANDLE);
+    }
+}
+
+/* There is no console under the compat layer: stdout may be a pipe, a file or
+ * the app log.  Reporting "not a console" is the truthful answer, and callers
+ * such as curl degrade to non-console output instead of spinning. */
+KIMI_WINAPI w32_bool shim_GetConsoleScreenBufferInfo(w32_handle h, void *info)
+{
+    kimi_w32_ctx *c = CX();
+
+    (void)h;
+    (void)info;
+    return fail(c, ERROR_INVALID_HANDLE);
 }
 
 /* Translate a Windows path to a host path, resolving special console names.
@@ -605,6 +892,8 @@ KIMI_WINAPI w32_bool shim_CloseHandle(w32_handle h)
         return 1;
     if ((uintptr_t)h >= H_EVENT_BASE && (uintptr_t)h < H_EVENT_BASE + 0x100000)
         return 1;
+    if ((uintptr_t)h >= H_FIND_BASE && (uintptr_t)h < H_FIND_BASE + H_FIND_SLOTS)
+        return find_close(h);
     return fail(c, ERROR_INVALID_HANDLE);
 }
 
@@ -889,15 +1178,14 @@ KIMI_WINAPI w32_dword shim_GetFileAttributesA(const char *path)
     return S_ISDIR(st.st_mode) ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
 }
 
-KIMI_WINAPI w32_dword shim_GetFullPathNameA(const char *path, w32_dword cap, char *buf,
-                                            char **file_part)
+/* Normalise a Windows path to an absolute drive-letter form without touching
+ * guest pointers, so the A and W variants can share it. */
+static int win_full_path(const char *win, char *out, size_t cap)
 {
-    kimi_w32_ctx *c = CX();
-    char host[2048], abs_path[4096], win[4200];
-    size_t n;
+    char host[2048], abs_path[4096];
 
-    if (path_buf(path, host, sizeof(host)) != 0)
-        return (fail(c, ERROR_INVALID_PARAMETER), 0);
+    if (!win || kimi_host_path(win, host, sizeof(host)) != 0)
+        return -1;
     if (realpath(host, abs_path) == NULL) {
         if (host[0] == '/') {
             snprintf(abs_path, sizeof(abs_path), "%s", host);
@@ -909,7 +1197,21 @@ KIMI_WINAPI w32_dword shim_GetFullPathNameA(const char *path, w32_dword cap, cha
             snprintf(abs_path, sizeof(abs_path), "%s/%s", cwd, host);
         }
     }
-    kimi_win_path(abs_path, win, sizeof(win));
+    kimi_win_path(abs_path, out, cap);
+    return 0;
+}
+
+KIMI_WINAPI w32_dword shim_GetFullPathNameA(const char *path, w32_dword cap, char *buf,
+                                            char **file_part)
+{
+    kimi_w32_ctx *c = CX();
+    char win[4200];
+    size_t n;
+
+    if (!path || !kimi_ptr_ok(path, 1))
+        return (fail(c, ERROR_INVALID_PARAMETER), 0);
+    if (win_full_path(path, win, sizeof(win)) != 0)
+        return (fail(c, ERROR_INVALID_PARAMETER), 0);
     n = strlen(win);
     if (!buf || cap == 0)
         return (w32_dword)n + 1;
@@ -918,12 +1220,170 @@ KIMI_WINAPI w32_dword shim_GetFullPathNameA(const char *path, w32_dword cap, cha
     if (!kimi_ptr_ok(buf, cap))
         return (fail(c, ERROR_INVALID_PARAMETER), 0);
     copy_out(buf, cap, win);
-    if (file_part && kimi_ptr_ok(file_part, 8)) {
+    if (file_part && kimi_ptr_ok(file_part, sizeof(void *))) {
         char *slash = strrchr(buf, '\\');
 
         *file_part = slash ? slash + 1 : buf;
     }
     return (w32_dword)n;
+}
+
+KIMI_WINAPI w32_dword shim_GetFullPathNameW(const uint16_t *path, w32_dword cap,
+                                            uint16_t *buf, uint16_t **file_part)
+{
+    kimi_w32_ctx *c = CX();
+    char utf8_path[2048], win[4200];
+    size_t units, off = 0;
+    char *slash;
+
+    if (!path || !kimi_ptr_ok(path, 2))
+        return (fail(c, ERROR_INVALID_PARAMETER), 0);
+    if (kimi_utf16_to_utf8(path, (size_t)-1, utf8_path, sizeof(utf8_path)) == (size_t)-1)
+        return (fail(c, ERROR_INVALID_PARAMETER), 0);
+    if (win_full_path(utf8_path, win, sizeof(win)) != 0)
+        return (fail(c, ERROR_INVALID_PARAMETER), 0);
+    units = kimi_utf8_to_utf16(win, NULL, 0) + 1; /* includes the NUL */
+    if (!buf || cap == 0)
+        return (w32_dword)units;
+    if (!kimi_ptr_ok(buf, 2))
+        return (fail(c, ERROR_INVALID_PARAMETER), 0);
+    /* Windows returns the required size including the NUL and does not set an
+     * error when the buffer is too small; it truncates instead of failing. */
+    kimi_utf8_to_utf16(win, buf, cap);
+    slash = strrchr(win, '\\');
+    if (slash) {
+        char save = slash[1];
+
+        slash[1] = '\0';
+        off = kimi_utf8_to_utf16(win, NULL, 0);
+        slash[1] = save;
+    }
+    if (file_part && kimi_ptr_ok(file_part, sizeof(void *)) && off < cap)
+        *file_part = buf + off;
+    return (w32_dword)units;
+}
+
+/* strlcpy-style join that cannot be flagged as a truncating %s pair. */
+static void join2(char *out, size_t cap, const char *a, const char *b)
+{
+    size_t n = 0;
+
+    if (!cap)
+        return;
+    while (*a && n + 1 < cap)
+        out[n++] = *a++;
+    while (*b && n + 1 < cap)
+        out[n++] = *b++;
+    out[n] = '\0';
+}
+
+/* Try one directory (host path, "" = current directory) for a host-relative
+ * file name.  On success the normalised Windows path lands in `win`. */
+static int search_try_dir(const char *host_dir, const char *host_name, char *win,
+                          size_t cap)
+{
+    char cand[4096];
+    struct stat st;
+
+    if (!host_dir || !*host_dir)
+        snprintf(cand, sizeof(cand), "%s", host_name);
+    else if (host_name[0] == '/')
+        snprintf(cand, sizeof(cand), "%s", host_name);
+    else
+        snprintf(cand, sizeof(cand), "%s/%s", host_dir, host_name);
+    if (stat(cand, &st) != 0)
+        return 0;
+    return win_full_path(cand, win, cap) == 0;
+}
+
+KIMI_WINAPI w32_dword shim_SearchPathW(const uint16_t *path, const uint16_t *file,
+                                       const uint16_t *ext, w32_dword cap,
+                                       uint16_t *buf, uint16_t **file_part)
+{
+    kimi_w32_ctx *c = CX();
+    char name[2048], host_name[2048], ext8[256] = "";
+    char win[4200], dirs[4096];
+    char with_ext[2048];
+    const char *dir_list = NULL;
+    size_t units, off = 0;
+    char *slash;
+    int found = 0;
+
+    if (!file || !kimi_ptr_ok(file, 2))
+        return (fail(c, ERROR_INVALID_PARAMETER), 0);
+    if (kimi_utf16_to_utf8(file, (size_t)-1, name, sizeof(name)) == (size_t)-1)
+        return (fail(c, ERROR_INVALID_PARAMETER), 0);
+    if (kimi_host_path(name, host_name, sizeof(host_name)) != 0)
+        return (fail(c, ERROR_INVALID_PARAMETER), 0);
+    if (ext && kimi_ptr_ok(ext, 2) &&
+        kimi_utf16_to_utf8(ext, (size_t)-1, ext8, sizeof(ext8)) == (size_t)-1)
+        return (fail(c, ERROR_INVALID_PARAMETER), 0);
+
+    /* A file name without an extension gets the supplied one appended. */
+    slash = strrchr(host_name, '/');
+    slash = slash ? slash + 1 : host_name;
+    if (strchr(slash, '.'))
+        ext8[0] = '\0';
+    join2(with_ext, sizeof(with_ext), host_name, ext8);
+
+    found = search_try_dir("", host_name, win, sizeof(win));
+    if (!found && ext8[0])
+        found = search_try_dir("", with_ext, win, sizeof(win));
+
+    if (!found) {
+        if (path && kimi_ptr_ok(path, 2)) {
+            if (kimi_utf16_to_utf8(path, (size_t)-1, dirs, sizeof(dirs)) == (size_t)-1)
+                dirs[0] = '\0';
+            dir_list = dirs;
+        } else {
+            dir_list = getenv("PATH");
+            if (dir_list)
+                snprintf(dirs, sizeof(dirs), "%s", dir_list);
+            dir_list = dirs[0] ? dirs : NULL;
+        }
+    }
+
+    if (!found && dir_list) {
+        char *save = NULL;
+        char *tok = strtok_r((char *)dir_list, ";:", &save);
+
+        while (tok && !found) {
+            char host_dir[2048];
+
+            while (*tok == ' ')
+                tok++;
+            if (kimi_host_path(tok, host_dir, sizeof(host_dir)) != 0)
+                host_dir[0] = '\0';
+            if ((found = search_try_dir(host_dir, host_name, win, sizeof(win))))
+                break;
+            if (ext8[0])
+                found = search_try_dir(host_dir, with_ext, win, sizeof(win));
+            tok = strtok_r(NULL, ";:", &save);
+        }
+    }
+
+    if (!found)
+        return (fail(c, ERROR_FILE_NOT_FOUND), 0);
+
+    units = kimi_utf8_to_utf16(win, NULL, 0) + 1;
+    if (!buf || cap == 0)
+        return (w32_dword)units;
+    if (cap < units)
+        return (w32_dword)units; /* required size, no error */
+    if (!kimi_ptr_ok(buf, 2))
+        return (fail(c, ERROR_INVALID_PARAMETER), 0);
+    kimi_utf8_to_utf16(win, buf, cap);
+    slash = strrchr(win, '\\');
+    if (slash) {
+        char save = slash[1];
+
+        slash[1] = '\0';
+        off = kimi_utf8_to_utf16(win, NULL, 0);
+        slash[1] = save;
+    }
+    if (file_part && kimi_ptr_ok(file_part, sizeof(void *)) && off < cap)
+        *file_part = buf + off;
+    return (w32_dword)(units - 1);
 }
 
 /* ---------------------------------------------------- process / console */
@@ -1832,6 +2292,7 @@ KIMI_WINAPI w32_bool shim_SetConsoleOutputCP(w32_dword cp)
 
 void kimi_kernel32_attach(kimi_w32_ctx *c)
 {
+    find_reset();
     if (!c->process_heap)
         c->process_heap = g_next_heap++;
     if (!c->std_in)
