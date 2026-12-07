@@ -548,7 +548,7 @@ pub fn compute(dom: &Dom, sheet: &Sheet, styles: &mut Styles) {
 }
 
 /// Fold the legacy presentational attributes (`bgcolor`, `align`, `border`,
-/// `cellpadding`, percentage sizes — see [`crate::web::Node`]) into a style.
+/// `cellpadding`, percentage sizes ??see [`crate::web::Node`]) into a style.
 ///
 /// They are applied before the author cascade, which is what a browser does:
 /// a presentational hint loses to any real CSS declaration.
@@ -1219,6 +1219,11 @@ fn apply_val(s: &mut Style, prop: Prop, val: Val, base_fs: i16, vw: i32, vh: i32
         Prop::BorderColor => {
             if let Val::Color(c) = val {
                 s.border_color = c;
+            } else if let Val::Kw(k) = val {
+                if k == KW_TRANSPARENT || k == KW_NONE {
+                    // An invisible border: keep the reservation-free box.
+                    s.border = Edges::ZERO;
+                }
             }
         }
         Prop::BorderRadius => s.radius = clamp_range(len_px(val, fs, vw, vh).unwrap_or(0), 0, 4096),
@@ -1515,7 +1520,7 @@ fn compound_matches(
     node: &Node,
     tag: Tag,
     idv: Str,
-    classes: &[Str; 3],
+    classes: &[Str; 6],
     nclass: u8,
 ) -> bool {
     if tag != Tag::Other && node.tag != tag {
@@ -1524,7 +1529,7 @@ fn compound_matches(
     if !idv.is_empty() && !str_eq(dom, node.id, idv) {
         return false;
     }
-    let n = (nclass as usize).min(3);
+    let n = (nclass as usize).min(6);
     let mut k = 0usize;
     while k < n {
         let entry = dom.bytes(classes[k]);
@@ -1604,6 +1609,16 @@ fn pseudo_sel_matches(dom: &Dom, id: u16, node: &Node, tok: &[u8]) -> bool {
             e -= 1;
         }
         arg = &tok[a0..e];
+    }
+    if name.eq_ignore_ascii_case(b"where")
+        || name.eq_ignore_ascii_case(b"is")
+        || name.eq_ignore_ascii_case(b"matches")
+    {
+        // Functional selector lists: match when any argument compound matches.
+        return list_sel_matches(dom, id, node, arg);
+    }
+    if name.eq_ignore_ascii_case(b"has") {
+        return false;
     }
     if name.eq_ignore_ascii_case(b"link") || name.eq_ignore_ascii_case(b"any-link") {
         return node.tag == Tag::A && !node.href.is_empty();
@@ -1780,6 +1795,33 @@ fn simple_sel_matches(dom: &Dom, id: u16, node: &Node, t: &[u8]) -> bool {
         }
     }
     true
+}
+
+/// Selector-list argument of `:is()` / `:where()` / `:matches()`: matches when
+/// any comma-separated part matches the node.
+fn list_sel_matches(dom: &Dom, id: u16, node: &Node, arg: &[u8]) -> bool {
+    let mut s = 0usize;
+    let mut depth = 0i32;
+    let mut i = 0usize;
+    while i <= arg.len() {
+        let at_end = i == arg.len();
+        if !at_end {
+            match arg[i] {
+                b'(' | b'[' => depth += 1,
+                b')' | b']' => depth -= 1,
+                _ => {}
+            }
+        }
+        if at_end || (arg[i] == b',' && depth <= 0) {
+            let seg = trim_bytes(&arg[s..i]);
+            if !seg.is_empty() && simple_sel_matches(dom, id, node, seg) {
+                return true;
+            }
+            s = i + 1;
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Class presence without an arena `Str` (the argument is raw source bytes).
@@ -3212,7 +3254,10 @@ fn parse_declaration(name: &[u8], value: &[u8], spec: u16, order: u16, important
             }
         }
         Prop::BorderColor => {
-            if let Some(col) = parse_color_value(value) {
+            let t = trim_bytes(value);
+            if t.eq_ignore_ascii_case(b"transparent") {
+                c.offer(Prop::BorderColor, Val::Kw(KW_TRANSPARENT), spec, order);
+            } else if let Some(col) = parse_color_value(value) {
                 c.offer(Prop::BorderColor, Val::Color(col), spec, order);
             }
         }
@@ -3434,6 +3479,7 @@ fn parse_border(value: &[u8], spec: u16, order: u16, c: &mut Cascade) {
     let mut width: Option<Val> = None;
     let mut color: Option<u32> = None;
     let mut none = false;
+    let mut transparent = false;
     let mut i = 0usize;
     while let Some((s, e, next)) = next_token(value, i) {
         i = next;
@@ -3454,6 +3500,11 @@ fn parse_border(value: &[u8], spec: u16, order: u16, c: &mut Cascade) {
                 continue;
             }
         }
+        if tok.eq_ignore_ascii_case(b"transparent") {
+            color = Some(0);
+            transparent = true;
+            continue;
+        }
         if let Some(v) = parse_len(tok) {
             width = Some(v);
             continue;
@@ -3467,7 +3518,9 @@ fn parse_border(value: &[u8], spec: u16, order: u16, c: &mut Cascade) {
     } else if let Some(w) = width {
         c.offer(Prop::BorderWidth, w, spec, order);
     }
-    if let Some(col) = color {
+    if transparent {
+        c.offer(Prop::BorderColor, Val::Kw(KW_TRANSPARENT), spec, order);
+    } else if let Some(col) = color {
         c.offer(Prop::BorderColor, Val::Color(col), spec, order);
     }
 }
@@ -3892,7 +3945,7 @@ fn parse_single_keyword(v: &[u8]) -> Option<u8> {
 struct Compound {
     tag: Tag,
     id: Str,
-    classes: [Str; 3],
+    classes: [Str; 6],
     nclass: u8,
 }
 
@@ -4029,7 +4082,7 @@ fn parse_compound(src: &[u8], base: u32, s: usize, e: usize) -> Option<Compound>
     let mut c = Compound {
         tag: Tag::Other,
         id: Str::EMPTY,
-        classes: [Str::EMPTY; 3],
+        classes: [Str::EMPTY; 6],
         nclass: 0,
     };
     let mut i = s;
@@ -4073,9 +4126,14 @@ fn parse_compound(src: &[u8], base: u32, s: usize, e: usize) -> Option<Compound>
             if i == st {
                 return None;
             }
-            if (c.nclass as usize) < 3 {
-                c.classes[c.nclass as usize] = make_str(base, st, i);
+            if (c.nclass as usize) >= 6 {
+                // More class constraints than the compound can carry. Matching
+                // only a prefix would claim the rule matches elements that miss
+                // the remaining modifier classes (the destructive/active button
+                // states), so drop the selector instead of over-matching.
+                return None;
             }
+            c.classes[c.nclass as usize] = make_str(base, st, i);
             c.nclass = c.nclass.saturating_add(1);
             something = true;
         } else if ch == b':' {
@@ -4121,7 +4179,7 @@ fn parse_compound(src: &[u8], base: u32, s: usize, e: usize) -> Option<Compound>
                     i += 1;
                 }
             }
-            if (c.nclass as usize) >= 3 {
+            if (c.nclass as usize) >= 6 {
                 return None;
             }
             c.classes[c.nclass as usize] = make_str(base, tok_start, i);
@@ -4151,7 +4209,7 @@ fn parse_compound(src: &[u8], base: u32, s: usize, e: usize) -> Option<Compound>
             if !closed {
                 return None;
             }
-            if (c.nclass as usize) >= 3 {
+            if (c.nclass as usize) >= 6 {
                 // More constraints than the compound can carry: dropping the
                 // rule is safer than matching it too broadly.
                 return None;
@@ -4166,8 +4224,8 @@ fn parse_compound(src: &[u8], base: u32, s: usize, e: usize) -> Option<Compound>
     if !something {
         return None;
     }
-    if c.nclass > 3 {
-        c.nclass = 3;
+    if c.nclass as usize > 6 {
+        c.nclass = 6 as u8;
     }
     Some(c)
 }

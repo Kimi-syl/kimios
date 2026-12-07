@@ -953,7 +953,7 @@ pub struct Selector {
     /// Rightmost (subject) compound.
     pub tag: Tag,
     pub id: Str,
-    pub classes: [Str; 3],
+    pub classes: [Str; 6],
     pub nclass: u8,
     /// `true` for `a b` (descendant), `false` with `has_parent` for `a > b`.
     pub descendant: bool,
@@ -963,7 +963,7 @@ pub struct Selector {
     /// any ancestor.
     pub anc_tag: Tag,
     pub anc_id: Str,
-    pub anc_classes: [Str; 3],
+    pub anc_classes: [Str; 6],
     pub anc_nclass: u8,
     pub specificity: u16,
 }
@@ -972,13 +972,13 @@ impl Selector {
     pub const EMPTY: Selector = Selector {
         tag: Tag::Other,
         id: Str::EMPTY,
-        classes: [Str::EMPTY; 3],
+        classes: [Str::EMPTY; 6],
         nclass: 0,
         descendant: false,
         has_parent: false,
         anc_tag: Tag::Other,
         anc_id: Str::EMPTY,
-        anc_classes: [Str::EMPTY; 3],
+        anc_classes: [Str::EMPTY; 6],
         anc_nclass: 0,
         specificity: 0,
     };
