@@ -474,12 +474,15 @@ impl Browser {
     /// Advance the asynchronous page fetch. Returns true when the UI needs a
     /// repaint.
     pub fn poll(&mut self) -> bool {
+        // Pictures keep arriving after the page is up; each call starts or
+        // finishes at most one download so the UI never stalls on an image.
+        let mut dirty = crate::web::engine::engine().step_images();
         if !self.pending {
-            return false;
+            return dirty;
         }
         let mut progress = [0u64; 3];
         if !k::fetch_progress(&mut progress) {
-            return false;
+            return dirty;
         }
         match progress[2] {
             2 => {

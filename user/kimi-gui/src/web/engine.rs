@@ -634,76 +634,107 @@ impl Engine {
     /// considered so a gallery cannot stall the UI for minutes.
     pub fn load_images(&mut self) {
         self.dbg = [0; 8];
-        let mut keys = [(NIL, 0u16); 32];
-        keys[0].0 = NIL;
-        let mut nkeys = 0usize;
+        queue_reset();
         let mut buf = image_buf();
         let mut node = 0u16;
-        while node != NIL && nkeys < keys.len() {
+        while node != NIL && (queue_len() as usize) < IMG_Q_MAX {
             self.dbg[1] += 1;
             let nd = self.dom.node(node);
-            if nd.tag == Tag::Img {
+            if nd.tag == Tag::Img && !nd.src.is_empty() {
                 self.dbg[2] += 1;
-                if !nd.src.is_empty() {
-                    self.dbg[3] += 1;
-                    let mut path = [0u8; 512];
-                    let plen = self.resolve(nd.src, &mut path);
-                    if plen > 1 {
-                        self.dbg[4] += 1;
-                        let target = core::str::from_utf8(&path[..plen]).unwrap_or("");
-                        // SVG cannot be decoded here.  Mark the fragment as
-                        // deliberately blank instead of leaving a placeholder
-                        // box where a site's logo or icon belongs.
-                        if has_suffix_ci(target, ".svg") {
-                            self.dbg[5] += 1;
-                            mark_hidden(&mut self.frags, node);
-                            node = self.dom.next_in_tree(node);
-                            continue;
-                        }
-                        let got = if let Some(local) = local_path(target) {
-                            self.dbg[5] += 1;
-                            read_local(local, buf)
-                        } else {
-                            let name = img_tmp_name(nkeys);
-                            if self.fetch(target, name) {
-                                read_local(name, buf)
-                            } else {
-                                0
-                            }
-                        };
+                self.dbg[3] += 1;
+                let mut path = [0u8; 512];
+                let plen = self.resolve(nd.src, &mut path);
+                if plen > 1 {
+                    self.dbg[4] += 1;
+                    let target = core::str::from_utf8(&path[..plen]).unwrap_or("");
+                    // SVG cannot be decoded here.  Mark the fragment as
+                    // deliberately blank instead of leaving a placeholder box
+                    // where a site's logo or icon belongs.
+                    if has_suffix_ci(target, ".svg") {
+                        self.dbg[5] += 1;
+                        mark_hidden(&mut self.frags, node);
+                        node = self.dom.next_in_tree(node);
+                        continue;
+                    }
+                    // Local images cost nothing to read; remote ones go
+                    // through the asynchronous queue so the page paints now
+                    // and pictures fill in as they arrive.
+                    if let Some(local) = local_path(target) {
+                        self.dbg[5] += 1;
+                        let got = read_local(local, buf);
                         if got > 0 {
                             self.dbg[6] += got as u32;
                             if let Some(key) = image::decode(&buf[..got], &mut self.images) {
-                                keys[nkeys] = (node, key);
-                                nkeys += 1;
+                                attach_key(&mut self.frags, node, key);
+                                self.dbg[0] += 1;
                             }
                         }
+                    } else if queue_push(node) {
+                        // queued for step_images()
                     }
                 }
             }
             node = self.dom.next_in_tree(node);
         }
-        self.dbg[0] = nkeys as u32;
-        self.dbg[7] = nkeys as u32;
-        // Attach the decoded keys to the image fragments so the painter can
-        // draw them without knowing about the DOM.
-        let mut i = 0usize;
-        while i < self.frags.count {
-            let f = self.frags.items[i];
-            if f.kind == FragKind::Image && f.img == 0 {
-                let mut k = 0usize;
-                while k < nkeys {
-                    if keys[k].0 == f.node {
-                        // Image store key 0 is valid, so store key + 1 and
-                        // keep 0 as "no image" (the painter subtracts one).
-                        self.frags.items[i].img = keys[k].1.saturating_add(1);
-                        break;
-                    }
-                    k += 1;
-                }
-            }
-            i += 1;
+        self.dbg[7] = self.dbg[0];
+        self.step_images();
+    }
+
+    /// Advance the background image download by (at most) one picture.
+    /// Returns true when the page should be repainted.
+    pub fn step_images(&mut self) -> bool {
+        if queue_pos() >= queue_len() {
+            return false;
         }
+        let node = queue_get(queue_pos());
+        let nd = self.dom.node(node);
+        let mut path = [0u8; 512];
+        let plen = self.resolve(nd.src, &mut path);
+        if plen <= 1 {
+            queue_advance();
+            return true;
+        }
+        let target = core::str::from_utf8(&path[..plen]).unwrap_or("");
+        if queue_busy() {
+            let mut progress = [0u64; 3];
+            if !k::fetch_progress(&mut progress) {
+                return false;
+            }
+            match progress[2] {
+                2 => {
+                    queue_set_busy(false);
+                    let name = img_tmp_name();
+                    let mut buf = image_buf();
+                    let got = read_local(name, buf);
+                    if got > 0 {
+                        self.dbg[6] += got as u32;
+                        if let Some(key) = image::decode(&buf[..got], &mut self.images) {
+                            attach_key(&mut self.frags, node, key);
+                            self.dbg[0] += 1;
+                            self.dbg[7] += 1;
+                        }
+                    }
+                    queue_advance();
+                    return true;
+                }
+                3 => {
+                    queue_set_busy(false);
+                    queue_advance();
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+        let name = img_tmp_name();
+        queue_set_busy(true);
+        // No cookie header and no capture file: pictures are anonymous and
+        // their headers are not interesting.
+        if !k::fetch_async_ex(target, name, "", "") {
+            queue_set_busy(false);
+            queue_advance();
+        }
+        true
     }
 }
 
@@ -714,6 +745,79 @@ static mut PAGE_BUF: [u8; PAGE_BUF_LEN] = [0; PAGE_BUF_LEN];
 
 pub fn page_buf() -> &'static mut [u8] {
     unsafe { &mut *core::ptr::addr_of_mut!(PAGE_BUF) }
+}
+
+// -- background image queue -------------------------------------------------
+//
+// A page can reference more pictures than we are willing to download in one
+// go, and each fetch blocks the GUI thread for hundreds of milliseconds.  The
+// queue holds the delayed `<img>` nodes; `Engine::step_images` starts one
+// async download at a time and attaches the decoded key when it lands.
+
+const IMG_Q_MAX: usize = 16;
+static mut IMG_Q: [u16; IMG_Q_MAX] = [0; IMG_Q_MAX];
+static mut IMG_QN: u8 = 0;
+static mut IMG_AT: u8 = 0;
+static mut IMG_BUSY: bool = false;
+
+fn queue_reset() {
+    unsafe {
+        *core::ptr::addr_of_mut!(IMG_QN) = 0;
+        *core::ptr::addr_of_mut!(IMG_AT) = 0;
+        *core::ptr::addr_of_mut!(IMG_BUSY) = false;
+    }
+}
+
+fn queue_len() -> u8 {
+    unsafe { *core::ptr::addr_of!(IMG_QN) }
+}
+
+fn queue_pos() -> u8 {
+    unsafe { *core::ptr::addr_of!(IMG_AT) }
+}
+
+fn queue_get(at: u8) -> u16 {
+    unsafe { (*core::ptr::addr_of!(IMG_Q))[at as usize] }
+}
+
+fn queue_push(node: u16) -> bool {
+    unsafe {
+        let n = *core::ptr::addr_of!(IMG_QN) as usize;
+        if n >= IMG_Q_MAX {
+            return false;
+        }
+        (*core::ptr::addr_of_mut!(IMG_Q))[n] = node;
+        *core::ptr::addr_of_mut!(IMG_QN) = (n + 1) as u8;
+    }
+    true
+}
+
+fn queue_advance() {
+    unsafe {
+        let at = *core::ptr::addr_of!(IMG_AT);
+        *core::ptr::addr_of_mut!(IMG_AT) = at.saturating_add(1);
+    }
+}
+
+fn queue_busy() -> bool {
+    unsafe { *core::ptr::addr_of!(IMG_BUSY) }
+}
+
+fn queue_set_busy(b: bool) {
+    unsafe { *core::ptr::addr_of_mut!(IMG_BUSY) = b }
+}
+
+/// Point every image fragment for `node` at store key `key` (+1, because 0
+/// means "no image" to the painter).
+fn attach_key(frags: &mut FragList, node: u16, key: u16) {
+    let mut i = 0usize;
+    while i < frags.count {
+        let f = frags.items[i];
+        if f.kind == FragKind::Image && f.node == node && f.img == 0 {
+            frags.items[i].img = key.saturating_add(1);
+        }
+        i += 1;
+    }
 }
 
 /// Image bytes buffer (one image at a time).
@@ -824,18 +928,10 @@ fn mark_hidden(frags: &mut FragList, node: u16) {
     }
 }
 
-fn img_tmp_name(index: usize) -> &'static str {
-    const NAMES: [&str; 8] = [
-        "/disk/tmp/web_img0.bin",
-        "/disk/tmp/web_img1.bin",
-        "/disk/tmp/web_img2.bin",
-        "/disk/tmp/web_img3.bin",
-        "/disk/tmp/web_img4.bin",
-        "/disk/tmp/web_img5.bin",
-        "/disk/tmp/web_img6.bin",
-        "/disk/tmp/web_img7.bin",
-    ];
-    NAMES[index.min(NAMES.len() - 1)]
+/// Where a background image download lands.  One name is enough: the queue
+/// fetches one picture at a time and decodes it before starting the next.
+fn img_tmp_name() -> &'static str {
+    "/disk/tmp/web_img.bin"
 }
 
 /// Read a local file into `buf`; returns the byte count (0 on any failure).

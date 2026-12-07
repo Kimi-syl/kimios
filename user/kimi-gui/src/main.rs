@@ -866,8 +866,10 @@ fn gui_run() -> ! {
             ui.last_hub_poll_ms = now;
             dirty |= oauthflow::refresh_if_needed();
             dirty |= vroid_dl::poll();
-            dirty |= ui.apps.browser.poll();
         }
+        // The Browser polls every frame: a page load or a picture landing has
+        // to show up immediately, not on the next one-second tick.
+        dirty |= ui.apps.browser.poll();
 
         if ui.scene == Scene::App(AppKind::Clock) {
             if second != last_second {
