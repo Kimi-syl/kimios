@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html>
+<head>
+<title>attribute selectors</title>
+<style>
+/* Each image must keep its own width: these selectors must not leak onto
+   images whose src/width attributes do not match. This is the HN
+   regression case (img[src='s.gif'][width='840'] must only hit the 840
+   spacer). */
+img[src="s.gif"][width="840"] { width: 252px; }
+img[src="s.gif"][width="40"] { width: 12px; }
+img[src="s.gif"] { border: 1px solid #808080; }
+
+/* Operator coverage, using attributes the parser keeps. */
+a[href^="https"] { color: #006000; background: #e6ffe6; }
+a[href$=".pdf"] { font-weight: bold; background: #e6e6ff; }
+a[href*="docs"] { text-decoration: underline; background: #ffe6e6; }
+span[class~="tag"] { color: #a04000; background: #fff0e0; }
+p[name|="en"] { color: #800080; background: #f0e0f0; }
+p[src="Some Script" i] { background: #e0f0ff; }
+img[width] { border-color: #3050a0; }
+
+/* Compounds must AND together and must not depend on declaration order. */
+div.alpha[class~="beta"] { background: #e0f0e0; }
+div[class~="beta"].alpha { border: 1px solid #008000; }
+div.gamma[class~="beta"] { background: #f0e0e0; }
+</style>
+</head>
+<body>
+<p><img src="y18.svg" width="18" height="18"> the 18px logo must stay 18px wide</p>
+<p><img src="s.gif" width="840" height="10"> the 840 spacer becomes 252px</p>
+<p><img src="s.gif" width="40" height="10"> the 40 spacer becomes 12px</p>
+<p><img src="s.gif" width="80" height="10"> the 80 spacer has no width rule, so it keeps 80px</p>
+<p><img src="s.gif" width="0" height="10"> the zero spacer stays zero wide but 10px tall</p>
+<p><a href="https://example.com/docs/report.pdf">https pdf docs link</a></p>
+<p><a href="http://example.com/other.html">plain link</a></p>
+<p><span class="tag on">tagged</span> <span class="other">untagged</span></p>
+<p name="en-GB">dash match</p>
+<p src="some script">case-insensitive src</p>
+<div class="alpha beta">compound one</div>
+<div class="beta alpha">compound two</div>
+<div class="gamma beta">no match</div>
+</body>
+</html>

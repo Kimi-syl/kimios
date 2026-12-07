@@ -1119,6 +1119,53 @@ pub(crate) fn slice_str(bytes: &[u8]) -> &str {
     core::str::from_utf8(bytes).unwrap_or("")
 }
 
+fn hex_digit(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Percent-decode a URL for display only: `%20` and `+` become spaces so a
+/// search query or a deep link reads as the user typed it. Truncated escapes
+/// and stray `%` are copied through, so nothing can be misread as a control.
+pub(crate) fn display_url(src: &[u8], out: &mut [u8; 512]) -> usize {
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < src.len() && n + 1 < out.len() {
+        let c = src[i];
+        let decoded = if c == b'%' && i + 2 < src.len() {
+            match (hex_digit(src[i + 1]), hex_digit(src[i + 2])) {
+                (Some(hi), Some(lo)) => {
+                    i += 2;
+                    Some((hi << 4) | lo)
+                }
+                _ => None,
+            }
+        } else if c == b'+' {
+            Some(b' ')
+        } else {
+            None
+        };
+        let value = decoded.unwrap_or(c);
+        // Control bytes would break the text renderer, and a decoded byte may
+        // be an invalid UTF-8 fragment; keep it only when it is printable
+        // ASCII or the start of a multi-byte sequence.
+        if value >= 0x20 && value != 0x7f {
+            out[n] = value;
+            n += 1;
+        }
+        i += 1;
+    }
+    // Trim any trailing partial UTF-8 sequence so the string stays valid.
+    while n > 0 && core::str::from_utf8(&out[..n]).is_err() {
+        n -= 1;
+    }
+    n
+}
+
 // theme::save now persists custom palettes (to /disk/theme_custom.cfg with a
 // sentinel index), so always save the current theme/font selection.
 fn save_theme_cfg() {
@@ -5035,17 +5082,38 @@ fn draw_browser(screen: &Screen, browser: &mut Browser, osk: bool) {
 
     // Address bar.
     screen.round_rect(20, 104, width - 110, 44, 22, SURFACE_HI());
-    let shown = if browser.editing {
-        browser.url_len.min(36)
-    } else if browser.url_len > 0 {
-        browser.url_len.min(36)
+    // Fit the URL into the pill: scale 2 while it fits, scale 1 for long ones so
+    // a search query or a deep link stays readable instead of being cut at an
+    // arbitrary character count.
+    let avail = width - 110 - 32;
+    // While the field is being edited the raw text is shown, so a decode/encode
+    // round trip can never swallow something the user just typed.
+    let mut decoded = [0u8; 512];
+    let shown_text: &str = if browser.editing {
+        slice_str(&browser.url[..browser.url_len])
     } else {
-        0
+        let n = display_url(&browser.url[..browser.url_len], &mut decoded);
+        slice_str(&decoded[..n])
     };
+    let url_scale = if Screen::text_width(shown_text, 2) <= avail { 2 } else { 1 };
+    let mut shown = shown_text.len();
+    while shown > 0 && Screen::text_width(&shown_text[..shown], url_scale) > avail {
+        shown -= 1;
+    }
+    while shown > 0 && !shown_text.is_char_boundary(shown) {
+        shown -= 1;
+    }
     if shown == 0 {
-        screen.text(36, 116, "enter address", 2, 0x0050_505a);
+        screen.text(36, 116, "search or address", 2, 0x0050_505a);
     } else {
-        screen.text(36, 116, slice_str(&browser.url[..shown]), 2, if browser.editing { TEXT() } else { MUTED() });
+        let y = if url_scale == 2 { 116 } else { 122 };
+        screen.text(
+            36,
+            y,
+            &shown_text[..shown],
+            url_scale,
+            if browser.editing { TEXT() } else { MUTED() },
+        );
     }
     screen.round_rect(width - 84, 104, 64, 44, 22, RED());
     screen.text_centered(width - 52, 116, "GO", 2, TEXT());

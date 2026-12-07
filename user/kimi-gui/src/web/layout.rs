@@ -43,18 +43,27 @@
 //!   `width` plus padding/border, so a borderless sprite block still gets a
 //!   column. `colspan` is inferred: a row with fewer cells than the table has
 //!   columns hands the missing columns to its first empty cell (the usual
-//!   `<td colspan="2"></td>` placeholder), which then spans them; `rowspan` and
-//!   `<col width>` are not supported. An author `width` on a cell acts as a
-//!   floor.
+//!   `<td colspan="2"></td>` placeholder), or spreads them over the empty cells
+//!   at the start of the row; `rowspan` and `<col width>` are not supported. An
+//!   author `width` on a cell acts as a floor. `cellspacing` is honoured (two
+//!   pixels when the attribute is missing), so cells have a gutter around them.
+//! * `width="50%"` / `height="50%"` on an element are resolved against the
+//!   containing block's content width (a percentage height has no reference and
+//!   is read as a percentage of that width), and `width="50%"` on an `<img>`
+//!   scales the image box to the line width.
+//! * A text run that starts right after a different inline box gets one space
+//!   advance (`<b>Hacker News</b><a>newest</a>`). Reference browsers take that
+//!   gap from a stylesheet margin this engine does not load, so without the
+//!   heuristic legacy pages would glue the words together.
 //! * Only sibling block margins collapse (`max(prev_bottom, next_top)`);
 //!   parent/child margins do not collapse.
 //! * A `<table>` shrinks to the width of its columns instead of spanning the
 //!   containing block; rows and columns are capped at 64 and 16, and any
 //!   content beyond the caps is not laid out.
 //! * `text-align: justify` is treated as left.
-//! * Text is measured from rounded per-character advances, while the painter
-//!   advances fractionally, so a line can be a pixel or two narrower/wider than
-//!   its box.
+//! * Text is measured from 1/64 px advances accumulated over a run and rounded
+//!   once (`adv_64` / `text_width_px`), matching the painter's fractional pen;
+//!   rounding per character drifts a pixel or two on long words.
 //! * `white-space: pre` keeps everything (including tabs and newlines) and does
 //!   not wrap; `nowrap` collapses but never wraps.
 //! * Line boxes are at least 1.4 em tall (`line_h`) so ascenders, descenders and
@@ -91,8 +100,11 @@ const MAX_SIZE_DEPTH: u8 = 3;
 ///
 /// This mirrors `Screen::font_text`: the space advance has a 0.25 em floor so
 /// words do not run together, characters the UI font lacks fall back to the
-/// bundled CJK atlas, and anything left advances by 0.4 em. The painter reuses
-/// this function for list markers so both stages agree on text width.
+/// bundled CJK atlas, and anything left advances by 0.4 em.
+///
+/// Used for single characters only; runs are measured with `adv_64` so no
+/// per-character rounding error accumulates. The painter repeats the same
+/// arithmetic (`paint::text_px`) for list markers.
 pub fn char_px(ch: char, size: i32) -> i32 {
     let size = size.clamp(1, 512);
     let font = crate::theme::ui_font();
@@ -125,6 +137,52 @@ fn scale_advance(units: i32, size: i32, em: i32) -> i32 {
     }
     let v = (units as i64 * size as i64 + em as i64 / 2) / em as i64;
     v.clamp(0, 4096) as i32
+}
+
+/// Advance of one character in 1/64 px, mirroring `Screen::font_text`.
+fn adv_64(ch: char, size: i32) -> i64 {
+    let size = size.clamp(1, 512) as i64;
+    let font = crate::theme::ui_font();
+    let em = if font.em > 0 { font.em as i64 } else { 1 };
+    if let Some(g) = font.glyph_for(ch as u32) {
+        let adv = if ch == ' ' {
+            (g.advance as i64).max(em / 4)
+        } else {
+            g.advance as i64
+        };
+        return (adv * size * 64 + em / 2) / em;
+    }
+    if let Some(fb) = crate::font_store::cjk() {
+        let fem = if fb.em > 0 { fb.em as i64 } else { 1 };
+        if let Some(g) = fb.glyph_for(ch as u32) {
+            let adv = if ch == ' ' {
+                (g.advance as i64).max(fem / 4)
+            } else {
+                g.advance as i64
+            };
+            return (adv * size * 64 + fem / 2) / fem;
+        }
+    }
+    (size * 2 * 64) / 5
+}
+
+/// Exact width of one run: per-character advances are summed in 1/64 px and
+/// rounded once. Rounding per character instead would drift by up to half a
+/// pixel per character, and since the painter advances fractionally the drift
+/// shows up as a gap before the next run of a long word (a URL, for example).
+fn text_width_px(dom: &Dom, node: u16, start: u32, end: u32, size: i32) -> i32 {
+    let bytes = dom.bytes(dom.node(node).text);
+    let mut i = start as usize;
+    let stop = (end as usize).min(bytes.len());
+    let mut sum: i64 = 0;
+    let mut guard = 0usize;
+    while i < stop && guard <= bytes.len() {
+        guard += 1;
+        let (ch, n) = decode_utf8(bytes, i);
+        sum = sum.saturating_add(adv_64(ch, size));
+        i += n.max(1);
+    }
+    ((sum + 32) / 64) as i32
 }
 
 /// Line box height for `st`: never tighter than 1.4 em, so ascenders,
@@ -298,6 +356,13 @@ struct Flow<'a> {
     started: usize,
     /// At least one line (or placeholder) was emitted.
     emitted: bool,
+    /// Inline box of the run that was appended last (`NIL` for plain text).
+    last_box: u16,
+    /// Inline box of the word currently being measured (`NIL` for plain text).
+    word_box: u16,
+    /// Character pushed last; tells a box boundary apart from a break in the
+    /// middle of a sentence (`<a>x</a>new` vs `(<a>y</a>`).
+    last_ch: char,
 }
 
 impl<'a> Flow<'a> {
@@ -321,6 +386,9 @@ impl<'a> Flow<'a> {
             align,
             started,
             emitted: false,
+            last_box: NIL,
+            word_box: NIL,
+            last_ch: ' ',
         }
     }
 
@@ -350,6 +418,12 @@ impl<'a> Flow<'a> {
         if self.word.n == 0 {
             return;
         }
+        // The wrap decision uses the exact width `append_word` will add, so a
+        // word measured slightly too narrow by the per-character estimate is
+        // not left hanging past the right edge.
+        if self.word.wrap {
+            self.word.w = self.measure_word();
+        }
         if self.word.wrap
             && self.line.any
             && self.line.pen.saturating_add(self.word.w) > self.line.right
@@ -357,6 +431,28 @@ impl<'a> Flow<'a> {
             self.emit_line();
         }
         self.append_word();
+    }
+
+    /// Width of the pending word, measured exactly (see `text_width_px`).
+    fn measure_word(&self) -> i32 {
+        let mut w = 0i32;
+        let mut i = 0usize;
+        while i < self.word.n {
+            let c = self.word.chunks[i];
+            if c.img {
+                w = w.saturating_add(c.w);
+            } else {
+                let st = self.styles.get(c.node);
+                let size = if st.font_size > 0 {
+                    st.font_size as i32
+                } else {
+                    16
+                };
+                w = w.saturating_add(text_width_px(self.dom, c.node, c.start, c.end, size));
+            }
+            i += 1;
+        }
+        w
     }
 
     fn append_word(&mut self) {
@@ -372,6 +468,19 @@ impl<'a> Flow<'a> {
             }
             let c = self.word.chunks[i];
             if self.line.n < MAX_RUNS {
+                // Re-measure the run exactly (see `text_width_px`) so adjacent
+                // runs line up with the painter's fractional advances.
+                let w = if c.img {
+                    c.w
+                } else {
+                    let st = self.styles.get(c.node);
+                    let size = if st.font_size > 0 {
+                        st.font_size as i32
+                    } else {
+                        16
+                    };
+                    text_width_px(self.dom, c.node, c.start, c.end, size)
+                };
                 let x = self.line.pen;
                 self.line.runs[self.line.n] = Run {
                     node: c.node,
@@ -379,13 +488,13 @@ impl<'a> Flow<'a> {
                     start: c.start,
                     end: c.end,
                     x,
-                    w: c.w,
+                    w,
                     lh: c.lh,
                     img: c.img,
                     space: false,
                 };
                 self.line.n += 1;
-                self.line.pen = self.line.pen.saturating_add(c.w);
+                self.line.pen = self.line.pen.saturating_add(w);
                 self.line.last = self.line.pen;
                 if c.lh > self.line.h {
                     self.line.h = c.lh;
@@ -425,6 +534,7 @@ impl<'a> Flow<'a> {
             }
             self.line.any = true;
         }
+        self.last_box = inline_box(self.dom, self.styles, node);
     }
 
     /// Paint the current line (if any) and move to the next one.
@@ -516,6 +626,7 @@ impl<'a> Flow<'a> {
         self.emitted = true;
         self.y = self.y.saturating_add(h);
         self.line.reset();
+        self.last_ch = ' ';
     }
 
     /// End the current line, keeping a line box even when it is empty (`<br>`).
@@ -535,6 +646,7 @@ impl<'a> Flow<'a> {
             self.emitted = true;
             self.y = self.y.saturating_add(h);
             self.line.reset();
+            self.last_ch = ' ';
         }
     }
 
@@ -590,6 +702,7 @@ impl<'a> Flow<'a> {
             if ch == '\r' {
                 return;
             }
+            self.last_ch = ch;
             self.push_text(node, start, end, adv, lh, st, bg);
             return;
         }
@@ -604,9 +717,37 @@ impl<'a> Flow<'a> {
             self.commit_word();
             self.push_space(node, start, end, adv, lh);
             self.line.last_space = true;
+            self.last_ch = ' ';
             return;
         }
         self.line.last_space = false;
+        // A word that starts right after a different inline box gets one space
+        // advance: legacy pages separate their inline boxes with a stylesheet
+        // margin we cannot load (`<b>Hacker News</b><a>newest</a>`), so gluing
+        // the words would read wrong. Text punctuation after a box
+        // (`<b>bold</b>,`) keeps its position because only alphanumerics count.
+        let here = inline_box(self.dom, self.styles, node);
+        let space = char_px(' ', size);
+        let glue = ch.is_ascii_alphanumeric() && self.last_ch.is_ascii_alphanumeric();
+        if glue && self.word.n > 0 && self.word_box != here {
+            // The previous word is still pending: close it and keep the gap
+            // between the two boxes before the new word starts.
+            self.commit_word();
+            if self.line.any && self.line.pen > self.line.x {
+                self.line.pen = self.line.pen.saturating_add(space);
+                self.line.last = self.line.pen;
+            }
+        }
+        if self.word.n == 0 {
+            if glue && self.line.any && here != self.last_box {
+                let at = self.line.pen.saturating_add(space);
+                self.line.pen = at;
+                self.line.last = at;
+            }
+            self.last_box = here;
+        }
+        self.word_box = here;
+        self.last_ch = ch;
         self.push_text(node, start, end, adv, lh, st, bg);
         // Break opportunities: after a hyphen and between CJK characters.
         let cp = ch as u32;
@@ -674,10 +815,21 @@ impl<'a> Flow<'a> {
         // ratio here only changes the box size, never the picture.
         let aw = if n.width > 0 { n.width as i32 } else { 0 };
         let ah = if n.height > 0 { n.height as i32 } else { 0 };
+        // A `width="0"` (or `height="0"`) attribute is an explicit zero-size
+        // spacer, as done by HN. html.rs stores "0" as `width == 0`, which
+        // looks like a missing attribute, so only honour it when the other
+        // axis carries a real value.
+        let zero_w = n.width <= 0 && n.hint_w_pct == 0 && ah > 0;
+        let zero_h = n.height <= 0 && n.hint_h_pct == 0 && aw > 0;
         let mut iw = if st.width > 0 {
             st.width as i32
+        } else if st.width_pct > 0 {
+            // `width="50%"` on the image box: a share of the line width.
+            (((avail as i64) * (st.width_pct.clamp(0, 100) as i64)) / 100).max(1) as i32
         } else if aw > 0 {
             aw
+        } else if zero_w {
+            0
         } else {
             200
         };
@@ -685,16 +837,18 @@ impl<'a> Flow<'a> {
             st.height as i32
         } else if ah > 0 {
             ah
+        } else if zero_h {
+            0
         } else {
             150
         };
-        if iw <= 0 {
+        if iw <= 0 && !zero_w {
             iw = 200;
         }
-        if ih <= 0 {
+        if ih <= 0 && !zero_h {
             ih = 150;
         }
-        if st.width > 0 && st.height <= 0 && aw > 0 && ah > 0 {
+        if (st.width > 0 || st.width_pct > 0) && st.height <= 0 && aw > 0 && ah > 0 {
             ih = (((iw as i64) * (ah as i64)) / (aw as i64)).max(1) as i32;
         } else if st.height > 0 && st.width <= 0 && aw > 0 && ah > 0 {
             iw = (((ih as i64) * (aw as i64)) / (ah as i64)).max(1) as i32;
@@ -734,6 +888,30 @@ fn inline_bg(dom: &Dom, styles: &Styles, node: u16) -> u16 {
         guard += 1;
         let st = styles.get(n);
         if st.bg_alpha != 0 && st.display == Display::Inline {
+            return n;
+        }
+        if is_block(st.display) || st.display == Display::None {
+            break;
+        }
+        n = dom.node(n).parent;
+    }
+    NIL
+}
+
+/// Nearest inline box (inline or inline-block element) around `node`, or `NIL`
+/// when the text sits directly in a block.
+///
+/// Reference browsers often take the gap between an inline box and the text
+/// that follows it (`<a>Hacker News</a>new`) from a loaded stylesheet margin.
+/// This engine cannot fetch stylesheets, so `Flow::add_char` uses this to keep
+/// such neighbours apart.
+fn inline_box(dom: &Dom, styles: &Styles, node: u16) -> u16 {
+    let mut n = dom.node(node).parent;
+    let mut guard = 0u8;
+    while n != NIL && guard < 64 {
+        guard += 1;
+        let st = styles.get(n);
+        if st.display == Display::Inline || st.display == Display::InlineBlock {
             return n;
         }
         if is_block(st.display) || st.display == Display::None {
@@ -1031,10 +1209,13 @@ fn layout_block(
     let pl = st.padding.l.max(0) as i32;
     let avail = width.max(1);
     let shift = indent_extra.max(0);
-    // Used width: an explicit `width` otherwise the containing block, then
-    // clamped by `min-width` / `max-width` (both already in px).
+    // Used width: an explicit `width`, else a percentage of the containing
+    // block (`width="85%"`), else the containing block itself; then clamped by
+    // `min-width` / `max-width` (all already in px).
     let mut used_w = if st.width > 0 {
         st.width as i32
+    } else if st.width_pct > 0 {
+        (((avail as i64) * (st.width_pct.clamp(0, 100) as i64)) / 100) as i32
     } else {
         avail
     };
@@ -1044,9 +1225,12 @@ fn layout_block(
     if st.max_width > 0 {
         used_w = used_w.min(st.max_width as i32);
     }
-    // A table shrinks to the width of its columns (`display: table`), so its
-    // border box lines up with the cells instead of spanning the container.
-    if st.width <= 0 && dom.node(node).tag == Tag::Table {
+    // A table without an explicit width shrinks to the width of its columns
+    // (`display: table`), so its border box lines up with the cells instead of
+    // spanning the container. A percentage width is kept as it is.
+    let auto_w = st.width <= 0 && st.width_pct <= 0;
+    if auto_w && dom.node(node).tag == Tag::Table {
+        let sp = table_spacing(dom, node);
         let inner = (used_w - bl - brw - pl - pr - shift).max(1);
         let mut cols = [0i32; MAX_TCOLS];
         let n = table_columns(dom, styles, node, inner, &mut cols);
@@ -1057,6 +1241,8 @@ fn layout_block(
                 sum = sum.saturating_add(cols[i]);
                 i += 1;
             }
+            // Spacing sits around and between the columns.
+            sum = sum.saturating_add(sp.saturating_mul(n as i32 + 1));
             used_w = sum
                 .saturating_add(bl)
                 .saturating_add(brw)
@@ -1194,12 +1380,16 @@ fn layout_block(
         layout_children(dom, styles, frags, node, content_x, content_y, content_w, depth + 1)
     };
     let mut content_h = (body - content_y).max(0);
-    // `height` acts as a minimum content height.
-    if st.height > 0 {
-        let min_h = st.height as i32;
-        if min_h > content_h {
-            content_h = min_h;
-        }
+    // `height` / `height="50%"` act as a minimum content height.
+    let min_h = if st.height > 0 {
+        st.height as i32
+    } else if st.height_pct > 0 {
+        (((avail as i64) * (st.height_pct.clamp(0, 100) as i64)) / 100) as i32
+    } else {
+        0
+    };
+    if min_h > content_h {
+        content_h = min_h;
     }
     let h = (content_h + bt + bb + pt + pb).max(1);
     if bg_at != usize::MAX && bg_at < frags.count {
@@ -1578,6 +1768,17 @@ fn row_span(dom: &Dom, row: u16, cell_index: usize, ncols: usize, slot: usize) -
     (1 + deficit).min(MAX_TCOLS.saturating_sub(slot)).max(1)
 }
 
+/// Space between table cells: the `cellspacing` attribute when the parser kept
+/// it, otherwise the browser default of two pixels.
+fn table_spacing(dom: &Dom, node: u16) -> i32 {
+    let n = dom.node(node);
+    if n.flags & crate::web::HINT_SPACE != 0 {
+        (n.hint_space as i32).clamp(0, 32)
+    } else {
+        2
+    }
+}
+
 /// Column widths for a table: per column the max-content width (widest
 /// unwrapped cell) and the min-content width (widest unbreakable run).
 ///
@@ -1609,6 +1810,10 @@ fn table_columns(
         }
         r += 1;
     }
+    // Cell spacing costs room around and between the columns, so the columns
+    // have to fit into what is left of the table content width.
+    let sp = table_spacing(dom, node);
+    let avail = (avail - sp.saturating_mul(ncols as i32 + 1)).max(1);
     let mut desired = [0i32; MAX_TCOLS];
     let mut min_w = [0i32; MAX_TCOLS];
     let mut explicit = [0i32; MAX_TCOLS];
@@ -1771,7 +1976,8 @@ fn layout_table(
 
     // Lay the cells out row by row, then stretch each cell's background and
     // border boxes to the final row height.
-    let mut cy = y;
+    let sp = table_spacing(dom, node);
+    let mut cy = y.saturating_add(sp);
     let mut r = 0usize;
     while r < nrows {
         let row = rows[r];
@@ -1785,7 +1991,7 @@ fn layout_table(
         let mut ncells = 0usize;
         let mut slot = 0usize;
         let mut row_h = 0i32;
-        let mut cx = x;
+        let mut cx = x.saturating_add(sp);
         let mut cell = dom.node(row).first;
         let mut guard = 0usize;
         while cell != NIL && ncells < MAX_TCOLS && slot < ncols && guard < MAX_ITER {
@@ -1826,7 +2032,7 @@ fn layout_table(
                 ends[ncells] = frags.count;
                 ncells += 1;
                 slot += span;
-                cx = cx.saturating_add(cw);
+                cx = cx.saturating_add(cw).saturating_add(sp);
             }
             cell = next;
         }
@@ -1845,7 +2051,7 @@ fn layout_table(
             }
             k += 1;
         }
-        cy = cy.saturating_add(row_h);
+        cy = cy.saturating_add(row_h).saturating_add(sp);
         r += 1;
     }
     (cy - y).max(0)

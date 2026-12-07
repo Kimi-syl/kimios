@@ -33,3 +33,7 @@ tools/imagedec/fixtures/*.rgba
 
 # live page captures (third-party content; take one with tools/dev/probe-url.ps1)
 tools/host/pages/hn*.html
+tools/win32/__pycache__/
+/out/
+baseline.txt
+tools/host/out/

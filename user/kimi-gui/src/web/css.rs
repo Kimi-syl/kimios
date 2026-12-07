@@ -8,15 +8,20 @@
 //!
 //! The selector subset is: tag, `.class`, `#id`, `*`, compounds of those, one
 //! ancestor compound joined by a descendant or child combinator, and comma
-//! separated selector lists. Pseudo classes are ignored (the element matches),
-//! pseudo elements and `:not()` drop the rule, attribute selectors are ignored.
-//! `@import`/`@charset` are skipped, `@media`/`@font-face`/other at-rules are
-//! skipped with brace matching.
+//! separated selector lists. Attribute selectors are matched against the
+//! attributes the parser keeps (`id`, `class`, `style`, `href`, `src`, `alt`,
+//! `name`, `value`, `type`, `width`, `height`, `checked`) and support `[a]`,
+//! `[a=v]`, `[a~=v]`, `[a^=v]`, `[a$=v]`, `[a*=v]`, `[a|=v]` plus the ` i`
+//! case-insensitive flag and optional quotes; any attribute the parser drops is
+//! treated as absent. Pseudo classes are ignored (the element matches), pseudo
+//! elements and `:not()` drop the rule. `@import`/`@charset` are skipped,
+//! `@media`/`@font-face`/other at-rules are skipped with brace matching.
 //!
-//! Percentages of the containing block (width, margin, padding, border,
-//! radius) cannot be resolved before layout and are stored as 0; percentages of
-//! the parent font size (`font-size`, `line-height`) are resolved during the
-//! cascade.
+//! Percentages of the containing block for `width`/`height` are kept apart in
+//! `Style::width_pct`/`height_pct` so layout can resolve them; percentages of
+//! the containing block elsewhere (margin, padding, border, radius) are stored
+//! as 0; percentages of the parent font size (`font-size`, `line-height`) are
+//! resolved during the cascade.
 
 use super::{
     parse_color, Align, Decl, Display, Dom, Edges, Node, Prop, Rule, Selector, Sheet, Str, Style,
@@ -1164,7 +1169,13 @@ fn compound_matches(
     let n = (nclass as usize).min(3);
     let mut k = 0usize;
     while k < n {
-        if !class_list_has(dom, node.class, classes[k]) {
+        let entry = dom.bytes(classes[k]);
+        let hit = if entry.first() == Some(&b'[') {
+            attr_sel_matches(dom, node, classes[k])
+        } else {
+            class_list_has(dom, node.class, classes[k])
+        };
+        if !hit {
             return false;
         }
         k += 1;
@@ -1196,6 +1207,255 @@ fn class_list_has(dom: &Dom, list: Str, want: Str) -> bool {
         if i > s && &b[s..i] == w {
             return true;
         }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Attribute selectors
+// ---------------------------------------------------------------------------
+
+/// Operators an attribute selector can carry.
+const ATTR_EQ: u8 = 1;
+const ATTR_INCLUDE: u8 = 2;
+const ATTR_PREFIX: u8 = 3;
+const ATTR_SUFFIX: u8 = 4;
+const ATTR_SUBSTR: u8 = 5;
+const ATTR_DASH: u8 = 6;
+
+/// Match one attribute selector, stored as its raw source span `[a=v]`.
+///
+/// The attribute name is looked up through `attr_value`, which only knows the
+/// attributes `html::apply_attrs` keeps; everything else counts as absent.
+fn attr_sel_matches(dom: &Dom, node: &Node, sel: Str) -> bool {
+    let b = dom.bytes(sel);
+    if b.len() < 3 || b[0] != b'[' || b[b.len() - 1] != b']' {
+        return false;
+    }
+    let body = &b[1..b.len() - 1];
+    let mut i = 0usize;
+    while i < body.len() && is_space_byte(body[i]) {
+        i += 1;
+    }
+    let ns = i;
+    while i < body.len() && (is_ident_char(body[i]) || body[i] == b':') {
+        i += 1;
+    }
+    let name = &body[ns..i];
+    if name.is_empty() {
+        return false;
+    }
+    while i < body.len() && is_space_byte(body[i]) {
+        i += 1;
+    }
+    let mut present = [0u8; 12];
+    if i >= body.len() {
+        // `[checked]`: presence only.
+        return attr_value(dom, node, name, &mut present).is_some();
+    }
+    let op = if body[i] == b'=' {
+        i += 1;
+        ATTR_EQ
+    } else if i + 1 < body.len() && body[i + 1] == b'=' {
+        let op = match body[i] {
+            b'~' => ATTR_INCLUDE,
+            b'^' => ATTR_PREFIX,
+            b'$' => ATTR_SUFFIX,
+            b'*' => ATTR_SUBSTR,
+            b'|' => ATTR_DASH,
+            _ => return false,
+        };
+        i += 2;
+        op
+    } else {
+        return false;
+    };
+    while i < body.len() && is_space_byte(body[i]) {
+        i += 1;
+    }
+    let vs;
+    let ve;
+    let ci;
+    if i < body.len() && (body[i] == b'"' || body[i] == b'\'') {
+        let q = body[i];
+        i += 1;
+        vs = i;
+        while i < body.len() && body[i] != q {
+            i += 1;
+        }
+        ve = i;
+        if i < body.len() {
+            i += 1;
+        }
+        ci = attr_flag_ci(body, i);
+    } else {
+        vs = i;
+        while i < body.len() && !is_space_byte(body[i]) {
+            i += 1;
+        }
+        ve = i;
+        ci = attr_flag_ci(body, i);
+    }
+    let want = &body[vs.min(ve)..ve];
+    let mut buf = [0u8; 12];
+    let hay = match attr_value(dom, node, name, &mut buf) {
+        Some(v) => v,
+        None => return false,
+    };
+    match op {
+        ATTR_EQ => bytes_eq(hay, want, ci),
+        ATTR_INCLUDE => list_has_ci(hay, want, ci),
+        ATTR_PREFIX => hay.len() >= want.len() && bytes_eq(&hay[..want.len()], want, ci),
+        ATTR_SUFFIX => {
+            hay.len() >= want.len() && bytes_eq(&hay[hay.len() - want.len()..], want, ci)
+        }
+        ATTR_SUBSTR => bytes_contains(hay, want, ci),
+        ATTR_DASH => {
+            bytes_eq(hay, want, ci)
+                || (hay.len() > want.len()
+                    && hay[want.len()] == b'-'
+                    && bytes_eq(&hay[..want.len()], want, ci))
+        }
+        _ => false,
+    }
+}
+
+/// `true` when the text after the value is the ` i` case-insensitive flag.
+fn attr_flag_ci(body: &[u8], mut i: usize) -> bool {
+    while i < body.len() && is_space_byte(body[i]) {
+        i += 1;
+    }
+    i < body.len() && (body[i] == b'i' || body[i] == b'I')
+}
+
+/// Value of one HTML attribute as bytes. Numeric `width`/`height` are written
+/// into `buf` (the parser keeps them as numbers, not as source text).
+fn attr_value<'a>(
+    dom: &'a Dom,
+    node: &Node,
+    name: &[u8],
+    buf: &'a mut [u8; 12],
+) -> Option<&'a [u8]> {
+    let text = |s: Str| -> Option<&'a [u8]> {
+        let b = dom.bytes(s);
+        if b.is_empty() {
+            None
+        } else {
+            Some(b)
+        }
+    };
+    if name.eq_ignore_ascii_case(b"id") {
+        text(node.id)
+    } else if name.eq_ignore_ascii_case(b"class") {
+        text(node.class)
+    } else if name.eq_ignore_ascii_case(b"style") {
+        text(node.style)
+    } else if name.eq_ignore_ascii_case(b"href") {
+        text(node.href)
+    } else if name.eq_ignore_ascii_case(b"src") {
+        text(node.src)
+    } else if name.eq_ignore_ascii_case(b"alt") {
+        text(node.alt)
+    } else if name.eq_ignore_ascii_case(b"name") {
+        text(node.name)
+    } else if name.eq_ignore_ascii_case(b"value") {
+        text(node.value)
+    } else if name.eq_ignore_ascii_case(b"type") || name.eq_ignore_ascii_case(b"rel") {
+        text(node.kind)
+    } else if name.eq_ignore_ascii_case(b"checked") {
+        if node.checked {
+            Some(b"checked")
+        } else {
+            None
+        }
+    } else if name.eq_ignore_ascii_case(b"width") {
+        dim_text(node.width, node.hint_w_pct, buf)
+    } else if name.eq_ignore_ascii_case(b"height") {
+        dim_text(node.height, node.hint_h_pct, buf)
+    } else {
+        None
+    }
+}
+
+/// Render a `width`/`height` attribute value into `buf` (`"840"`, `"50%"`).
+fn dim_text<'a>(px: i16, pct: u8, buf: &'a mut [u8; 12]) -> Option<&'a [u8]> {
+    let mut n = 0usize;
+    if px > 0 {
+        n = write_dec(buf, 0, px as u32);
+    } else if pct > 0 {
+        n = write_dec(buf, 0, pct as u32);
+        if n < buf.len() {
+            buf[n] = b'%';
+            n += 1;
+        }
+    }
+    if n == 0 {
+        None
+    } else {
+        Some(&buf[..n])
+    }
+}
+
+/// Write `v` in decimal at `buf[at..]`, returning the number of bytes used.
+fn write_dec(buf: &mut [u8; 12], at: usize, v: u32) -> usize {
+    let mut tmp = [0u8; 12];
+    let mut k = 0usize;
+    let mut x = v;
+    loop {
+        tmp[k] = b'0' + (x % 10) as u8;
+        k += 1;
+        x /= 10;
+        if x == 0 || k >= tmp.len() {
+            break;
+        }
+    }
+    let mut n = 0usize;
+    while k > 0 && at + n < buf.len() {
+        k -= 1;
+        buf[at + n] = tmp[k];
+        n += 1;
+    }
+    n
+}
+
+fn bytes_eq(a: &[u8], b: &[u8], ci: bool) -> bool {
+    if ci {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
+fn list_has_ci(hay: &[u8], want: &[u8], ci: bool) -> bool {
+    if want.is_empty() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < hay.len() {
+        while i < hay.len() && is_space_byte(hay[i]) {
+            i += 1;
+        }
+        let s = i;
+        while i < hay.len() && !is_space_byte(hay[i]) {
+            i += 1;
+        }
+        if i > s && bytes_eq(&hay[s..i], want, ci) {
+            return true;
+        }
+    }
+    false
+}
+
+fn bytes_contains(hay: &[u8], want: &[u8], ci: bool) -> bool {
+    if want.is_empty() || want.len() > hay.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i + want.len() <= hay.len() {
+        if bytes_eq(&hay[i..i + want.len()], want, ci) {
+            return true;
+        }
+        i += 1;
     }
     false
 }
@@ -2150,8 +2410,25 @@ fn parse_selector(src: &[u8], base: u32, s0: usize, e0: usize) -> Option<Selecto
     let mut comb = 0u8;
     let mut start = s;
     let mut i = s;
+    let mut depth = 0i32;
     while i < e {
         let c = src[i];
+        // Attribute selectors may hold spaces and quotes; keep them in one
+        // compound instead of splitting on the inner whitespace.
+        if c == b'[' {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if c == b']' {
+            depth = (depth - 1).max(0);
+            i += 1;
+            continue;
+        }
+        if depth > 0 {
+            i += 1;
+            continue;
+        }
         if is_space_byte(c) {
             let (a, b) = trim_range(src, start, i);
             if b > a {
@@ -2343,7 +2620,12 @@ fn parse_compound(src: &[u8], base: u32, s: usize, e: usize) -> Option<Compound>
             }
             something = true;
         } else if ch == b'[' {
+            // Attribute constraints ride in the class slots of the compound:
+            // a class token never starts with '[', so the matcher can tell
+            // them apart and the shared `Selector` needs no extra fields.
+            let at_start = i;
             let mut depth = 0i32;
+            let mut closed = false;
             while i < e {
                 if src[i] == b'[' {
                     depth += 1;
@@ -2351,12 +2633,23 @@ fn parse_compound(src: &[u8], base: u32, s: usize, e: usize) -> Option<Compound>
                     depth -= 1;
                     i += 1;
                     if depth == 0 {
+                        closed = true;
                         break;
                     }
                     continue;
                 }
                 i += 1;
             }
+            if !closed {
+                return None;
+            }
+            if (c.nclass as usize) >= 3 {
+                // More constraints than the compound can carry: dropping the
+                // rule is safer than matching it too broadly.
+                return None;
+            }
+            c.classes[c.nclass as usize] = make_str(base, at_start, i);
+            c.nclass = c.nclass.saturating_add(1);
             something = true;
         } else {
             return None;

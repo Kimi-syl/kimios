@@ -9,7 +9,7 @@
 
 use super::{
     css, html, image, layout, paint, Dom, FragKind, FragList, ImageStore, Rect, Sheet, Str, Styles,
-    Tag, Viewport, NIL,
+    Tag, Viewport, IMG_HIDDEN, NIL,
 };
 use crate::draw::Screen;
 use libkimi as k;
@@ -360,6 +360,15 @@ impl Engine {
                     if plen > 1 {
                         self.dbg[4] += 1;
                         let target = core::str::from_utf8(&path[..plen]).unwrap_or("");
+                        // SVG cannot be decoded here.  Mark the fragment as
+                        // deliberately blank instead of leaving a placeholder
+                        // box where a site's logo or icon belongs.
+                        if has_suffix_ci(target, ".svg") {
+                            self.dbg[5] += 1;
+                            mark_hidden(&mut self.frags, node);
+                            node = self.dom.next_in_tree(node);
+                            continue;
+                        }
                         let got = if let Some(local) = local_path(target) {
                             self.dbg[5] += 1;
                             read_local(local, buf)
@@ -464,6 +473,32 @@ const CSS_TMP: &str = "/disk/tmp/web_style.css";
 /// `<link rel=stylesheet>` hrefs plus the node they belong to.
 const MAX_SHEETS: usize = 6;
 
+/// `true` when `url` names a file whose extension is `suffix`, ignoring case
+/// and any query string.
+fn has_suffix_ci(url: &str, suffix: &str) -> bool {
+    let path = match url.find('?') {
+        Some(q) => &url[..q],
+        None => url,
+    };
+    if path.len() < suffix.len() {
+        return false;
+    }
+    let tail = &path[path.len() - suffix.len()..];
+    tail.eq_ignore_ascii_case(suffix)
+}
+
+/// Mark every image fragment for `node` as deliberately blank.
+fn mark_hidden(frags: &mut FragList, node: u16) {
+    let mut i = 0usize;
+    while i < frags.count {
+        let f = frags.items[i];
+        if f.kind == FragKind::Image && f.node == node {
+            frags.items[i].img = IMG_HIDDEN;
+        }
+        i += 1;
+    }
+}
+
 fn img_tmp_name(index: usize) -> &'static str {
     const NAMES: [&str; 8] = [
         "/disk/tmp/web_img0.bin",
@@ -538,6 +573,12 @@ pub fn normalize_url(input: &str, out: &mut [u8; 512]) -> usize {
     if !lower_ok {
         return 0;
     }
+    // Address bar behaviour: input that cannot be a host name is a search
+    // query.  DuckDuckGo's `html.` endpoint returns a plain server-rendered
+    // page, which is exactly what this engine can lay out.
+    if !looks_like_host(t) {
+        return search_url(t, out);
+    }
     let prefix = b"https://";
     let mut n = prefix.len();
     if n >= out.len() {
@@ -547,6 +588,59 @@ pub fn normalize_url(input: &str, out: &mut [u8; 512]) -> usize {
     let m = t.len().min(out.len() - n);
     out[n..n + m].copy_from_slice(&t.as_bytes()[..m]);
     n += m;
+    n
+}
+
+/// `true` when `text` plausibly names a host: a dot in the authority part, no
+/// whitespace, or one of the loopback spellings.
+fn looks_like_host(text: &str) -> bool {
+    if text.contains(' ') || text.contains('\t') {
+        return false;
+    }
+    let end = text
+        .find(|c: char| c == '/' || c == '?' || c == '#')
+        .unwrap_or(text.len());
+    let host = &text[..end];
+    if host.is_empty() {
+        return false;
+    }
+    if host.eq_ignore_ascii_case("localhost") || host.starts_with("127.") {
+        return true;
+    }
+    // A bare word without a dot ("intel", "news") is a search, not a host.
+    host.contains('.') && !host.starts_with('.') && !host.ends_with('.')
+}
+
+/// Percent-encode `query` into a search-engine URL.
+fn search_url(query: &str, out: &mut [u8; 512]) -> usize {
+    // DuckDuckGo's `lite.` endpoint is plain table HTML with no JavaScript and
+    // no region <select>, which is exactly what this engine can lay out.
+    const PREFIX: &[u8] = b"https://lite.duckduckgo.com/lite/?q=";
+    if out.len() <= PREFIX.len() {
+        return 0;
+    }
+    out[..PREFIX.len()].copy_from_slice(PREFIX);
+    let mut n = PREFIX.len();
+    for byte in query.as_bytes() {
+        let b = *byte;
+        let plain = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
+        if plain {
+            if n + 1 > out.len() {
+                return 0;
+            }
+            out[n] = b;
+            n += 1;
+        } else {
+            if n + 3 > out.len() {
+                return 0;
+            }
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            out[n] = b'%';
+            out[n + 1] = HEX[(b >> 4) as usize];
+            out[n + 2] = HEX[(b & 15) as usize];
+            n += 3;
+        }
+    }
     n
 }
 

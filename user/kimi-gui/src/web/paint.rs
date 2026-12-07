@@ -186,6 +186,12 @@ pub fn draw(
                 }
             }
             FragKind::Image => {
+                if frag.img == super::IMG_HIDDEN {
+                    // An SVG (or another format the engine cannot decode) that
+                    // was deliberately left blank: draw nothing at all rather
+                    // than a "no image" box where a site logo belongs.
+                    continue;
+                }
                 let (x0, y0, x1, y1) = bounds(&frag, ox, oy);
                 if culled(x0, y0, x1, y1, &clip) {
                     continue;

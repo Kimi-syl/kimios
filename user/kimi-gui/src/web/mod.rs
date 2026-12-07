@@ -48,6 +48,12 @@ pub const MAX_IMAGES: usize = 24;
 pub const MAX_IMG_PX: usize = 512 * 1024;
 
 /// "No node" / "no entry" sentinel.
+/// Sentinel fragment image key meaning "this image is deliberately not drawn"
+/// (an SVG, which this engine cannot decode).  The painter skips it instead of
+/// painting the missing-image placeholder.  Image keys are `u16` and the store
+/// holds at most `MAX_IMAGES` entries, so `u16::MAX` cannot collide.
+pub const IMG_HIDDEN: u16 = 0xFFFF;
+
 pub const NIL: u16 = 0xFFFF;
 
 // ---------------------------------------------------------------------------
