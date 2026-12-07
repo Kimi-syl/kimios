@@ -131,6 +131,7 @@ typedef struct kimi_file {
     int ungot; /* pushed-back byte or -1                          */
     int append;
     int fd;    /* small CRT file descriptor, -1 when not one     */
+    int refs;  /* handle duplication count (DuplicateHandle)     */
     struct kimi_file *next;
 } kimi_file;
 
@@ -215,7 +216,19 @@ typedef struct kimi_w32_ctx {
     char *cmdline_a;
     uint16_t *cmdline_w;
     char exe_path[1024]; /* Windows form of the image path */
+    uint32_t shim_modules; /* bitmask of attached shim modules (toolhelp) */
 } kimi_w32_ctx;
+
+/* Bit values for kimi_w32_ctx.shim_modules. */
+#define KIMI_MODULE_KERNEL32 0x1u
+#define KIMI_MODULE_MSVCRT   0x2u
+#define KIMI_MODULE_UCRT     0x4u
+#define KIMI_MODULE_WS2      0x8u
+#define KIMI_MODULE_BCRYPT   0x10u
+#define KIMI_MODULE_CRYPT32  0x20u
+#define KIMI_MODULE_CRYPTOAPI 0x40u
+#define KIMI_MODULE_IPHLPAPI 0x80u
+#define KIMI_MODULE_SSPICLI  0x100u
 
 /* Active context.  The guest is single threaded by construction, so a single
  * global is enough; it is saved/restored around nested runs. */
@@ -384,10 +397,66 @@ extern const size_t kimi_shim_count;
 const kimi_shim *kimi_shim_find(const char *module_key, const char *name);
 const kimi_shim *kimi_shim_find_ordinal(const char *module_key, unsigned ord);
 
+/* Modules whose every import resolves to `kimi_linked_stub`: the guest links
+ * against them but the feature is never used on this OS (wldap32 today). */
+int kimi_module_linked_stub(const char *module_key);
+KIMI_WINAPI uintptr_t kimi_linked_stub(void);
+
 /* Normalize an imported DLL name to a table key ("C:\\x\\KERNEL32.dll" ->
  * "kernel32").  api-ms-win-crt-* and ucrtbase collapse to "ucrt"; kernelbase
  * collapses to "kernel32".  Returns 0 on success, -1 when the module is not
  * one we substitute. */
 int kimi_module_key(const char *dll_name, char *out, size_t cap);
+
+/* --------------------------------------------------- per-thread state */
+/* The loader supports real guest threads (CreateThread).  The main thread
+ * reuses the TEB built by kimi_process_setup; every additional thread gets its
+ * own TEB and GS base.  Last-error is per thread, like Windows. */
+extern __thread uint8_t *kimi_tls_teb;
+extern __thread int32_t kimi_tls_last_error;
+extern __thread uint32_t kimi_tls_tid;
+
+uint8_t *kimi_current_teb(kimi_w32_ctx *c);
+void kimi_set_last_error(kimi_w32_ctx *c, uint32_t err);
+uint32_t kimi_get_last_error(kimi_w32_ctx *c);
+
+/* Initialize per-thread bookkeeping for the main thread; called once the guest
+ * process (TEB, pid, tid) exists.  Tears down every remaining guest thread. */
+void kimi_thread_init(kimi_w32_ctx *c);
+void kimi_sync_term(kimi_w32_ctx *c);
+
+/* TRUE when running on the thread that entered the guest image. */
+int kimi_thread_is_main(void);
+/* Called by ExitProcess/ExitThread from a non-main thread: records the exit
+ * request and terminates only that thread.  Never returns. */
+void kimi_exit_worker_thread(kimi_w32_ctx *c, uint32_t code) __attribute__((noreturn));
+
+/* Kernel-object handle table: threads, events and toolhelp snapshots. */
+int kimi_handle_close(w32_handle h); /* 1 when h was an object handle */
+int kimi_duplicate_handle(kimi_w32_ctx *c, w32_handle src_process,
+                          w32_handle src, w32_handle dst_process,
+                          w32_handle *out, w32_dword options, w32_dword flags);
+
+/* TLS slot table shared by every guest thread. */
+int kimi_tls_alloc(void);
+void kimi_tls_free(int index);
+void *kimi_tls_get(int index);
+int kimi_tls_set(int index, void *value);
+
+/* Run the process-exit callbacks registered through _crt_atexit/atexit. */
+int kimi_atexit_add(void (*fn)(void));
+/* Run the per-thread exe atexit callbacks (ucrt); idempotent per thread. */
+void kimi_thread_atexit_run(void);
+/* Run any onexit tables that were not executed explicitly, newest first. */
+int kimi_onexit_register(void *table, void *fn);
+void kimi_ucrt_atexit_all(void);
+
+/* Invalid-parameter handler installed by _set_invalid_parameter_handler. */
+typedef void (KIMI_WINAPI *kimi_invalid_param_handler)(const uint16_t *expression,
+                                                       const uint16_t *function,
+                                                       const uint16_t *file,
+                                                       unsigned line, uintptr_t reserved);
+/* Pointer to the guest errno variable. */
+int *kimi_guest_errno(void);
 
 #endif /* KIMI_WIN32_INTERNAL_H */

@@ -91,6 +91,8 @@ int kimi_module_key(const char *dll_name, char *out, size_t cap)
         strcpy(out, "ws2");
     else if (strncmp(out, "api-ms-win-crt", 14) == 0)
         strcpy(out, "ucrt");
+    else if (strncmp(out, "api-ms-win-security-cryptoapi", 29) == 0)
+        strcpy(out, "cryptoapi");
     else if (strncmp(out, "api-ms-win-core", 15) == 0)
         strcpy(out, "kernel32");
     else if (strcmp(out, "ucrtbase") == 0)
@@ -99,7 +101,10 @@ int kimi_module_key(const char *dll_name, char *out, size_t cap)
         strcpy(out, "kernel32");
 
     if (strcmp(out, "kernel32") == 0 || strcmp(out, "msvcrt") == 0 ||
-        strcmp(out, "ucrt") == 0 || strcmp(out, "ws2") == 0)
+        strcmp(out, "ucrt") == 0 || strcmp(out, "ws2") == 0 ||
+        strcmp(out, "bcrypt") == 0 || strcmp(out, "crypt32") == 0 ||
+        strcmp(out, "cryptoapi") == 0 || strcmp(out, "iphlpapi") == 0 ||
+        strcmp(out, "sspicli") == 0 || strcmp(out, "wldap32") == 0)
         return 0;
     return -1;
 }
@@ -182,7 +187,10 @@ int kimi_import_resolve(kimi_w32_ctx *c, kimi_pe_image *img)
         kimi_module_key(dll_name, key, sizeof(key));
 
         if (strcmp(key, "kernel32") != 0 && strcmp(key, "msvcrt") != 0 &&
-            strcmp(key, "ucrt") != 0 && strcmp(key, "ws2") != 0) {
+            strcmp(key, "ucrt") != 0 && strcmp(key, "ws2") != 0 &&
+            strcmp(key, "bcrypt") != 0 && strcmp(key, "crypt32") != 0 &&
+            strcmp(key, "cryptoapi") != 0 && strcmp(key, "iphlpapi") != 0 &&
+            strcmp(key, "sspicli") != 0 && strcmp(key, "wldap32") != 0) {
             /* Report every module the image needs in one pass instead of
              * dying on the first: a diagnostic that only names one missing
              * DLL per build/run cycle is useless.  The `!*` suffix marks the
@@ -204,7 +212,7 @@ int kimi_import_resolve(kimi_w32_ctx *c, kimi_pe_image *img)
                 unsigned ord = (unsigned)(t & 0xffffu);
 
                 shim = kimi_shim_find_ordinal(key, ord);
-                if (!shim)
+                if (!shim && !kimi_module_linked_stub(key))
                     add_missing(&missing, key, NULL, ord);
             } else {
                 uint32_t rva = (uint32_t)t;
@@ -216,11 +224,13 @@ int kimi_import_resolve(kimi_w32_ctx *c, kimi_pe_image *img)
                 }
                 import_name = (const char *)(img->base + rva + 2);
                 shim = kimi_shim_find(key, import_name);
-                if (!shim)
+                if (!shim && !kimi_module_linked_stub(key))
                     add_missing(&missing, key, import_name, 0);
             }
             if (shim)
                 iat[j] = (uint64_t)(uintptr_t)shim->fn;
+            else if (kimi_module_linked_stub(key))
+                iat[j] = (uint64_t)(uintptr_t)kimi_linked_stub;
             else
                 iat[j] = 0;
         }
@@ -298,12 +308,29 @@ int kimi_import_attach(kimi_w32_ctx *c, kimi_pe_image *img)
         if (nseen < 16)
             strcpy(seen[nseen++], key);
 
-        if (strcmp(key, "kernel32") == 0)
+        if (strcmp(key, "kernel32") == 0) {
             kimi_kernel32_attach(c);
-        else if (strcmp(key, "msvcrt") == 0 || strcmp(key, "ucrt") == 0)
+            c->shim_modules |= KIMI_MODULE_KERNEL32;
+        } else if (strcmp(key, "msvcrt") == 0) {
             kimi_msvcrt_attach(c);
-        else if (strcmp(key, "ws2") == 0)
+            c->shim_modules |= KIMI_MODULE_MSVCRT;
+        } else if (strcmp(key, "ucrt") == 0) {
+            kimi_msvcrt_attach(c);
+            c->shim_modules |= KIMI_MODULE_UCRT;
+        } else if (strcmp(key, "ws2") == 0) {
             kimi_ws2_attach(c);
+            c->shim_modules |= KIMI_MODULE_WS2;
+        } else if (strcmp(key, "bcrypt") == 0) {
+            c->shim_modules |= KIMI_MODULE_BCRYPT;
+        } else if (strcmp(key, "crypt32") == 0) {
+            c->shim_modules |= KIMI_MODULE_CRYPT32;
+        } else if (strcmp(key, "cryptoapi") == 0) {
+            c->shim_modules |= KIMI_MODULE_CRYPTOAPI;
+        } else if (strcmp(key, "iphlpapi") == 0) {
+            c->shim_modules |= KIMI_MODULE_IPHLPAPI;
+        } else if (strcmp(key, "sspicli") == 0) {
+            c->shim_modules |= KIMI_MODULE_SSPICLI;
+        }
     }
     return 0;
 }

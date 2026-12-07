@@ -606,6 +606,7 @@ int kimi_process_setup(kimi_w32_ctx *c, int argc, char **argv)
 
 void kimi_process_teardown(kimi_w32_ctx *c)
 {
+    kimi_sync_term(c);
     kimi_crt_term(c);
     if (c->stack_map) {
         kimi_region_del(c->stack_limit);
@@ -831,6 +832,8 @@ long kimi_process_enter(kimi_w32_ctx *c)
  * status.  Never returns. */
 void kimi_exit_guest(kimi_w32_ctx *c, uint32_t code)
 {
+    if (!kimi_thread_is_main())
+        kimi_exit_worker_thread(c, code);
     c->exit_code = code;
     c->jump_reason = 1;
     c->in_guest = 0;

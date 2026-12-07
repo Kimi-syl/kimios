@@ -50,7 +50,8 @@ kimi_file *kimi_stream_new(kimi_w32_ctx *c, FILE *fp, int kind)
     f->kind = kind;
     f->fp = fp;
     f->ungot = -1;
-    f->fd = (kind == KIMI_FILE_DISK) ? next_fd++ : -1;
+    f->refs = 1;
+    f->fd = (kind == KIMI_FILE_DISK) ? __atomic_fetch_add(&next_fd, 1, __ATOMIC_RELAXED) : -1;
     f->next = c->files;
     c->files = f;
     return f;
@@ -161,6 +162,7 @@ void kimi_crt_init(kimi_w32_ctx *c)
         f->kind = (i == 0) ? KIMI_FILE_STDIN : (i == 1 ? KIMI_FILE_STDOUT : KIMI_FILE_STDERR);
         f->fd = i;
         f->ungot = -1;
+        f->refs = 1;
     }
     c->iob[0].fp = stdin;
     c->iob[1].fp = c->out;
@@ -173,6 +175,7 @@ void kimi_crt_term(kimi_w32_ctx *c)
         return;
     if (c->out)
         fflush(c->out);
+    kimi_ucrt_atexit_all();
     c->files = NULL;
 }
 
@@ -700,6 +703,7 @@ KIMI_WINAPI void shim__cexit(void)
 
     if (c && c->out)
         fflush(c->out);
+    kimi_ucrt_atexit_all();
     run_atexit();
 }
 
@@ -722,6 +726,7 @@ KIMI_WINAPI void shim_exit(int32_t code)
         _exit(code);
     if (c->out)
         fflush(c->out);
+    kimi_ucrt_atexit_all();
     run_atexit();
     kimi_exit_guest(c, (uint32_t)code);
 }
@@ -1083,11 +1088,15 @@ KIMI_WINAPI int32_t shim___control87_2(w32_dword newval, w32_dword mask,
     return 0;
 }
 
-static int g_errno_guest;
+static __thread int g_errno_guest;
+
+int *kimi_guest_errno(void)
+{
+    return &g_errno_guest;
+}
 
 KIMI_WINAPI int32_t *shim__errno(void)
 {
-    g_errno_guest = errno;
     return &g_errno_guest;
 }
 
@@ -1160,44 +1169,21 @@ KIMI_WINAPI char **shim__get_initial_narrow_environment(void)
     return ev;
 }
 
-KIMI_WINAPI uint16_t **shim__get_initial_wide_environment(void)
-{
-    kimi_w32_ctx *c = CX();
-    int n = 0;
-    uint16_t **av = NULL, **ev = NULL;
-
-    if (!c || kimi_guest_wargs(c, &n, &av, &ev) != 0)
-        return NULL;
-    return ev;
-}
-
-KIMI_WINAPI int32_t shim__configure_narrow_argv(int32_t mode)
-{
-    (void)mode;
-    return 0;
-}
-
 KIMI_WINAPI int32_t shim__initialize_narrow_environment(void)
 {
     return 0;
 }
 
-KIMI_WINAPI int32_t shim__register_onexit_function(void *table, void *fn)
-{
-    (void)table;
-    if (fn && g_natexit < (int)(sizeof(g_atexit) / sizeof(g_atexit[0])))
-        g_atexit[g_natexit++] = fn;
-    return 0;
-}
-
 KIMI_WINAPI int32_t shim__crt_atexit(void *fn)
 {
-    return shim__register_onexit_function(NULL, fn);
+    return kimi_onexit_register(NULL, fn);
 }
 
 KIMI_WINAPI int32_t shim__crt_at_quick_exit(void *fn)
 {
-    return shim__register_onexit_function(NULL, fn);
+    if (fn && g_natexit < (int)(sizeof(g_atexit) / sizeof(g_atexit[0])))
+        g_atexit[g_natexit++] = fn;
+    return 0;
 }
 
 /* ---------------------------------------------------- heap / strings */
@@ -1306,21 +1292,50 @@ KIMI_WINAPI void shim__sleep(w32_dword seconds)
     sleep((unsigned)seconds);
 }
 
+typedef struct {
+    void *fn;
+    void *arg;
+} kimi_begin_pack;
+
+static w32_dword KIMI_WINAPI begin_trampoline(void *pack_arg)
+{
+    kimi_begin_pack *pack = (kimi_begin_pack *)pack_arg;
+    w32_dword rc = 0;
+    uintptr_t fn = (uintptr_t)pack->fn;
+    void *arg = pack->arg;
+
+    kimi_heap_free(pack);
+    if (fn)
+        rc = ((w32_dword(KIMI_WINAPI *)(void *))fn)(arg);
+    return rc;
+}
+
 KIMI_WINAPI w32_intptr shim__beginthreadex(void *sa, w32_dword stack, void *start,
                                            void *arg, w32_dword flags, w32_dword *tid)
 {
+    kimi_begin_pack *pack;
+    w32_handle h;
+    w32_dword tid_out = 0;
+
     (void)sa;
-    (void)stack;
-    (void)start;
-    (void)arg;
-    (void)flags;
-    (void)tid;
-    return 0; /* threads are not supported by this layer */
+    pack = (kimi_begin_pack *)kimi_heap_alloc(sizeof(*pack), 8);
+    if (!pack)
+        return 0;
+    pack->fn = start;
+    pack->arg = arg;
+    h = shim_CreateThread(NULL, stack, begin_trampoline, pack, flags, &tid_out);
+    if (!h) {
+        kimi_heap_free(pack);
+        return 0;
+    }
+    if (tid)
+        *tid = tid_out;
+    return (w32_intptr)h;
 }
 
 KIMI_WINAPI void shim__endthreadex(w32_dword code)
 {
-    (void)code;
+    shim_ExitThread(code);
 }
 
 KIMI_WINAPI w32_intptr shim__beginthread(void *start, w32_dword stack, void *arg)
@@ -1330,4 +1345,5 @@ KIMI_WINAPI w32_intptr shim__beginthread(void *start, w32_dword stack, void *arg
 
 KIMI_WINAPI void shim__endthread(void)
 {
+    shim_ExitThread(0);
 }

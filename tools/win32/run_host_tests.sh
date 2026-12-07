@@ -225,6 +225,84 @@ out=$(run "$bin/ws2_ordinal.exe")
 check_rc "ws2_ordinal exit code" 0 $?
 check "ws2_ordinal output" "ordinal ok #2 #3 #23" "$out"
 
+# 22. real guest threads: CreateThread, contended InterlockedIncrement,
+#     WaitForSingleObject and GetExitCodeThread
+out=$(run "$bin/threads.exe")
+check_rc "threads exit code" 0 $?
+check_contains "threads create" "threads=ok tids=ok" "$out"
+check_contains "threads wait" "wait=0,0" "$out"
+check_contains "threads exit codes" "exit=ok,ok" "$out"
+check "threads contended counter" "counter=40000" "$(printf '%s\n' "$out" | grep '^counter=')"
+
+# 23. WaitForMultipleObjects: WAIT_OBJECT_0+n ordering, WAIT_ALL, timeout,
+#     manual and auto reset events
+out=$(run "$bin/waits.exe")
+check_rc "waits exit code" 0 $?
+check "waits output" "none=258
+index=1
+all_partial=258
+all=0
+reset=1
+auto_first=0
+auto_second=258" "$out"
+
+# 24. SRW locks, condition variable and recursive critical sections
+out=$(run "$bin/locks.exe")
+check_rc "locks exit code" 0 $?
+check "locks output" "srw=ok,ok,ok
+cs_try=ok
+cv=ok" "$out"
+
+# 25. atexit handlers run in reverse registration order
+out=$(run "$bin/atexit_order.exe")
+check_rc "atexit exit code" 0 $?
+check "atexit order" "main=done
+handler=third
+handler=second
+handler=first" "$out"
+
+# 26. _s string functions: ERANGE, errno, empty destination, handler call
+out=$(run "$bin/ucrt_s.exe")
+check_rc "ucrt_s exit code" 0 $?
+check "ucrt_s output" "wcsncpy_s=34 errno=34 dst_empty=1
+strncpy_s=34 errno=34 dst_empty=1
+wcscpy_s=0 value=1 handler=2" "$out"
+
+# 27. FormatMessageA allocate-buffer plus LocalAlloc/LocalSize/LocalFree
+out=$(run "$bin/fmtmsg.exe")
+check_rc "fmtmsg exit code" 0 $?
+check "fmtmsg output" "fmt=ok len=ok
+fmt_text=ok
+local=ok zero=1
+localsize=1
+localfree=1,1" "$out"
+
+# 28. BCryptGenRandom: distinct 32-byte outputs from the host CSPRNG
+out=$(run "$bin/rng.exe")
+check_rc "rng exit code" 0 $?
+check "rng output" "rng=ok distinct=ok nonzero=ok" "$out"
+
+# 29. MoveFileExW replace and ERROR_ALREADY_EXISTS semantics
+out=$(run "$bin/movefile.exe")
+check_rc "movefile exit code" 0 $?
+check "movefile output" "replace=1
+content=ok
+no_replace=0 err=183" "$out"
+
+# 30. LoadLibraryExW: shimmed modules resolve, unknown modules fail 126;
+#     GetModuleHandleExW name lookup
+out=$(run "$bin/loadlib.exe")
+check_rc "loadlib exit code" 0 $?
+check "loadlib output" "known=1,1,1
+unknown=ok err=126
+ex=ok" "$out"
+
+# 31. toolhelp: module snapshot of the current process lists the exe and
+#     kernel32, then reports ERROR_NO_MORE_FILES
+out=$(run "$bin/toolhelp.exe")
+check_rc "toolhelp exit code" 0 $?
+check_contains "toolhelp modules" "exe=1 kernel32=1 err=18" "$out"
+
 echo
 echo "== $pass passed, $fail failed"
 rm -rf "$work"

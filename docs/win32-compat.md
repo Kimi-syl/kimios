@@ -30,7 +30,12 @@ pointers and malformed images; it does not stop hostile code.
 | `android/jni/win32/win32_process.c` | Guest stack, TEB, PEB, LDR, process parameters, TLS block, signal containment, the jump into guest code. |
 | `android/jni/win32/win32_kernel32.c` | kernel32 shims plus the guest heap (`kimi_heap_*`). |
 | `android/jni/win32/win32_ws2.c` | ws2_32 (winsock) shims: sockets over host BSD sockets, select, WSA event objects, `getaddrinfo`, byte order. |
-| `android/jni/win32/win32_msvcrt.c` | FILE\* emulation, stdio, CRT startup (`__getmainargs`, `_initterm`, `exit`), malloc, string helpers. |
+| `android/jni/win32/win32_msvcrt.c` | FILE\* emulation, stdio, CRT startup (`__getmainargs`, `_initterm`, `exit`), malloc, string helpers, `_beginthreadex`. |
+| `android/jni/win32/win32_sync.c` | Guest threads (TEB/GS per thread), waits, events, SRW locks, condition variables, critical sections, `DuplicateHandle`, toolhelp snapshots. |
+| `android/jni/win32/win32_kernel32_ext.c` | kernel32 breadth: `FormatMessageA`, `LocalAlloc` family, file times, `MoveFileExW`, `LoadLibraryEx`, module handles, `IdnTo*`, `VerSetConditionMask`/`VerifyVersionInfoW`, `PeekNamedPipe`, x64 unwind helpers. |
+| `android/jni/win32/win32_ucrt.c` | UCRT-only surface: `_s` strings with the invalid-parameter handler, `onexit` tables, wide argv/environment, low-level `_read`/`_write`/`_wsopen_s`/`_stat64`, `fgets`, locale, `strftime`, `qsort`/`bsearch`. |
+| `android/jni/win32/win32_bcrypt.c` | `BCryptGenRandom` over a real host CSPRNG. |
+| `android/jni/win32/win32_unsupported.c` | Honest failure entries for `crypt32`, the security crypto API set, `iphlpapi` and `sspicli`. |
 | `android/jni/win32/win32_printf.c` | Variadic ABI stubs and the `printf` family formatter. |
 | `android/jni/win32/win32_shims.h` | The shim table (`KIMI_W32_SHIMS(X)`) and every `shim_*` prototype. |
 | `android/jni/win32/win32_run.c` | The shared `kimi_win32_run()` pipeline. |
@@ -99,10 +104,14 @@ pointers cheaply and so `VirtualFree(MEM_RELEASE)` can find the mapping again.
 The import directory is walked descriptor by descriptor. Module names are folded
 case-insensitively: `kernel32.dll` and `kernelbase.dll` -> `kernel32`,
 `msvcrt.dll` -> `msvcrt`, `ucrtbase.dll` and every `api-ms-win-crt-*` -> `ucrt`,
-`ws2_32.dll`/`wsock32.dll` and every `api-ms-win-core-winsock-*` -> `ws2`.
-Unrelated DLLs are deliberately *not* folded: a program that imports `user32`,
-`crypt32` or `bcrypt` is reported as needing that DLL instead of being handed a
-kernel32 stand-in that cannot honour the call.
+`ws2_32.dll`/`wsock32.dll` and every `api-ms-win-core-winsock-*` -> `ws2`,
+`bcrypt.dll` -> `bcrypt`, every `api-ms-win-security-cryptoapi-*` -> `cryptoapi`.
+`crypt32`, `iphlpapi` and `sspicli` keep their own keys as well. Unrelated DLLs
+are deliberately *not* folded: a program that imports `user32` is reported as
+needing that DLL instead of being handed a kernel32 stand-in that cannot honour
+the call. The crypto/network-interface modules *are* registered, because their
+symbols must resolve for a real binary to load at all, but every entry point
+fails with a documented status (see below) - they never return success.
 
 Resolution is one pass: a missing module does not stop the walk. Every module
 and every symbol the image needs is collected first, then the loader fails once
@@ -201,9 +210,12 @@ and pointer check.
   callers such as `curl` correctly fall back to plain writes),
   `OutputDebugStringA`, `GetStartupInfoA/W`.
 * Files: `CreateFileA/W`, `CloseHandle`, `SetFilePointer(Ex)`, `GetFileSize(Ex)`,
-  `SetEndOfFile`, `DeleteFileA/W`, `MoveFileA`, `CopyFileA`, `CreateDirectoryA`,
-  `RemoveDirectoryA`, `GetCurrentDirectoryA`, `SetCurrentDirectoryA`,
-  `GetFileAttributesA`, `GetFullPathNameA/W`,
+  `SetEndOfFile`, `DeleteFileA/W`, `MoveFileA`, `MoveFileExW` (`REPLACE_EXISTING`
+  through `rename`, `COPY_ALLOWED` for cross-device moves, `ERROR_NOT_SAME_DEVICE`
+  when a copy is not allowed, `DELAY_UNTIL_REBOOT` -> `ERROR_CALL_NOT_IMPLEMENTED`),
+  `CopyFileA`, `CreateDirectoryA`, `RemoveDirectoryA`, `GetCurrentDirectoryA`,
+  `SetCurrentDirectoryA`, `GetFileAttributesA`, `GetFullPathNameA/W`,
+  `SetFileTime` (host `futimens`; creation time is ignored), `SystemTimeToFileTime`.
   `FindFirstFileW`/`FindNextFileW`/`FindClose` (real host directory enumeration
   filling `WIN32_FIND_DATAW`, case-insensitive `*`/`?` matching, `"."`/`".."`
   skipped, `ERROR_FILE_NOT_FOUND` when nothing matches),
@@ -219,24 +231,47 @@ and pointer check.
   `FreeEnvironmentStrings*`, `GetACP`/`GetOEMCP`/`GetCPInfo`,
   `GetSystemInfo`, `GetSystemTimeAsFileTime`, `GetSystemTime`, `GetLocalTime`,
   `GetTickCount(64)`, `QueryPerformanceCounter/Frequency`, `Sleep`,
-  `GetVersion`, `GetVersionExA`, `GetModuleFileNameA`, `GetModuleHandleA/W`,
-  `GetProcAddress`, `LoadLibraryA`, `FreeLibrary`, `MultiByteToWideChar`,
-  `WideCharToMultiByte`, `IsProcessorFeaturePresent`, `IsDBCSLeadByteEx`,
+  `GetVersion`, `GetVersionExA`, `VerSetConditionMask`, `VerifyVersionInfoW`
+  (Windows 10 build 19045 x64 identity, consistent with `GetVersionExA`),
+  `GetModuleFileNameA/W`, `GetModuleHandleA/W`, `GetModuleHandleExA/W`,
+  `GetProcAddress`, `LoadLibraryA`, `LoadLibraryExA/W`, `FreeLibrary`,
+  `MultiByteToWideChar`, `WideCharToMultiByte`, `IdnToAscii`, `IdnToUnicode`
+  (ASCII-only identity, `ERROR_INVALID_PARAMETER` otherwise),
+  `IsProcessorFeaturePresent`, `IsDBCSLeadByteEx`,
   `lstrlenA/W`, `lstrcpyA`, `lstrcmp(i)A`.
+* Diagnostics: `FormatMessageA` (system table for the common Win32 codes,
+  `FORMAT_MESSAGE_ALLOCATE_BUFFER`, `%1`..`%9` insertion, `FROM_STRING`;
+  `FROM_HMODULE` is `ERROR_CALL_NOT_IMPLEMENTED`), `LocalAlloc`/`LocalFree`/
+  `LocalReAlloc`/`LocalSize`/`LocalCompact`.
+* Threads and waits: `CreateThread`, `ExitThread`, `GetExitCodeThread`,
+  `WaitForSingleObject(Ex)`, `WaitForMultipleObjects` (WAIT_ALL, index
+  `WAIT_OBJECT_0+n`, `WAIT_TIMEOUT`), `SleepEx` (the alertable flag is accepted
+  but nothing is ever delivered), `CreateEventA/W`, `SetEvent`, `ResetEvent`,
+  `DuplicateHandle` (refcounted, `DUPLICATE_CLOSE_SOURCE` honoured).
+* Locks: `InitializeCriticalSection(Ex|AndSpinCount)`, `Enter`/`Leave`/
+  `TryEnter`/`Delete`, `InitializeSRWLock`, `Acquire`/`ReleaseSRWLockExclusive`,
+  `Acquire`/`ReleaseSRWLockShared`, `TryAcquireSRWLock*`,
+  `InitializeConditionVariable`, `SleepConditionVariableCS/SRW`,
+  `WakeConditionVariable`, `WakeAllConditionVariable`.
+* Toolhelp: `CreateToolhelp32Snapshot` (`TH32CS_SNAPMODULE` of the current
+  process), `Module32FirstW`/`Module32NextW` (the exe plus the shimmed modules),
+  `Process32FirstW`/`Process32NextW` (one entry: the current process).
+* TLS: `TlsAlloc`/`TlsFree`/`TlsGetValue`/`TlsSetValue` (64 slots in the current
+  thread's TEB), `InitializeSListHead`.
+* Exception plumbing: `SetUnhandledExceptionFilter`, `UnhandledExceptionFilter`,
+  `RaiseException`, `RtlCaptureContext`, `RtlLookupFunctionEntry`,
+  `RtlVirtualUnwind`, `RtlUnwindEx` (leaf-frame unwinding only).
 * Memory: `VirtualAlloc`/`VirtualFree`/`VirtualProtect`/`VirtualQuery`,
   `HeapCreate`/`HeapDestroy`/`HeapAlloc`/`HeapFree`/`HeapReAlloc`/`HeapSize`/
   `GetProcessHeap`.
-* Synchronization: `InitializeCriticalSection(AndSpinCount)`/`Enter`/`Leave`/
-  `TryEnter`/`Delete`, `InterlockedIncrement/Decrement/Exchange/
-  CompareExchange/ExchangeAdd`, `EncodePointer`/`DecodePointer`.
-* TLS: `TlsAlloc`/`TlsFree`/`TlsGetValue`/`TlsSetValue` (64 slots in the TEB).
-* Exception plumbing: `SetUnhandledExceptionFilter`, `UnhandledExceptionFilter`,
-  `RaiseException`.
+`TryEnter`/`Delete` are in the threads and locks group below, and the
+  `Interlocked*` family (`Increment`/`Decrement`/`Exchange`/`CompareExchange`/
+  `ExchangeAdd`) plus `EncodePointer`/`DecodePointer` stay here.
 
-`GetProcAddress` only knows the shim table and the three synthetic module
-handles that `GetModuleHandle`/`LoadLibraryA` can return (kernel32, msvcrt,
-ucrt); `LoadLibraryA` does not load guest DLLs, it only maps module names to
-those handles.
+`GetProcAddress` only knows the shim table and the synthetic module handles that
+`GetModuleHandle`/`LoadLibraryEx` can return (kernel32, msvcrt, ucrt, ws2,
+bcrypt); `LoadLibraryExW` does not load guest DLLs, it only maps module names to
+those handles and fails unknown names with `ERROR_MOD_NOT_FOUND`.
 
 ## msvcrt / UCRT shims
 
@@ -280,6 +315,30 @@ both end up in one captured file, in order.
 Semantics are Windows's, not the host's: `long` is 32-bit, `wchar_t` is 16-bit,
 `%s` in the wide `wprintf` family is wide, text files are opened in binary
 translation-free mode, and the CRT's `errno` lives in a guest-visible int.
+
+`win32_ucrt.c` fills the UCRT-only surface that MSVC-linked console software
+imports directly:
+
+* `_s` strings (`strcpy_s`, `strncpy_s`, `wcscpy_s`, `wcsncpy_s`, `strerror_s`)
+  validate their arguments, call the handler installed with
+  `_set_invalid_parameter_handler` (the default terminates, as documented), clear
+  the destination and return `EINVAL`/`ERANGE` with `errno` set;
+* `__initialize_onexit_table`/`_register_onexit_function`/`_execute_onexit_table`
+  keep real tables in guest memory and run them in reverse order at exit;
+  `_register_thread_local_exe_atexit_callback` callbacks run when their thread
+  exits;
+* `_configure_wide_argv`, `_initialize_wide_environment`,
+  `_get_initial_wide_environment`, `_c_exit`, `_seh_filter_exe` (returns
+  `EXCEPTION_CONTINUE_SEARCH`), `terminate`, `_set_new_mode`;
+* `_read`/`_write`/`_close`/`_lseeki64`/`_fstat64`/`_wstat64`/`_wsopen_s`/
+  `_wfsopen`/`_wfreopen_s`/`_fdopen`/`_unlink`/`_mkdir`/`_fullpath` over the same
+  `kimi_file` objects and host filesystem;
+* `fgets`, `getc`, `_getch`, `setlocale`, `strftime`, `_time64`,
+  `_localtime64_s`/`_gmtime64_s`, `qsort` (in-place heapsort) and `bsearch`.
+
+The `onexit` table runs when `exit`/`_cexit` is reached, and the loader's
+teardown runs it again for tables registered but never executed, so handlers are
+not silently lost when a guest returns from `main`.
 
 ## ws2_32 shims
 
@@ -353,6 +412,54 @@ resolver. Errors are mapped from `errno` to WSA codes (`WSAEWOULDBLOCK`,
 `kimi_w32_ctx.wsa_last_error`. `kimi_ws2_attach`/`kimi_ws2_term` bracket a guest
 run: sockets and event pipes are host resources, not guest memory, so they are
 closed even when the image fails to load.
+
+## Threads, waits and locks
+
+`CreateThread` starts a real host thread with its own TEB and installs it as the
+thread's `%gs` base, so `fs:[0]`, `TlsGetValue` and `GetLastError` are per
+thread. Guest handles for threads, events and toolhelp snapshots live in a fixed
+table at `0x20000000`, are reference counted, and `DuplicateHandle` duplicates
+them by bumping the count (`DUPLICATE_CLOSE_SOURCE` closes the source).
+`GetExitCodeThread` reports the guest function's return value, and
+`WaitForSingleObject(Ex)`/`WaitForMultipleObjects` wait on the same objects,
+reporting `WAIT_OBJECT_0+n`, `WAIT_TIMEOUT` and `WAIT_ALL` correctly.
+
+Waits use one global mutex and one condition variable: any state change
+broadcasts, so a waiter cannot miss a wakeup at the cost of waking all waiters.
+`SRWLOCK` and `CONDITION_VARIABLE` are 8 guest bytes with no documented layout,
+so they are used purely as keys into an out-of-line table; recursive exclusive
+acquisition, shared acquisition and `TryAcquire*` are tracked there.
+`CRITICAL_SECTION` is 40 guest bytes but the recursive mutex lives out of line
+too, with the documented debug fields (`LockCount`, `RecursionCount`,
+`OwningThread`, `SpinCount`) maintained. The alertable flag of `SleepEx` and
+`WaitForSingleObjectEx` is accepted but nothing is ever delivered, and named
+kernel objects are not supported (`CreateEventW` with a name returns
+`ERROR_CALL_NOT_IMPLEMENTED` rather than inventing a namespace). `ExitProcess`
+from a worker thread records the exit code and unwinds the main thread, but
+still-running worker threads are detached after a bounded grace period rather
+than forcefully killed.
+
+## bcrypt and honest-failure modules
+
+`BCryptGenRandom` is real: it reads host kernel entropy (`getrandom`, falling
+back to `/dev/urandom`), accepts a NULL algorithm handle with
+`BCRYPT_USE_SYSTEM_PREFERRED_RNG`, and returns `STATUS_INVALID_PARAMETER` for bad
+buffers, bad flags or entropy failure. It lives under the `bcrypt` module key,
+never folded into kernel32.
+
+`crypt32`, the `api-ms-win-security-cryptoapi-*` API set, `iphlpapi` and
+`sspicli` exist as modules so that binaries importing them load, but every entry
+point fails honestly: pointer-returning functions return NULL (including
+`InitSecurityInterfaceW`, so there is no SSPI package table to call), and
+BOOL/DWORD functions return 0 with `ERROR_CALL_NOT_IMPLEMENTED` as the last
+error. Nothing in this group can report success.
+
+Concretely, the Windows 11 `curl.exe` (196 named imports) loads completely and
+starts; its Schannel backend then refuses to initialise because
+`InitSecurityInterfaceW` returned NULL, and curl prints `curl: error
+initializing curl library` instead of the layer pretending a TLS stack exists.
+Certificate stores, certificate chains, LDAP and adapter enumeration are absent
+for the same reason.
 
 ## Error contract
 

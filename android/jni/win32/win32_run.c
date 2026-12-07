@@ -85,6 +85,7 @@ int kimi_win32_run(const char *exe, int argc, char **argv, FILE *out, char *err,
     rc = kimi_process_setup(c, argc + 1, full);
     if (rc)
         goto done;
+    kimi_thread_init(c);
     rc = kimi_import_attach(c, &c->img);
     if (rc)
         goto done;

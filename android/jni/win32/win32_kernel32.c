@@ -49,6 +49,8 @@
 #define H_MODULE_KERNEL32 ((w32_handle)0x70000001)
 #define H_MODULE_MSVCRT   ((w32_handle)0x70000002)
 #define H_MODULE_UCRT     ((w32_handle)0x70000003)
+#define H_MODULE_WS2      ((w32_handle)0x70000004)
+#define H_MODULE_BCRYPT   ((w32_handle)0x70000005)
 #define H_HEAP_BASE       ((w32_handle)0x50000000)
 #define H_FILE_BASE       ((w32_handle)0x40000000)
 #define H_EVENT_BASE      ((w32_handle)0x10000000)
@@ -111,7 +113,7 @@ static kimi_w32_ctx *CX(void)
 static w32_bool fail(kimi_w32_ctx *c, w32_dword err)
 {
     if (c)
-        c->last_error = err;
+        kimi_set_last_error(c, err);
     return 0;
 }
 
@@ -885,6 +887,8 @@ KIMI_WINAPI w32_bool shim_CloseHandle(w32_handle h)
     /* File handles are pointers to guest arena resident kimi_file objects. */
     f = (kimi_file *)(uintptr_t)h;
     if (f && kimi_ptr_ok(f, sizeof(*f)) && f->magic == KIMI_FILE_MAGIC) {
+        if (--f->refs > 0)
+            return 1;
         kimi_stream_close(c, f);
         return 1;
     }
@@ -894,6 +898,8 @@ KIMI_WINAPI w32_bool shim_CloseHandle(w32_handle h)
         return 1;
     if ((uintptr_t)h >= H_FIND_BASE && (uintptr_t)h < H_FIND_BASE + H_FIND_SLOTS)
         return find_close(h);
+    if (kimi_handle_close(h))
+        return 1;
     return fail(c, ERROR_INVALID_HANDLE);
 }
 
@@ -1395,12 +1401,12 @@ KIMI_WINAPI void shim_ExitProcess(w32_dword code)
 
 KIMI_WINAPI w32_dword shim_GetLastError(void)
 {
-    return CX()->last_error;
+    return kimi_get_last_error(CX());
 }
 
 KIMI_WINAPI void shim_SetLastError(w32_dword e)
 {
-    CX()->last_error = e;
+    kimi_set_last_error(CX(), e);
 }
 
 KIMI_WINAPI w32_dword shim_GetCurrentProcessId(void)
@@ -1410,7 +1416,7 @@ KIMI_WINAPI w32_dword shim_GetCurrentProcessId(void)
 
 KIMI_WINAPI w32_dword shim_GetCurrentThreadId(void)
 {
-    return CX()->tid;
+    return (w32_dword)kimi_tls_tid;
 }
 
 KIMI_WINAPI w32_handle shim_GetCurrentProcess(void)
@@ -1507,20 +1513,47 @@ static const char *base_name(const char *p)
     return p;
 }
 
+static w32_handle module_handle_for_key(const char *mod)
+{
+    if (strcmp(mod, "kernel32") == 0)
+        return H_MODULE_KERNEL32;
+    if (strcmp(mod, "msvcrt") == 0)
+        return H_MODULE_MSVCRT;
+    if (strcmp(mod, "ucrt") == 0)
+        return H_MODULE_UCRT;
+    if (strcmp(mod, "ws2") == 0)
+        return H_MODULE_WS2;
+    if (strcmp(mod, "bcrypt") == 0)
+        return H_MODULE_BCRYPT;
+    return 0;
+}
+
+/* Windows form of a shim module's file name, used by GetModuleFileName and
+ * toolhelp so loaded-module enumeration is consistent with LoadLibrary. */
+static const char *module_file_name(w32_handle m)
+{
+    switch ((uintptr_t)m) {
+    case (uintptr_t)H_MODULE_KERNEL32: return "C:\\Windows\\System32\\kernel32.dll";
+    case (uintptr_t)H_MODULE_MSVCRT:   return "C:\\Windows\\System32\\msvcrt.dll";
+    case (uintptr_t)H_MODULE_UCRT:     return "C:\\Windows\\System32\\ucrtbase.dll";
+    case (uintptr_t)H_MODULE_WS2:      return "C:\\Windows\\System32\\ws2_32.dll";
+    case (uintptr_t)H_MODULE_BCRYPT:   return "C:\\Windows\\System32\\bcrypt.dll";
+    default: return NULL;
+    }
+}
+
 KIMI_WINAPI w32_handle shim_GetModuleHandleA(const char *name)
 {
     kimi_w32_ctx *c = CX();
     char mod[64];
+    w32_handle h;
 
     if (!name || !kimi_ptr_ok(name, 1))
         return c->hinstance ? c->hinstance : (w32_handle)0x400000;
-    if (kimi_module_key(base_name(name), mod, sizeof(mod))) {
-        if (strcmp(mod, "kernel32") == 0)
-            return H_MODULE_KERNEL32;
-        if (strcmp(mod, "msvcrt") == 0)
-            return H_MODULE_MSVCRT;
-        if (strcmp(mod, "ucrt") == 0)
-            return H_MODULE_UCRT;
+    if (kimi_module_key(base_name(name), mod, sizeof(mod)) == 0) {
+        h = module_handle_for_key(mod);
+        if (h)
+            return h;
     }
     if (c->exe_path[0] && strcasecmp(base_name(name), base_name(c->exe_path)) == 0)
         return c->hinstance;
@@ -1540,12 +1573,30 @@ KIMI_WINAPI w32_handle shim_GetModuleHandleW(const uint16_t *name)
 KIMI_WINAPI w32_dword shim_GetModuleFileNameA(w32_handle mod, char *buf, w32_dword cap)
 {
     kimi_w32_ctx *c = CX();
+    const char *path;
 
     if (!buf || cap == 0 || !kimi_ptr_ok(buf, cap))
         return 0;
-    if (mod && mod != c->hinstance)
-        return (fail(c, ERROR_INVALID_HANDLE), 0);
-    return copy_out(buf, cap, c->exe_path[0] ? c->exe_path : "C:\\guest.exe");
+    if (!mod || mod == c->hinstance) {
+        path = c->exe_path[0] ? c->exe_path : "C:\\guest.exe";
+    } else {
+        path = module_file_name(mod);
+        if (!path)
+            return (fail(c, ERROR_INVALID_HANDLE), 0);
+    }
+    return copy_out(buf, cap, path);
+}
+
+KIMI_WINAPI w32_dword shim_GetModuleFileNameW(w32_handle mod, uint16_t *buf, w32_dword cap)
+{
+    char utf8[1024];
+    w32_dword n;
+
+    n = shim_GetModuleFileNameA(mod, utf8, sizeof(utf8));
+    if (n == 0 || !buf || cap == 0)
+        return n;
+    kimi_utf8_to_utf16(utf8, buf, cap);
+    return (w32_dword)(strlen(utf8) < cap ? strlen(utf8) : cap - 1);
 }
 
 KIMI_WINAPI void *shim_GetProcAddress(w32_handle mod, const char *name)
@@ -1553,21 +1604,34 @@ KIMI_WINAPI void *shim_GetProcAddress(w32_handle mod, const char *name)
     kimi_w32_ctx *c = CX();
     uintptr_t m = (uintptr_t)mod;
     const kimi_shim *s;
+    const char *key;
 
     if (!name || !kimi_ptr_ok(name, 1))
         return (fail(c, ERROR_INVALID_PARAMETER), NULL);
-    if (m == (uintptr_t)H_MODULE_KERNEL32) {
-        if ((uint16_t)((uintptr_t)name >> 16) == 0)
-            s = kimi_shim_find_ordinal("kernel32", (w32_dword)(uintptr_t)name);
-        else
-            s = kimi_shim_find("kernel32", (const char *)name);
-    } else if (m == (uintptr_t)H_MODULE_MSVCRT) {
-        s = kimi_shim_find("msvcrt", (const char *)name);
-    } else if (m == (uintptr_t)H_MODULE_UCRT) {
-        s = kimi_shim_find("ucrt", (const char *)name);
-    } else {
+    switch (m) {
+    case (uintptr_t)H_MODULE_KERNEL32:
+        key = "kernel32";
+        break;
+    case (uintptr_t)H_MODULE_MSVCRT:
+        key = "msvcrt";
+        break;
+    case (uintptr_t)H_MODULE_UCRT:
+        key = "ucrt";
+        break;
+    case (uintptr_t)H_MODULE_WS2:
+        key = "ws2";
+        break;
+    case (uintptr_t)H_MODULE_BCRYPT:
+        key = "bcrypt";
+        break;
+    default:
         return (fail(c, ERROR_MOD_NOT_FOUND), NULL);
     }
+    if (m == (uintptr_t)H_MODULE_KERNEL32 &&
+        (uint16_t)((uintptr_t)name >> 16) == 0)
+        s = kimi_shim_find_ordinal(key, (w32_dword)(uintptr_t)name);
+    else
+        s = kimi_shim_find(key, (const char *)name);
     if (!s)
         return (fail(c, ERROR_PROC_NOT_FOUND), NULL);
     return (void *)s->fn;
@@ -1577,18 +1641,16 @@ KIMI_WINAPI w32_handle shim_LoadLibraryA(const char *name)
 {
     kimi_w32_ctx *c = CX();
     char mod[64];
+    w32_handle h;
 
     if (!name || !kimi_ptr_ok(name, 1))
         return (fail(c, ERROR_INVALID_PARAMETER), (w32_handle)0);
-    if (!kimi_module_key(base_name(name), mod, sizeof(mod)))
+    if (kimi_module_key(base_name(name), mod, sizeof(mod)) != 0)
         return (fail(c, ERROR_MOD_NOT_FOUND), (w32_handle)0);
-    if (strcmp(mod, "kernel32") == 0)
-        return H_MODULE_KERNEL32;
-    if (strcmp(mod, "msvcrt") == 0)
-        return H_MODULE_MSVCRT;
-    if (strcmp(mod, "ucrt") == 0)
-        return H_MODULE_UCRT;
-    return (fail(c, ERROR_MOD_NOT_FOUND), (w32_handle)0);
+    h = module_handle_for_key(mod);
+    if (!h)
+        return (fail(c, ERROR_MOD_NOT_FOUND), (w32_handle)0);
+    return h;
 }
 
 KIMI_WINAPI w32_bool shim_FreeLibrary(w32_handle mod)
@@ -1997,39 +2059,8 @@ KIMI_WINAPI int32_t shim_WideCharToMultiByte(w32_dword cp, w32_dword flags, cons
 
 /* -------------------------------------------------------- synchronisation */
 
-KIMI_WINAPI void shim_InitializeCriticalSection(void *cs)
-{
-    if (cs && kimi_ptr_ok(cs, 40))
-        memset(cs, 0, 40);
-}
-
-KIMI_WINAPI w32_bool shim_InitializeCriticalSectionAndSpinCount(void *cs, w32_dword spin)
-{
-    (void)spin;
-    shim_InitializeCriticalSection(cs);
-    return 1;
-}
-
-KIMI_WINAPI void shim_EnterCriticalSection(void *cs)
-{
-    (void)cs; /* single-threaded guest: uncontended lock */
-}
-
-KIMI_WINAPI void shim_LeaveCriticalSection(void *cs)
-{
-    (void)cs;
-}
-
-KIMI_WINAPI void shim_DeleteCriticalSection(void *cs)
-{
-    (void)cs;
-}
-
-KIMI_WINAPI w32_bool shim_TryEnterCriticalSection(void *cs)
-{
-    (void)cs;
-    return 1;
-}
+/* Critical sections, SRW locks, condition variables, threads and waits live in
+ * win32_sync.c; these entry points are registered there. */
 
 KIMI_WINAPI w32_long shim_InterlockedIncrement(w32_long *p)
 {
@@ -2069,51 +2100,31 @@ KIMI_WINAPI void *shim_DecodePointer(void *p)
 
 KIMI_WINAPI w32_dword shim_TlsAlloc(void)
 {
-    kimi_w32_ctx *c = CX();
-    uint8_t *teb = (uint8_t *)c->teb;
-    w32_dword i;
+    int index = kimi_tls_alloc();
 
-    if (!teb)
-        return 0xFFFFFFFFu;
-    for (i = 0; i < 64; i++) {
-        uint64_t *slot = (uint64_t *)(teb + 0x1480 + i * 8);
-
-        if (*slot == 0)
-            return i;
-    }
-    return 0xFFFFFFFFu; /* TLS_OUT_OF_INDEXES */
+    return index < 0 ? 0xFFFFFFFFu : (w32_dword)index;
 }
 
 KIMI_WINAPI w32_bool shim_TlsFree(w32_dword idx)
 {
-    kimi_w32_ctx *c = CX();
-    uint8_t *teb = (uint8_t *)c->teb;
-
-    if (!teb || idx >= 64)
+    if (idx >= 64)
         return 0;
-    *(uint64_t *)(teb + 0x1480 + idx * 8) = 0;
+    kimi_tls_free((int)idx);
     return 1;
 }
 
 KIMI_WINAPI void *shim_TlsGetValue(w32_dword idx)
 {
-    kimi_w32_ctx *c = CX();
-    uint8_t *teb = (uint8_t *)c->teb;
-
-    if (!teb || idx >= 64)
+    if (idx >= 64)
         return NULL;
-    return (void *)(uintptr_t)*(uint64_t *)(teb + 0x1480 + idx * 8);
+    return kimi_tls_get((int)idx);
 }
 
 KIMI_WINAPI w32_bool shim_TlsSetValue(w32_dword idx, void *val)
 {
-    kimi_w32_ctx *c = CX();
-    uint8_t *teb = (uint8_t *)c->teb;
-
-    if (!teb || idx >= 64)
+    if (idx >= 64)
         return 0;
-    *(uint64_t *)(teb + 0x1480 + idx * 8) = (uint64_t)(uintptr_t)val;
-    return 1;
+    return (w32_bool)kimi_tls_set((int)idx, val);
 }
 
 KIMI_WINAPI void *shim_SetUnhandledExceptionFilter(void *fn)

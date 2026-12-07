@@ -41,7 +41,9 @@ if ($rustRc -ne 0) { Write-Host "RUST BUILD FAILED - aborting (refusing to link 
 
 Write-Host "[2/6] link libkimios.so (JNI + ELF loader + Win32 shim)"
 $lib = "$repo\user\target\x86_64-linux-android\release\libkimi_gui.a"
-$win32 = Get-ChildItem "$AD\jni\win32" -Filter *.c -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }
+$win32dir = $env:KIMIOS_WIN32_DIR
+if (-not $win32dir) { $win32dir = "$AD\jni\win32" }
+$win32 = Get-ChildItem $win32dir -Filter *.c -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }
 # Remove the previous .so first: otherwise a failed link silently repackages the
 # old native library and the APK looks "built" while running stale code.
 if (Test-Path "$t\libkimios.so") { Remove-Item "$t\libkimios.so" -Force }

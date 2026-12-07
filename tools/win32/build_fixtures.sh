@@ -22,6 +22,9 @@ for src in "$here"/fixtures/*.c; do
         x86_64-w64-mingw32-dlltool -d "$here/fixtures/ws2_ordinal.def" \
             -l "$out/libws2ord.a"
         "$cc" -O1 -Wall -o "$out/$name.exe" "$src" -L"$out" -lws2ord
+    elif [ "$name" = rng ]; then
+        # BCryptGenRandom lives in bcrypt.dll.
+        "$cc" -O1 -Wall -o "$out/$name.exe" "$src" -lbcrypt
     else
         "$cc" -O1 -Wall -o "$out/$name.exe" "$src" -lws2_32
     fi

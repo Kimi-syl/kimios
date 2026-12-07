@@ -142,6 +142,66 @@
     X(kernel32, SetUnhandledExceptionFilter, shim_SetUnhandledExceptionFilter) \
     X(kernel32, UnhandledExceptionFilter, shim_UnhandledExceptionFilter) \
     X(kernel32, RaiseException, shim_RaiseException)           \
+    /* ---- kernel32: waits, threads, locks ---- */            \
+    X(kernel32, WaitForSingleObject, shim_WaitForSingleObject) \
+    X(kernel32, WaitForSingleObjectEx, shim_WaitForSingleObjectEx) \
+    X(kernel32, WaitForMultipleObjects, shim_WaitForMultipleObjects) \
+    X(kernel32, SleepEx, shim_SleepEx)                         \
+    X(kernel32, CreateEventA, shim_CreateEventA)               \
+    X(kernel32, CreateEventW, shim_CreateEventW)               \
+    X(kernel32, SetEvent, shim_SetEvent)                       \
+    X(kernel32, ResetEvent, shim_ResetEvent)                   \
+    X(kernel32, InitializeCriticalSectionEx, shim_InitializeCriticalSectionEx) \
+    X(kernel32, InitializeSRWLock, shim_InitializeSRWLock)     \
+    X(kernel32, AcquireSRWLockExclusive, shim_AcquireSRWLockExclusive) \
+    X(kernel32, ReleaseSRWLockExclusive, shim_ReleaseSRWLockExclusive) \
+    X(kernel32, TryAcquireSRWLockExclusive, shim_TryAcquireSRWLockExclusive) \
+    X(kernel32, AcquireSRWLockShared, shim_AcquireSRWLockShared) \
+    X(kernel32, ReleaseSRWLockShared, shim_ReleaseSRWLockShared) \
+    X(kernel32, TryAcquireSRWLockShared, shim_TryAcquireSRWLockShared) \
+    X(kernel32, InitializeConditionVariable, shim_InitializeConditionVariable) \
+    X(kernel32, SleepConditionVariableCS, shim_SleepConditionVariableCS) \
+    X(kernel32, SleepConditionVariableSRW, shim_SleepConditionVariableSRW) \
+    X(kernel32, WakeConditionVariable, shim_WakeConditionVariable) \
+    X(kernel32, WakeAllConditionVariable, shim_WakeAllConditionVariable) \
+    X(kernel32, CreateThread, shim_CreateThread)               \
+    X(kernel32, ExitThread, shim_ExitThread)                   \
+    X(kernel32, GetExitCodeThread, shim_GetExitCodeThread)     \
+    X(kernel32, DuplicateHandle, shim_DuplicateHandle)         \
+    /* ---- kernel32: toolhelp / local heap / messages ---- */ \
+    X(kernel32, CreateToolhelp32Snapshot, shim_CreateToolhelp32Snapshot) \
+    X(kernel32, Module32FirstW, shim_Module32FirstW)           \
+    X(kernel32, Module32NextW, shim_Module32NextW)             \
+    X(kernel32, Process32FirstW, shim_Process32FirstW)         \
+    X(kernel32, Process32NextW, shim_Process32NextW)           \
+    X(kernel32, LocalAlloc, shim_LocalAlloc)                   \
+    X(kernel32, LocalFree, shim_LocalFree)                     \
+    X(kernel32, LocalReAlloc, shim_LocalReAlloc)               \
+    X(kernel32, LocalSize, shim_LocalSize)                     \
+    X(kernel32, LocalCompact, shim_LocalCompact)               \
+    X(kernel32, FormatMessageA, shim_FormatMessageA)           \
+    /* ---- kernel32: files / time ---- */                     \
+    X(kernel32, SetFileTime, shim_SetFileTime)                 \
+    X(kernel32, SystemTimeToFileTime, shim_SystemTimeToFileTime) \
+    X(kernel32, MoveFileExW, shim_MoveFileExW)                 \
+    X(kernel32, GetSystemTimeAsFileTime, shim_GetSystemTimeAsFileTime) \
+    /* ---- kernel32: modules ---- */                          \
+    X(kernel32, LoadLibraryExA, shim_LoadLibraryExA)           \
+    X(kernel32, LoadLibraryExW, shim_LoadLibraryExW)           \
+    X(kernel32, LoadLibraryW, shim_LoadLibraryW)               \
+    X(kernel32, GetModuleHandleExA, shim_GetModuleHandleExA)   \
+    X(kernel32, GetModuleHandleExW, shim_GetModuleHandleExW)   \
+    X(kernel32, PeekNamedPipe, shim_PeekNamedPipe)             \
+    /* ---- kernel32: idn / version / unwind ---- */           \
+    X(kernel32, IdnToAscii, shim_IdnToAscii)                   \
+    X(kernel32, IdnToUnicode, shim_IdnToUnicode)               \
+    X(kernel32, VerSetConditionMask, shim_VerSetConditionMask) \
+    X(kernel32, VerifyVersionInfoW, shim_VerifyVersionInfoW)   \
+    X(kernel32, InitializeSListHead, shim_InitializeSListHead) \
+    X(kernel32, RtlCaptureContext, shim_RtlCaptureContext)     \
+    X(kernel32, RtlLookupFunctionEntry, shim_RtlLookupFunctionEntry) \
+    X(kernel32, RtlVirtualUnwind, shim_RtlVirtualUnwind)       \
+    X(kernel32, RtlUnwindEx, shim_RtlUnwindEx)                 \
     /* ---- msvcrt: stdio ---- */                              \
     X(msvcrt, printf, kimi_stub_printf)                        \
     X(msvcrt, fprintf, kimi_stub_fprintf)                      \
@@ -320,7 +380,110 @@
     X(ucrt, time, shim_time)                                   \
     X(ucrt, clock, shim_clock)                                 \
     X(ucrt, _getpid, shim__getpid)                             \
-    X(ucrt, _beginthreadex, shim__beginthreadex)
+    X(ucrt, _beginthreadex, shim__beginthreadex)               \
+    /* ---- ucrt: _s strings + invalid parameters ---- */      \
+    X(ucrt, strspn, shim_strspn)                               \
+    X(ucrt, strcspn, shim_strcspn)                             \
+    X(ucrt, strpbrk, shim_strpbrk)                             \
+    X(ucrt, _stricmp, shim__stricmp)                           \
+    X(ucrt, wcsncmp, shim_wcsncmp)                             \
+    X(ucrt, wcscmp, shim_wcscmp)                               \
+    X(ucrt, wcsncpy_s, shim_wcsncpy_s)                         \
+    X(ucrt, wcscpy_s, shim_wcscpy_s)                           \
+    X(ucrt, strcpy_s, shim_strcpy_s)                           \
+    X(ucrt, strncpy_s, shim_strncpy_s)                         \
+    X(ucrt, strerror_s, shim_strerror_s)                       \
+    X(msvcrt, strspn, shim_strspn)                             \
+    X(msvcrt, strcspn, shim_strcspn)                           \
+    X(msvcrt, strpbrk, shim_strpbrk)                           \
+    X(msvcrt, _stricmp, shim__stricmp)                         \
+    X(msvcrt, wcsncmp, shim_wcsncmp)                           \
+    X(msvcrt, wcscmp, shim_wcscmp)                             \
+    X(msvcrt, wcsncpy_s, shim_wcsncpy_s)                       \
+    X(msvcrt, wcscpy_s, shim_wcscpy_s)                         \
+    X(msvcrt, strcpy_s, shim_strcpy_s)                         \
+    X(msvcrt, strncpy_s, shim_strncpy_s)                       \
+    X(msvcrt, strerror_s, shim_strerror_s)                     \
+    X(msvcrt, _set_invalid_parameter_handler, shim__set_invalid_parameter_handler) \
+    X(msvcrt, _get_invalid_parameter_handler, shim__get_invalid_parameter_handler) \
+    X(ucrt, _set_invalid_parameter_handler, shim__set_invalid_parameter_handler) \
+    X(ucrt, _get_invalid_parameter_handler, shim__get_invalid_parameter_handler) \
+    X(ucrt, _set_invalid_parameter_handler, shim__set_invalid_parameter_handler) \
+    X(ucrt, _get_invalid_parameter_handler, shim__get_invalid_parameter_handler) \
+    /* ---- ucrt: startup tables / exit ---- */                \
+    X(ucrt, _initialize_onexit_table, shim__initialize_onexit_table) \
+    X(ucrt, _execute_onexit_table, shim__execute_onexit_table) \
+    X(ucrt, _register_thread_local_exe_atexit_callback, shim__register_thread_local_exe_atexit_callback) \
+    X(ucrt, _seh_filter_exe, shim__seh_filter_exe)             \
+    X(ucrt, terminate, shim_terminate)                         \
+    X(ucrt, _c_exit, shim__c_exit)                             \
+    X(ucrt, _set_new_mode, shim__set_new_mode)                 \
+    X(ucrt, _configure_wide_argv, shim__configure_wide_argv)   \
+    X(ucrt, _initialize_wide_environment, shim__initialize_wide_environment) \
+    X(ucrt, _get_initial_wide_environment, shim__get_initial_wide_environment) \
+    /* ---- ucrt: file descriptors / streams ---- */           \
+    X(ucrt, _read, shim__read)                                 \
+    X(ucrt, _write, shim__write)                               \
+    X(ucrt, _close, shim__close)                               \
+    X(ucrt, _lseeki64, shim__lseeki64)                         \
+    X(ucrt, _fstat64, shim__fstat64)                           \
+    X(ucrt, _wstat64, shim__wstat64)                           \
+    X(ucrt, _unlink, shim__unlink)                             \
+    X(ucrt, _mkdir, shim__mkdir)                               \
+    X(ucrt, _fullpath, shim__fullpath)                         \
+    X(ucrt, fgets, shim_fgets)                                 \
+    X(ucrt, getc, shim_getc)                                   \
+    X(ucrt, _getch, shim__getch)                               \
+    X(ucrt, _fdopen, shim__fdopen)                             \
+    X(ucrt, _wsopen_s, shim__wsopen_s)                         \
+    X(ucrt, _wfsopen, shim__wfsopen)                           \
+    X(ucrt, _wfreopen_s, shim__wfreopen_s)                     \
+    /* ---- ucrt: time / locale / sort ---- */                 \
+    X(ucrt, _localtime64_s, shim__localtime64_s)               \
+    X(ucrt, _gmtime64_s, shim__gmtime64_s)                     \
+    X(ucrt, strftime, shim_strftime)                           \
+    X(ucrt, setlocale, shim_setlocale)                         \
+    X(ucrt, qsort, shim_qsort)                                 \
+    X(ucrt, bsearch, shim_bsearch)                             \
+    X(ucrt, _fseeki64, shim__fseeki64)                         \
+    X(ucrt, _get_osfhandle, shim__get_osfhandle)               \
+    X(ucrt, _configthreadlocale, shim__configthreadlocale)     \
+    X(ucrt, __setusermatherr, shim___setusermatherr)           \
+    X(ucrt, __p___argc, shim___p___argc)                       \
+    X(ucrt, __p___wargv, shim___p___wargv)                     \
+    X(ucrt, __p__commode, shim___p__commode)                   \
+    X(ucrt, _time64, shim__time64)                             \
+    X(ucrt, _strdup, shim__strdup)                             \
+    X(ucrt, strcmp, shim_strcmp)                               \
+    X(ucrt, strncmp, shim_strncmp)                             \
+    X(ucrt, puts, shim_puts)                                   \
+    /* ---- bcrypt: real CSPRNG ---- */                         \
+    X(bcrypt, BCryptGenRandom, shim_BCryptGenRandom)           \
+    /* ---- honest-failure modules (see win32_unsupported.c) ---- */ \
+    X(crypt32, CryptDecodeObjectEx, shim_CryptDecodeObjectEx)  \
+    X(crypt32, CertFreeCertificateContext, shim_CertFreeCertificateContext) \
+    X(crypt32, CertCloseStore, shim_CertCloseStore)            \
+    X(crypt32, CertGetCertificateChain, shim_CertGetCertificateChain) \
+    X(crypt32, CertFindCertificateInStore, shim_CertFindCertificateInStore) \
+    X(crypt32, CertOpenStore, shim_CertOpenStore)              \
+    X(crypt32, CertFindExtension, shim_CertFindExtension)      \
+    X(crypt32, CertFreeCertificateChainEngine, shim_CertFreeCertificateChainEngine) \
+    X(crypt32, CertAddCertificateContextToStore, shim_CertAddCertificateContextToStore) \
+    X(crypt32, CryptQueryObject, shim_CryptQueryObject)        \
+    X(crypt32, CertCreateCertificateChainEngine, shim_CertCreateCertificateChainEngine) \
+    X(crypt32, CertGetNameStringW, shim_CertGetNameStringW)    \
+    X(crypt32, CertFreeCertificateChain, shim_CertFreeCertificateChain) \
+    X(crypt32, CertEnumCertificatesInStore, shim_CertEnumCertificatesInStore) \
+    X(crypt32, CryptStringToBinaryW, shim_CryptStringToBinaryW) \
+    X(crypt32, PFXImportCertStore, shim_PFXImportCertStore)    \
+    X(cryptoapi, CryptAcquireContextW, shim_CryptAcquireContextW) \
+    X(cryptoapi, CryptDestroyHash, shim_CryptDestroyHash)      \
+    X(cryptoapi, CryptCreateHash, shim_CryptCreateHash)        \
+    X(cryptoapi, CryptHashData, shim_CryptHashData)            \
+    X(cryptoapi, CryptReleaseContext, shim_CryptReleaseContext) \
+    X(cryptoapi, CryptGetHashParam, shim_CryptGetHashParam)    \
+    X(iphlpapi, if_nametoindex, shim_if_nametoindex)           \
+    X(sspicli, InitSecurityInterfaceW, shim_InitSecurityInterfaceW)
 
 /* Ordinal exports.  These entries are also consulted by name lookup, so a
  * binary that imports an ordinal and one that imports the same function by
@@ -609,7 +772,7 @@ KIMI_WINAPI int32_t *shim___p___argc(void);
 KIMI_WINAPI char ***shim___p___argv(void);
 KIMI_WINAPI uint16_t ***shim___p___wargv(void);
 KIMI_WINAPI char **shim__get_initial_narrow_environment(void);
-KIMI_WINAPI uint16_t **shim__get_initial_wide_environment(void);
+KIMI_WINAPI int32_t shim__get_initial_wide_environment(void);
 KIMI_WINAPI int32_t shim__configure_narrow_argv(int32_t mode);
 KIMI_WINAPI int32_t shim__initialize_narrow_environment(void);
 KIMI_WINAPI int32_t shim__register_onexit_function(void *table, void *fn);
@@ -724,5 +887,171 @@ KIMI_WINAPI int32_t shim_ws2_WSAIoctl(w32_handle s, w32_dword code, void *inbuf,
                                       w32_dword inlen, void *outbuf, w32_dword outlen,
                                       w32_dword *bytes, void *ov, void *cb);
 KIMI_WINAPI w32_bool shim_ws2___WSAFDIsSet(w32_handle s, void *set);
+
+/* ---- waits, threads, locks (win32_sync.c) ---- */
+KIMI_WINAPI w32_dword shim_WaitForSingleObject(w32_handle h, w32_dword ms);
+KIMI_WINAPI w32_dword shim_WaitForSingleObjectEx(w32_handle h, w32_dword ms, w32_bool alertable);
+KIMI_WINAPI w32_dword shim_WaitForMultipleObjects(w32_dword count, const w32_handle *handles,
+                                                   w32_bool wait_all, w32_dword ms);
+KIMI_WINAPI w32_dword shim_SleepEx(w32_dword ms, w32_bool alertable);
+KIMI_WINAPI w32_handle shim_CreateEventA(void *sa, w32_bool manual, w32_bool initial,
+                                         const char *name);
+KIMI_WINAPI w32_handle shim_CreateEventW(void *sa, w32_bool manual, w32_bool initial,
+                                         const uint16_t *name);
+KIMI_WINAPI w32_bool shim_SetEvent(w32_handle h);
+KIMI_WINAPI w32_bool shim_ResetEvent(w32_handle h);
+KIMI_WINAPI void shim_InitializeCriticalSection(void *cs);
+KIMI_WINAPI w32_bool shim_InitializeCriticalSectionEx(void *cs, w32_dword spin, w32_dword flags);
+KIMI_WINAPI w32_bool shim_InitializeCriticalSectionAndSpinCount(void *cs, w32_dword spin);
+KIMI_WINAPI void shim_EnterCriticalSection(void *cs);
+KIMI_WINAPI void shim_LeaveCriticalSection(void *cs);
+KIMI_WINAPI w32_bool shim_TryEnterCriticalSection(void *cs);
+KIMI_WINAPI void shim_DeleteCriticalSection(void *cs);
+KIMI_WINAPI void shim_InitializeSRWLock(void *lock);
+KIMI_WINAPI void shim_AcquireSRWLockExclusive(void *lock);
+KIMI_WINAPI void shim_ReleaseSRWLockExclusive(void *lock);
+KIMI_WINAPI w32_bool shim_TryAcquireSRWLockExclusive(void *lock);
+KIMI_WINAPI void shim_AcquireSRWLockShared(void *lock);
+KIMI_WINAPI void shim_ReleaseSRWLockShared(void *lock);
+KIMI_WINAPI w32_bool shim_TryAcquireSRWLockShared(void *lock);
+KIMI_WINAPI void shim_InitializeConditionVariable(void *cv);
+KIMI_WINAPI w32_bool shim_SleepConditionVariableCS(void *cv, void *cs, w32_dword ms);
+KIMI_WINAPI w32_bool shim_SleepConditionVariableSRW(void *cv, void *lock, w32_dword ms,
+                                                    w32_dword flags);
+KIMI_WINAPI void shim_WakeConditionVariable(void *cv);
+KIMI_WINAPI void shim_WakeAllConditionVariable(void *cv);
+KIMI_WINAPI w32_handle shim_CreateThread(void *sa, w32_size stack, void *start, void *param,
+                                         w32_dword flags, w32_dword *tid);
+KIMI_WINAPI void shim_ExitThread(w32_dword code);
+KIMI_WINAPI w32_bool shim_GetExitCodeThread(w32_handle h, w32_dword *code);
+KIMI_WINAPI w32_bool shim_DuplicateHandle(w32_handle src_process, w32_handle src,
+                                          w32_handle dst_process, w32_handle *dst,
+                                          w32_dword access, w32_bool inherit, w32_dword options);
+KIMI_WINAPI w32_handle shim_CreateToolhelp32Snapshot(w32_dword flags, w32_dword pid);
+KIMI_WINAPI w32_bool shim_Module32FirstW(w32_handle snap, void *entry);
+KIMI_WINAPI w32_bool shim_Module32NextW(w32_handle snap, void *entry);
+KIMI_WINAPI w32_bool shim_Process32FirstW(w32_handle snap, void *entry);
+KIMI_WINAPI w32_bool shim_Process32NextW(w32_handle snap, void *entry);
+
+/* ---- extended kernel32 (win32_kernel32_ext.c) ---- */
+KIMI_WINAPI void *shim_LocalAlloc(w32_dword flags, w32_size size);
+KIMI_WINAPI w32_bool shim_LocalFree(void *p);
+KIMI_WINAPI void *shim_LocalReAlloc(void *p, w32_dword flags, w32_size size);
+KIMI_WINAPI w32_size shim_LocalSize(void *p);
+KIMI_WINAPI w32_size shim_LocalCompact(w32_dword min_free, w32_dword *num_free);
+KIMI_WINAPI w32_dword shim_FormatMessageA(w32_dword flags, const void *source, w32_dword msg_id,
+                                          w32_dword lang, char *buffer, w32_dword size,
+                                          void *args);
+KIMI_WINAPI w32_bool shim_SetFileTime(w32_handle h, const void *creation, const void *access,
+                                      const void *write);
+KIMI_WINAPI w32_bool shim_SystemTimeToFileTime(const void *st, void *ft);
+KIMI_WINAPI w32_bool shim_MoveFileExW(const uint16_t *from, const uint16_t *to, w32_dword flags);
+KIMI_WINAPI w32_handle shim_LoadLibraryExA(const char *name, void *file, w32_dword flags);
+KIMI_WINAPI w32_handle shim_LoadLibraryExW(const uint16_t *name, void *file, w32_dword flags);
+KIMI_WINAPI w32_handle shim_LoadLibraryW(const uint16_t *name);
+KIMI_WINAPI w32_bool shim_GetModuleHandleExA(w32_dword flags, const char *name, void *out);
+KIMI_WINAPI w32_bool shim_GetModuleHandleExW(w32_dword flags, const uint16_t *name, void *out);
+KIMI_WINAPI w32_bool shim_PeekNamedPipe(w32_handle h, void *buffer, w32_dword size,
+                                        w32_dword *read, w32_dword *available, w32_dword *left);
+KIMI_WINAPI w32_dword shim_IdnToAscii(w32_dword flags, const uint16_t *name, int32_t len,
+                                      uint16_t *out, int32_t cap);
+KIMI_WINAPI w32_dword shim_IdnToUnicode(w32_dword flags, const uint16_t *name, int32_t len,
+                                        uint16_t *out, int32_t cap);
+KIMI_WINAPI uint64_t shim_VerSetConditionMask(uint64_t mask, w32_dword type, uint8_t cond);
+KIMI_WINAPI w32_bool shim_VerifyVersionInfoW(void *info, w32_dword type, uint64_t mask);
+KIMI_WINAPI void shim_InitializeSListHead(void *head);
+KIMI_WINAPI void shim_RtlCaptureContext(void *ctx);
+KIMI_WINAPI void *shim_RtlLookupFunctionEntry(uint64_t pc, uint64_t *image_base,
+                                              void *history_table);
+KIMI_WINAPI void *shim_RtlVirtualUnwind(w32_dword handler_type, uint64_t image_base, uint64_t pc,
+                                        const void *function_entry, void *ctx, void **handler_data,
+                                        uint64_t *establisher_frame, void *context_pointers);
+KIMI_WINAPI void shim_RtlUnwindEx(void *target_frame, void *target_ip, void *exception_record,
+                                  void *return_value, void *context_record, void *history_table);
+
+/* ---- UCRT breadth (win32_ucrt.c) ---- */
+KIMI_WINAPI w32_size shim_strspn(const char *s, const char *accept);
+KIMI_WINAPI w32_size shim_strcspn(const char *s, const char *reject);
+KIMI_WINAPI char *shim_strpbrk(const char *s, const char *accept);
+KIMI_WINAPI int32_t shim__stricmp(const char *a, const char *b);
+KIMI_WINAPI int32_t shim_wcsncmp(const uint16_t *a, const uint16_t *b, w32_size n);
+KIMI_WINAPI int32_t shim_wcscmp(const uint16_t *a, const uint16_t *b);
+KIMI_WINAPI int32_t shim_wcsncpy_s(uint16_t *dst, w32_size dstsz, const uint16_t *src,
+                                   w32_size count);
+KIMI_WINAPI int32_t shim_wcscpy_s(uint16_t *dst, w32_size dstsz, const uint16_t *src);
+KIMI_WINAPI int32_t shim_strcpy_s(char *dst, w32_size dstsz, const char *src);
+KIMI_WINAPI int32_t shim_strncpy_s(char *dst, w32_size dstsz, const char *src, w32_size count);
+KIMI_WINAPI int32_t shim_strerror_s(char *buf, w32_size size, int32_t err);
+KIMI_WINAPI kimi_invalid_param_handler shim__set_invalid_parameter_handler(
+    kimi_invalid_param_handler handler);
+KIMI_WINAPI kimi_invalid_param_handler shim__get_invalid_parameter_handler(void);
+KIMI_WINAPI int32_t shim__initialize_onexit_table(void *table);
+KIMI_WINAPI int32_t shim__register_onexit_function(void *table, void *fn);
+KIMI_WINAPI int32_t shim__execute_onexit_table(void *table);
+KIMI_WINAPI int32_t shim__register_thread_local_exe_atexit_callback(void *cb);
+KIMI_WINAPI int32_t shim__seh_filter_exe(unsigned code, void *info);
+KIMI_WINAPI void shim_terminate(void);
+KIMI_WINAPI void shim__c_exit(void);
+KIMI_WINAPI int32_t shim__set_new_mode(int mode);
+KIMI_WINAPI int32_t shim__configure_wide_argv(int32_t mode);
+KIMI_WINAPI int32_t shim__initialize_wide_environment(void);
+KIMI_WINAPI int32_t shim__get_initial_wide_environment(void);
+KIMI_WINAPI int32_t shim__read(int32_t fd, void *buf, w32_dword count);
+KIMI_WINAPI int32_t shim__write(int32_t fd, const void *buf, w32_dword count);
+KIMI_WINAPI int32_t shim__close(int32_t fd);
+KIMI_WINAPI int64_t shim__lseeki64(int32_t fd, int64_t off, int32_t whence);
+KIMI_WINAPI int shim__fstat64(int32_t fd, void *out);
+KIMI_WINAPI int shim__wstat64(const uint16_t *path, void *out);
+KIMI_WINAPI int32_t shim__unlink(const char *path);
+KIMI_WINAPI int32_t shim__mkdir(const char *path);
+KIMI_WINAPI char *shim__fullpath(char *abs, const char *rel, w32_size max);
+KIMI_WINAPI char *shim_fgets(char *buf, int32_t size, void *stream);
+KIMI_WINAPI int32_t shim_getc(void *stream);
+KIMI_WINAPI int32_t shim__getch(void);
+KIMI_WINAPI void *shim__fdopen(int32_t fd, const char *mode);
+KIMI_WINAPI int shim__wsopen_s(int *pfh, const uint16_t *path, int oflag, int shflag, int pmode);
+KIMI_WINAPI void *shim__wfsopen(const uint16_t *path, const uint16_t *mode, int shflag);
+KIMI_WINAPI int shim__wfreopen_s(void *pfile, const uint16_t *path, const uint16_t *mode,
+                                 void *stream);
+KIMI_WINAPI int shim__localtime64_s(void *out, const int64_t *when);
+KIMI_WINAPI int shim__gmtime64_s(void *out, const int64_t *when);
+KIMI_WINAPI w32_size shim_strftime(char *buf, w32_size size, const char *fmt, const void *tmv);
+KIMI_WINAPI char *shim_setlocale(int category, const char *locale);
+KIMI_WINAPI void shim_qsort(void *base, w32_size n, w32_size width,
+                            int (KIMI_WINAPI *cmp)(const void *, const void *));
+KIMI_WINAPI void *shim_bsearch(const void *key, const void *base, w32_size n, w32_size width,
+                               int (KIMI_WINAPI *cmp)(const void *, const void *));
+
+/* ---- bcrypt ---- */
+KIMI_WINAPI int32_t shim_BCryptGenRandom(void *algorithm, uint8_t *buffer, uint32_t length,
+                                         uint32_t flags);
+
+/* ---- honest-failure modules ---- */
+#define KIMI_UNSUP_PROTOS(name, ret) KIMI_WINAPI ret shim_##name(void);
+KIMI_UNSUP_PROTOS(CryptDecodeObjectEx, w32_bool)
+KIMI_UNSUP_PROTOS(CertFreeCertificateContext, w32_bool)
+KIMI_UNSUP_PROTOS(CertCloseStore, w32_bool)
+KIMI_UNSUP_PROTOS(CertGetCertificateChain, w32_bool)
+KIMI_UNSUP_PROTOS(CertFindCertificateInStore, void *)
+KIMI_UNSUP_PROTOS(CertOpenStore, void *)
+KIMI_UNSUP_PROTOS(CertFindExtension, void *)
+KIMI_UNSUP_PROTOS(CertFreeCertificateChainEngine, void)
+KIMI_UNSUP_PROTOS(CertAddCertificateContextToStore, w32_bool)
+KIMI_UNSUP_PROTOS(CryptQueryObject, w32_bool)
+KIMI_UNSUP_PROTOS(CertCreateCertificateChainEngine, w32_bool)
+KIMI_UNSUP_PROTOS(CertGetNameStringW, w32_dword)
+KIMI_UNSUP_PROTOS(CertFreeCertificateChain, void)
+KIMI_UNSUP_PROTOS(CertEnumCertificatesInStore, void *)
+KIMI_UNSUP_PROTOS(CryptStringToBinaryW, w32_bool)
+KIMI_UNSUP_PROTOS(PFXImportCertStore, void *)
+KIMI_UNSUP_PROTOS(CryptAcquireContextW, w32_bool)
+KIMI_UNSUP_PROTOS(CryptDestroyHash, w32_bool)
+KIMI_UNSUP_PROTOS(CryptCreateHash, w32_bool)
+KIMI_UNSUP_PROTOS(CryptHashData, w32_bool)
+KIMI_UNSUP_PROTOS(CryptReleaseContext, w32_bool)
+KIMI_UNSUP_PROTOS(CryptGetHashParam, w32_bool)
+KIMI_UNSUP_PROTOS(if_nametoindex, w32_dword)
+KIMI_UNSUP_PROTOS(InitSecurityInterfaceW, void *)
+#undef KIMI_UNSUP_PROTOS
 
 #endif /* KIMI_WIN32_SHIMS_H */
