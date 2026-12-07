@@ -24,6 +24,8 @@ body { margin: 0; background: #ffffff; color: #111111; font-size: 15px; }
 <ul class="tabs"><li>Article</li><li>Talk</li></ul>
 <p class="caption">consecutive table-cell siblings (implicit row)</p>
 <div class="cells"><span class="tc">Alpha</span><span class="tc">Beta</span><span class="tc">Gamma</span></div>
+<p class="caption">wide bare cells wrap into anonymous rows</p>
+<div class="cells"><div class="tc" style="width:200px">One</div><div class="tc" style="width:200px">Two</div><div class="tc" style="width:200px">Three</div><div class="tc" style="width:200px">Four</div></div>
 <p class="caption">inline-flex chips</p>
 <div class="chips"><a>Language</a><a>View source</a><a>Share</a></div>
 <p>End.</p>

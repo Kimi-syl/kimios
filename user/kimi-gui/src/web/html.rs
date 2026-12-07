@@ -583,7 +583,14 @@ impl<'a> Parser<'a> {
                 self.enter_body();
             }
         }
+        if tag == Tag::Other && name.eq_ignore_ascii_case(b"colgroup") {
+            self.pop_colgroup();
+        }
         self.close_for_start(tag);
+        if matches!(tag, Tag::Tr | Tag::Td | Tag::Th) {
+            // `<table><tr>` -> `table > tbody > tr`; a stray cell gets a row.
+            self.ensure_table_context(tag);
+        }
         let void = is_void_name(name) || is_void(tag);
         if void && tag == Tag::Other {
             // `<source>` inside `<picture>` still has to be recorded: the img
@@ -694,7 +701,17 @@ impl<'a> Parser<'a> {
             }
             k -= 1;
         }
-        // Stray end tag: ignored.
+        // Stray end tags are ignored, except `</p>`: browsers insert an empty
+        // paragraph so the author's intended spacing survives.
+        if tag == Tag::P && self.in_body {
+            let parent = self.cur();
+            if parent != NIL {
+                let id = self.dom.alloc(Tag::P, false);
+                if id != NIL {
+                    self.dom.append(parent, id);
+                }
+            }
+        }
     }
 
     fn close_for_start(&mut self, tag: Tag) {
@@ -704,13 +721,86 @@ impl<'a> Parser<'a> {
         match tag {
             Tag::Li => self.pop_scope(&[Tag::Li], &[Tag::Ul, Tag::Ol, Tag::Table, Tag::Select]),
             Tag::Dt | Tag::Dd => self.pop_scope(&[Tag::Dt, Tag::Dd], &[Tag::Dl, Tag::Table]),
-            Tag::Tr => self.pop_scope(&[Tag::Tr], &[Tag::Table]),
-            Tag::Td | Tag::Th => self.pop_scope(&[Tag::Td, Tag::Th], &[Tag::Tr, Tag::Table]),
-            Tag::Thead | Tag::Tbody => {
-                self.pop_scope(&[Tag::Thead, Tag::Tbody], &[Tag::Table])
+            Tag::Tr => {
+                // A new row closes an open cell and then the open row.
+                self.pop_scope(&[Tag::Td, Tag::Th], &[Tag::Tr, Tag::Table]);
+                self.pop_scope(&[Tag::Tr], &[Tag::Table]);
             }
-            Tag::Option => self.pop_scope(&[Tag::Option], &[Tag::Select]),
+            Tag::Td | Tag::Th => self.pop_scope(&[Tag::Td, Tag::Th], &[Tag::Tr, Tag::Table]),
+            Tag::Thead | Tag::Tbody | Tag::Tfoot => {
+                // A new section closes an open cell, row and section.
+                self.pop_scope(&[Tag::Td, Tag::Th], &[Tag::Tr, Tag::Table]);
+                self.pop_scope(&[Tag::Tr], &[Tag::Table]);
+                self.pop_scope(
+                    &[Tag::Thead, Tag::Tbody, Tag::Tfoot],
+                    &[Tag::Table],
+                );
+            }
+            Tag::Caption => {
+                self.pop_scope(&[Tag::Td, Tag::Th, Tag::Tr, Tag::Caption], &[Tag::Table])
+            }
+            Tag::Option => self.pop_scope(&[Tag::Option], &[Tag::Select, Tag::Optgroup]),
+            Tag::Optgroup => {
+                self.pop_scope(&[Tag::Option], &[Tag::Select, Tag::Optgroup]);
+                self.pop_scope(&[Tag::Optgroup], &[Tag::Select]);
+            }
             _ => {}
+        }
+    }
+
+    /// Insert an unspecified element (`tbody` / `tr`) and push it, so the
+    /// following start tag lands inside it.
+    fn insert_implicit(&mut self, tag: Tag) {
+        if self.sp >= MAX_STACK {
+            return;
+        }
+        let parent = self.cur();
+        let id = self.dom.alloc(tag, false);
+        if id == NIL {
+            return;
+        }
+        self.dom.append(parent, id);
+        self.stack[self.sp] = id;
+        self.sp += 1;
+    }
+
+    /// HTML5 table fix-ups: rows live in a `tbody` and cells live in a `tr`.
+    /// Only acts when the current node is exactly the table or a section, so
+    /// malformed markup outside a table is left alone.
+    fn ensure_table_context(&mut self, tag: Tag) {
+        let parent = self.cur();
+        if parent == NIL {
+            return;
+        }
+        let pt = self.dom.nodes[parent as usize].tag;
+        if tag == Tag::Tr {
+            if pt == Tag::Table {
+                self.insert_implicit(Tag::Tbody);
+            }
+            return;
+        }
+        if pt == Tag::Table {
+            self.insert_implicit(Tag::Tbody);
+            self.insert_implicit(Tag::Tr);
+        } else if pt == Tag::Thead || pt == Tag::Tbody || pt == Tag::Tfoot {
+            self.insert_implicit(Tag::Tr);
+        }
+    }
+
+    /// Close an open `<colgroup>` (unknown to the `Tag` enum, so matched by the
+    /// name marker `mark_wrapper` stores in `kind`).
+    fn pop_colgroup(&mut self) {
+        let mut k = self.sp;
+        while k > 2 {
+            let n = &self.dom.nodes[self.stack[k - 1] as usize];
+            if n.tag == Tag::Other && kind_is(self.dom, n, b"colgroup") {
+                self.sp = k - 1;
+                return;
+            }
+            if n.tag == Tag::Table {
+                return;
+            }
+            k -= 1;
         }
     }
 
@@ -966,6 +1056,8 @@ impl<'a> Parser<'a> {
             b"picture"
         } else if name.eq_ignore_ascii_case(b"source") {
             b"source"
+        } else if name.eq_ignore_ascii_case(b"colgroup") {
+            b"colgroup"
         } else {
             return;
         };
@@ -1292,6 +1384,8 @@ fn is_block_start(tag: Tag) -> bool {
             | Tag::Table
             | Tag::Thead
             | Tag::Tbody
+            | Tag::Tfoot
+            | Tag::Caption
             | Tag::Tr
             | Tag::Td
             | Tag::Th
@@ -1318,6 +1412,8 @@ fn is_block_boundary(tag: Tag) -> bool {
             | Tag::Table
             | Tag::Thead
             | Tag::Tbody
+            | Tag::Tfoot
+            | Tag::Caption
             | Tag::Tr
             | Tag::Td
             | Tag::Th

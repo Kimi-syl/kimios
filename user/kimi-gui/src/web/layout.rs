@@ -1249,14 +1249,30 @@ impl<'a> Flow<'a> {
             if ch == '\r' {
                 return;
             }
+            // A space is a soft break in `pre-wrap` too: keep every space as a
+            // real advance, but let the line break after it, otherwise a
+            // paragraph of code turns into one unbreakable word that wraps in
+            // the middle of a word and runs past the right border.
+            if ch == ' ' || ch == '\t' {
+                self.commit_word();
+                let at = self.line.pen.saturating_add(adv);
+                self.line.pen = at;
+                self.line.last = at;
+                self.line.any = true;
+                self.line.last_space = true;
+                self.last_ch = ' ';
+                self.push_space(node, start, end, adv, lh);
+                return;
+            }
             self.last_ch = ch;
             self.push_text(node, start, end, adv, lh, st, bg);
-            // `white-space: pre-wrap` and `pre-line` must still wrap; css.rs
-            // maps all three pre variants to WhiteSpace::Pre, and without this
-            // a container that asks for pre-wrap (common on wiki and code
-            // pages) paints one endless line clipped at the content edge.
+            // `white-space: pre-wrap` must still wrap at its spaces; a single
+            // word that is wider than the line is left to overflow, which is
+            // what a browser does too.
             self.word.wrap = true;
-            if self.line.pen.saturating_add(self.word.w) > self.line.right {
+            if self.line.any
+                && self.line.pen.saturating_add(self.word.w) > self.line.right
+            {
                 self.commit_word();
             }
             return;
@@ -1923,7 +1939,7 @@ fn layout_children(
     flow.float_w = flt.w;
     flow.float_bottom = flt.bottom;
     flow.begin_line();
-    let numbered = pst.list == 2;
+    // Markers follow the list's own style (`list == 0` means none).
     let parent_pad_l = pst.padding.l.max(0) as i32;
     let mut li_index = 0i32;
     let mut child = dom.node(parent).first;
@@ -2017,7 +2033,7 @@ fn layout_children(
                     let mt = st.margin.t.max(0) as i32;
                     let gap = if saw_block { last_mb.max(mt) } else { mt };
                     flow.y = flow.y.saturating_add(gap);
-                    let h = layout_cells(
+                    let h = layout_anon_rows(
                         dom,
                         styles,
                         images,
@@ -2045,19 +2061,29 @@ fn layout_children(
                 let mb = st.margin.b.max(0) as i32;
                 let ml = st.margin.l.max(0) as i32;
                 let mr = st.margin.r.max(0) as i32;
-                // A block that starts while a float is still in force sits
-                // beside it instead of running under it.
+                // A block that starts while a float is still in force. A plain
+                // (unpainted) block keeps its full-width box and the float is
+                // passed down so its own lines wrap beside it and regain the
+                // full width once the float's bottom edge is passed. A block
+                // that paints has to sit beside the float instead, because its
+                // background would otherwise be drawn over the floated box.
                 if float_side != 0 && flow.y >= float_bottom {
                     float_side = 0;
                 }
-                let (bx0, bw0) = if float_side == 1 && flow.y < float_bottom {
+                let paints = st.bg != 0
+                    || st.bg_alpha != 0
+                    || st.border.t > 0
+                    || st.border.r > 0
+                    || st.border.b > 0
+                    || st.border.l > 0;
+                let (bx0, bw0) = if paints && float_side == 1 && flow.y < float_bottom {
                     let dx = float_x
                         .saturating_add(float_w)
                         .saturating_add(FLOAT_GAP)
                         .saturating_sub(x)
                         .max(0);
                     (x.saturating_add(dx), (width - dx).max(1))
-                } else if float_side == 2 && flow.y < float_bottom {
+                } else if paints && float_side == 2 && flow.y < float_bottom {
                     let rx = float_x.saturating_sub(FLOAT_GAP).max(x.saturating_add(1));
                     (x, (rx - x).max(1))
                 } else {
@@ -2087,8 +2113,11 @@ fn layout_children(
                 } else {
                     let mut marker = 0u8;
                     let mut marker_index = 0i32;
-                    if disp == Display::ListItem {
-                        if numbered {
+                    // `list-style-type: none` arrives as `list == 0` on the
+                    // item (css.rs copies the container's value down), and a
+                    // browser draws no marker at all in that case.
+                    if disp == Display::ListItem && st.list != 0 {
+                        if st.list == 2 {
                             li_index = li_index.saturating_add(1);
                             marker = 2;
                             marker_index = li_index;
@@ -2320,11 +2349,37 @@ fn layout_block(
         }
     }
     let x = x.saturating_add(ox);
+    // A marker with `list-style-position: inside` sits on the item's own line
+    // and the item's text starts after it, so reserve its width in the content
+    // box; the css.rs cascade signals `inside` with a negative `indent`.
+    let inside_marker = marker != 0 && st.indent < 0;
+    let mut marker_w = 0i32;
+    if inside_marker {
+        let size = if st.font_size > 0 {
+            st.font_size as i32
+        } else {
+            16
+        };
+        let want = if marker == 2 {
+            let mut digits = 1;
+            let mut n = marker_index;
+            while n >= 10 {
+                n /= 10;
+                digits += 1;
+            }
+            (char_px('0', size) * digits).saturating_add(char_px('.', size))
+        } else {
+            char_px('*', size).saturating_add(char_px(' ', size))
+        }
+        .max(8);
+        marker_w = want.saturating_add((want / 4).clamp(3, 6));
+    }
     let content_x = x
         .saturating_add(bl)
         .saturating_add(pl)
-        .saturating_add(shift);
-    let content_w = (box_w - bl - brw - pl - pr - shift).max(1);
+        .saturating_add(shift)
+        .saturating_add(marker_w);
+    let content_w = (box_w - bl - brw - pl - pr - shift - marker_w).max(1);
     let content_y = y.saturating_add(bt).saturating_add(pt);
     // A percentage height resolves against the containing block's content
     // height ONLY when that height is definite (the parent has an explicit
@@ -2412,9 +2467,14 @@ fn layout_block(
         .max(8);
         // Markers hang in the list's padding gutter, just left of the item text
         // (`list-style-position: outside`) with a small gap before the text.
+        // With `inside` the marker shares the item's first line instead.
         let gap = (want / 4).clamp(3, 6);
         let mw = want;
-        let mx = (content_x - gap - mw).max(0);
+        let mx = if inside_marker {
+            content_x.saturating_sub(marker_w)
+        } else {
+            (content_x - gap - mw).max(0)
+        };
         let lh = line_h(&st);
         let rect = Rect {
             x: mx,
@@ -3372,6 +3432,61 @@ fn layout_cells(
         k += 1;
     }
     row_h
+}
+
+/// Lay out a run of consecutive `display: table-cell` siblings as anonymous
+/// rows: cells are packed into a row while their max-content widths fit the
+/// containing block, and the overflow starts a new anonymous row (the same
+/// wrapping a browser's anonymous table boxes produce).
+fn layout_anon_rows(
+    dom: &Dom,
+    styles: &Styles,
+    images: &ImageStore,
+    frags: &mut FragList,
+    cells: &[u16],
+    x: i32,
+    y: i32,
+    width: i32,
+    depth: u8,
+    icb_w: i32,
+) -> i32 {
+    let avail = width.max(1);
+    let mut cy = y;
+    let mut i = 0usize;
+    while i < cells.len() {
+        let mut chosen = 0usize;
+        let mut sum = 0i32;
+        while i + chosen < cells.len() && chosen < MAX_TCOLS {
+            let (hi, lo) = cell_widths(dom, styles, cells[i + chosen]);
+            let explicit = cell_explicit_w(styles, cells[i + chosen]);
+            let cw = if explicit > 0 { explicit } else { hi }
+                .max(lo)
+                .clamp(8, 4096);
+            if chosen > 0 && sum.saturating_add(cw) > avail {
+                break;
+            }
+            sum = sum.saturating_add(cw);
+            chosen += 1;
+        }
+        if chosen == 0 {
+            chosen = 1;
+        }
+        let h = layout_cells(
+            dom,
+            styles,
+            images,
+            frags,
+            &cells[i..i + chosen],
+            x,
+            cy,
+            width,
+            depth,
+            icb_w,
+        );
+        cy = cy.saturating_add(h);
+        i += chosen;
+    }
+    (cy - y).max(0)
 }
 
 // ---------------------------------------------------------------------------

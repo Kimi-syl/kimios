@@ -9,6 +9,7 @@ p { margin: 6px 0; }
 .left { float: left; width: 100px; height: 60px; margin: 0 8px 6px 0; background: #eef; border: 1px solid #88a; }
 .clear { clear: both; }
 .cap { color: #555; font-size: 12px; }
+.clampbox { float: left; width: 140px; max-height: 48px; overflow: hidden; margin: 0 8px 4px 0; background: #fdd; border: 1px solid #c88; }
 </style>
 </head>
 <body>
@@ -22,5 +23,9 @@ p { margin: 6px 0; }
 <p>Text beside a left float is shortened on the left side instead, and the following paragraphs resume at the left edge once the float ends.</p>
 <div class="clear"></div>
 <p class="cap">After a clear:both div the flow must be below both floats.</p>
+<p class="cap">A left float clamped by max-height (48 px) must reserve only its clamped height.</p>
+<div class="clampbox">clamped float text that needs more than three lines to overflow the forty-eight pixel maximum height and be clipped.</div>
+<p>This paragraph must wrap beside the float only for the first forty-eight pixels of height and then return to the full column width instead of being pushed down by the unclipped content height of the floated box.</p>
+<p class="cap">End.</p>
 </body>
 </html>
