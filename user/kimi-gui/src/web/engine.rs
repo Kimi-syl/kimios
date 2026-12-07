@@ -1281,11 +1281,26 @@ pub fn resolve_url(base: &[u8], href: &[u8], out: &mut [u8; 512]) -> usize {
         return n + m;
     }
     if href.starts_with(b"/") {
-        // A local file base means the href is already a filesystem path.
+        // A local file base means the href is a path on the KimiOS disk, so
+        // "/w/style.css" has to become "/disk/w/style.css" the same way a
+        // browser would join it against the document root.
         if starts_with_ci(base, b"file://") {
-            let n = href.len().min(out.len());
-            out[..n].copy_from_slice(&href[..n]);
-            return n;
+            // Fixtures and saved pages sometimes spell the disk path out; do
+            // not double-prefix those.
+            if starts_with_ci(href, b"/disk/") {
+                let n = href.len().min(out.len());
+                out[..n].copy_from_slice(&href[..n]);
+                return n;
+            }
+            let prefix: &[u8] = b"/disk";
+            if out.len() < prefix.len() + 1 {
+                return 0;
+            }
+            out[..prefix.len()].copy_from_slice(prefix);
+            let n = prefix.len();
+            let m = href.len().min(out.len() - n);
+            out[n..n + m].copy_from_slice(&href[..m]);
+            return n + m;
         }
         // Keep "scheme://host" from base.
         let mut i = 0usize;
