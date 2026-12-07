@@ -37,3 +37,6 @@ tools/win32/__pycache__/
 /out/
 baseline.txt
 tools/host/out/
+
+# Large page captures pulled from the device on demand (tools/dev/probe-url.ps1)
+tools/host/pages/wiki_vr.htm

@@ -740,7 +740,7 @@ impl Engine {
 
 /// Page bytes buffer. 256 KiB is enough for the HTML of ordinary pages; a
 /// bigger document is truncated rather than rejected.
-pub const PAGE_BUF_LEN: usize = 262_144;
+pub const PAGE_BUF_LEN: usize = 1_048_576;
 static mut PAGE_BUF: [u8; PAGE_BUF_LEN] = [0; PAGE_BUF_LEN];
 
 pub fn page_buf() -> &'static mut [u8] {
@@ -821,7 +821,7 @@ fn attach_key(frags: &mut FragList, node: u16, key: u16) {
 }
 
 /// Image bytes buffer (one image at a time).
-pub const IMG_BUF_LEN: usize = 262_144;
+pub const IMG_BUF_LEN: usize = 524_288;
 static mut IMG_BUF: [u8; IMG_BUF_LEN] = [0; IMG_BUF_LEN];
 
 pub fn image_buf() -> &'static mut [u8] {
@@ -832,7 +832,7 @@ pub fn image_buf() -> &'static mut [u8] {
 pub const PAGE_TMP: &str = "/disk/tmp/web_page.bin";
 
 /// Bytes of an external stylesheet we are willing to read.
-pub const CSS_BUF_LEN: usize = 131_072;
+pub const CSS_BUF_LEN: usize = 262_144;
 static mut CSS_BUF: [u8; CSS_BUF_LEN] = [0; CSS_BUF_LEN];
 
 fn css_buf() -> &'static mut [u8] {

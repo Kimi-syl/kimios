@@ -34,17 +34,17 @@ use crate::draw::Screen;
 // ---------------------------------------------------------------------------
 
 /// DOM nodes (elements + text runs). One big page is ~2?? thousand nodes.
-pub const MAX_NODES: usize = 4096;
+pub const MAX_NODES: usize = 16384;
 /// Interned document text (tag text, attribute values, `<style>` bodies).
-pub const TEXT_CAP: usize = 384 * 1024;
+pub const TEXT_CAP: usize = 1024 * 1024;
 /// Stylesheet rules after parsing.
 pub const MAX_RULES: usize = 1024;
 /// Declarations per rule (anything past this is dropped).
 pub const RULE_DECLS: usize = 8;
 /// Display-list fragments produced by layout.
-pub const MAX_FRAGS: usize = 8192;
+pub const MAX_FRAGS: usize = 32768;
 /// Decoded images kept per page.
-pub const MAX_IMAGES: usize = 24;
+pub const MAX_IMAGES: usize = 32;
 /// Shared decoded-pixel arena, in pixels (2 MiB of RGBX).
 pub const MAX_IMG_PX: usize = 512 * 1024;
 
