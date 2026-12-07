@@ -275,7 +275,15 @@ public final class KimiBridge {
                     c.setReadTimeout(60000);
                     c.setRequestProperty("User-Agent", "KimiOS-libos");
                     int code = c.getResponseCode();
-                    if (code != 200) { dlState = 3; c.disconnect(); return; }
+                    if (code < 200 || code >= 300) {
+                        // Report the status back through dlTotal (negative) so the
+                        // guest can say "HTTP 404 not found" instead of guessing.
+                        dlTotal = -code;
+                        android.util.Log.i("KimiOS", "asyncFetch[" + u + "] HTTP " + code);
+                        dlState = 3;
+                        c.disconnect();
+                        return;
+                    }
                     long total = c.getContentLengthLong();
                     dlTotal = total > 0 ? total : 0;
                     java.io.InputStream in = c.getInputStream();

@@ -562,7 +562,10 @@ static uint64_t fs_linux_run(uint64_t a0) {
     const char *base = strrchr(bin, '/'); base = base ? base + 1 : bin;
     int is_node = strstr(base, "node") != NULL;
     int is_py = strstr(base, "python") != NULL;
-    int is_sh = strcmp(base, "sh") == 0 || strcmp(base, "busybox") == 0;
+    int is_sh = strcmp(base, "sh") == 0;
+    // A bare `busybox` multiplexer takes the applet name as its first
+    // argument (busybox id, busybox ls -l), never `-c`.
+    int is_busybox = strcmp(base, "busybox") == 0;
     int is_npm = strcmp(base, "npm") == 0 || strcmp(base, "npx") == 0;
     static char npmcli[600];
     static char tokbuf[4096];

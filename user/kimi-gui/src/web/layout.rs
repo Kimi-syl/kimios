@@ -35,10 +35,19 @@
 //!
 //! Simplifications (v1):
 //! * `inline-block` and `table-cell` are laid out as full-width blocks; a
-//!   `<table>` gets a real (if minimal) grid: one row per `<tr>`, cells side by
-//!   side in columns sized from the widest cell of that column.
+//!   `<table>` gets a content-based grid: one row per `<tr>`, cells side by
+//!   side in columns sized from the widest cell of the column (max-content),
+//!   shrinking to min-content plus a proportional share when the table does
+//!   not fit. `<img>` boxes count at their reserved size and nested blocks are
+//!   measured up to three levels deep. A block child counts at its own
+//!   `width` plus padding/border, so a borderless sprite block still gets a
+//!   column. `colspan` is inferred: a row with fewer cells than the table has
+//!   columns hands the missing columns to its first empty cell (the usual
+//!   `<td colspan="2"></td>` placeholder), which then spans them; `rowspan` and
+//!   `<col width>` are not supported. An author `width` on a cell acts as a
+//!   floor.
 //! * Only sibling block margins collapse (`max(prev_bottom, next_top)`);
-//!   parent/child margins do not collapse. `margin: auto` is not supported.
+//!   parent/child margins do not collapse.
 //! * A `<table>` shrinks to the width of its columns instead of spanning the
 //!   containing block; rows and columns are capped at 64 and 16, and any
 //!   content beyond the caps is not laid out.
@@ -68,6 +77,11 @@ const MAX_ITER: usize = MAX_NODES;
 const MAX_TROWS: usize = 64;
 /// Columns tracked for one table (the rest are ignored).
 const MAX_TCOLS: usize = 16;
+/// Cap for a measured width, so hostile markup cannot overflow the sums.
+const SIZE_CAP: i32 = 4096;
+/// Nested blocks the column sizing looks into before falling back to a share
+/// of the table width.
+const MAX_SIZE_DEPTH: u8 = 3;
 
 // ---------------------------------------------------------------------------
 // Text measurement
@@ -1239,70 +1253,91 @@ fn table_rows(dom: &Dom, node: u16, rows: &mut [u16; MAX_TROWS]) -> usize {
     n
 }
 
-/// Sum the advances of all text below `node` (whitespace collapsed) into `acc`,
-/// used to size table columns.
-fn text_run_w(dom: &Dom, styles: &Styles, node: u16, depth: u8, acc: &mut i32) {
-    if depth > MAX_DEPTH || (node as usize) >= dom.count || *acc > 4096 {
-        return;
-    }
-    let n = dom.node(node);
-    if n.is_text {
-        let st = styles.get(node);
-        let size = if st.font_size > 0 {
-            st.font_size as i32
-        } else {
-            16
-        };
-        let bytes = dom.bytes(n.text);
-        let mut i = 0usize;
-        let mut guard = 0usize;
-        let mut space = false;
-        while i < bytes.len() && guard < 8192 && *acc <= 4096 {
-            guard += 1;
-            let (ch, adv) = decode_utf8(bytes, i);
-            if adv == 0 {
-                break;
-            }
-            i += adv;
-            if matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0c') {
-                if !space {
-                    *acc = acc.saturating_add(char_px(' ', size));
-                    space = true;
-                }
-            } else {
-                *acc = acc.saturating_add(char_px(ch, size));
-                space = false;
-            }
+/// Running widths gathered while sizing a table column.
+///
+/// `line` is the width of the inline line being measured, `max_w` the widest
+/// finished line (the cell's max-content width), `word` the current
+/// unbreakable run and `min_w` the widest finished run (the cell's min-content
+/// width). Every width is capped at `SIZE_CAP`.
+struct Measure {
+    line: i32,
+    max_w: i32,
+    min_w: i32,
+    word: i32,
+}
+
+impl Measure {
+    fn new() -> Measure {
+        Measure {
+            line: 0,
+            max_w: 0,
+            min_w: 0,
+            word: 0,
         }
-        return;
     }
-    let mut child = n.first;
-    let mut guard = 0usize;
-    while child != NIL && guard < MAX_ITER {
-        guard += 1;
-        text_run_w(dom, styles, child, depth + 1, acc);
-        child = dom.node(child).next;
+
+    /// Close the unbreakable run being measured.
+    fn break_word(&mut self) {
+        if self.word > self.min_w {
+            self.min_w = self.word;
+        }
+        self.word = 0;
+    }
+
+    /// Close the line being measured.
+    fn break_line(&mut self) {
+        if self.line > self.max_w {
+            self.max_w = self.line;
+        }
+        self.line = 0;
+    }
+
+    /// Close the pending run and line, returning (max-content, min-content).
+    fn finish(mut self) -> (i32, i32) {
+        self.break_word();
+        self.break_line();
+        (self.max_w, self.min_w)
     }
 }
 
-/// Natural width of a cell: its text plus its own padding and border.
-fn cell_natural_w(dom: &Dom, styles: &Styles, cell: u16, depth: u8) -> i32 {
-    let st = styles.get(cell);
-    let mut w = st.padding.l.max(0) as i32
-        + st.padding.r.max(0) as i32
-        + st.border.l.max(0) as i32
-        + st.border.r.max(0) as i32;
-    text_run_w(dom, styles, cell, depth, &mut w);
-    w.clamp(8, 4096)
+/// Size reserved for an `<img>` box, mirroring `Flow::push_image` before the
+/// containing block clamps it to the available width.
+fn image_box_size(dom: &Dom, styles: &Styles, node: u16) -> (i32, i32) {
+    let n = *dom.node(node);
+    let st = styles.get(node);
+    let aw = if n.width > 0 { n.width as i32 } else { 0 };
+    let ah = if n.height > 0 { n.height as i32 } else { 0 };
+    let mut iw = if st.width > 0 {
+        st.width as i32
+    } else if aw > 0 {
+        aw
+    } else {
+        200
+    };
+    let mut ih = if st.height > 0 {
+        st.height as i32
+    } else if ah > 0 {
+        ah
+    } else {
+        150
+    };
+    if iw <= 0 {
+        iw = 200;
+    }
+    if ih <= 0 {
+        ih = 150;
+    }
+    if st.width > 0 && st.height <= 0 && aw > 0 && ah > 0 {
+        ih = (((iw as i64) * (ah as i64)) / (aw as i64)).max(1) as i32;
+    } else if st.height > 0 && st.width <= 0 && aw > 0 && ah > 0 {
+        iw = (((ih as i64) * (aw as i64)) / (ah as i64)).max(1) as i32;
+    }
+    (iw.clamp(1, SIZE_CAP), ih.clamp(1, SIZE_CAP))
 }
 
-/// Width of the longest word below `node` (whitespace collapsed): the width a
-/// column may not shrink below, or the cell's text would spill out of it.
-fn text_run_min_w(dom: &Dom, styles: &Styles, node: u16, depth: u8, acc: &mut i32) {
-    if depth > MAX_DEPTH || (node as usize) >= dom.count {
-        return;
-    }
-    let n = dom.node(node);
+/// Measure one text run, `<br>` or `<img>` into `m`.
+fn measure_leaf(dom: &Dom, styles: &Styles, node: u16, m: &mut Measure) {
+    let n = *dom.node(node);
     if n.is_text {
         let st = styles.get(node);
         let size = if st.font_size > 0 {
@@ -1313,7 +1348,6 @@ fn text_run_min_w(dom: &Dom, styles: &Styles, node: u16, depth: u8, acc: &mut i3
         let bytes = dom.bytes(n.text);
         let mut i = 0usize;
         let mut guard = 0usize;
-        let mut word = 0i32;
         while i < bytes.len() && guard < 8192 {
             guard += 1;
             let (ch, adv) = decode_utf8(bytes, i);
@@ -1322,43 +1356,238 @@ fn text_run_min_w(dom: &Dom, styles: &Styles, node: u16, depth: u8, acc: &mut i3
             }
             i += adv;
             if matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0c') {
-                if word > *acc {
-                    *acc = word;
-                }
-                word = 0;
+                m.break_word();
+                m.line = m.line.saturating_add(char_px(' ', size)).min(SIZE_CAP);
             } else {
-                word = word.saturating_add(char_px(ch, size)).min(4096);
+                let w = char_px(ch, size);
+                m.line = m.line.saturating_add(w).min(SIZE_CAP);
+                m.word = m.word.saturating_add(w).min(SIZE_CAP);
             }
-        }
-        if word > *acc {
-            *acc = word;
         }
         return;
     }
-    let mut child = n.first;
-    let mut guard = 0usize;
-    while child != NIL && guard < MAX_ITER {
-        guard += 1;
-        text_run_min_w(dom, styles, child, depth + 1, acc);
-        child = dom.node(child).next;
+    if n.tag == Tag::Br {
+        m.break_word();
+        m.break_line();
+        return;
+    }
+    if n.tag == Tag::Img {
+        let (iw, _ih) = image_box_size(dom, styles, node);
+        m.line = m.line.saturating_add(iw).min(SIZE_CAP);
+        m.word = m.word.saturating_add(iw).min(SIZE_CAP);
     }
 }
 
-/// Minimum width of a cell: its longest word plus its own padding and border.
-fn cell_min_w(dom: &Dom, styles: &Styles, cell: u16, depth: u8) -> i32 {
+/// Max-content and min-content width of a cell: the widest unwrapped content
+/// and the widest unbreakable run, both including the cell's padding and
+/// border. Nested blocks are measured recursively (see `measure_box`).
+fn cell_widths(dom: &Dom, styles: &Styles, cell: u16) -> (i32, i32) {
     let st = styles.get(cell);
-    let mut w = st.padding.l.max(0) as i32
+    let edge = st.padding.l.max(0) as i32
         + st.padding.r.max(0) as i32
         + st.border.l.max(0) as i32
         + st.border.r.max(0) as i32;
-    text_run_min_w(dom, styles, cell, depth, &mut w);
-    w.clamp(8, 4096)
+    let mut m = Measure::new();
+    measure_box(dom, styles, cell, 1, 0, &mut m);
+    let (max_w, min_w) = m.finish();
+    let hi = max_w.saturating_add(edge).clamp(8, SIZE_CAP);
+    let lo = min_w.saturating_add(edge).clamp(8, hi);
+    (hi, lo)
 }
 
-/// Column widths for a table: the natural (max-content) width of every column,
-/// shrunk when the total exceeds `avail`.  Shrinking never takes a column below
-/// its min-content width (longest word + the cell's padding and border) unless
-/// even those do not fit.  Returns the column count (0 when there are no cells).
+/// Width an author asked for on the cell (`style.width`), padding and border
+/// included, or 0 when the cell has no explicit width.
+fn cell_explicit_w(styles: &Styles, cell: u16) -> i32 {
+    let st = styles.get(cell);
+    if st.width <= 0 {
+        return 0;
+    }
+    let edge = st.padding.l.max(0) as i32
+        + st.padding.r.max(0) as i32
+        + st.border.l.max(0) as i32
+        + st.border.r.max(0) as i32;
+    (st.width as i32).saturating_add(edge).clamp(8, SIZE_CAP)
+}
+
+/// Measure the children of `parent` into `m` for table column sizing.
+///
+/// Inline boxes join the line being measured, block boxes start and end a line
+/// of their own, and each block is measured recursively - no deeper than
+/// `MAX_SIZE_DEPTH` nested blocks, below which the column falls back to a
+/// proportional share of the table width.
+fn measure_box(
+    dom: &Dom,
+    styles: &Styles,
+    parent: u16,
+    depth: u8,
+    block_depth: u8,
+    m: &mut Measure,
+) {
+    if depth > MAX_DEPTH || (parent as usize) >= dom.count {
+        return;
+    }
+    let mut child = dom.node(parent).first;
+    let mut guard = 0usize;
+    while child != NIL && guard < MAX_ITER {
+        guard += 1;
+        let next = dom.node(child).next;
+        let cn = *dom.node(child);
+        if cn.is_text || cn.tag == Tag::Br || cn.tag == Tag::Img {
+            measure_leaf(dom, styles, child, m);
+        } else if is_block(styles.get(child).display) {
+            // A block child occupies its own line inside the cell, so its
+            // content never adds to the width of the surrounding text. Its own
+            // padding and border belong to the box, and an explicit `width` is a
+            // floor: a sprite such as `.votearrow { width: 10px }` is a block
+            // with no content at all, yet it still needs its column.
+            m.break_word();
+            m.break_line();
+            let cst = styles.get(child);
+            let cedge = cst.padding.l.max(0) as i32
+                + cst.padding.r.max(0) as i32
+                + cst.border.l.max(0) as i32
+                + cst.border.r.max(0) as i32;
+            let mut nmax = if cst.width > 0 { cst.width as i32 } else { 0 };
+            let mut nmin = nmax;
+            if block_depth < MAX_SIZE_DEPTH {
+                let mut nm = Measure::new();
+                measure_box(
+                    dom,
+                    styles,
+                    child,
+                    depth.saturating_add(1),
+                    block_depth.saturating_add(1),
+                    &mut nm,
+                );
+                let (content_max, content_min) = nm.finish();
+                if content_max > nmax {
+                    nmax = content_max;
+                }
+                if content_min > nmin {
+                    nmin = content_min;
+                }
+            }
+            let nmax = nmax.saturating_add(cedge);
+            let nmin = nmin.saturating_add(cedge);
+            if nmax > m.max_w {
+                m.max_w = nmax;
+            }
+            if nmin > m.min_w {
+                m.min_w = nmin;
+            }
+            m.break_word();
+            m.break_line();
+        } else {
+            measure_box(
+                dom,
+                styles,
+                child,
+                depth.saturating_add(1),
+                block_depth,
+                m,
+            );
+        }
+        child = next;
+    }
+}
+
+/// True when a cell has no content at all (only whitespace and `<br>`), which
+/// is how `<td colspan="2"></td>` placeholders look in the tree.
+fn cell_is_empty(dom: &Dom, cell: u16) -> bool {
+    let mut child = dom.node(cell).first;
+    let mut guard = 0usize;
+    while child != NIL && guard < MAX_ITER {
+        guard += 1;
+        let c = dom.node(child);
+        let next = c.next;
+        if c.is_text {
+            let bytes = dom.bytes(c.text);
+            let mut i = 0usize;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if !matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0x0c) {
+                    return false;
+                }
+                i += 1;
+            }
+        } else if c.is_element() && c.tag != Tag::Br {
+            return false;
+        }
+        child = next;
+    }
+    true
+}
+
+/// Number of cells in a row (bounded by the column cap).
+fn row_cell_count(dom: &Dom, row: u16) -> usize {
+    let mut n = 0usize;
+    let mut cell = dom.node(row).first;
+    let mut guard = 0usize;
+    while cell != NIL && n < MAX_TCOLS && guard < MAX_ITER {
+        guard += 1;
+        let cn = dom.node(cell);
+        let next = cn.next;
+        if !cn.is_text && is_cell_tag(cn.tag) {
+            n += 1;
+        }
+        cell = next;
+    }
+    n
+}
+
+/// Index (0 based, counting cells only) of the cell that absorbs the columns a
+/// short row is missing.
+///
+/// The DOM does not keep the `colspan` attribute, so a row with fewer cells
+/// than the table has columns hands the missing columns to one cell: the first
+/// empty cell when there is one (the usual `<td colspan="2"></td>` placeholder
+/// of real pages), otherwise the first cell.
+fn span_owner(dom: &Dom, row: u16, ncells: usize) -> usize {
+    if ncells == 0 {
+        return 0;
+    }
+    let mut idx = 0usize;
+    let mut cell = dom.node(row).first;
+    let mut guard = 0usize;
+    while cell != NIL && idx < ncells && guard < MAX_ITER {
+        guard += 1;
+        let cn = dom.node(cell);
+        let next = cn.next;
+        if !cn.is_text && is_cell_tag(cn.tag) {
+            if cell_is_empty(dom, cell) {
+                return idx;
+            }
+            idx += 1;
+        }
+        cell = next;
+    }
+    0
+}
+
+/// Columns a cell occupies, shared by the measuring and the placing passes: a
+/// short row gives its missing columns to the cell picked by `span_owner`.
+fn row_span(dom: &Dom, row: u16, cell_index: usize, ncols: usize, slot: usize) -> usize {
+    let ncells = row_cell_count(dom, row);
+    if ncells >= ncols || ncols == 0 {
+        return 1;
+    }
+    let deficit = ncols - ncells;
+    if cell_index != span_owner(dom, row, ncells) {
+        return 1;
+    }
+    (1 + deficit).min(MAX_TCOLS.saturating_sub(slot)).max(1)
+}
+
+/// Column widths for a table: per column the max-content width (widest
+/// unwrapped cell) and the min-content width (widest unbreakable run).
+///
+/// When the max-content widths fit, the columns keep them and the table is
+/// narrower than the container. Otherwise the columns start at their
+/// min-content width and the leftover is shared in proportion to how much each
+/// column still wants. When even the min-content widths do not fit, all
+/// columns shrink proportionally (never below 1 px). An author width on a cell
+/// is honoured as a floor for its column. Returns the column count (0 when
+/// there are no cells).
 fn table_columns(
     dom: &Dom,
     styles: &Styles,
@@ -1372,32 +1601,62 @@ fn table_columns(
         return 0;
     }
     let mut ncols = 0usize;
-    let mut desired = [0i32; MAX_TCOLS];
-    let mut min_w = [0i32; MAX_TCOLS];
     let mut r = 0usize;
     while r < nrows {
-        let mut c = 0usize;
-        let mut cell = dom.node(rows[r]).first;
+        let n = row_cell_count(dom, rows[r]);
+        if n > ncols {
+            ncols = n;
+        }
+        r += 1;
+    }
+    let mut desired = [0i32; MAX_TCOLS];
+    let mut min_w = [0i32; MAX_TCOLS];
+    let mut explicit = [0i32; MAX_TCOLS];
+    let mut r = 0usize;
+    while r < nrows {
+        let row = rows[r];
+        let mut slot = 0usize;
+        let mut idx = 0usize;
+        let mut cell = dom.node(row).first;
         let mut guard = 0usize;
-        while cell != NIL && c < MAX_TCOLS && guard < MAX_ITER {
+        while cell != NIL && slot < MAX_TCOLS && guard < MAX_ITER {
             guard += 1;
             let cn = dom.node(cell);
             let next = cn.next;
             if !cn.is_text && is_cell_tag(cn.tag) {
-                let w = cell_natural_w(dom, styles, cell, 1);
-                if w > desired[c] {
-                    desired[c] = w;
+                let span = row_span(dom, row, idx, ncols, slot);
+                let (w, mw) = cell_widths(dom, styles, cell);
+                if span <= 1 {
+                    if w > desired[slot] {
+                        desired[slot] = w;
+                    }
+                    if mw > min_w[slot] {
+                        min_w[slot] = mw;
+                    }
+                } else {
+                    // A spanning cell shares its width over the columns it
+                    // covers, so a wide line cannot inflate a single column.
+                    let ds = (w + span as i32 - 1) / span as i32;
+                    let ms = (mw + span as i32 - 1) / span as i32;
+                    let mut i = 0usize;
+                    while i < span {
+                        if ds > desired[slot + i] {
+                            desired[slot + i] = ds;
+                        }
+                        if ms > min_w[slot + i] {
+                            min_w[slot + i] = ms;
+                        }
+                        i += 1;
+                    }
                 }
-                let mw = cell_min_w(dom, styles, cell, 1);
-                if mw > min_w[c] {
-                    min_w[c] = mw;
+                let ex = cell_explicit_w(styles, cell);
+                if ex > explicit[slot] {
+                    explicit[slot] = ex;
                 }
-                c += 1;
+                slot += span;
+                idx += 1;
             }
             cell = next;
-        }
-        if c > ncols {
-            ncols = c;
         }
         r += 1;
     }
@@ -1405,26 +1664,36 @@ fn table_columns(
     let mut total_min = 0i32;
     let mut c = 0usize;
     while c < ncols {
-        col_w[c] = desired[c].max(8);
-        if min_w[c] > col_w[c] {
-            min_w[c] = col_w[c];
+        let mut d = desired[c].max(8);
+        let mut mn = min_w[c].clamp(8, d);
+        if explicit[c] > 0 {
+            // An author width is a floor: the column keeps it even when the
+            // content would fit in less, and never shrinks below it.
+            if explicit[c] > d {
+                d = explicit[c];
+            }
+            if explicit[c] > mn {
+                mn = explicit[c].min(d);
+            }
         }
-        min_w[c] = min_w[c].max(8);
-        total = total.saturating_add(col_w[c]);
-        total_min = total_min.saturating_add(min_w[c]);
+        col_w[c] = d;
+        min_w[c] = mn;
+        total = total.saturating_add(d);
+        total_min = total_min.saturating_add(mn);
         c += 1;
     }
     if total <= avail {
         return ncols;
     }
     if total_min >= avail {
-        // Not even the longest words fit: proportional shrink of the minima.
+        // Not even the longest words fit: proportional shrink of the minima,
+        // never below one pixel.
         let mut used = 0i32;
         let mut c = 0usize;
         while c < ncols {
             let w = ((min_w[c] as i64 * avail as i64) / total_min.max(1) as i64) as i32;
             let left = (avail - used).max(1);
-            let w = w.clamp(8, left);
+            let w = w.clamp(1, left);
             col_w[c] = w;
             used = used.saturating_add(w);
             c += 1;
@@ -1470,10 +1739,10 @@ fn table_columns(
     ncols
 }
 
-/// Minimal table layout: one box per `<tr>`, cells side by side in columns
-/// sized from the widest cell of the column (shrunk proportionally when the
-/// natural widths do not fit), and every cell box stretched to the row height.
-/// Returns the content height.
+/// Table layout: one box per `<tr>`, cells side by side in columns sized by
+/// content (max-content when it fits, otherwise min-content plus a share of
+/// the leftover), every cell box stretched to the row height. Returns the
+/// content height.
 #[allow(clippy::too_many_arguments)]
 fn layout_table(
     dom: &Dom,
@@ -1514,16 +1783,27 @@ fn layout_table(
         let mut starts = [0usize; MAX_TCOLS];
         let mut ends = [0usize; MAX_TCOLS];
         let mut ncells = 0usize;
+        let mut slot = 0usize;
         let mut row_h = 0i32;
         let mut cx = x;
         let mut cell = dom.node(row).first;
         let mut guard = 0usize;
-        while cell != NIL && ncells < ncols && guard < MAX_ITER {
+        while cell != NIL && ncells < MAX_TCOLS && slot < ncols && guard < MAX_ITER {
             guard += 1;
             let cn = dom.node(cell);
             let next = cn.next;
             if !cn.is_text && is_cell_tag(cn.tag) {
-                let cw = col_w[ncells].max(1);
+                let span = row_span(dom, row, ncells, ncols, slot);
+                // A spanning cell owns the summed width of its columns.
+                let mut cw = 0i32;
+                let mut i = 0usize;
+                while i < span && slot + i < ncols {
+                    cw = cw.saturating_add(col_w[slot + i].max(1));
+                    i += 1;
+                }
+                if cw < 1 {
+                    cw = 1;
+                }
                 let start = frags.count;
                 let h = layout_block(
                     dom,
@@ -1545,6 +1825,7 @@ fn layout_table(
                 starts[ncells] = start;
                 ends[ncells] = frags.count;
                 ncells += 1;
+                slot += span;
                 cx = cx.saturating_add(cw);
             }
             cell = next;

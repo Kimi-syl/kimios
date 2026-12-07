@@ -446,9 +446,20 @@ fn placeholder(
     h: i64,
     clip: [i64; 4],
 ) {
-    fill_rect(screen, x, y, w, h, clip, 0x0022_2428, 255);
-    fill_rect(screen, x, y, w, 1, clip, 0x0045_4850, 255);
-    fill_rect(screen, x, y + h - 1, w, 1, clip, 0x0045_4850, 255);
-    fill_rect(screen, x, y, 1, h, clip, 0x0045_4850, 255);
-    fill_rect(screen, x + w - 1, y, 1, h, clip, 0x0045_4850, 255);
+    // Reserved but undecoded (or broken) image: a quiet framed box with a
+    // label, so a page full of lazy images does not look like a wall of slabs.
+    fill_rect(screen, x, y, w, h, clip, 0x00d8_d8d2, 255);
+    fill_rect(screen, x, y, w, 1, clip, 0x0088_8a8e, 255);
+    fill_rect(screen, x, y + h - 1, w, 1, clip, 0x0088_8a8e, 255);
+    fill_rect(screen, x, y, 1, h, clip, 0x0088_8a8e, 255);
+    fill_rect(screen, x + w - 1, y, 1, h, clip, 0x0088_8a8e, 255);
+    let cx0 = x.max(clip[0]);
+    let cx1 = (x + w).min(clip[2]);
+    let cy0 = y.max(clip[1]);
+    let cy1 = (y + h).min(clip[3]);
+    if cx1 - cx0 >= 72 && cy1 - cy0 >= 24 {
+        let bx = cx0 + (cx1 - cx0) / 2 - 28;
+        let by = cy0 + (cy1 - cy0) / 2 - 6;
+        screen.text(bx, by, "no image", 1, 0x0060_6266);
+    }
 }

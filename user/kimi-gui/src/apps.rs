@@ -77,7 +77,7 @@ pub struct Files {
     clip_cut: bool,
     props: Option<usize>,
     run_show: bool,
-    run_msg: [u8; 64],
+    run_msg: [u8; 200],
     run_len: usize,
 }
 
@@ -502,7 +502,18 @@ impl Browser {
             }
             3 => {
                 self.pending = false;
-                self.set_status("Could not load the page");
+                // A negative "total" carries the failing HTTP status from the host.
+                let code = progress[1] as i64;
+                if code < 0 {
+                    let mut msg = [0u8; 96];
+                    let mut n = 0usize;
+                    push_str(&mut msg, &mut n, b"HTTP ");
+                    push_int(&mut msg, &mut n, (-code) as usize);
+                    push_str(&mut msg, &mut n, http_reason((-code) as u64));
+                    self.set_status(slice_str(&msg[..n]));
+                } else {
+                    self.set_status("Could not load the page");
+                }
                 true
             }
             _ => {
@@ -1150,6 +1161,25 @@ fn signed(value: i64, buffer: &mut [u8; 20]) -> &str {
 fn two(value: u64, buffer: &mut [u8; 2]) {
     buffer[0] = b'0' + (value / 10) as u8 % 10;
     buffer[1] = b'0' + (value % 10) as u8;
+}
+
+/// Short reason text for an HTTP failure status, appended after `HTTP <code>`.
+fn http_reason(code: u64) -> &'static [u8] {
+    match code {
+        400 => b" bad request",
+        401 => b" unauthorized",
+        403 => b" forbidden",
+        404 => b" not found",
+        405 => b" method not allowed",
+        408 => b" timeout",
+        410 => b" gone",
+        429 => b" too many requests",
+        500 => b" server error",
+        502 => b" bad gateway",
+        503 => b" unavailable",
+        504 => b" gateway timeout",
+        _ => b"",
+    }
 }
 
 fn push_str(dst: &mut [u8], used: &mut usize, src: &[u8]) {
@@ -1958,6 +1988,9 @@ fn terminal_run(apps: &mut Apps) {
 /// script or `adb shell am start --es ...` can drive the shell without typing.
 const TERM_BOOT: &str = "/disk/term_boot.txt";
 
+/// Where a Windows program's console output is captured for the Files overlay.
+const RUN_CAPTURE: &str = "/disk/tmp/win32_run.txt";
+
 fn terminal_boot(apps: &mut Apps) {
     let Some((kind, size)) = k::stat(TERM_BOOT) else { return };
     if kind != 1 || size == 0 {
@@ -2563,13 +2596,36 @@ impl Files {
         if path.starts_with("/disk/bin/") {
             return true;
         }
-        let mut magic = [0u8; 4];
-        if let Some(h) = k::open(path) {
-            let n = k::read_file(h, 0, &mut magic);
-            k::close(h);
-            return n == 4 && &magic == b"\x7fELF";
+        self.exec_kind(index) != 0
+    }
+
+    /// 0 = data, 1 = ELF, 2 = Windows PE.
+    fn exec_kind(&self, index: usize) -> u8 {
+        if index >= self.count || self.is_dir[index] {
+            return 0;
         }
-        false
+        let mut magic = [0u8; 4];
+        let Some(h) = k::open(self.path_of(index)) else { return 0 };
+        let n = k::read_file(h, 0, &mut magic);
+        if n == 4 && &magic == b"\x7fELF" {
+            k::close(h);
+            return 1;
+        }
+        if n == 2 && &magic[..2] == b"MZ" {
+            // Walk e_lfanew to check for the PE signature.
+            let mut hdr = [0u8; 4];
+            let mut sig = [0u8; 4];
+            let at = k::read_file(h, 0x3c, &mut hdr);
+            if at == 4 {
+                let off = u32::from_le_bytes(hdr) as usize;
+                if k::read_file(h, off, &mut sig) == 4 && &sig == b"PE\0\0" {
+                    k::close(h);
+                    return 2;
+                }
+            }
+        }
+        k::close(h);
+        0
     }
 
     fn close_overlays(&mut self) {
@@ -2744,14 +2800,41 @@ impl Files {
         if index >= self.count {
             return;
         }
-        let code = k::run_path(self.path_of(index), "");
-        self.run_len = 0;
+        let mut path_buf = [0u8; 512];
+        let path_len = (self.path_len[index] as usize).min(path_buf.len());
+        path_buf[..path_len].copy_from_slice(&self.paths[index][..path_len]);
+        let kind = self.exec_kind(index);
+        let path = slice_str(&path_buf[..path_len]);
+        let code = if kind == 2 {
+            // Windows program: run it through the Win32 layer and show the
+            // first lines of its output in the overlay.
+            self.run_len = 0;
+            let Some(code) = k::win32_run(path, "", RUN_CAPTURE) else {
+                push_str(&mut self.run_msg, &mut self.run_len, b"Run unavailable on this host");
+                self.run_show = true;
+                self.action = None;
+                self.preview = None;
+                return;
+            };
+            if let Some(h) = k::open(RUN_CAPTURE) {
+                let mut buf = [0u8; 160];
+                let n = k::read_file(h, 0, &mut buf);
+                k::close(h);
+                let n = n.min(buf.len());
+                push_str(&mut self.run_msg, &mut self.run_len, slice_str(&buf[..n]).trim_end().as_bytes());
+            }
+            Some(code as u64)
+        } else {
+            k::run_path(path, "")
+        };
         match code {
             Some(code) => {
+                if self.run_len > 0 {
+                    push_str(&mut self.run_msg, &mut self.run_len, b"\n");
+                }
                 push_str(&mut self.run_msg, &mut self.run_len, b"Exited with code ");
                 let mut num = [0u8; 20];
                 push_str(&mut self.run_msg, &mut self.run_len, unsigned(code, &mut num).as_bytes());
-                push_str(&mut self.run_msg, &mut self.run_len, b" (output on console)");
             }
             None => {
                 push_str(&mut self.run_msg, &mut self.run_len, b"Run unavailable on this host");
@@ -3197,7 +3280,7 @@ impl Apps {
                 clip_cut: false,
                 props: None,
                 run_show: false,
-                run_msg: [0u8; 64],
+                run_msg: [0u8; 200],
                 run_len: 0,
             },
             weather: Weather::new(),
@@ -3923,7 +4006,7 @@ fn files_tap(apps: &mut Apps, point: (i64, i64)) {
                         if files.is_executable(index) {
                             files.run_entry(index);
                         } else {
-                            files.set_status("Not an executable (ELF or /disk/bin)");
+                            files.set_status("Not an executable (ELF or PE)");
                         }
                     }
                     _ => files.export_entry(index),
@@ -3948,7 +4031,7 @@ fn files_tap(apps: &mut Apps, point: (i64, i64)) {
                 if files.is_executable(index) {
                     files.run_entry(index);
                 } else {
-                    files.set_status("Not an executable");
+                    files.set_status("Not an executable (ELF or PE)");
                 }
             } else if point.0 >= 240 && point.0 <= 340 {
                 files.export_entry(index);
@@ -4617,7 +4700,14 @@ fn draw_files(screen: &Screen, files: &Files, osk: bool) {
         screen.fill_blend(0, 93, width, screen.height() - 93, BLACK(), 160);
         screen.round_rect(40, 300, width - 80, 160, 26, SURFACE_HI());
         screen.text(60, 316, "EXECUTE", 2, TEXT());
-        screen.text(60, 360, slice_str(&files.run_msg[..files.run_len]), 1, TEXT());
+        // Two lines: the program's own output, then the exit status.
+        let msg = slice_str(&files.run_msg[..files.run_len]);
+        let (first, rest) = match msg.find('\n') {
+            Some(at) => (&msg[..at], &msg[at + 1..]),
+            None => (msg, ""),
+        };
+        screen.text(60, 356, first, 1, TEXT());
+        screen.text(60, 376, rest, 1, MUTED());
         screen.text(60, 420, "Tap to close", 1, MUTED());
     } else if let Some(index) = files.props {
         draw_files_props(screen, files, index);

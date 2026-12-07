@@ -466,6 +466,20 @@ pub fn compute_ctx(dom: &Dom, sheet: &Sheet, styles: &mut Styles, vw: i32, vh: i
             if !node.style.is_empty() {
                 inline_style_vp(dom.str(node.style), &mut s, vw, vh);
             }
+            // A table cell does not inherit the page's text alignment: browsers
+            // let `<center>` (or `body { text-align:center }`) centre the table
+            // box itself, not the text inside its cells.
+            if matches!(node.tag, Tag::Td | Tag::Th) {
+                let mut has_align = casc.has(Prop::TextAlign as usize);
+                if !has_align && !node.style.is_empty() {
+                    let mut ic = Cascade::new();
+                    parse_inline(dom.str(node.style).as_bytes(), &mut ic);
+                    has_align = ic.has(Prop::TextAlign as usize);
+                }
+                if !has_align {
+                    s.align = Align::Left;
+                }
+            }
         }
         if hidden {
             s.display = Display::None;
@@ -548,6 +562,10 @@ impl Cascade {
             k += 1;
         }
         false
+    }
+
+    fn has(&self, prop: usize) -> bool {
+        prop < NPROPS && self.has[prop]
     }
 
     fn apply(&self, s: &mut Style, base_fs: i16, vw: i32, vh: i32) {

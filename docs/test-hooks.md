@@ -24,6 +24,7 @@ only one hook key per launch.
 | `kpkg` | any | `kpkg update` (market index refresh) | `kpkg update result=` |
 | `install` (+`dest`) | asset name, `/disk/...` path | kpkg update + install asset; `dest` defaults to `/disk/fonts/<name>.kfont` | `install <name> result=` |
 | `linux` (+`arg`) | binary path in the sysroot, argument | Runs an ELF from the Alpine sysroot | `linux_run <bin> exit=` |
+| `w32` (+`arg`, `dest`) | Windows `.exe` path, arguments, capture file | Runs a PE32+ program through the Win32 layer with stdout captured | `win32_run <exe> exit=` |
 | `api` | any | Starts the localhost plugin API, logs its port | `plugin api port=` |
 | `imalpine` | Alpine package name | Installs it and wraps it as a `sysroot:` plugin | `import-alpine <pkg> result=` |
 | `mstore` (+`q`) | source filter, search text | Store listing count + first 8 names | `mstore filter=<f> count=` |
@@ -70,3 +71,29 @@ The C entry points behind these hooks are also called directly by
 | `kimi_test_plugin_run` / `_out` / `_list` | Plugin run + captured output |
 | `kimi_test_term` | PTY terminal smoke |
 | `kimi_test_weather`, `kimi_test_vt`, `kimi_test_blit` | App/emulator probes |
+## One-shot boot files
+
+Two small files let a script drive the GUI without synthesising touch events:
+
+| File | Read by | Effect |
+|---|---|---|
+| `/disk/web_boot.txt` | Browser, when opened | Holds one URL; the Browser loads it, then deletes the file |
+| `/disk/term_boot.txt` | Terminal, when opened | Holds up to 12 command lines; each runs in order (a `#` line is a comment), then the file is deleted |
+
+Writing them needs `run-as` (or the Files app), e.g.
+
+```bash
+adb push boot.txt /data/local/tmp/web_boot.txt
+adb shell "run-as com.kimios.libos cp /data/local/tmp/web_boot.txt files/disk/web_boot.txt"
+adb shell am start -n com.kimios.libos/.MainActivity --es openapp 10
+```
+
+## Host harnesses (no device)
+
+`tools/host/` renders and exercises the same code on a Linux host under
+`qemu-aarch64-static`: `build-host-lib.sh` builds the static library and
+`run-all.sh` links and runs every harness (page render → PPM, image decoders,
+glTF load, gunzip, OAuth/vroid checks, UI event replay). `ppm2png.py` converts a
+render for viewing. The Win32 shim has its own suite in `tools/win32/`
+(`run_host_tests.sh`, built with MinGW), and `tools/imagedec/` is a std test bed
+for the image decoders.

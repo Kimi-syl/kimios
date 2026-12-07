@@ -136,9 +136,22 @@ A Nothing-OS × Material-3 phone shell, all software-rendered in Rust at
   skeletal animation, morph-target expressions and spring-driven secondary motion
   ([docs/pet-avatars.md](docs/pet-avatars.md)). Its **Avatars** tab installs real
   `.vrm` models over HTTPS; the Pet app switches between everything installed.
+- **Browser** is a real renderer written for this kernel — no WebView, no
+  borrowed engine: HTML tokenizer/tree builder, CSS cascade (selectors,
+  specificity, units, the `font` shorthand, max/min-width, `margin:auto`),
+  block/inline/table flow, and a painter for backgrounds, borders, text and
+  images. PNG, baseline JPEG, GIF and BMP decode in-process
+  ([docs/web-engine.md](docs/web-engine.md)).
+- **Runs other people's software**: a PE32+ x86_64 loader with a
+  kernel32/msvcrt shim executes real Windows console programs
+  (`win32 app.exe`, or **Run** from Files,
+  [docs/win32-compat.md](docs/win32-compat.md)), and a guest ELF runner
+  (`alpine <bin>`) executes x86_64/aarch64 Linux binaries against a musl or
+  glibc sysroot ([docs/desktop-lite-native.md](docs/desktop-lite-native.md)).
 - A shared command interpreter (`libkimi::shell`) used by both the CLI and the
   in-GUI Terminal: `ls cat write rm mkdir rmdir mv stat df net dns fetch date
-  time sleep uptime ps kpkg apk dvm …`.
+  time sleep uptime ps kpkg apk dvm alpine win32 …`. `/disk/term_boot.txt` runs
+  as a startup script when the Terminal opens.
 - **kpkg** (apt-like package manager), an **APK inspector** (ZIP/DEFLATE/binary
   AXML/DEX), and a bounded **mini-Dalvik** DEX interpreter.
 
@@ -225,6 +238,12 @@ Full per-phase history: **[docs/phases.md](docs/phases.md)**.
   and in CI. **Android is verified on real hardware** (Andarium, SDK 37: GUI
   render+touch and native Linux guests). iOS on-device verification is pending
   hardware.
+- **The browser engine and the Windows layer are verified on the emulator**: a
+  live `https://example.com` and a live `https://news.ycombinator.com/` page, a
+  local image page, a PE32+ `hello.exe`/`fmt.exe` run through the Win32 shims
+  (stdout captured, `[exit 0]`), and a static x86_64 guest ELF exiting 42. The
+  same paths are exercised offline by `tools/host/run-all.sh` (page render, image
+  decoders, glTF, gunzip, OAuth) and `tools/win32/run_host_tests.sh`.
 - **Desktop Lite on device — DONE on Android.** Real dynamic musl Linux binaries
   (CPython 3.14, Node.js 24) execute natively via a forked-child ELF loader on the
   device kernel — no QEMU, no ABI emulation
@@ -234,12 +253,27 @@ Full per-phase history: **[docs/phases.md](docs/phases.md)**.
   the built-in mini-Dalvik, exactly as on bare metal.
 - **Runtime 3D on the CPU** — the pet renders through a software rasteriser with
   a streaming glTF/VRM loader (sparse accessors, morph targets, 4-weight skinning,
-  any-size PNG decode) in a `no_std`, no-allocator userland, verified on the
-  emulator, real hardware and a host harness. Limits are documented rather than
-  hidden: **files with multiple skins are not supported yet** (VRoid exports often
-  split face/body/hair into three), and Draco/meshopt geometry, JPEG textures and
-  authored animations are not parsed — see
-  [docs/pet-avatars.md](docs/pet-avatars.md#4-which-models-work).
+  shared vertex buffers across material splits, any-size PNG decode) in a `no_std`,
+  no-allocator userland, verified on the emulator, real hardware and a host
+  harness. Limits are documented rather than hidden: the arena holds 80 K vertices
+  / 393 K indices / 8 skins / 16 morph targets, so the largest VRoid exports load
+  and anything past that is skipped with a report in `/disk/pet/load_diag.txt`;
+  Draco/meshopt geometry, JPEG textures and authored animations are not parsed —
+  see [docs/pet-avatars.md](docs/pet-avatars.md#4-which-models-work).
+- **Browser and compatibility layers have honest limits.** The page engine has no
+  JavaScript, forms, cookies, floats/flex/grid, `calc()`, animations or web fonts,
+  caps a page at 256 KiB, and renders only what it can lay out; progressive JPEG,
+  WebP, SVG and animated GIF are unsupported
+  ([docs/web-engine.md](docs/web-engine.md)). The Win32 layer runs PE32+ **console**
+  programs that use the shimmed kernel32/msvcrt surface (files, memory, console,
+  arguments, printf) — GUI programs, sockets and registry are not there yet
+  ([docs/win32-compat.md](docs/win32-compat.md)). Guest Linux binaries need a
+  matching-architecture sysroot, and glibc's NSS/DNS needs a populated
+  `ld.so.cache`. On the API-35 x86_64 emulator a dynamic musl binary loads and
+  runs (busybox prints its version banner), but busybox *applet dispatch* —
+  `busybox ls` — currently exits 159 after the seccomp trap shim, a seam of that
+  AVD rather than of the loader: static musl/glibc guests and the arm64
+  CPython/Node guests run normally.
 - **Bare metal on real silicon** (Redmi Note 11, `spes`) is blocked: locked
   bootloader, boot chain not dumped/verified. QEMU `virt` is the working kernel
   target. See [docs/hardware.md](docs/hardware.md).
@@ -265,6 +299,10 @@ Full per-phase history: **[docs/phases.md](docs/phases.md)**.
   actually work.
 - [docs/android-feasibility.md](docs/android-feasibility.md) — why APK
   compatibility was abandoned; the mini-Dalvik scope shipped.
+- [docs/web-engine.md](docs/web-engine.md) — the in-process browser engine:
+  pipeline, module map, limits, and how to render a page offline.
+- [docs/win32-compat.md](docs/win32-compat.md) — the Windows PE layer: what is
+  shimmed, what is not, and how to run a program.
 - [docs/hardware.md](docs/hardware.md) — Redmi Note 11 (spes) hardware profile.
 - [docs/ios-parity.md](docs/ios-parity.md) — exact APK/IPA host-feature parity matrix and the iOS guest-execution boundary.
 - [docs/ios-remote-terminal.md](docs/ios-remote-terminal.md) — no-emulator remote PTY bridge that gives the iPad OpenCode/vim/htop TUIs.
