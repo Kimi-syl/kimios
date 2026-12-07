@@ -295,6 +295,21 @@ const BROWSER_HISTORY: usize = 8;
 const BROWSER_HOME: &str = "example.com";
 /// URL handed to the browser at launch (`kimi <url>`-style deep link).
 const WEB_BOOT: &str = "/disk/web_boot.txt";
+/// Last successfully loaded URL, offered in the address bar next launch.
+const WEB_LAST: &str = "/disk/web_last.txt";
+/// Start page targets: (label, url), drawn two per row.
+const WEB_START: [(&str, &str); 6] = [
+    ("Hacker News", "https://news.ycombinator.com/"),
+    ("Wikipedia", "https://en.m.wikipedia.org/"),
+    ("MDN", "https://developer.mozilla.org/en-US/docs/Web/HTML"),
+    ("CNN Lite", "https://lite.cnn.com/"),
+    ("Search", "https://lite.duckduckgo.com/lite/"),
+    ("Example", "https://example.com/"),
+];
+/// Start-page chip geometry, shared by the painter and the tap handler.
+const START_TOP: i64 = 300;
+const START_PITCH: i64 = 68;
+const START_H: i64 = 56;
 
 pub struct Browser {
     url: [u8; 128],
@@ -399,6 +414,25 @@ impl Browser {
                                 self.load_url(again, true);
                                 return;
                             }
+                        }
+                    }
+                }
+            }
+        }
+        // Nothing to open: offer the last page instead of an empty bar.
+        if let Some((kind, size)) = k::stat(WEB_LAST) {
+            let size = if kind == 1 { size as usize } else { 0 };
+            if size > 0 && size < 128 {
+                let mut buf = [0u8; 128];
+                if let Some(handle) = k::open(WEB_LAST) {
+                    let got = k::read_file(handle, 0, &mut buf[..size]);
+                    k::close(handle);
+                    if let Ok(text) = core::str::from_utf8(&buf[..got]) {
+                        let text = text.trim();
+                        if !text.is_empty() {
+                            self.set_url(text);
+                            self.set_status("Tap GO, or pick a site");
+                            return;
                         }
                     }
                 }
@@ -558,6 +592,14 @@ impl Browser {
         let title = crate::web::engine::engine().title_str();
         self.set_status(title);
         self.loaded = true;
+        // Offer the page again next launch: rewrite the one-line last-URL file.
+        if self.web_ok && self.url_len > 0 {
+            let _ = k::unlink(WEB_LAST);
+            if let Some(handle) = k::create(WEB_LAST) {
+                let _ = k::write_file(handle, 0, &self.url[..self.url_len]);
+                k::close(handle);
+            }
+        }
     }
 
     /// Render a document that is already in memory. Used by the host render
@@ -676,6 +718,13 @@ impl Browser {
             }
         }
         self.web_ok = ok;
+        if ok && self.url_len > 0 {
+            let _ = k::unlink(WEB_LAST);
+            if let Some(handle) = k::create(WEB_LAST) {
+                let _ = k::write_file(handle, 0, &self.url[..self.url_len]);
+                k::close(handle);
+            }
+        }
         self.set_status(if ok { "Loaded" } else { "Could not load the page" });
         self.sync_engine();
     }
@@ -789,6 +838,28 @@ pub fn browser_frame(_apps: &mut Apps, _osk: bool) -> bool {
     false
 }
 
+/// Index of the start-page chip under `point`, if any.
+fn start_chip_at(point: (i64, i64)) -> Option<usize> {
+    if point.1 < START_TOP || point.0 < 20 || point.0 >= 460 {
+        return None;
+    }
+    let row = (point.1 - START_TOP) / START_PITCH;
+    if row < 0 || row >= 3 {
+        return None;
+    }
+    let within = (point.1 - START_TOP) % START_PITCH;
+    if within >= START_H {
+        return None;
+    }
+    let col = if point.0 < 230 { 0 } else { 1 };
+    let index = (row * 2 + col) as usize;
+    if index < WEB_START.len() {
+        Some(index)
+    } else {
+        None
+    }
+}
+
 pub fn browser_touch_down(apps: &mut Apps, point: (i64, i64)) -> bool {
     if !in_web_content(point) {
         return false;
@@ -825,6 +896,19 @@ pub fn browser_touch_up(apps: &mut Apps, point: (i64, i64)) {
     browser.drag_total = 0;
     if dragged > 12 || !in_web_content(point) {
         return;
+    }
+    if !browser.web_ok && !browser.pending {
+        if let Some(index) = start_chip_at(point) {
+            let (_, url) = WEB_START[index];
+            let mut copy = [0u8; 256];
+            let n = url.len().min(copy.len());
+            copy[..n].copy_from_slice(&url.as_bytes()[..n]);
+            let again = core::str::from_utf8(&copy[..n]).unwrap_or("");
+            if !again.is_empty() {
+                browser.load_url(again, true);
+            }
+            return;
+        }
     }
     let rect = browser.content();
     let mut target = [0u8; 512];
@@ -5289,8 +5373,19 @@ fn draw_browser(screen: &Screen, browser: &mut Browser, osk: bool) {
             screen.text_centered(width / 2, 380, &st[..n], 2, 0x00e0_8a8a);
             screen.text_centered(width / 2, 412, "Tap the address bar to try again", 1, 0x0050_505a);
         } else {
-            screen.text_centered(width / 2, 380, "Nothing loaded", 2, MUTED());
-            screen.text_centered(width / 2, 412, "Type an address and press GO", 1, 0x0050_505a);
+            screen.text(24, 236, "Start", 2, TEXT());
+            screen.text(24, 268, "pick a site, or type an address above", 1, 0x0050_505a);
+            let mut i = 0;
+            while i < WEB_START.len() {
+                let row = (i / 2) as i64;
+                let col = (i % 2) as i64;
+                let x = 20 + col * 220;
+                let y = START_TOP + row * START_PITCH;
+                screen.round_rect(x, y, 200, START_H, 14, SURFACE_HI());
+                screen.text_centered(x + 100, y + 16, WEB_START[i].0, 2, TEXT());
+                i += 1;
+            }
+            screen.text(24, 520, "Content loads over the network.", 1, 0x0050_505a);
         }
     }
 
