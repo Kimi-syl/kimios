@@ -1385,7 +1385,12 @@ fn apply_val(s: &mut Style, prop: Prop, val: Val, base_fs: i16, vw: i32, vh: i32
                 }
             }
         }
-        Prop::BorderRadius => s.radius = clamp_range(len_px(val, fs, vw, vh).unwrap_or(0), 0, 4096),
+        // A percentage radius means "as round as the box allows"; paint clamps the
+        // radius to min(w,h)/2, so the sentinel produces a circle/stadium.
+        Prop::BorderRadius => match val {
+            Val::Pct(_) => s.radius = 4096,
+            _ => s.radius = clamp_range(len_px(val, fs, vw, vh).unwrap_or(0), 0, 4096),
+        },
         // Per-side border longhands: touch exactly one edge of `Style.border`.
         Prop::BorderTop | Prop::BorderRight | Prop::BorderBottom | Prop::BorderLeft => {
             let w = match val {
@@ -3657,7 +3662,27 @@ fn parse_declaration(name: &[u8], value: &[u8], spec: u16, order: u16, important
             if t.eq_ignore_ascii_case(b"inherit") {
                 return;
             }
-            if let Some(v) = parse_len(t) {
+            // Only the first radius matters for painting; `50% / 50%` and the
+            // multi-corner forms all funnel through it.
+            let mut end = 0usize;
+            while end < t.len() && !is_space_byte(t[end]) && t[end] != b'/' {
+                end += 1;
+            }
+            let tok = &t[..end];
+            if let Some((h, used)) = parse_num(tok) {
+                let unit = trim_bytes(&tok[used.min(tok.len())..]);
+                if unit == b"%" {
+                    let pct = (h.saturating_add(50)) / 100;
+                    c.offer(
+                        Prop::BorderRadius,
+                        Val::Pct(clamp_range(pct, 0, 100)),
+                        spec,
+                        order,
+                    );
+                    return;
+                }
+            }
+            if let Some(v) = parse_len(tok) {
                 c.offer(Prop::BorderRadius, v, spec, order);
             }
         }
@@ -3668,6 +3693,16 @@ fn parse_declaration(name: &[u8], value: &[u8], spec: u16, order: u16, important
             }
             if let Some(v) = parse_len(t) {
                 c.offer(prop, v, spec, order);
+            } else {
+                // `width: max(0px, 100% - 3em)` and friends: resolve the
+                // expression against the perpendicular viewport extent.
+                let px = match prop {
+                    Prop::Height | Prop::MaxHeight => func_px(t, MEDIA_VH, MEDIA_VH, 16, 0),
+                    _ => func_px(t, MEDIA_VW, MEDIA_VH, 16, 0),
+                };
+                if let Some(px) = px {
+                    c.offer(prop, Val::Px(clamp_range(px, 0, 4096)), spec, order);
+                }
             }
         }
         // `float`: left/right set it, anything else (none, inline-start ...)
@@ -3699,6 +3734,17 @@ fn parse_declaration(name: &[u8], value: &[u8], spec: u16, order: u16, important
             }
             if let Some(v) = parse_len(t) {
                 c.offer(prop, v, spec, order);
+            } else {
+                // `min()` / `max()` / `calc()` mix px with percentages, which
+                // have to be resolved here; insets resolve against the
+                // containing block width, approximated by the media viewport.
+                let px = match prop {
+                    Prop::Top | Prop::Bottom => func_px(t, MEDIA_VW, MEDIA_VH, 16, 0),
+                    _ => func_px(t, MEDIA_VW, MEDIA_VW, 16, 0),
+                };
+                if let Some(px) = px {
+                    c.offer(prop, Val::Px(clamp_range(px, -1_000, 1_000)), spec, order);
+                }
             }
         }
         Prop::MarginTop
@@ -5053,15 +5099,66 @@ fn media_feature_ok(f: &[u8]) -> bool {
 }
 
 /// Pixels for a media feature length: `px`, `em`/`rem`, `pt`, `pc`, `in`,
-/// `cm`, `mm`, `vw`, `vh` and the `calc(A - B)` form used by modern sheets.
+/// `cm`, `mm`, `vw`, `vh`, `calc(A - B)` and the `min()` / `max()` forms
+/// modern sheets use. Unknown units read as 0 here because a media query
+/// condition that cannot be evaluated must simply not match.
 fn media_px(v: &[u8]) -> i32 {
+    func_px(trim_bytes(v), MEDIA_VW, MEDIA_VH, 16, 0).unwrap_or(0)
+}
+
+/// Resolve a length expression to px against a percentage basis.
+///
+/// `basis_w` / `basis_h` are the viewport-like sizes a percentage resolves
+/// against (`%` uses `basis_w`), `fs` the font size for `em`, and `depth`
+/// guards against pathological nesting. Returns `None` unless every part of
+/// the expression is understood - a partial guess would place boxes wrongly.
+fn func_px(v: &[u8], basis_w: i32, basis_h: i32, fs: i32, depth: u8) -> Option<i32> {
     let t = trim_bytes(v);
-    if t.is_empty() {
-        return 0;
+    if t.is_empty() || depth > 6 {
+        return None;
+    }
+    if starts_ci(t, b"min(") || starts_ci(t, b"max(") {
+        let is_min = t[1] == b'i';
+        let close = paren_end(t, 3);
+        if close <= 4 || close > t.len() {
+            return None;
+        }
+        let inner = trim_bytes(&t[4..close]);
+        let mut i = 0usize;
+        let mut result: Option<i32> = None;
+        let mut d = 0usize;
+        let mut start = 0usize;
+        while i <= inner.len() {
+            let at_end = i == inner.len();
+            if at_end || (d == 0 && inner[i] == b',') {
+                let arg = trim_bytes(&inner[start..i]);
+                let px = func_px(arg, basis_w, basis_h, fs, depth + 1)?;
+                result = Some(match result {
+                    None => px,
+                    Some(cur) => {
+                        if is_min {
+                            cur.min(px)
+                        } else {
+                            cur.max(px)
+                        }
+                    }
+                });
+                start = i + 1;
+            } else if inner[i] == b'(' {
+                d += 1;
+            } else if inner[i] == b')' {
+                d = d.saturating_sub(1);
+            }
+            i += 1;
+        }
+        return result;
     }
     if starts_ci(t, b"calc(") {
         let close = paren_end(t, 4);
-        let inner = trim_bytes(&t[5..close.min(t.len())]);
+        if close > t.len() {
+            return None;
+        }
+        let inner = trim_bytes(&t[5..close]);
         let mut op = 0usize;
         while op < inner.len() {
             if inner[op] == b'+' || inner[op] == b'-' {
@@ -5070,26 +5167,30 @@ fn media_px(v: &[u8]) -> i32 {
             op += 1;
         }
         if op == 0 || op >= inner.len() {
-            return media_px(inner);
+            return func_px(inner, basis_w, basis_h, fs, depth + 1);
         }
-        let first = media_px(&inner[..op]);
-        let second = media_px(&inner[op + 1..]);
-        return if inner[op] == b'+' {
+        let first = func_px(&inner[..op], basis_w, basis_h, fs, depth + 1)?;
+        let second = func_px(&inner[op + 1..], basis_w, basis_h, fs, depth + 1)?;
+        return Some(if inner[op] == b'+' {
             first.saturating_add(second)
         } else {
             first.saturating_sub(second)
-        };
+        });
     }
-    let (h, used) = match parse_num(t) {
-        Some(x) => x,
-        None => return 0,
-    };
+    let (h, used) = parse_num(t)?;
     let unit = trim_bytes(&t[used.min(t.len())..]);
     let h = h as i64;
+    let bw = basis_w.max(1) as i64;
+    let bh = basis_h.max(1) as i64;
+    let f = fs.max(1) as i64;
     let px: i64 = if unit.is_empty() || unit.eq_ignore_ascii_case(b"px") {
         h / 100
-    } else if unit.eq_ignore_ascii_case(b"em") || unit.eq_ignore_ascii_case(b"rem") {
+    } else if unit.eq_ignore_ascii_case(b"em") {
+        h * f / 100
+    } else if unit.eq_ignore_ascii_case(b"rem") {
         h * 16 / 100
+    } else if unit.eq_ignore_ascii_case(b"ex") || unit.eq_ignore_ascii_case(b"ch") {
+        h * f / 200
     } else if unit.eq_ignore_ascii_case(b"pt") {
         h * 4 / 300
     } else if unit.eq_ignore_ascii_case(b"pc") || unit.eq_ignore_ascii_case(b"in") {
@@ -5099,13 +5200,15 @@ fn media_px(v: &[u8]) -> i32 {
     } else if unit.eq_ignore_ascii_case(b"mm") {
         h * 96 / 2540
     } else if unit.eq_ignore_ascii_case(b"vw") {
-        h * MEDIA_VW as i64 / 10000
+        h * bw / 10000
     } else if unit.eq_ignore_ascii_case(b"vh") {
-        h * MEDIA_VH as i64 / 10000
+        h * bh / 10000
+    } else if unit == b"%" {
+        h * bw / 10000
     } else {
-        return 0;
+        return None;
     };
-    px.clamp(-1_000_000, 1_000_000) as i32
+    Some(px.clamp(-1_000_000, 1_000_000) as i32)
 }
 
 fn skip_at_rule(src: &[u8], i: usize) -> usize {

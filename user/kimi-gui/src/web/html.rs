@@ -268,6 +268,18 @@ impl<'a> Parser<'a> {
                 }
             }
             if collapse && is_space_byte(b) {
+                if b == b'\n' {
+                    // Keep one newline byte: `white-space: pre-line` breaks on
+                    // it, and the normal text path collapses it to a space (a
+                    // newline at the start of a line collapses away like any
+                    // other leading whitespace).
+                    pending_space = false;
+                    if n > 0 || !at_line_start {
+                        n = self.put_byte(start, n, b'\n');
+                    }
+                    j += 1;
+                    continue;
+                }
                 pending_space = true;
                 j += 1;
                 continue;
