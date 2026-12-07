@@ -383,6 +383,106 @@ impl Screen {
         }
     }
 
+    /// Like [`image_scaled`](Self::image_scaled), but masks the corners to a
+    /// rounded rectangle of `radius` logical pixels. With a square destination
+    /// and a radius of half its side this is a circle, which is what
+    /// `border-radius: 50%` on an avatar needs.
+    pub fn image_rounded(
+        &self,
+        dx: i64,
+        dy: i64,
+        dw: i64,
+        dh: i64,
+        src: &[u32],
+        sw: i64,
+        sh: i64,
+        radius: i64,
+        clip: [i64; 4],
+    ) {
+        if radius <= 0 {
+            self.image_scaled(dx, dy, dw, dh, src, sw, sh, clip);
+            return;
+        }
+        if dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0 || src.is_empty() {
+            return;
+        }
+        let x0 = dx.max(clip[0]);
+        let y0 = dy.max(clip[1]);
+        let x1 = (dx + dw).min(clip[2]);
+        let y1 = (dy + dh).min(clip[3]);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let px0 = self.map_x(x0).clamp(0, self.physical_width);
+        let py0 = self.map_y(y0).clamp(0, self.physical_height);
+        let px1 = self.map_x(x1).clamp(0, self.physical_width);
+        let py1 = self.map_y(y1).clamp(0, self.physical_height);
+        if px1 <= px0 || py1 <= py0 {
+            return;
+        }
+        self.mark_dirty(px0, py0, px1, py1);
+        let dw_px = (px1 - px0).max(1);
+        let dh_px = (py1 - py0).max(1);
+        // Corner geometry in sixteenths of a logical pixel, so the mask edge
+        // gets a one-pixel alpha ramp instead of a staircase.
+        let r = radius.min(dw.min(dh) / 2).max(1) * 16;
+        let wide = dw * 16;
+        let high = dh * 16;
+        let mut py = py0;
+        while py < py1 {
+            let sy = ((py - py0) * sh / dh_px).clamp(0, sh - 1);
+            let ly = ((py - py0) * high / dh_px).min(high);
+            let cy = ly.clamp(r, high - r);
+            let dyl = ly - cy;
+            let mut px = px0;
+            while px < px1 {
+                let lx = ((px - px0) * wide / dw_px).min(wide);
+                let cx = lx.clamp(r, wide - r);
+                let dxl = lx - cx;
+                let dist = Self::isqrt((dxl * dxl + dyl * dyl) as u64) as i64;
+                let cover = (r - dist + 8).clamp(0, 16);
+                if cover > 0 {
+                    let sx = ((px - px0) * sw / dw_px).clamp(0, sw - 1);
+                    let p = src[(sy * sw + sx) as usize];
+                    let mut a = p & 0xff;
+                    if a != 0 {
+                        if cover < 16 {
+                            a = a * cover as u32 / 16;
+                        }
+                        let color = (p >> 8) & 0x00ff_ffff;
+                        if a >= 250 {
+                            self.phys_fill(px, py, 1, 1, color);
+                        } else if a > 0 {
+                            self.phys_blend(px, py, color, a);
+                        }
+                    }
+                }
+                px += 1;
+            }
+            py += 1;
+        }
+    }
+
+    /// Integer square root, shared with the painter's rounded-corner masks.
+    pub fn isqrt(value: u64) -> u64 {
+        let mut v = value;
+        let mut result = 0u64;
+        let mut bit = 1u64 << 62;
+        while bit > v {
+            bit >>= 2;
+        }
+        while bit != 0 {
+            if v >= result + bit {
+                v -= result + bit;
+                result = (result >> 1) + bit;
+            } else {
+                result >>= 1;
+            }
+            bit >>= 2;
+        }
+        result
+    }
+
     /// Fill a rect with `color` (0xRRGGBB) at `alpha` (0..=255) blended over
     /// whatever is below. Used by the browser painter for translucent CSS
     /// backgrounds.
