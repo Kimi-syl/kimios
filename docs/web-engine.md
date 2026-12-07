@@ -97,6 +97,13 @@ user, so no allocator or locking is needed.
   becomes `https://host/x`, `/path` joins against `scheme://host` (without
   doubling the slash) or against `/disk` for local documents, and
   `resolve_url`/`local_path` strip `?query`/`#fragment` before touching disk.
+* **The address bar takes a URL *or* a search**, because a phone keyboard has no
+  way to type `https://`. `apps::looks_like_address` opens a scheme, a
+  `/disk/` path, a dotted host or a numeric-port host verbatim; anything else
+  (a bare word, a phrase with a space, `foo:bar`) is percent-encoded UTF-8 and
+  sent to DuckDuckGo Lite. `apps::search_url`/`test_browser_target` and
+  `tools/host/harness_browser_target.c` pin the rule — 15 cases covering
+  `localhost:8080` vs `100% sure` vs `café` → `%C3%A9`.
 
 ## Forms and cookies
 
@@ -253,6 +260,33 @@ resulting URL) and
 `tools/host/kimi_host_fs.c` is the syscall bridge and must stay byte-compatible
 with `android/jni/kimios_jni.c` (notably `stat` returns `(kind, size)`).
 
+## Cascade details that pages depend on
+
+A handful of small contracts carry a disproportionate amount of the web, so they
+are worth stating explicitly:
+
+* **`rem` follows the root element.** `css::compute_ctx` records the computed
+  `<html>` font size (clamped 8..32 px) and `Val::Rem` resolves against it, so
+  `html { font-size: 62.5% }` really does move every `rem` length. `em` is
+  always relative to the parent's computed size.
+* **`line_height` is a percentage of the element's font size** (0 = `normal`).
+  `layout::line_h` and `Style::line_px` both read it that way and floor at 1.4em;
+  `css::parse_line_height` converts px/rem/vw/vh into that percentage. Unitless
+  `1.6` and `line-height: 48px` therefore produce the same pitch as a browser.
+* **`vertical-align`** is `Style.valign`, in hundredths of the element's own font
+  size, positive = baseline shifted down; `<sup>`/`<sub>` get ∓35 with an 83 %
+  font size, so reference markers stop colliding with the next line.
+* **`list-style`** is parsed as the full shorthand (type, position, `url()`), and
+  `none` clears the bullet, which is what every navigation menu means by it.
+* **`display: inline-block`** is laid out as an atomic inline-level box
+  (max-content measurement, `min`/`max-width` clamp, wrap-before when the line is
+  full), which is the primitive behind Wikipedia's Article/Talk tabs and most
+  button rows — no flexbox required.
+* **Unknown pseudo-classes never match.** `:hover`, `:focus` and the shadow-DOM
+  family (`:host`, `:host-context`, `::part`, `::slotted`, ...) are rejected by
+  `css::is_never_pseudo`; letting them match once applied an MDN component's
+  `:host { display: inline-flex }` to `<html>` itself.
+
 ## Known limitations
 
 * No JavaScript and no DOM APIs, so nothing that needs it (menus driven by
@@ -265,8 +299,9 @@ with `android/jni/kimios_jni.c` (notably `stat` returns `(kind, size)`).
   no `calc()` beyond simple `+`/`-`, no `position: sticky` stickiness (it is
   treated as `fixed`), no `z-index` ordering beyond "out-of-flow paints above
   the flow".
-* Selectors: descendant and child combinators, class/id/tag/attribute and
-  `:not(simple)`; no sibling combinators (`+`, `~`), no `:is`/`:where`/`:has`,
+* Selectors: descendant and child combinators, class/id/tag/attribute,
+  `:not(simple)`, and `:is()`/`:where()`/`:matches()` argument lists; `:has()` and
+  the shadow-DOM pseudo-classes never match; no sibling combinators (`+`, `~`),
   no pseudo-elements, no `:hover`/`:focus` live state.
 * Custom properties work only through `var(--token, fallback)` expansion at parse
   time; a variable set by a script can never change. `@media` is evaluated
