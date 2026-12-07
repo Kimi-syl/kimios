@@ -70,12 +70,30 @@ int kimi_module_key(const char *dll_name, char *out, size_t cap)
     if (n > 4 && strcmp(out + n - 4, ".dll") == 0)
         out[n - 4] = '\0';
 
-    /* Fold the API set / implementation DLLs we substitute. */
+    /* Fold the API set / implementation DLLs we substitute.
+     *
+     * Modern MSVC binaries never import kernel32/ucrtbase directly: the
+     * linker emits API-set names such as `api-ms-win-core-file-l1-1-0.dll`
+     * or `api-ms-win-crt-stdio-l1-1-0.dll`.  Wine resolves an API set to the
+     * real module that implements it; we only implement the kernel32 and UCRT
+     * surfaces, so fold every `api-ms-win-core-*` set onto kernel32 and every
+     * `api-ms-win-crt-*` set onto ucrt.  A symbol that turns out not to exist
+     * is reported by name by the missing-import list, which is far more
+     * useful than refusing the whole image at load time. */
     if (strncmp(out, "api-ms-win-crt", 14) == 0)
         strcpy(out, "ucrt");
+    else if (strncmp(out, "api-ms-win-core", 15) == 0)
+        strcpy(out, "kernel32");
     else if (strcmp(out, "ucrtbase") == 0)
         strcpy(out, "ucrt");
-    else if (strcmp(out, "kernelbase") == 0)
+    else if (strcmp(out, "kernelbase") == 0 || strcmp(out, "ntdll") == 0 ||
+             strcmp(out, "ws2_32") == 0 || strcmp(out, "secur32") == 0 ||
+             strcmp(out, "sspicli") == 0 || strcmp(out, "crypt32") == 0 ||
+             strcmp(out, "bcrypt") == 0 || strcmp(out, "advapi32") == 0 ||
+             strcmp(out, "iphlpapi") == 0 || strcmp(out, "user32") == 0 ||
+             strcmp(out, "ole32") == 0 || strcmp(out, "shell32") == 0 ||
+             strcmp(out, "psapi") == 0 || strcmp(out, "shlwapi") == 0 ||
+             strcmp(out, "vcruntime140") == 0 || strcmp(out, "msvcp140") == 0)
         strcpy(out, "kernel32");
 
     if (strcmp(out, "kernel32") == 0 || strcmp(out, "msvcrt") == 0 ||
@@ -163,10 +181,12 @@ int kimi_import_resolve(kimi_w32_ctx *c, kimi_pe_image *img)
 
         if (strcmp(key, "kernel32") != 0 && strcmp(key, "msvcrt") != 0 &&
             strcmp(key, "ucrt") != 0) {
-            kimi_err(c, KIMI_W32_ERR_IMPORT,
-                     "unsupported import module '%s': only kernel32.dll, msvcrt.dll, "
-                     "ucrtbase.dll and api-ms-win-crt-* are provided\n", dll_name);
-            return KIMI_W32_ERR_IMPORT;
+            /* Report every module the image needs in one pass instead of
+             * dying on the first: a diagnostic that only names one missing
+             * DLL per build/run cycle is useless.  The `!*` suffix marks the
+             * whole module as unsupported rather than a single symbol. */
+            add_missing(&missing, dll_name, "*", 0);
+            continue;
         }
 
         thunk = img->base + (oft ? oft : ft);

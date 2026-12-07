@@ -854,6 +854,14 @@ __attribute__((naked)) static void k_sigreturn(void) {
 static inline void k_sig_set_retval(void *ucv) {
     ucontext_t *uc = (ucontext_t *)ucv;
     uc->uc_mcontext.regs[0] = (uint64_t)(-38); // -ENOSYS
+    // Only step over the syscall when the trap pc really points at one: on
+    // some kernels the seccomp trap is delivered just past the instruction,
+    // and an unconditional +4 then lands mid-instruction (guest dies SIGILL).
+    uint64_t pc = (uint64_t)uc->uc_mcontext.pc;
+    uint32_t insn;
+    __builtin_memcpy(&insn, (const void *)(uintptr_t)pc, sizeof insn);
+    if (insn == 0xd4000001u) // `svc #0`
+        uc->uc_mcontext.pc = pc + 4;
 }
 
 static inline uint64_t k_sig_pc(void *ucv) {
@@ -870,6 +878,13 @@ __attribute__((naked)) static void k_sigreturn(void) {
 static inline void k_sig_set_retval(void *ucv) {
     ucontext_t *uc = (ucontext_t *)ucv;
     uc->uc_mcontext.gregs[REG_RAX] = (uint64_t)(-38); // -ENOSYS
+    // Step over the 2-byte `syscall` only when the trap pc points at one; a
+    // blind +2 on a kernel that already advanced pc skips a real instruction
+    // and the guest dies with SIGILL.
+    uint64_t pc = (uint64_t)uc->uc_mcontext.gregs[REG_RIP];
+    const unsigned char *p = (const unsigned char *)(uintptr_t)pc;
+    if (p[0] == 0x0f && p[1] == 0x05)
+        uc->uc_mcontext.gregs[REG_RIP] = pc + 2;
 }
 
 static inline uint64_t k_sig_pc(void *ucv) {
@@ -902,6 +917,10 @@ static void sigsys_handler(int sig, siginfo_t *si, void *ucv) {
     if (si->si_code == SYS_SECCOMP) {
         // Android's seccomp filter answers blocked syscalls with a SIGSYS
         // trap; musl/libuv/glibc probe them expecting ENOSYS fallback.
+        // NOTE: a trap only helps when the policy is SECCOMP_RET_TRAP. Some
+        // filters use SECCOMP_RET_KILL_PROCESS, which cannot be caught here
+        // (observed: busybox applets on an API 35 x86_64 AVD exit 159 with no
+        // handler entry, while `busybox` and `busybox --help` succeed).
         k_sig_set_retval(ucv);
         return;
     }
