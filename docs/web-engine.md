@@ -44,6 +44,16 @@ fn link_at(&self, content: Rect, x: i32, y: i32) -> Option<Str>
 fn resolve(&self, href: Str, out: &mut [u8; 512]) -> usize   // relative -> absolute
 fn title_str(&self) -> &str
 fn status_str(&self) -> &str
+
+// Forms: hit test, focus, typing and submission.
+fn field_at(&self, x: i32, y: i32) -> u16              // NIL when not on a control
+fn control_kind(&self, node: u16) -> u16              // CTL_* | CTL_CHECKED
+fn activate_field(&mut self, node: u16, w: i32, h: i32) -> u8
+                                                      // 1 focus, 2 submitted,
+                                                      // 3 toggled/reset
+fn type_text(&mut self, text: &str) -> bool
+fn backspace(&mut self) -> bool
+fn submit_form(&mut self, node: u16, w: i32, h: i32) -> bool
 ```
 
 `engine()` returns the single global instance; the Browser app is its only
@@ -64,6 +74,35 @@ user, so no allocator or locking is needed.
 * `/disk/web_boot.txt` is a one-shot launch URL: the GUI reads it, deletes it
   and loads the address (used by `adb shell am start ... --es openapp 10` in
   testing and by "open link in browser" from other apps).
+* A tap on a form control focuses it and raises the on-screen keyboard
+  (`Browser::field_focus`); while it is set, typed bytes go to the engine
+  instead of the address bar, Backspace deletes and Enter submits the form the
+  control belongs to. A tap on a submit button submits directly.
+
+## Forms and cookies
+
+Controls are parsed into `Node.ctl` (`CTL_TEXT`, `CTL_PASSWORD`, `CTL_SUBMIT`,
+`CTL_BUTTON`, `CTL_CHECKBOX`, `CTL_RADIO`, `CTL_SELECT`, `CTL_RESET`,
+`CTL_TEXTAREA`, `CTL_HIDDEN`), layout emits one `FragKind::Field` fragment per
+control (hidden inputs take no room) and `paint.rs` draws the boxes.
+
+* `<form action method>` is stored on the `<form>` node; `method=post` is the
+  only thing that becomes POST, everything else is GET.
+* A `<select>` keeps the submitted `value` in `Node.value` and the visible
+  label in `Node.text`, so the box shows "Medium" while the form sends `m`.
+* Submission builds `name=value&…` from the controls of the form
+  (`encode_pairs`): text/password/textarea/select values, checked boxes and
+  radios, skipping submit/reset/button/hidden. GET appends `?data` to the
+  resolved action, POST sends it with
+  `Content-Type: application/x-www-form-urlencoded`.
+* `local_path` ignores any `?query`/`#fragment`, so a form on a local page can
+  submit to another local file (`tools/host/pages/form_submit.html`).
+
+Cookies live in `web/cookies.rs`: a fixed 24-entry jar persisted to
+`/disk/web_cookies.txt`, matched by host (a leading dot matches subdomains),
+sent as a `Cookie` header on page/stylesheet/image fetches and updated from
+`Set-Cookie` in the response headers. There is no path, expiry or Secure
+handling, and the jar is shared by every site.
 
 ## Limits (fixed, no allocator)
 
@@ -126,7 +165,7 @@ a real framebuffer to a PPM, which is far faster and more deterministic than
 screenshotting the emulator:
 
 ```bash
-wsl bash tools/host/build-host-lib.sh                 # build libkimi_gui.a in $HOME (never on /mnt/c)
+wsl bash tools/host/build-log.sh                      # build libkimi_gui.a in $HOME (never on /mnt/c)
 wsl bash tools/host/run-all.sh /mnt/c/.../pages/page_test.html
 python tools/host/ppm2png.py tools/host/out/page_test.ppm out.png
 ```
@@ -134,14 +173,21 @@ python tools/host/ppm2png.py tools/host/out/page_test.ppm out.png
 `tools/host/pages/` holds the fixtures (`example.html`, `page_test.html`,
 `page_test2.html` for tables/`<pre>`/entities, `page_img.html` +
 `page_img2.html` for the decoders, `page_css.html` + `kimiroot/style.css` for an
-external stylesheet, and `hn.html`/`hn.css` for a real-world table layout) and
+external stylesheet, `hn.html`/`hn.css` for a real-world table layout, and
+`forms.html`/`fields.html`/`form_submit.html` for form controls - the last one
+is submitted by `harness_forms.c`, which types into the field and asserts the
+resulting URL) and
 `tools/host/kimiroot/` holds the matching images and stylesheets.
 `tools/host/kimi_host_fs.c` is the syscall bridge and must stay byte-compatible
 with `android/jni/kimios_jni.c` (notably `stat` returns `(kind, size)`).
 
 ## Known limitations
 
-* No JavaScript, no DOM APIs, no forms/submission, no cookies.
+* No JavaScript and no DOM APIs.
+* Forms: no `enctype`/multipart, no `<input type=file>`, no validation, no
+  autocomplete, no `disabled`/`readonly`, no `rows`/`cols`/`size`.
+* Cookies: no expiry, path or Secure handling; the jar is global, not per site
+  profile.
 * No CSS floats, flexbox or grid (they degrade to block), no pseudo-elements,
   no `%`-based box widths, no `calc()`, no custom properties.
 * No CSS animations/transitions, no web fonts; `@media` conditions are ignored
