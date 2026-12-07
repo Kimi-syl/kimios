@@ -758,8 +758,22 @@ pub struct Style {
     pub height: i16,
     /// CSS `max-width` in px; 0 = none.
     pub max_width: i16,
+    /// CSS `max-width` as a percentage of the containing block (0 = none).
+    /// A percentage can never come back once it has been collapsed to px, so
+    /// it lives in its own channel; layout resolves it per containing block.
+    pub max_width_pct: u8,
     /// CSS `min-width` in px; 0 = none.
     pub min_width: i16,
+    /// CSS `max-height` in px (0 = none) or as a percentage (0 = none). The
+    /// header icons on paulgraham.com are literally
+    /// `max-width:25px;max-height:30px`, so a px height cap matters as much as
+    /// the width one.
+    pub max_height: i16,
+    pub max_height_pct: u8,
+    /// CSS `float`: 0 = none, 1 = left, 2 = right. A floated box is placed at
+    /// the edge of the line it starts in and the following inline content wraps
+    /// beside it for its height.
+    pub float: u8,
     /// Box auto margins: bit0 = margin-left auto, bit1 = margin-right auto.
     pub margin_auto: u8,
     /// CSS `position`: 0 = static, 1 = relative, 2 = absolute, 3 = fixed,
@@ -823,7 +837,11 @@ impl Style {
         width: 0,
         height: 0,
         max_width: 0,
+        max_width_pct: 0,
         min_width: 0,
+        max_height: 0,
+        max_height_pct: 0,
+        float: 0,
         margin_auto: 0,
         position: 0,
         inset: [0; 4],
@@ -932,6 +950,10 @@ pub enum Prop {
     Right,
     Bottom,
     Left,
+    /// `max-height` (px, or a percentage of the containing block).
+    MaxHeight,
+    /// `float`: keyword `left` / `right`, anything else clears it.
+    Float,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

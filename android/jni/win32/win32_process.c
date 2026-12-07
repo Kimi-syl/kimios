@@ -794,8 +794,19 @@ long kimi_process_enter(kimi_w32_ctx *c)
             return kimi_err(c, KIMI_W32_ERR_SETUP,
                             "cannot install the guest TEB at %%gs:0 (arch_prctl failed)\n");
         }
-        /* call pushes the return address, so entry sees %rsp == 8 (mod 16). */
-        sp = (c->stack_top - 16) & ~(uint64_t)15;
+        /* call pushes the return address, so entry sees %rsp == 8 (mod 16).
+         *
+         * Leave a frame of headroom above the entry %rsp.  A Windows x64
+         * prologue is entitled to store the shadow space at 0x08/0x10/0x18
+         * above its own %rsp (the area the caller passes to it), so the
+         * first instructions of a normal CRT `main` touch addresses above the
+         * value the guest starts with.  When that value is the top of the
+         * mapping, those stores land on the page after the stack: bionic maps
+         * it PROT_NONE or not at all, so the guest dies with SIGSEGV before
+         * `main` runs, while glibc usually has unrelated heap there and the
+         * store silently corrupts it.  Keep a red zone of 0x100 bytes (shadow
+         * space plus the entry frame) inside the mapping instead. */
+        sp = (c->stack_top - 0x100) & ~(uint64_t)15;
         *(uint64_t *)(uintptr_t)sp = 0;
         c->in_guest = 1;
         ret = call_guest((uint64_t)(uintptr_t)(c->img.base + c->img.entry_rva), sp);

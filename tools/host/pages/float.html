@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html>
+<head>
+<title>float</title>
+<style>
+body { margin: 0; font-size: 16px; }
+p { margin: 6px 0; }
+.box { float: right; width: 120px; height: 90px; margin: 0 0 6px 8px; background: #ddd; border: 1px solid #888; }
+.left { float: left; width: 100px; height: 60px; margin: 0 8px 6px 0; background: #eef; border: 1px solid #88a; }
+.clear { clear: both; }
+.cap { color: #555; font-size: 12px; }
+</style>
+</head>
+<body>
+<p class="cap">A right-floated 120x90 box, then three paragraphs that must wrap beside it.</p>
+<div class="box">float box</div>
+<p>This paragraph starts beside the floated box, so its first lines are shortened on the right side and text wraps around the 120 pixel box. When the float is passed, the text goes back to the full column width, which is what makes an infobox readable.</p>
+<p>Second paragraph in the same block flow. It must keep the narrowed measure while the float's bottom is still below the current line, and recover the full width after that.</p>
+<p>Third paragraph after the float has been passed entirely, so this one is full width again and should reach the right edge of the page.</p>
+<p class="cap">Now a left float 100x60 with one short paragraph beside it.</p>
+<div class="left">left</div>
+<p>Text beside a left float is shortened on the left side instead, and the following paragraphs resume at the left edge once the float ends.</p>
+<div class="clear"></div>
+<p class="cap">After a clear:both div the flow must be below both floats.</p>
+</body>
+</html>

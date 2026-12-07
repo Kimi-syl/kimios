@@ -1417,8 +1417,28 @@ fn apply_val(s: &mut Style, prop: Prop, val: Val, base_fs: i16, vw: i32, vh: i32
             Val::Pct(p) => s.height_pct = p,
             _ => s.height = box_px(val, fs, vw, vh),
         },
-        Prop::MaxWidth => s.max_width = box_px(val, fs, vw, vh),
+        // A percentage max-width has to stay a percentage: layout resolves it
+        // against the containing block, which the cascade cannot know here.
+        Prop::MaxWidth => match val {
+            Val::Pct(p) => s.max_width_pct = clamp_u8(p),
+            _ => {
+                s.max_width = box_px(val, fs, vw, vh);
+                s.max_width_pct = 0;
+            }
+        },
         Prop::MinWidth => s.min_width = box_px(val, fs, vw, vh),
+        Prop::MaxHeight => match val {
+            Val::Pct(p) => s.max_height_pct = clamp_u8(p),
+            _ => {
+                s.max_height = box_px(val, fs, vw, vh);
+                s.max_height_pct = 0;
+            }
+        },
+        Prop::Float => {
+            if let Val::Px(v) = val {
+                s.float = if v >= 2 { 2 } else if v == 1 { 1 } else { 0 };
+            }
+        }
         Prop::Position => {
             if let Val::Kw(k) = val {
                 s.position = match k {
@@ -1552,14 +1572,6 @@ fn kw_border(k: u8) -> i16 {
 }
 
 fn clamp_range(v: i32, lo: i32, hi: i32) -> i16 {
-    if v < lo {
-        lo as i16
-    } else if v > hi {
-        hi as i16
-    } else {
-        v as i16
-    }
-}
 
 fn clamp_font(v: i32) -> i16 {
     clamp_range(v, 1, 200)
@@ -3575,7 +3587,7 @@ fn parse_declaration(name: &[u8], value: &[u8], spec: u16, order: u16, important
                 c.offer(Prop::BorderRadius, v, spec, order);
             }
         }
-        Prop::Width | Prop::Height | Prop::MaxWidth | Prop::MinWidth => {
+        Prop::Width | Prop::Height | Prop::MaxWidth | Prop::MinWidth | Prop::MaxHeight => {
             let t = trim_bytes(value);
             if t.eq_ignore_ascii_case(b"inherit") {
                 return;
@@ -3583,6 +3595,19 @@ fn parse_declaration(name: &[u8], value: &[u8], spec: u16, order: u16, important
             if let Some(v) = parse_len(t) {
                 c.offer(prop, v, spec, order);
             }
+        }
+        // `float`: left/right set it, anything else (none, inline-start ...)
+        // clears it. Not inherited and does not touch text-align.
+        Prop::Float => {
+            let k = keyword_bytes(trim_bytes(value));
+            let v = if k == Some(KW_LEFT) {
+                1
+            } else if k == Some(KW_RIGHT) {
+                2
+            } else {
+                0
+            };
+            c.offer(Prop::Float, Val::Px(v), spec, order);
         }
         Prop::Position => {
             if let Some(k) = keyword_bytes(trim_bytes(value)) {

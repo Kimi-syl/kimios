@@ -646,6 +646,9 @@ impl Word {
 struct Flow<'a> {
     dom: &'a Dom,
     styles: &'a Styles,
+    /// Decoded images, used to learn an `<img>` box's intrinsic size when the
+    /// author gave no `width`/`height` attribute and no CSS size.
+    images: &'a ImageStore,
     frags: &'a mut FragList,
     line: Line,
     word: Word,
@@ -666,12 +669,27 @@ struct Flow<'a> {
     /// (0 = none). A percentage width inside an inline box resolves against
     /// the box's used width, which is the line width clamped by that cap.
     cap: i32,
+    /// Simplified float: 0 none, 1 left, 2 right. One float at a time (see
+    /// `place_float`); it narrows the lines that sit beside it.
+    float_side: u8,
+    /// Horizontal edge of the active float (`float_side == 2` keeps the lines
+    /// left of this x, `1` pushes them right of it).
+    float_x: i32,
+    /// Border-box width of the active float.
+    float_w: i32,
+    /// Document y below which the lines get the full width again.
+    float_bottom: i32,
+    /// Left and right edge of the block content box, before the float narrows
+    /// it. Every new line starts from these (see `begin_line`).
+    base_x: i32,
+    base_right: i32,
 }
 
 impl<'a> Flow<'a> {
     fn new(
         dom: &'a Dom,
         styles: &'a Styles,
+        images: &'a ImageStore,
         frags: &'a mut FragList,
         x: i32,
         right: i32,
@@ -682,6 +700,7 @@ impl<'a> Flow<'a> {
         Flow {
             dom,
             styles,
+            images,
             frags,
             line: Line::new(x, right),
             word: Word::EMPTY,
@@ -693,6 +712,51 @@ impl<'a> Flow<'a> {
             word_box: NIL,
             last_ch: ' ',
             cap: 0,
+            float_side: 0,
+            float_x: 0,
+            float_w: 0,
+            float_bottom: 0,
+            base_x: x,
+            base_right: right,
+        }
+    }
+
+    /// Start a fresh line: resets the line to the block content box and then
+    /// narrows it by whatever is left of the active float. Called from the flow
+    /// start and after every line ends (and when a float is placed).
+    fn begin_line(&mut self) {
+        self.line.x = self.base_x;
+        self.line.right = self.base_right;
+        self.narrow_by_float();
+        self.line.pen = self.line.x;
+        self.line.last = self.line.x;
+        self.line.h = 0;
+        self.line.n = 0;
+        self.line.any = false;
+        self.line.last_space = false;
+    }
+
+    /// Apply the active float to the current line's bounds (no-op once the
+    /// flow has passed the float's bottom edge).
+    fn narrow_by_float(&mut self) {
+        if self.float_side == 0 || self.y >= self.float_bottom {
+            return;
+        }
+        if self.float_side == 1 {
+            let lx = self
+                .float_x
+                .saturating_add(self.float_w)
+                .saturating_add(FLOAT_GAP)
+                .min(self.base_right.saturating_sub(1))
+                .max(self.base_x);
+            self.line.x = lx;
+        } else {
+            let rx = self
+                .float_x
+                .saturating_sub(FLOAT_GAP)
+                .max(self.base_x.saturating_add(1))
+                .min(self.base_right);
+            self.line.right = rx;
         }
     }
 
