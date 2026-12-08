@@ -2435,7 +2435,7 @@ fn handle(screen: &Screen, ui: &mut Ui, event: k::InputEvent, clock: [u64; 7]) -
                 // Pressing on the 3D pet starts a rotation drag instead of any
                 // other gesture: the pet is a 3D object, so dragging turns it.
                 if !osk_owns && ui.scene == Scene::Home && ui.settings.pet && ui.settings.pet3d {
-                    let (rx, ry, rw, rh) = pet3d_rect(width, height, 0);
+                    let (rx, ry, rw, rh) = pet3d_rect(width, height, 0, grid_right_bottom(ui, height));
                     if ui.touch.0 >= rx
                         && ui.touch.0 < rx + rw
                         && ui.touch.1 >= ry
@@ -2815,7 +2815,7 @@ fn tapped(screen: &Screen, ui: &mut Ui, point: (i64, i64), clock: [u64; 7]) {
                 // 3D and sprite pets occupy different areas, so each has its own
                 // hit test; both must agree with what is actually drawn.
                 if ui.settings.pet3d {
-                    let (rx, ry, rw, rh) = pet3d_rect(screen.width(), screen.height(), 0);
+                    let (rx, ry, rw, rh) = pet3d_rect(screen.width(), screen.height(), 0, grid_right_bottom(ui, screen.height()));
                     if point.0 >= rx
                         && point.0 < rx + rw
                         && point.1 >= ry
@@ -3316,11 +3316,38 @@ fn present_dirty(screen: &Screen) {
 
 /// Rect (logical) that the 3D pet occupies on Home. Shared by the renderer and
 /// the tap test so the visible character and its hit area cannot drift apart.
-fn pet3d_rect(width: i64, height: i64, y_offset: i64) -> (i64, i64, i64, i64) {
+/// Bottom edge (app space) of the right-hand part of the app grid: the pet may
+/// stand in the empty bottom-right corner but must not climb over an icon or its
+/// label on that side.
+fn grid_right_bottom(ui: &Ui, height: i64) -> i64 {
+    let (top, spacing, icon) = grid_metrics(height);
+    let mut last_row = 0usize;
+    let mut any = false;
+    if ui.home_page == 2 {
+        return top + spacing / 2 + 2 * spacing + icon / 2 + 24;
+    }
+    for (index, slot) in ui.layout.page(ui.home_page).iter().enumerate() {
+        if matches!(slot, Slot::Empty) || index % 4 < 2 {
+            continue;
+        }
+        any = true;
+        last_row = last_row.max(index / 4);
+    }
+    if !any {
+        return top;
+    }
+    let cy = top + spacing / 2 + last_row as i64 * spacing;
+    cy + icon / 2 + 24
+}
+
+fn pet3d_rect(width: i64, height: i64, y_offset: i64, clear_y: i64) -> (i64, i64, i64, i64) {
     let pct = crate::theme::pet_size() as i64;
-    let hgt = (110 * pct.min(160) / 100).clamp(60, 190);
+    // Stand on top of the dock instead of behind it, so the feet stay visible.
+    let foot = height - 124;
+    let room = (foot - clear_y).max(96);
+    let hgt = (110 * pct.min(160) / 100).clamp(60, 190).min(room);
     let wid = hgt * 3 / 4;
-    (width - 40 - wid, height - 110 - hgt + y_offset, wid, hgt)
+    (width - 40 - wid, foot - hgt + y_offset, wid, hgt)
 }
 
 fn draw_scene(screen: &Screen, ui: &mut Ui, clock: [u64; 7], paint_bg: bool) {
@@ -3409,19 +3436,40 @@ static DRAG_BG_CAPTURE: AtomicU64 = AtomicU64::new(0);
 static mut DRAG_BG: [u32; 1080 * 1920] = [0; 1080 * 1920];
 static mut DRAG_BG_VALID: bool = false;
 
-fn loc_center(loc: Loc, width: i64, height: i64) -> (i64, i64) {
+fn loc_center(ui: &Ui, loc: Loc, width: i64, height: i64) -> (i64, i64) {
     match loc {
-        Loc::Grid(i) | Loc::Grid2(i) => grid_center(width, height, i),
+        Loc::Grid(i) => grid_center_for(ui, width, height, 0, i),
+        Loc::Grid2(i) => grid_center_for(ui, width, height, 1, i),
         Loc::Dock(i) => (76 + i as i64 * 109, height - 120 + 46),
         Loc::Folder(_, _) => (width / 2, height / 2),
     }
+}
+
+/// A half-empty last row left-aligned in a four-column grid reads as a layout
+/// bug, so centre it. Returns the horizontal nudge for one slot.
+fn grid_tail_shift(ui: &Ui, page: usize, index: usize) -> i64 {
+    let slots = ui.layout.page(page);
+    if index >= slots.len() || matches!(slots[index], Slot::Empty) {
+        return 0;
+    }
+    let filled = slots.iter().filter(|s| !matches!(s, Slot::Empty)).count();
+    let tail = filled % 4;
+    if tail == 0 || index < filled - tail {
+        return 0;
+    }
+    (4 - tail) as i64 * 56
+}
+
+fn grid_center_for(ui: &Ui, width: i64, height: i64, page: usize, index: usize) -> (i64, i64) {
+    let (cx, cy) = grid_center(width, height, index);
+    (cx + grid_tail_shift(ui, page, index), cy)
 }
 
 fn draw_drag_overlay(screen: &Screen, ui: &Ui) {
     let (width, height) = (screen.width(), screen.height());
     let (_, _, icon) = grid_metrics(height);
     if let Some(hover) = ui.drag.and_then(|d| d.hover) {
-        let (cx, cy) = loc_center(hover, width, height);
+        let (cx, cy) = loc_center(ui, hover, width, height);
         let r = if matches!(hover, Loc::Dock(_)) { 36 } else { icon / 2 + 8 };
         screen.ring(cx, cy, r, 3, RED());
     }
@@ -3509,7 +3557,7 @@ fn draw_lock(screen: &Screen, clock: [u64; 7], y_offset: i64) {
 
     let mut date = [0u8; 16];
     format_date(clock, &mut date);
-    screen.text(28, screen.sy(58) + y_offset, str_of(&date), 2, MUTED());
+    screen.text(28, screen.sy(58) + y_offset, cstr_of(&date), 2, MUTED());
     screen.text(28, screen.sy(82) + y_offset, "KIMIOS PREVIEW", 1, 0x0060_606c);
 
     let mut time = [0u8; 5];
@@ -3594,14 +3642,16 @@ fn draw_home(
     screen.text(48, screen.sy(56) + y_offset, str_of(&time), 3, TEXT());
     let mut date = [0u8; 16];
     format_date(clock, &mut date);
-    screen.text(48, screen.sy(94) + y_offset, str_of(&date), 1, MUTED());
+    screen.text(48, screen.sy(94) + y_offset, cstr_of(&date), 1, MUTED());
     let mut temp_buf = [0u8; 20];
-    let (temp_text, glance_cond) = match apps::home_weather(&ui.apps.weather) {
-        Some((temp, cond)) => (format_i64(temp, &mut temp_buf), cond),
-        None => ("--", "NO DATA"),
+    let (temp_text, glance_cond, has_weather) = match apps::home_weather(&ui.apps.weather) {
+        Some((temp, cond)) => (format_i64(temp, &mut temp_buf), cond, true),
+        None => ("--", "NO DATA", false),
     };
     let cond_len = glance_cond.len().min(12);
-    screen.text(width - 48 - Screen::text_width(temp_text, 3), screen.sy(60) + y_offset, temp_text, 3, RED());
+    // A missing reading should read as absence, not as a red alarm.
+    let temp_color = if has_weather { RED() } else { MUTED() };
+    screen.text(width - 48 - Screen::text_width(temp_text, 3), screen.sy(60) + y_offset, temp_text, 3, temp_color);
     screen.text(width - 76, screen.sy(96) + y_offset, &glance_cond[..cond_len], 1, MUTED());
 
     if !compact && ui.edit_mode && !ui.searching {
@@ -3656,7 +3706,7 @@ fn draw_home(
                 pet3d::poll_remote_install();
             }
             // Offscreen 3D render blitted 1:1 into the pet's rect.
-            let (px, py, wid, hgt) = pet3d_rect(width, height, y_offset);
+            let (px, py, wid, hgt) = pet3d_rect(width, height, y_offset, grid_right_bottom(ui, height));
             let t = k::uptime_ms();
             pet3d::update_pose(ui.pet.state(), (t as f32) * 0.001);
             pet3d::update_expressions((t as f32) * 0.001);
@@ -3705,12 +3755,13 @@ fn draw_home(
             screen.text_centered(width / 2, cy + y_offset, "No plugin apps yet", 2, MUTED());
         }
     } else {
-        for (index, slot) in ui.layout.page(ui.home_page).iter().enumerate() {
+        let page_slots = ui.layout.page(ui.home_page);
+        for (index, slot) in page_slots.iter().enumerate() {
             let loc = if ui.home_page == 1 { Loc::Grid2(index) } else { Loc::Grid(index) };
             if drag_from == Some(loc) {
                 continue;
             }
-            let (cx, cy) = grid_center(width, height, index);
+            let (cx, cy) = grid_center_for(ui, width, height, ui.home_page, index);
             let cx = cx + jiggle;
             draw_slot_icon(screen, ui, *slot, cx, cy + y_offset, icon, pressed == Some(*slot));
             if drag_hover == Some(loc) {
@@ -4299,7 +4350,7 @@ fn draw_clock_app(screen: &Screen, clock: [u64; 7], x_offset: i64) {
 
     let mut date = [0u8; 16];
     format_date(clock, &mut date);
-    screen.text_centered(cx, 650, str_of(&date), 2, MUTED());
+    screen.text_centered(cx, 650, cstr_of(&date), 2, MUTED());
 }
 
 fn draw_settings(screen: &Screen, settings: &Settings, x_offset: i64) {
@@ -4843,7 +4894,7 @@ fn home_slot_hit(screen: &Screen, ui: &Ui, point: (i64, i64)) -> Option<(Loc, Sl
     let (_, _, icon) = grid_metrics(height);
     let reach = icon / 2 + 10;
     for (index, slot) in ui.layout.page(ui.home_page).iter().enumerate() {
-        let (cx, cy) = grid_center(width, height, index);
+        let (cx, cy) = grid_center_for(ui, width, height, ui.home_page, index);
         if (point.0 - cx).abs() <= reach && (point.1 - cy).abs() <= reach {
             let loc = if ui.home_page == 1 { Loc::Grid2(index) } else { Loc::Grid(index) };
             return Some((loc, *slot));
@@ -5059,6 +5110,14 @@ fn format_i64(value: i64, buffer: &mut [u8; 20]) -> &str {
 
 fn str_of(bytes: &[u8]) -> &str {
     core::str::from_utf8(bytes).unwrap_or("")
+}
+
+/// Like `str_of`, but stops at the first NUL. Fixed-size text buffers such as
+/// the date keep their tail zeroed; drawing them whole used to paint the
+/// padding as a row of `?` glyphs.
+fn cstr_of(bytes: &[u8]) -> &str {
+    let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
+    str_of(&bytes[..end])
 }
 
 #[panic_handler]
