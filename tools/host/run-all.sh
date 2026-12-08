@@ -166,6 +166,14 @@ if [ -f "$HERE/harness_fontkind.c" ]; then
     qemu-aarch64-static "$HOME/harness-out/fontkind" "$ROOT" || fail=1
 fi
 
+# 2D affine transforms: the fixed-point matrix the browser and the shell share.
+if [ -f "$HERE/harness_xform.c" ]; then
+    $CC -o "$HOME/harness-out/xform" "$HERE/harness_xform.c" "$FS" "$STUB" "$LIB" \
+        -lpthread -lm -static || { echo "LINK FAILED: xform"; fail=1; }
+    echo "--- xform"
+    qemu-aarch64-static "$HOME/harness-out/xform" || fail=1
+fi
+
 # JS DOM and events: scripts query, create and mutate elements, and an onclick
 # handler runs through Engine::dispatch_click. Needs the FS bridge because the
 # page is loaded through the real engine.
@@ -287,5 +295,15 @@ if [ -f "$HERE/map_bugs.c" ]; then
     qemu-aarch64-static "$HOME/harness-out/map_bugs" || fail=1
 fi
 
+# Notes: the in-memory probe bits plus the real /disk/notes round trip through
+# the filesystem bridge (create, save, list, load, edit under a new name,
+# delete, and no leftover .new staging file).
+if [ -f "$HERE/harness_notes.c" ]; then
+    $CC -o "$HOME/harness-out/notes" "$HERE/harness_notes.c" "$FS" "$STUB" "$LIB" \
+        -lpthread -lm -static || { echo "LINK FAILED: notes"; fail=1; }
+    echo "--- notes"
+    rm -rf "$HOME/notes-root"
+    qemu-aarch64-static "$HOME/harness-out/notes" "$HOME/notes-root" || fail=1
+fi
 echo "HARNESS_EXIT=$fail"
 exit $fail

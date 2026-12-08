@@ -18,19 +18,10 @@ pub struct Music {
     status_len: usize,
 }
 
-pub struct Notes {
-    text: [u8; 1024],
-    len: usize,
-    editing: Option<usize>,
-    count: usize,
-    titles: [[u8; 32]; 16],
-    title_len: [u8; 16],
-    paths: [[u8; 48]; 16],
-    path_len: [u8; 16],
-    scroll: usize,
-    status: [u8; 48],
-    status_len: usize,
-}
+/// The notes app lives in its own module: one file per note under `/disk/notes`,
+/// an on-screen editor and the atomic `.new` + rename save point.
+pub type Notes = crate::notes_app::NotesApp;
+
 
 /// The map is a real slippy map in its own module: it fetches OSM tiles, keeps
 /// a small encoded LRU and pans/zooms like a map app instead of opening a page.
@@ -879,6 +870,7 @@ pub fn app_busy(apps: &Apps, app: AppKind) -> bool {
         AppKind::Files => apps.files.busy(),
         AppKind::Browser => apps.browser.busy(),
         AppKind::Weather => apps.weather.busy(),
+        AppKind::Notes => apps.notes.busy(),
         _ => false,
     }
 }
@@ -1987,176 +1979,6 @@ fn draw_weather(screen: &Screen, weather: &Weather, _clock: [u64; 7]) {
     weather.draw(screen, (0, 129, width, height - 129 - 16));
 }
 
-impl Notes {
-    fn set_status(&mut self, text: &str) {
-        self.status_len = text.len().min(self.status.len());
-        self.status[..self.status_len].copy_from_slice(&text.as_bytes()[..self.status_len]);
-    }
-
-    fn refresh(&mut self) {
-        let _ = k::mkdir("/disk/notes");
-        let mut buffer = [0u8; 1024];
-        let mut n = k::listdir("/disk/notes", &mut buffer).unwrap_or(0);
-        if buffer[..n].iter().all(|&b| b == 0) && k::stat("/disk/notes.txt").is_some() {
-            let mut old = [0u8; 1024];
-            if let Some(handle) = k::open("/disk/notes.txt") {
-                let got = k::read_file(handle, 0, &mut old);
-                k::close(handle);
-                if let Some(handle) = k::create("/disk/notes/1.txt") {
-                    k::write_file(handle, 0, &old[..got]);
-                    k::close(handle);
-                    k::unlink("/disk/notes.txt");
-                }
-            }
-            n = k::listdir("/disk/notes", &mut buffer).unwrap_or(0);
-        }
-        self.count = 0;
-        self.scroll = 0;
-        for name in buffer[..n].split(|&b| b == 0) {
-            if name.is_empty() || name.last() == Some(&b'/') || self.count >= 16 {
-                continue;
-            }
-            if name.len() > 35 {
-                continue;
-            }
-            let i = self.count;
-            let mut used = 0;
-            push_str(&mut self.paths[i], &mut used, b"/disk/notes/");
-            push_str(&mut self.paths[i], &mut used, name);
-            self.path_len[i] = used as u8;
-            let path = slice_str(&self.paths[i][..used]);
-            let mut head = [0u8; 64];
-            let mut title_len = 0;
-            if let Some(handle) = k::open(path) {
-                let got = k::read_file(handle, 0, &mut head);
-                k::close(handle);
-                let end = head[..got].iter().position(|&b| b == b'\n').unwrap_or(got);
-                title_len = end.min(31);
-                self.titles[i][..title_len].copy_from_slice(&head[..title_len]);
-            }
-            if title_len == 0 {
-                let base = name.strip_suffix(b".txt").unwrap_or(name);
-                title_len = base.len().min(31);
-                self.titles[i][..title_len].copy_from_slice(&base[..title_len]);
-            }
-            self.title_len[i] = title_len as u8;
-            self.count += 1;
-        }
-    }
-
-    fn open_edit(&mut self, index: usize) {
-        if index >= self.count {
-            return;
-        }
-        self.len = 0;
-        let path = slice_str(&self.paths[index][..self.path_len[index] as usize]);
-        if let Some(handle) = k::open(path) {
-            self.len = k::read_file(handle, 0, &mut self.text);
-            k::close(handle);
-        }
-        self.editing = Some(index);
-        self.status_len = 0;
-    }
-
-    fn new_note(&mut self) {
-        if self.count >= 16 {
-            self.set_status("Note limit reached (16)");
-            return;
-        }
-        let mut path = [0u8; 48];
-        let mut created = 0;
-        for number in 1..=999u64 {
-            let mut num = [0u8; 20];
-            let digits = unsigned(number, &mut num);
-            let mut used = 0;
-            push_str(&mut path, &mut used, b"/disk/notes/");
-            push_str(&mut path, &mut used, digits.as_bytes());
-            push_str(&mut path, &mut used, b".txt");
-            let candidate = slice_str(&path[..used]);
-            if k::stat(candidate).is_none() {
-                if let Some(handle) = k::create(candidate) {
-                    k::close(handle);
-                    created = used;
-                    break;
-                }
-            }
-        }
-        if created == 0 {
-            self.set_status("Could not create note");
-            return;
-        }
-        self.refresh();
-        for index in 0..self.count {
-            let len = self.path_len[index] as usize;
-            if len == created && self.paths[index][..len] == path[..created] {
-                self.open_edit(index);
-                return;
-            }
-        }
-    }
-
-    fn update_title(&mut self, index: usize) {
-        let end = self.text[..self.len].iter().position(|&b| b == b'\n').unwrap_or(self.len);
-        let mut title_len = end.min(31);
-        self.titles[index][..title_len].copy_from_slice(&self.text[..title_len]);
-        if title_len == 0 {
-            let path = &self.paths[index][..self.path_len[index] as usize];
-            let base = path.strip_prefix(b"/disk/notes/").unwrap_or(path);
-            let base = base.strip_suffix(b".txt").unwrap_or(base);
-            title_len = base.len().min(31);
-            self.titles[index][..title_len].copy_from_slice(&base[..title_len]);
-        }
-        self.title_len[index] = title_len as u8;
-    }
-
-    fn push(&mut self, byte: u8) {
-        if self.len < self.text.len() {
-            self.text[self.len] = byte;
-            self.len += 1;
-            self.status_len = 0;
-        }
-    }
-
-    fn backspace(&mut self) {
-        if self.len > 0 {
-            self.len -= 1;
-            self.status_len = 0;
-        }
-    }
-
-    fn save(&mut self) {
-        let Some(index) = self.editing else {
-            return;
-        };
-        let path = slice_str(&self.paths[index][..self.path_len[index] as usize]);
-        if let Some(handle) = k::create(path) {
-            let written = k::write_file(handle, 0, &self.text[..self.len]);
-            k::close(handle);
-            if written == self.len {
-                self.set_status("Saved");
-                self.update_title(index);
-            } else {
-                self.set_status("Short write");
-            }
-        } else {
-            self.set_status("No disk mounted");
-        }
-    }
-
-    fn delete(&mut self) {
-        let Some(index) = self.editing else {
-            return;
-        };
-        let path = slice_str(&self.paths[index][..self.path_len[index] as usize]);
-        if k::unlink(path) {
-            self.set_status("Deleted");
-        } else {
-            self.set_status("Delete failed");
-        }
-        self.editing = None;
-        self.refresh();
-    }
-}
 
 impl Terminal {
     fn new() -> Self {
@@ -2931,19 +2753,8 @@ impl Apps {
                 status: [0u8; 48],
                 status_len: 0,
             },
-            notes: Notes {
-                text: [0u8; 1024],
-                len: 0,
-                editing: None,
-                count: 0,
-                titles: [[0u8; 32]; 16],
-                title_len: [0u8; 16],
-                paths: [[0u8; 48]; 16],
-                path_len: [0u8; 16],
-                scroll: 0,
-                status: [0u8; 48],
-                status_len: 0,
-            },
+            notes: Notes::new(),
+
             maps: Maps::new(),
             photos: Photos::new(),
             files: Files::new(),
@@ -2984,7 +2795,9 @@ impl Apps {
 pub fn open(apps: &mut Apps, app: AppKind) {
     match app {
         AppKind::Music => apps.music.refresh(),
-        AppKind::Notes => apps.notes.refresh(),
+        AppKind::Notes => {
+            let _ = apps.notes.poll();
+        }
         AppKind::Maps => apps.maps.poll(),
         AppKind::Weather => {
             apps.weather.poll();
@@ -3046,15 +2859,8 @@ pub fn back(apps: &mut Apps, app: AppKind) -> bool {
 /// when there is nothing left to unwind (the shell then closes the app).
 pub fn nav_back(apps: &mut Apps, app: AppKind) -> bool {
     match app {
-        AppKind::Notes => {
-            if apps.notes.editing.is_some() {
-                apps.notes.save();
-                apps.notes.editing = None;
-                true
-            } else {
-                false
-            }
-        }
+        AppKind::Notes => apps.notes.back(),
+
         AppKind::Files => apps.files.back(),
 
         AppKind::Photos => apps.photos.viewing().is_some(),
@@ -3139,7 +2945,7 @@ pub fn key_glyph(code: u16, shift: bool) -> Option<u8> {
 /// Whether the app currently has a focused text field (OSK visibility gate).
 pub fn text_focused(apps: &Apps, app: AppKind) -> bool {
     match app {
-        AppKind::Notes => apps.notes.editing.is_some(),
+        AppKind::Notes => apps.notes.editing(),
         AppKind::Terminal => !apps.terminal.tui,
         AppKind::AiStudio => true,
         AppKind::OpenCode => true,
@@ -3154,8 +2960,8 @@ pub fn text_focused(apps: &Apps, app: AppKind) -> bool {
 pub fn field_hit(apps: &Apps, app: AppKind, point: (i64, i64), _osk: bool) -> bool {
     match app {
         AppKind::Notes => {
-            apps.notes.editing.is_some()
-                && point.0 >= 20 && point.0 <= 460 && point.1 >= 160 && point.1 <= 614
+            apps.notes.editing()
+                && point.0 >= 20 && point.0 <= 460 && point.1 >= 129 && point.1 <= 720
         }
         AppKind::Terminal => !apps.terminal.tui && point.1 > 96 && point.1 < 770,
         AppKind::AiStudio => point.1 > 420 && point.1 < 452,
@@ -3188,18 +2994,12 @@ pub fn key(apps: &mut Apps, app: AppKind, code: u16, shift: bool) -> bool {
         AppKind::OpenCode => oc_key(apps, code, shift),
         AppKind::Market => market_key(apps, code, shift),
         AppKind::Notes => {
-            if apps.notes.editing.is_none() {
+            if !apps.notes.editing() {
                 return false;
             }
             match key_event(code, shift) {
-                Some((0, true)) => {
-                    apps.notes.backspace();
-                    true
-                }
-                Some((byte, _)) => {
-                    apps.notes.push(byte);
-                    true
-                }
+                Some((0, true)) => apps.notes.backspace(),
+                Some((byte, _)) => apps.notes.key(byte),
                 None => false,
             }
         }
@@ -3488,7 +3288,7 @@ pub fn scroll_drag_hit(apps: &Apps, app: AppKind, point: (i64, i64), osk: bool) 
         }
         AppKind::Market => point.1 >= 196 && point.1 < if osk { 452 } else { 760 },
         AppKind::Music => point.1 >= 548 && point.1 < 756,
-        AppKind::Notes => apps.notes.editing.is_none() && point.1 >= 160 && point.1 < 720,
+        AppKind::Notes => !apps.notes.editing() && point.1 >= 160 && point.1 < 720,
         AppKind::Browser => {
             // The page scrolls inside its own engine (see browser_touch_move),
             // so the generic row-drag scroll must not also fire here.
@@ -3554,40 +3354,19 @@ fn music_tap(apps: &mut Apps, point: (i64, i64)) {
 }
 
 fn notes_tap(apps: &mut Apps, point: (i64, i64)) {
-    let notes = &mut apps.notes;
-    if notes.editing.is_some() {
-        if point.1 >= 104 && point.1 <= 148 {
-            if point.0 >= 236 && point.0 <= 340 {
-                notes.save();
-            } else if point.0 >= 348 && point.0 <= 456 {
-                notes.delete();
-            }
+    let (x, y) = point;
+    if apps.notes.editing() && y >= 93 && y <= 129 {
+        // Strip controls drawn by draw_notes while the editor is open.
+        if x >= 392 && x <= 464 {
+            let _ = apps.notes.back();
+            return;
         }
-        return;
-    }
-    if point.1 >= 104 && point.1 <= 148 && point.0 >= 356 && point.0 <= 456 {
-        notes.new_note();
-        return;
-    }
-    if point.1 >= 728 && point.1 <= 764 {
-        if point.0 >= 20 && point.0 <= 140 {
-            notes.scroll = notes.scroll.saturating_sub(1);
-        } else if point.0 >= 340 && point.0 <= 460 {
-            if notes.scroll + 10 < notes.count {
-                notes.scroll += 1;
-            }
-        }
-        return;
-    }
-    if point.1 >= 160 && point.1 < 720 && point.0 >= 20 && point.0 < 460 {
-        let row = ((point.1 - 160) / 56) as usize;
-        if row < 10 {
-            let index = notes.scroll + row;
-            if index < notes.count {
-                notes.open_edit(index);
-            }
+        if x >= 312 && x <= 384 {
+            let _ = apps.notes.delete_current();
+            return;
         }
     }
+    let _ = apps.notes.tap(point);
 }
 
 fn maps_tap(apps: &mut Apps, point: (i64, i64)) {
@@ -3602,7 +3381,7 @@ fn photos_tap(apps: &mut Apps, point: (i64, i64)) {
 pub fn draw(screen: &Screen, apps: &mut Apps, app: AppKind, clock: [u64; 7], osk: bool) {
     match app {
         AppKind::Music => draw_music(screen, &apps.music),
-        AppKind::Notes => draw_notes(screen, &apps.notes, osk),
+        AppKind::Notes => draw_notes(screen, &mut apps.notes, osk),
         AppKind::Maps => draw_maps(screen, &mut apps.maps),
         AppKind::Photos => draw_photos(screen, &mut apps.photos),
         AppKind::Files => draw_files(screen, &apps.files, osk),
@@ -3702,81 +3481,31 @@ fn draw_play_button(screen: &Screen, cx: i64, cy: i64, playing: bool) {
     }
 }
 
-fn draw_notes(screen: &Screen, notes: &Notes, osk: bool) {
+fn draw_notes(screen: &Screen, notes: &mut Notes, _osk: bool) {
     let width = screen.width();
-    screen.fill(0, 93, width, screen.height() - 93, BLACK());
-    let Some(index) = notes.editing else {
-        screen.text(24, 110, "NOTES", 2, TEXT());
-        if notes.status_len > 0 {
-            let shown = notes.status_len.min(28);
-            screen.text(130, 118, slice_str(&notes.status[..shown]), 1, GREEN());
-        }
-        button(screen, 356, 104, 100, 44, "NEW", RED(), TEXT());
-        if notes.count == 0 {
-            screen.text_centered(width / 2, 380, "No notes yet", 2, MUTED());
-            screen.text_centered(width / 2, 416, "Tap NEW to create one", 1, MUTED());
-            return;
-        }
-        for row in 0..10usize {
-            let i = notes.scroll + row;
-            if i >= notes.count {
-                break;
-            }
-            let y = 160 + row as i64 * 56;
-            screen.round_rect(20, y, width - 40, 50, 18, SURFACE());
-            let title = slice_str(&notes.titles[i][..notes.title_len[i] as usize]);
-            let shown = title.len().min(34);
-            screen.text(40, y + 17, &title[..shown], 2, TEXT());
-        }
-        button(screen, 20, 728, 120, 36, "UP", SURFACE_HI(), MUTED());
-        button(screen, 340, 728, 120, 36, "DOWN", SURFACE_HI(), MUTED());
-        let mut buf = [0u8; 20];
-        let count = unsigned(notes.count as u64, &mut buf);
-        screen.text_centered(width / 2, 738, count, 1, MUTED());
-        return;
-    };
-    let title = slice_str(&notes.titles[index][..notes.title_len[index] as usize]);
-    let shown = title.len().min(16);
-    screen.text(24, 110, &title[..shown], 2, TEXT());
-    button(screen, 236, 104, 104, 44, "SAVE", RED(), TEXT());
-    button(screen, 348, 104, 108, 44, "DEL", SURFACE_HI(), RED());
-    let panel_height = if osk { 260 } else { 454 };
-    let text_limit = if osk { 386 } else { 580 };
-    screen.round_rect(20, 160, width - 40, panel_height, 26, SURFACE());
-    let mut x = 40i64;
-    let mut y = 180i64;
-    let mut line_length = 0;
-    for &byte in &notes.text[..notes.len] {
-        if byte == b'\n' {
-            x = 40;
-            y += 15;
-            line_length = 0;
-            continue;
-        }
-        if line_length == 50 {
-            x = 40;
-            y += 15;
-            line_length = 0;
-        }
-        if y > text_limit {
-            break;
-        }
-        let ch = [byte];
-        screen.text(x, y, slice_str(&ch), 1, TEXT());
-        x += 8;
-        line_length += 1;
-    }
-    let status_y = if osk { 430 } else { 626 };
-    if notes.status_len > 0 {
-        screen.text(24, status_y, slice_str(&notes.status[..notes.status_len]), 1, GREEN());
+    let height = screen.height();
+    screen.fill(0, 93, width, height - 93, BLACK());
+    // Caller-owned title strip: app name on the left, catalogue count on the
+    // right, like the Files/Photos headers.
+    screen.fill(0, 93, width, 36, SURFACE());
+    screen.text(16, 101, "Notes", 2, TEXT());
+    if notes.editing() {
+        // The editor owns the strip while writing: SAVE flushes and returns,
+        // DEL removes the note, both reachable above the on-screen keyboard.
+        button(screen, width - 88, 97, 72, 30, "SAVE", RED(), TEXT());
+        button(screen, width - 168, 97, 72, 30, "DEL", SURFACE_HI(), RED());
     } else {
-        screen.text(24, status_y, "SAVE writes this note to /disk/notes", 1, MUTED());
+        let count = notes.count();
+        let mut num = [0u8; 20];
+        let mut line = [0u8; 24];
+        let mut used = 0;
+        push_str(&mut line, &mut used, unsigned(count as u64, &mut num).as_bytes());
+        push_str(&mut line, &mut used, if count == 1 { b" note" } else { b" notes" });
+        let label = slice_str(&line[..used]);
+        screen.text(width - 16 - Screen::text_width(label, 1), 106, label, 1, MUTED());
     }
-    if !osk {
-        screen.text(24, 654, "Back arrow saves and returns to the list", 1, MUTED());
-    }
+    notes.draw(screen, (0, 129, width, height - 145));
 }
-
 fn draw_maps(screen: &Screen, maps: &mut Maps) {
     maps.poll();
     maps.draw(screen, (0, 96, screen.width(), screen.height() - 96));
@@ -6667,7 +6396,7 @@ pub fn test_scroll(apps: &Apps, app: AppKind) -> u64 {
 #[cfg(not(target_os = "none"))]
 pub fn test_state(apps: &Apps, app: AppKind) -> u64 {
     match app {
-        AppKind::Notes => apps.notes.editing.map_or(0, |i| i as u64 + 1),
+        AppKind::Notes => apps.notes.editing() as u64,
         AppKind::Monitor => apps.monitor.selected.unwrap_or(0),
         AppKind::Plugins => apps.plugins.selected.map_or(0, |i| i as u64 + 1),
         AppKind::Market => {
@@ -6847,15 +6576,8 @@ pub fn test_seed(apps: &mut Apps, app: AppKind) {
             apps.weather.test_seed_fixture();
         }
 
-        AppKind::Notes => {
-            let notes = &mut apps.notes;
-            notes.count = 16;
-            for i in 0..16 {
-                let n = seed_label(b"note", i, &mut buf);
-                notes.titles[i][..n].copy_from_slice(&buf[..n]);
-                notes.title_len[i] = n as u8;
-            }
-        }
+        AppKind::Notes => {}
+
         AppKind::Music => {
             let music = &mut apps.music;
             music.count = 16;

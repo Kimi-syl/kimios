@@ -194,12 +194,12 @@ impl Note {
 
 pub struct NotesApp {
     notes: [Note; MAX_NOTES],
-    count: usize,
+    pub count: usize,
     scanned: bool,
     editing: bool,
     open: usize,
     /// Index of the first visible row; drag and the editor keep it clamped.
-    scroll: usize,
+    pub scroll: usize,
     buf: [u8; BUF],
     len: usize,
     caret: usize,
@@ -470,6 +470,17 @@ impl NotesApp {
         self.dirty = true;
     }
 
+    /// Delete the note open in the editor and return to the list.
+    pub fn delete_current(&mut self) -> bool {
+        if !self.editing {
+            return false;
+        }
+        let idx = self.open;
+        self.editing = false;
+        self.delete_at(idx);
+        true
+    }
+
     /// Allocate the next unique note name and create the file. Two taps in
     /// one second get different names because `next_id` only ever grows.
     fn create_note(&mut self) -> bool {
@@ -485,6 +496,9 @@ impl NotesApp {
             let ok = Self::write_atomic(&name[..n], b"Untitled", b"", false);
             if ok {
                 self.scan();
+                // Open the new note straight in the editor so the user starts
+                // typing without a second tap (NEW -> editor).
+                self.open_note(self.count.saturating_sub(1));
                 self.status_len = prompt(&mut self.status, b"Saved");
                 self.status_until = k::uptime_ms().saturating_add(STATUS_MS);
                 self.dirty = true;
