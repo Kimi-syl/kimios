@@ -39,6 +39,13 @@ else
     cp -a "$REPO/user/." "$DST/user/"
 fi
 
+# The crate's library root is src/main.rs; declare the modules that only the
+# host harnesses need there. The guard keeps this a no-op once the repository's
+# main.rs carries the declaration itself, and it never edits the repo copy.
+MAIN_RS="$DST/user/kimi-gui/src/main.rs"
+if [ -f "$MAIN_RS" ] && ! grep -qE '^ *(pub )?mod notes_app;' "$MAIN_RS"; then
+    printf '\npub mod notes_app;\n' >> "$MAIN_RS"
+fi
 cd "$DST/user" || exit 1
 OUT=$(KIMIOS_VROID_CLIENT_ID=abcdef KIMIOS_VROID_CLIENT_SECRET=123456 \
     cargo build --release -p kimi-gui --lib --target aarch64-unknown-linux-gnu 2>&1)
