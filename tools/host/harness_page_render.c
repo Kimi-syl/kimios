@@ -19,11 +19,12 @@ uint64_t kimi_test_page_dbg(void);
  * pages that only need layout/CSS/text render fine without it. */
 void kimi_fs_root(const char *root) __attribute__((weak));
 
-/* libkimi routes hosted syscalls through these. The render harness needs no
- * real I/O, so they answer "unavailable" and the engine takes its fallbacks.
- * Without them the link fails with `undefined reference to kimi_host_syscall`. */
-uint64_t kimi_host_cntpct(void) { return 0; }
-uint64_t kimi_host_syscall(uint64_t number, uint64_t a0, uint64_t a1,
+/* libkimi routes hosted syscalls through these. When tools/host/kimi_host_fs.c is
+ * linked in as well it provides the real bridge (file I/O under kimiroot); these
+ * definitions are the fallback for harnesses that link only this file. Both are
+ * weak so the bridge wins without a duplicate-symbol link failure. */
+__attribute__((weak)) uint64_t kimi_host_cntpct(void) { return 0; }
+__attribute__((weak)) uint64_t kimi_host_syscall(uint64_t number, uint64_t a0, uint64_t a1,
                            uint64_t a2, uint64_t a3) {
     (void)number; (void)a0; (void)a1; (void)a2; (void)a3;
     return (uint64_t)-1;
