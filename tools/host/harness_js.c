@@ -44,8 +44,6 @@ static void eval_str(const char *src, char *out, size_t cap) {
 static void expect(const char *label, const char *src, const char *want) {
     char got[512];
     checks++;
-    fprintf(stderr, "[run] %s\n", label);
-    fflush(stderr);
     eval_str(src, got, sizeof got);
     if (strcmp(got, want) != 0) {
         failed++;
@@ -56,8 +54,6 @@ static void expect(const char *label, const char *src, const char *want) {
 
 static void expect_run(const char *label, const char *src, uint64_t want) {
     checks++;
-    fprintf(stderr, "[run] %s\n", label);
-    fflush(stderr);
     uint64_t r = kimi_test_js_run((uint64_t)(uintptr_t)src, strlen(src));
     if (r != want) {
         failed++;
@@ -193,33 +189,6 @@ int main(void) {
         printf("[js] FAIL budget steps: 0\n");
     }
 
-    /* Temporary probes (round-1 debugging): print, do not assert. */
-    {
-        static const char *probe_src[] = {
-            "function f(n) { return n < 3 ? n : 99; } f(5)",
-            "function f(n) { return g(n); } function g(n) { return n * 2; } f(3)",
-            "function f(n) { return g(n); } var g = function(n) { return n * 2; }; f(3)",
-            "function f(n) { return f(n); } f(1)",
-            "function twice(f, x) { return x; } twice(1, 2)",
-            "function twice(f, x) { return f; } typeof twice(1, 2)",
-            "function twice(f, x) { return f(x); } twice(function(v) { return v * 3; }, 2)",
-            "var t = function(v) { return v * 3; }; t(2)",
-            "function mk() { return function() { return 1; }; } typeof mk()",
-            "function mk() { return function() { return 1; }; } mk()()",
-            "var o = { a: { b: 5 } }; typeof o.a",
-            "var o = { a: { b: 5 } }; o.b",
-            "var o = { a: 1, b: { c: 2 } }; o.a",
-            "var o = { a: 1, b: { c: 2 } }; o.b.c",
-        };
-        unsigned pi;
-        for (pi = 0; pi < sizeof probe_src / sizeof probe_src[0]; pi++) {
-            char got[512];
-            eval_str(probe_src[pi], got, sizeof got);
-            printf("[probe] %s => \"%s\" (status %llu steps %llu)\n", probe_src[pi], got,
-                   (unsigned long long)kimi_test_js_status(),
-                   (unsigned long long)kimi_test_js_steps());
-        }
-    }
     printf("[js] %d check(s), %d failure(s)\n", checks, failed);
     printf("[js] %s\n", failed == 0 ? "PASS" : "FAIL");
     return failed == 0 ? 0 : 1;
