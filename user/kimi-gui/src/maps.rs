@@ -70,6 +70,9 @@ const RETRY_MAX: u16 = 480;
 const START_PER_POLL: usize = 2;
 /// Decodes per frame.
 const DECODE_PER_FRAME: usize = 2;
+/// After this many failures a tile stops asking for repaints (backoff still
+/// applies if the user pans back to it).
+const MAX_FAILS: u8 = 4;
 /// Double-tap window, wall clock (the shell repaints on demand).
 const DOUBLE_TAP_MS: u64 = 300;
 
@@ -620,9 +623,38 @@ impl MapApp {
         self.vy = 0.0;
     }
 
-    /// True while a tile request is in flight (the host keeps repainting).
+    /// True while the map still has work to do: a tile request in flight, or a
+    /// visible tile that is neither cached nor given up on. The host keeps
+    /// repainting while this is true, which is what fills the view in with no
+    /// input. Tiles that keep failing stop counting after `MAX_FAILS`, so a
+    /// blocked CDN cannot pin the redraw loop at full rate.
     pub fn busy(&self) -> bool {
-        unsafe { DL.iter().any(|d| d.active) }
+        unsafe {
+            if DL.iter().any(|d| d.active) {
+                return true;
+            }
+            let Some(v) = self.visible() else { return false };
+            let mut pending = false;
+            self.for_each_visible(&v, |tx, ty| {
+                if pending {
+                    return;
+                }
+                let key = tile_key(self.zoom, tx, ty);
+                if cache_slot(key).is_some() || DL.iter().any(|d| d.active && d.key == key) {
+                    return;
+                }
+                let mut fails = 0u8;
+                for i in 0..CACHE {
+                    if META[i].key == key {
+                        fails = META[i].fails;
+                    }
+                }
+                if fails < MAX_FAILS {
+                    pending = true;
+                }
+            });
+            pending
+        }
     }
 
     /// Recentre on the location fix, else on the pin.
@@ -1165,6 +1197,9 @@ impl MapApp {
         self.pan(dx, dy);
         self.vx = -(dx as f64) * 0.40;
         self.vy = -(dy as f64) * 0.40;
+        // A drag is not a tap: drop the armed tap so a quick tap right after a
+        // pan cannot turn into a double-tap zoom.
+        self.tap_ms = 0;
     }
 }
 
@@ -1511,4 +1546,124 @@ mod probe {
         }
         bits
     }
+
+    /// Device interaction regressions: double-tap zoom, false doubles, drag
+    /// cancelling a tap, the OS fix driving `recentre`, edge taps resolving in
+    /// the right place, and `busy` reporting work that is still owed.
+    #[no_mangle]
+    pub extern "C" fn kimi_test_map_bugs() -> u64 {
+        let mut ok = [false; 10];
+        let area = (0i64, 96i64, 480i64, 704i64);
+        let mut app = MapApp::new();
+        app.set_location(515_074_000, -1_278_000);
+        let screen = unsafe {
+            Screen::new(FB.as_mut_ptr() as u64, W as u64, H as u64, (W * 4) as u64)
+        };
+        app.draw(&screen, area);
+        let cx = area.0 + area.2 / 2;
+        let cy = area.1 + area.3 / 2;
+
+        // 1. A double tap on the map zooms in by one level.
+        let z0 = app.zoom();
+        app.tap((cx, cy));
+        app.tap((cx, cy));
+        ok[0] = app.zoom() == z0 + 1;
+
+        // 2. Two taps far apart are two single taps, not a double.
+        let z1 = app.zoom();
+        app.tap((cx + 60, cy));
+        app.tap((cx + 140, cy));
+        ok[1] = app.zoom() == z1;
+
+        // 3. Dragging between the taps cancels the armed tap.
+        app.tap((cx + 60, cy + 90));
+        app.drag(30, 0);
+        app.tap((cx + 60, cy + 90));
+        ok[2] = app.zoom() == z1;
+
+        // 4. The OS fix drives the recentre target even after a pan.
+        app.drag(180, 140);
+        app.set_location(374_220_000, -1_220_841_000);
+        app.recentre();
+        let c = app.center();
+        ok[3] = (c.0 - 374_220_000).abs() < 10_000 && (c.1 + 1_220_841_000).abs() < 10_000;
+
+        // 5. A later fix replaces the previous one.
+        app.set_location(515_074_000, -1_278_000);
+        app.drag(-260, 0);
+        app.recentre();
+        let c = app.center();
+        ok[4] = (c.0 - 515_074_000).abs() < 10_000 && (c.1 + 1_278_000).abs() < 10_000;
+
+        // 6. A tap near the right edge puts the pin right of the centre (the
+        //    old code added the area origin a second time).
+        app.set_zoom(15);
+        let right = area.0 + area.2 - 10;
+        app.tap((right, cy));
+        let pin = app.pin.unwrap_or((0, 0));
+        ok[5] = pin.1 > app.center().1;
+
+        // 7. A tap left of the centre moves the pin by the tapped world offset.
+        let before = app.center();
+        app.tap((cx - 40, cy));
+        let pin = app.pin.unwrap_or((0, 0));
+        let per_px = 360.0 / (TILE as f64 * (1u32 << 15) as f64);
+        let want = before.1 as f64 / E7 - 40.0 * per_px;
+        ok[6] = ((pin.1 as f64 / E7) - want).abs() < 0.0004;
+
+        // 8. A tap below the centre is below the centre in latitude too.
+        let z = app.zoom();
+        let want_lat = world_to_lat(app.cy + 100.0, z);
+        app.tap((cx, cy + 100));
+        let pin = app.pin.unwrap_or((0, 0));
+        ok[7] = ((pin.0 as f64 / E7) - want_lat).abs() < 0.0004;
+
+        // 9. `busy` is false before the map knows its viewport.
+        let mut idle = MapApp::new();
+        idle.draw(&screen, (0, 0, 0, 0));
+        ok[8] = !idle.busy();
+
+        // 10. `busy` is true while visible tiles are still owed, so the host
+        //     keeps polling and fills the view without a touch.
+        let mut owed = MapApp::new();
+        owed.set_location(515_074_000, -1_278_000);
+        owed.draw(&screen, area);
+        ok[9] = owed.busy();
+
+        let mut passed = 0u64;
+        let mut bits = 0u64;
+        for (i, good) in ok.iter().enumerate() {
+            if *good {
+                passed += 1;
+                bits |= 1u64 << i;
+            }
+        }
+        unsafe {
+            INFO[0] = 10;
+            INFO[1] = passed;
+            INFO[2] = app.zoom() as u64;
+            INFO[3] = app.center().0 as u64;
+            INFO[4] = app.center().1 as u64;
+            INFO[5] = app.pin.map_or(0, |p| p.0 as u64);
+        }
+        bits
+    }
+
+    /// Numbers behind `kimi_test_map_bugs`.
+    static mut INFO: [u64; 6] = [0; 6];
+
+    /// `[checks, passed, zoom, lat7, lon7, pin_lat7]`.
+    #[no_mangle]
+    pub extern "C" fn kimi_test_map_bugs_info(out: *mut u64, cap: usize) -> u64 {
+        if out.is_null() || cap < 6 {
+            return 0;
+        }
+        unsafe {
+            for i in 0..6 {
+                *out.add(i) = INFO[i];
+            }
+        }
+        6
+    }
+
 }

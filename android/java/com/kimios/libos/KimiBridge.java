@@ -85,6 +85,12 @@ public final class KimiBridge {
      *  the narrow-screen layout they built for this width. */
     private static final String BROWSER_UA = "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36 KimiOS/1.0";
 
+    /** User-Agent for machine endpoints (map tiles, feeds) that police their
+     *  traffic by app name. OSM's tile servers answer 418 "Access blocked" to a
+     *  browser-impersonating UA with no contact, and their policy asks for a
+     *  descriptive one, so tiles get this instead of {@link #BROWSER_UA}. */
+    private static final String APP_UA = "KimiOS/0.9 (+https://kimios.dev; mobile client)";
+
     // Host services for GUI-thread syscalls. Set by MainActivity on the Java
     // side so the static methods below never need a Context passed through C.
     private static volatile Context appContext;
@@ -343,7 +349,9 @@ public final class KimiBridge {
                         c.setInstanceFollowRedirects(false);
                         c.setConnectTimeout(30000);
                         c.setReadTimeout(60000);
-                        c.setRequestProperty("User-Agent", BROWSER_UA);
+                        boolean tiles = cur.contains("openstreetmap.org");
+                        c.setRequestProperty("User-Agent", tiles ? APP_UA : BROWSER_UA);
+                        if (tiles) c.setRequestProperty("Referer", "https://kimios.dev/");
                         StringBuilder ck = new StringBuilder();
                         for (java.util.Map.Entry<String, String> e : jar.entrySet()) {
                             if (ck.length() > 0) ck.append("; ");
