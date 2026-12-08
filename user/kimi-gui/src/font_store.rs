@@ -182,7 +182,7 @@ pub fn export_pixel(path: &str) -> bool {
 
 /// Byte size of `assets/cjk.kfont`; the compile fails if it is regenerated at a
 /// different size (re-run the tool, then update this constant).
-const CJK_BLOB_LEN: usize = 593552;
+const CJK_BLOB_LEN: usize = 1608709;
 
 #[repr(align(16))]
 struct Blob([u8; CJK_BLOB_LEN]);
@@ -201,6 +201,11 @@ static mut CJK_VALID: bool = false;
 
 /// The CJK fallback font, if it initialised.
 pub fn cjk() -> Option<&'static Font> {
+    // Lazy: the app boot path calls `init_cjk`, but harness/render entry points
+    // do not, and a fallback that silently vanishes there hides font bugs.
+    if unsafe { !CJK_VALID } {
+        let _ = init_cjk();
+    }
     unsafe {
         if CJK_VALID {
             Some(&*core::ptr::addr_of!(CJK_FONT))
@@ -248,4 +253,121 @@ pub fn init_cjk() -> bool {
         CJK_VALID = true;
     }
     true
+}
+
+/// Append `v` in decimal to `buf` at `at`, returning the new offset.
+fn diag_u32(buf: &mut [u8], at: usize, v: u32) -> usize {
+    let mut tmp = [0u8; 10];
+    let mut n = 0;
+    let mut x = v;
+    loop {
+        tmp[n] = b'0' + (x % 10) as u8;
+        x /= 10;
+        n += 1;
+        if x == 0 {
+            break;
+        }
+    }
+    let mut i = at;
+    while n > 0 {
+        n -= 1;
+        if i < buf.len() {
+            buf[i] = tmp[n];
+            i += 1;
+        }
+    }
+    i
+}
+
+/// Append `v` as four lowercase hex digits (codepoints are <= 0xFFFF here).
+fn diag_hex4(buf: &mut [u8], at: usize, v: u32) -> usize {
+    const DIG: &[u8; 16] = b"0123456789abcdef";
+    let mut i = at;
+    let mut sh = 12;
+    loop {
+        if i < buf.len() {
+            buf[i] = DIG[((v >> sh) & 0xF) as usize];
+            i += 1;
+        }
+        if sh == 0 {
+            break;
+        }
+        sh -= 4;
+    }
+    i
+}
+
+fn diag_lit(buf: &mut [u8], at: usize, s: &[u8]) -> usize {
+    let mut i = at;
+    let mut j = 0;
+    while j < s.len() && i < buf.len() {
+        buf[i] = s[j];
+        i += 1;
+        j += 1;
+    }
+    i
+}
+
+/// Write a one-line-per-codepoint report of what the bundled fallback atlas
+/// resolves `cps` to, plus the ink count of the stored bitmap. Used from the
+/// GUI boot path to tell a bad atlas from a bad draw path on a real device,
+/// where no debugger or print path is available.
+pub fn diag(path: &str, cps: &[u32]) {
+    let mut buf = [b' '; 1024];
+    let mut at = 0usize;
+    let (valid, gc, alen) = unsafe {
+        let b: &'static [u8] = &(*core::ptr::addr_of!(CJK_BLOB)).0;
+        (CJK_VALID, rd_u16(b, 16) as u32, rd_u32(b, 24))
+    };
+    at = diag_lit(&mut buf, at, b"valid=");
+    at = diag_u32(&mut buf, at, valid as u32);
+    at = diag_lit(&mut buf, at, b" gc=");
+    at = diag_u32(&mut buf, at, gc);
+    at = diag_lit(&mut buf, at, b" alen=");
+    at = diag_u32(&mut buf, at, alen);
+    buf[at] = b'\n';
+    at += 1;
+    for &cp in cps {
+        let mut glyph = None;
+        if let Some(f) = cjk() {
+            glyph = f.glyph_for(cp);
+        }
+        at = diag_lit(&mut buf, at, b"cp=");
+        at = diag_hex4(&mut buf, at, cp);
+        match glyph {
+            Some(g) => {
+                at = diag_lit(&mut buf, at, b" g=");
+                at = diag_u32(&mut buf, at, g.w as u32);
+                at = diag_lit(&mut buf, at, b"x");
+                at = diag_u32(&mut buf, at, g.h as u32);
+                at = diag_lit(&mut buf, at, b" off=");
+                at = diag_u32(&mut buf, at, g.offset);
+                let mut ink = 0u32;
+                if let Some(f) = cjk() {
+                    let n = g.w as usize * g.h as usize;
+                    let base = g.offset as usize;
+                    if base + n <= f.alpha.len() {
+                        let mut i = 0;
+                        while i < n {
+                            if f.alpha[base + i] > 128 {
+                                ink += 1;
+                            }
+                            i += 1;
+                        }
+                    }
+                }
+                at = diag_lit(&mut buf, at, b" ink=");
+                at = diag_u32(&mut buf, at, ink);
+            }
+            None => {
+                at = diag_lit(&mut buf, at, b" missing");
+            }
+        }
+        buf[at] = b'\n';
+        at += 1;
+    }
+    if let Some(h) = crate::k::create(path) {
+        let _ = crate::k::write_file(h, 0, &buf[..at]);
+        crate::k::close(h);
+    }
 }

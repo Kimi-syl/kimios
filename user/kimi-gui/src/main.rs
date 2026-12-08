@@ -833,7 +833,14 @@ fn gui_run() -> ! {
     // Pick up a VRoid Hub token from an earlier run, if one was stored.
     oauthflow::init();
     // Japanese Hub names need the bundled CJK fallback atlas.
-    let _ = font_store::init_cjk();    let mut last_minute = u64::MAX;
+    let _ = font_store::init_cjk();
+    // One-shot atlas report: tells a bad bundled atlas (missing/box glyphs) apart
+    // from a bad draw path on a device, where there is no debugger.
+    font_store::diag(
+        "/disk/tmp/font_diag.txt",
+        &[0x62DF, 0x7EDF, 0x865A, 0x3042, 0x6A21, 0xB6],
+    );
+    let mut last_minute = u64::MAX;
     let mut last_second = u64::MAX;
     let mut dirty = true;
 
@@ -1095,20 +1102,38 @@ pub extern "C" fn kimi_test_font() -> u64 {
     // `offset` is a u32, so `repr(C)` pads it to byte 12; the on-disk record
     // must use the same layout for the blob to be reinterpreted in place.
     if core::mem::offset_of!(crate::font_data::Glyph, offset) != 12 { fail |= 8192; }
+    // Geometry checks stay size-agnostic: the atlas em is a generator constant
+    // (`tools/make_cjk_font.py --size`) that changes with font-quality work, so
+    // hard-coding 12x12 here only produced false failures on every regeneration.
     match fb.glyph_for(0x53EF) {
         None => fail |= 2048,
         Some(g) => {
-            if g.w != 12 { fail |= 256; }
-            if g.h != 12 { fail |= 512; }
-            if g.offset != 117216 { fail |= 1024; }
-            if g.w == 12 && g.h == 12 && g.offset == 117216 {
-                // Second row of ??is "###########." (see tools/_dump_kfont.py).
-                let row = &fb.alpha[g.offset as usize + 12..g.offset as usize + 24];
-                for i in 0..11 {
-                    if row[i] < 128 { fail |= 128; }
-                }
+            let (w, h) = (g.w as usize, g.h as usize);
+            if w == 0 || h == 0 || w > 32 || h > 32 { fail |= 256; }
+            let start = g.offset as usize;
+            let end = start + w * h;
+            if end > fb.alpha.len() {
+                fail |= 512;
             } else {
-                fail |= 64;
+                // The bitmap must carry real ink, and the top row of 可 is a
+                // horizontal bar, so it should be mostly covered.
+                let mut ink = 0usize;
+                for i in start..end {
+                    if fb.alpha[i] > 128 { ink += 1; }
+                }
+                if ink * 8 < w * h { fail |= 1024; }
+                // 可 starts with a full-width horizontal stroke: no row at all
+                // reaching ~80% of the glyph width means the mask is misaligned
+                // (wrong atlas offset) or its polarity is inverted.
+                let mut wide = false;
+                for r in 0..h {
+                    let mut row = 0usize;
+                    for i in start + r * w..start + (r + 1) * w {
+                        if fb.alpha[i] > 128 { row += 1; }
+                    }
+                    if row * 5 >= w * 4 { wide = true; }
+                }
+                if !wide { fail |= 128; }
             }
         }
     }

@@ -734,7 +734,18 @@ impl Screen {
                 }
             }
             let Some(glyph) = glyph else {
-                pen_fp += (size * 4 / 10) * em;
+                // No live font can draw this codepoint (rare hanzi outside GB2312
+                // level 1, emoji, private use). Draw the primary font's `?` so a
+                // reader sees that a character is missing instead of silently
+                // losing it, and keep the pen advancing at the same rate.
+                if let Some(q) = font.glyph_for(b'?' as u32) {
+                    if q.w > 0 && q.h > 0 {
+                        self.draw_font_glyph(font, q, pen_fp / em, y, size, color);
+                    }
+                    pen_fp += advance_units(font, '?', q) * size;
+                } else {
+                    pen_fp += (size * 4 / 10) * em;
+                }
                 continue;
             };
             if glyph.w > 0 && glyph.h > 0 {
