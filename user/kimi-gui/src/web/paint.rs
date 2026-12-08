@@ -1507,7 +1507,7 @@ fn draw_field(
             if shown.is_empty() {
                 return;
             }
-            let half = text_px(shown, px) / 2;
+            let half = crate::draw::Screen::font_width(shown, px, crate::theme::ui_font()) / 2;
             let cx = x0 + w / 2;
             if cx - half >= clip[0] && cx + half <= clip[2] {
                 field_text(screen, cx - half, ty, shown, px, FIELD_TEXT);
@@ -1603,13 +1603,23 @@ fn draw_field(
                 }
             }
             if kind == super::CTL_SELECT {
-                // Small down caret at the right edge of the box.
+                // Small down caret at the right edge of the box.  At 1000
+                // per mille this is the pre-zoom shape: a 6x3 chevron whose
+                // left edge sits 10 px in from the border.
                 let cw = scale_px(6, z).max(3);
-                let cx = x1 - pad - cw;
+                let lift = scale_px(1, z).max(1);
+                let drop = scale_px(2, z).max(1);
+                let margin = scale_px(1, z).max(1);
+                let cx = x1 - scale_px(10, z);
+                let mid = cx + cw / 2;
                 let cy = y0 + h / 2;
-                if cx >= clip[0] && cx + cw <= clip[2] && cy - 1 >= clip[1] && cy + 2 <= clip[3] {
-                    screen.line(cx, cy - 1, cx + cw / 2, cy + 2, 1, FIELD_TEXT);
-                    screen.line(cx + cw / 2, cy + 2, cx + cw, cy - 1, 1, FIELD_TEXT);
+                if cx - margin >= clip[0]
+                    && cx + cw + margin <= clip[2]
+                    && cy - lift - margin >= clip[1]
+                    && cy + drop + margin <= clip[3]
+                {
+                    screen.line(cx, cy - lift, mid, cy + drop, 1, FIELD_TEXT);
+                    screen.line(mid, cy + drop, cx + cw, cy - lift, 1, FIELD_TEXT);
                 }
             }
         }

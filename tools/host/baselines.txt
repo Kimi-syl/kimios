@@ -3,7 +3,7 @@ bbc_news.htm frags=313 images=1 with_px=13
 cnn_lite.htm frags=326 images=1 with_px=0
 customtabs.htm frags=19 images=1 with_px=0
 daringfireball.htm frags=2127 images=1 with_px=0
-debian.htm frags=172 images=1 with_px=1
+debian.htm frags=172 images=1 with_px=3
 ellipsis.htm frags=13 images=1 with_px=0
 example2.htm frags=4 images=1 with_px=0
 frag5000clip.htm frags=2501 images=1 with_px=0
@@ -25,9 +25,9 @@ shadowstress.htm frags=901 images=1 with_px=0
 sqlite.htm frags=104 images=1 with_px=0
 sticky.htm frags=24 images=1 with_px=0
 sticky_low.htm frags=19 images=1 with_px=0
-wiki_live.htm frags=5169 images=1 with_px=0
-wiki_minerva.htm frags=5325 images=1 with_px=0
-wiki_minerva_icons.htm frags=5325 images=1 with_px=4
+wiki_live.htm frags=5192 images=1 with_px=0
+wiki_minerva.htm frags=5327 images=1 with_px=0
+wiki_minerva_icons.htm frags=5327 images=1 with_px=4
 wiki_vr.htm frags=5847 images=1 with_px=0
 wiki_vroid.htm frags=155 images=1 with_px=0
 zindex.htm frags=13 images=1 with_px=0
@@ -46,7 +46,7 @@ bg_shorthand_url.html frags=8 images=1 with_px=0
 bgtest.html frags=9 images=1 with_px=0
 borderbottom.html frags=14 images=1 with_px=0
 border.html frags=52 images=1 with_px=0
-boxsize2.html frags=27 images=1 with_px=0
+boxsize2.html frags=32 images=1 with_px=0
 breakclear.html frags=11 images=1 with_px=0
 bspacing2.html frags=8 images=1 with_px=0
 bspacing.html frags=18 images=1 with_px=0
@@ -107,6 +107,7 @@ inlineblock.html frags=22 images=1 with_px=0
 inline_grid.html frags=16 images=1 with_px=0
 inlinews.html frags=66 images=1 with_px=0
 justcheck.html frags=19 images=1 with_px=0
+lineheight_default.html frags=8 images=1 with_px=0
 links_heavy.html frags=14 images=1 with_px=0
 links.html frags=17 images=1 with_px=0
 listpos.html frags=23 images=1 with_px=0
@@ -177,5 +178,5 @@ viewport_device.html frags=5 images=1 with_px=0
 viewport_fixed.html frags=4 images=1 with_px=0
 viewport_none.html frags=10 images=1 with_px=0
 viewport_probe.html frags=9 images=1 with_px=0
-wiki_m.html frags=5325 images=1 with_px=0
+wiki_m.html frags=5360 images=1 with_px=0
 zoom_probe.html frags=4 images=1 with_px=0

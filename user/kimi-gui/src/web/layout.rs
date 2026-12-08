@@ -82,8 +82,15 @@
 //!   newlines but breaks after spaces like normal text, so long code lines wrap
 //!   instead of running past the border. `pre-line` collapses runs of spaces and
 //!   tabs but keeps every newline as a forced break.
-//! * Line boxes are at least 1.4 em tall (`line_h`) so ascenders, descenders and
-//!   underlines of neighbouring lines never touch.
+//! * Line boxes default to 1.33 em and are never tighter than 1.3 em
+//!   (`line_h`), which matches a browser's `line-height: normal` for Latin text
+//!   and still keeps ascenders, descenders and underlines apart.
+//! * A float belongs to the nearest ancestor box that establishes a formatting
+//!   context; a box that does not (a plain `div` whose every child is a float)
+//!   collapses to its padding, and the float is adopted by the surrounding flow
+//!   so following lines narrow beside it. A box that does establish one
+//!   (`overflow: hidden`, a float, a table cell, a flex/grid container) grows
+//!   its auto height to cover its floats (the clearfix trick).
 //! * Form controls are inline-level atomic boxes (`Field`) that advance by their
 //!   box width plus a 4 px gap, wrap like a word and never paint an underline.
 //!   A button label is measured at the painter's 11 px label size; a hidden
@@ -248,6 +255,18 @@ static mut OUT_N: usize = 0;
 /// Reset when a new formatting context starts (body, floats, out-of-flow
 /// boxes, table cells) and consumed by a cleared box.
 static mut CLEAR_BOTTOM: i32 = 0;
+
+/// Last float placed anywhere in the page: side, right/left edge, border-box
+/// width, bottom and a generation counter. A float belongs to the nearest
+/// ancestor that establishes a formatting context, so when a block child that
+/// does NOT establish one ends above the bottom of a float it produced, the
+/// parent flow adopts that float (its following lines narrow beside it) and a
+/// block that DOES establish one grows its auto height to cover it.
+static mut FLOAT_REG_SIDE: u8 = 0;
+static mut FLOAT_REG_X: i32 = 0;
+static mut FLOAT_REG_W: i32 = 0;
+static mut FLOAT_REG_BOTTOM: i32 = 0;
+static mut FLOAT_GEN: u32 = 0;
 
 /// Node whose border-box width was already decided by a flex row
 /// (`place_box` passes it as the available width). `layout_block` then uses
@@ -489,10 +508,13 @@ fn text_width_px(dom: &Dom, node: u16, start: u32, end: u32, size: i32) -> i32 {
     ((sum + 32) / 64) as i32
 }
 
-/// Line box height for `st`: never tighter than 1.4 em, so ascenders,
-/// descenders and underlines of neighbouring lines stay apart. The painter
-/// centres the em box inside this height, exactly like `paint.rs` does for
-/// every `Text` fragment.
+/// Line box height for `st`: the default (no author `line-height`) is 1.33 em,
+/// which matches the ~1.3 em a browser's `line-height: normal` resolves to for
+/// a Latin font, and the box is never tighter than 1.3 em so ascenders,
+/// descenders and underlines of neighbouring lines stay apart. (1.4 em was too
+/// generous: it made every text page ~7% taller than Chrome, measured on
+/// hn/debian/wiki_vr/cnn_lite/daringfireball.) The painter centres the em box
+/// inside this height, exactly like `paint.rs` does for every `Text` fragment.
 fn line_h(st: &Style) -> i32 {
     let size = if st.font_size > 0 {
         st.font_size as i32
@@ -505,9 +527,9 @@ fn line_h(st: &Style) -> i32 {
     let own = if st.line_height > 0 {
         pct_h(size, st.line_height as i32)
     } else {
-        pct_h(size, 150)
+        pct_h(size, 133)
     };
-    let min = pct_h(size, 140);
+    let min = pct_h(size, 130);
     own.max(min).max(1)
 }
 
@@ -657,6 +679,22 @@ fn is_block(d: Display) -> bool {
         d,
         Display::Block | Display::ListItem | Display::TableRow | Display::TableCell | Display::Grid
     )
+}
+
+/// True for boxes that establish a formatting context, so their auto height
+/// covers the floats they contain (the `overflow: hidden` clearfix trick, a
+/// floated block, a table cell, a flex/grid container, an inline-block).
+fn establishes_bfc(st: &Style) -> bool {
+    st.overflow_x != 0
+        || st.overflow_y != 0
+        || st.float != 0
+        || st.flex != 0
+        || st.position == 2
+        || st.position == 3
+        || matches!(
+            st.display,
+            Display::InlineBlock | Display::TableCell | Display::TableRow | Display::Grid
+        )
 }
 
 /// True for boxes taken out of the normal flow. Only `absolute` and `fixed`
@@ -1143,6 +1181,13 @@ impl<'a> Flow<'a> {
             if self.float_bottom > CLEAR_BOTTOM {
                 CLEAR_BOTTOM = self.float_bottom;
             }
+            if self.float_bottom > FLOAT_REG_BOTTOM || FLOAT_REG_SIDE == 0 {
+                FLOAT_REG_SIDE = side;
+                FLOAT_REG_X = fx;
+                FLOAT_REG_W = fw;
+                FLOAT_REG_BOTTOM = self.float_bottom;
+            }
+            FLOAT_GEN = FLOAT_GEN.wrapping_add(1);
         }
         self.begin_line();
         true
@@ -2786,6 +2831,7 @@ fn layout_children(
                         0
                     };
                     let by = flow.y;
+                    let float_gen1 = unsafe { FLOAT_GEN };
                     let bh = if disp == Display::TableRow {
                         // A row written with table display outside a real
                         // `<table>` (flex/grid headers): cells side by side.
@@ -2834,6 +2880,30 @@ fn layout_children(
                     )
                     };
                     flow.y = by.saturating_add(bh);
+                    // A float produced inside a child block that does not
+                    // establish its own formatting context belongs to this
+                    // flow: the following lines narrow beside it instead of
+                    // painting over it (a browser scopes a float to the
+                    // nearest block that establishes a formatting context,
+                    // which is usually this one). A child that does establish
+                    // one already covered the float with its auto height.
+                    unsafe {
+                        if FLOAT_GEN != float_gen1
+                            && !establishes_bfc(&st)
+                            && FLOAT_REG_SIDE != 0
+                            && FLOAT_REG_BOTTOM > flow.y
+                        {
+                            flow.float_side = FLOAT_REG_SIDE;
+                            flow.float_x = FLOAT_REG_X;
+                            flow.float_w = FLOAT_REG_W;
+                            flow.float_bottom = FLOAT_REG_BOTTOM;
+                            flow.begin_line();
+                            float_side = FLOAT_REG_SIDE;
+                            float_x = FLOAT_REG_X;
+                            float_w = FLOAT_REG_W;
+                            float_bottom = FLOAT_REG_BOTTOM;
+                        }
+                    }
                 }
                 last_mb = mb;
                 saw_block = true;
@@ -3279,6 +3349,7 @@ fn layout_block(
     }
 
     let first_child = frags.count;
+    let float_gen0 = unsafe { FLOAT_GEN };
     let body = if dom.node(node).tag == Tag::Img {
         // An image laid out as a block (or as a flex/grid item, or as a float)
         // has no inline flow to carry its fragment, so it is emitted here. The
@@ -3367,6 +3438,15 @@ fn layout_block(
         )
     };
     let mut content_h = (body - content_y).max(0);
+    // A box that establishes a formatting context grows its auto height to
+    // cover the floats it contains (the `overflow: hidden` clearfix trick: the
+    // background and border must reach below the tallest float).
+    if establishes_bfc(&st) && st.height <= 0 && pct_h <= 0 {
+        let fl = unsafe { FLOAT_REG_BOTTOM };
+        if unsafe { FLOAT_GEN } != float_gen0 && fl > body {
+            content_h = (fl - content_y).max(0);
+        }
+    }
     // `vertical-align: middle|bottom` inside a table cell: the cell box keeps
     // its height and the content moves down inside it. `top` and the default
     // baseline leave the content where the flow put it.

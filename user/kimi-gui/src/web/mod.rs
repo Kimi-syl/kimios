@@ -45,8 +45,11 @@ pub const RULE_DECLS: usize = 8;
 pub const MAX_FRAGS: usize = 32768;
 /// Decoded images kept per page.
 pub const MAX_IMAGES: usize = 32;
-/// Shared decoded-pixel arena, in pixels (2 MiB of RGBX).
-pub const MAX_IMG_PX: usize = 512 * 1024;
+/// Shared decoded-pixel arena, in pixels (8 MiB of RGBX). Debian's front
+/// page alone carries several 1024x576 photographs; a 512 Ki px arena dropped
+/// every one of them and left blank boxes in the article body, so the arena is
+/// sized for three or four full-width photos.
+pub const MAX_IMG_PX: usize = 2 * 1024 * 1024;
 
 /// "No node" / "no entry" sentinel.
 /// Sentinel fragment image key meaning "this image is deliberately not drawn"

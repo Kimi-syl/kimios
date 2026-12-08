@@ -705,6 +705,13 @@ impl Engine {
         let lh = self.layout_h();
         css::compute_window(&self.dom, &self.sheet, &mut self.styles, lw, lh);
         layout::build(&self.dom, &self.styles, &self.images, lw, lh, &mut self.frags);
+        // A rebuild drops every decorative key the fragments carried, so put
+        // the decoded pictures and the background maps back before scaling:
+        // otherwise a zoom change (or a window resize) empties the page of
+        // images and gradients and leaves the placeholder boxes behind.
+        imap_apply(&mut self.frags);
+        bmap_apply(&mut self.frags);
+        apply_bg_grads(&mut self.frags, &self.dom, &self.styles, &mut self.images);
         self.scale_frags();
         if self.frags.height > MAX_DOC_HEIGHT {
             self.frags.height = MAX_DOC_HEIGHT;

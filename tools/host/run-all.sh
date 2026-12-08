@@ -147,5 +147,14 @@ if [ -f "$HERE/harness_viewport.c" ]; then
         "$HERE/pages/viewport_fixed.html" || fail=1
 fi
 
+# Parallel async fetch slots: slot 0 stays compatible with the legacy entry
+# points, and two overlapping downloads keep independent progress words.
+if [ -f "$HERE/harness_fetch_slots.c" ]; then
+    $CC -o "$HOME/harness-out/fetch_slots" "$HERE/harness_fetch_slots.c" "$STUB" "$LIB" \
+        -lpthread -lm -static || { echo "LINK FAILED: fetch_slots"; fail=1; }
+    echo "--- fetch_slots"
+    qemu-aarch64-static "$HOME/harness-out/fetch_slots" || fail=1
+fi
+
 echo "HARNESS_EXIT=$fail"
 exit $fail

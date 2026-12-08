@@ -582,7 +582,10 @@ impl Browser {
                 push_int(&mut line, &mut used, t1.saturating_sub(self.pending_ms) as usize);
                 push_str(&mut line, &mut used, b" ms, ");
                 push_int(&mut line, &mut used, got);
-                push_str(&mut line, &mut used, b" bytes");
+                push_str(&mut line, &mut used, b" bytes, layout ");
+                push_int(&mut line, &mut used, crate::web::engine::engine().layout_width() as usize);
+                push_str(&mut line, &mut used, b" zoom ");
+                push_int(&mut line, &mut used, crate::web::engine::engine().zoom() as usize);
                 k::print(slice_str(&line[..used]));
                 self.web_ok = ok;
                 if !ok {
