@@ -246,5 +246,26 @@ if [ -f "$HERE/harness_zoommodel.c" ]; then
     done
 fi
 
+# External scripts: `<script src>` is fetched and executed in document order
+# before the inline script that follows it, a 404 counts as done so the next
+# script still runs, and `type="module"` is skipped. Needs the FS bridge for the
+# script file under /disk.
+if [ -f "$HERE/harness_scriptsrc.c" ]; then
+    $CC -o "$HOME/harness-out/scriptsrc" "$HERE/harness_scriptsrc.c" "$FS" "$STUB" "$LIB" \
+        -lpthread -lm -static || { echo "LINK FAILED: scriptsrc"; fail=1; }
+    echo "--- scriptsrc"
+    qemu-aarch64-static "$HOME/harness-out/scriptsrc" "$HERE" "$ROOT" || fail=1
+fi
+
+# fetch()/XMLHttpRequest: a JSON body reaches a `.then` chain and mutates the
+# DOM, failures reject, cross-origin is blocked, and XHR fires onload. Needs the
+# FS bridge because the fixtures live under /disk.
+if [ -f "$HERE/harness_jsfetch.c" ]; then
+    $CC -o "$HOME/harness-out/jsfetch" "$HERE/harness_jsfetch.c" "$FS" "$STUB" "$LIB" \
+        -lpthread -lm -static || { echo "LINK FAILED: jsfetch"; fail=1; }
+    echo "--- jsfetch"
+    qemu-aarch64-static "$HOME/harness-out/jsfetch" "$HERE" "$ROOT" || fail=1
+fi
+
 echo "HARNESS_EXIT=$fail"
 exit $fail

@@ -91,6 +91,19 @@ const MAX_BINDINGS: usize = 2048;
 
 static mut ENVS: [Env; MAX_ENVS] = [ENV_EMPTY; MAX_ENVS];
 static mut ENV_N: usize = 0;
+
+/// The page's global environment. Classic scripts share one global object, so a
+/// bundle's top-level `var` and `window.name` are visible to later scripts.
+/// Cleared by `reset_page_globals` whenever the arenas are reset.
+static mut PAGE_GLOBAL: u16 = NIL16;
+
+/// Forget the page global (called when the interpreter arenas are reset).
+pub fn reset_page_globals() {
+    // SAFETY: single-threaded interpreter state.
+    unsafe {
+        PAGE_GLOBAL = NIL16;
+    }
+}
 static mut BINDS: [Binding; MAX_BINDINGS] = [BINDING_EMPTY; MAX_BINDINGS];
 static mut BIND_N: usize = 0;
 
@@ -279,9 +292,114 @@ pub const N_TIMER_CLEAR: u8 = 54;
 pub const N_RAF: u8 = 55;
 pub const N_PERF_NOW: u8 = 56;
 pub const N_MEDIA_NOP: u8 = 57;
+// Round 11: fetch / XMLHttpRequest / promises.
+pub const N_FETCH: u8 = 58;
+pub const N_RESP_TEXT: u8 = 59;
+pub const N_RESP_JSON: u8 = 60;
+pub const N_HDR_GET: u8 = 61;
+pub const N_XHR_OPEN: u8 = 62;
+pub const N_XHR_SEND: u8 = 63;
+pub const N_XHR_ABORT: u8 = 64;
+pub const N_PROMISE_THEN: u8 = 65;
+pub const N_PROMISE_CATCH: u8 = 66;
+/// `new XMLHttpRequest()`: builds the request object the other methods use.
+pub const N_XHR_NEW: u8 = 67;
 
 pub fn native_value(id: u8) -> Value {
     Value::Func(NATIVE_BASE | id as u16)
+}
+
+// ---------------------------------------------------------------------------
+// Promises
+// ---------------------------------------------------------------------------
+//
+// Enough of a promise for `fetch(...).then(...).then(...)`: a slot holds the
+// state and value, and callbacks are linked to the slot that their return value
+// settles. Rejection is tracked so `.catch(...)` and the second `then`
+// argument work, and a callback that returns another promise is adopted.
+
+const MAX_PROMISE_SLOTS: usize = 24;
+const MAX_PROMISE_CBS: usize = 48;
+
+/// Slot states.
+const SLOT_PENDING: u8 = 0;
+const SLOT_OK: u8 = 1;
+const SLOT_ERR: u8 = 2;
+
+static mut SLOT_STATE: [u8; MAX_PROMISE_SLOTS] = [SLOT_PENDING; MAX_PROMISE_SLOTS];
+static mut SLOT_VAL: [Value; MAX_PROMISE_SLOTS] = [Value::Undefined; MAX_PROMISE_SLOTS];
+static mut SLOT_HEAD: [u16; MAX_PROMISE_SLOTS] = [NIL16; MAX_PROMISE_SLOTS];
+static mut SLOT_TAIL: [u16; MAX_PROMISE_SLOTS] = [NIL16; MAX_PROMISE_SLOTS];
+static mut SLOT_N: usize = 0;
+
+/// Callback entries: `CB_FUNC` is the fulfilment handler (`NIL16` for the
+/// identity adapter that just forwards the value to `CB_LINK`), `CB_REJ` the
+/// rejection handler, and `CB_LINK` the slot the result settles.
+static mut CB_FUNC: [u16; MAX_PROMISE_CBS] = [NIL16; MAX_PROMISE_CBS];
+static mut CB_REJ: [u16; MAX_PROMISE_CBS] = [NIL16; MAX_PROMISE_CBS];
+static mut CB_LINK: [u16; MAX_PROMISE_CBS] = [NIL16; MAX_PROMISE_CBS];
+static mut CB_NEXT: [u16; MAX_PROMISE_CBS] = [NIL16; MAX_PROMISE_CBS];
+static mut CB_N: usize = 0;
+
+/// Forget every promise. Called when a new document starts.
+pub fn reset_promises() {
+    // SAFETY: single-threaded interpreter state.
+    unsafe {
+        let mut i = 0usize;
+        while i < MAX_PROMISE_SLOTS {
+            SLOT_STATE[i] = SLOT_PENDING;
+            SLOT_VAL[i] = Value::Undefined;
+            SLOT_HEAD[i] = NIL16;
+            SLOT_TAIL[i] = NIL16;
+            i += 1;
+        }
+        SLOT_N = 0;
+        CB_N = 0;
+    }
+}
+
+fn slot_new() -> Option<u16> {
+    // SAFETY: single-threaded interpreter state.
+    unsafe {
+        if SLOT_N >= MAX_PROMISE_SLOTS {
+            return None;
+        }
+        let s = SLOT_N as u16;
+        SLOT_STATE[SLOT_N] = SLOT_PENDING;
+        SLOT_VAL[SLOT_N] = Value::Undefined;
+        SLOT_HEAD[SLOT_N] = NIL16;
+        SLOT_TAIL[SLOT_N] = NIL16;
+        SLOT_N += 1;
+        Some(s)
+    }
+}
+
+/// The slot behind a promise value.
+fn slot_of(v: Value) -> Option<u16> {
+    match v {
+        Value::Obj(o) if value::obj_kind(o) == value::OBJ_PROMISE => Some(value::obj_aux(o)),
+        _ => None,
+    }
+}
+
+fn slot_promise(s: u16) -> Value {
+    Value::Obj(value::obj_new_aux(value::OBJ_PROMISE, s))
+}
+
+fn slot_state(s: u16) -> u8 {
+    if s as usize >= MAX_PROMISE_SLOTS {
+        return SLOT_PENDING;
+    }
+    // SAFETY: single-threaded interpreter state.
+    unsafe { SLOT_STATE[s as usize] }
+}
+
+fn slot_value(s: u16) -> Value {
+    if s as usize >= MAX_PROMISE_SLOTS {
+        return Value::Undefined;
+    }
+    // SAFETY: single-threaded interpreter state.
+    unsafe { SLOT_VAL[s as usize] }
 }
 
 // ---------------------------------------------------------------------------
@@ -301,13 +419,27 @@ pub struct Interp<'a> {
     console_obj: u16,
     json_obj: u16,
     doc_obj: u16,
+    /// `window` / `globalThis` / `self`: written properties become globals, and
+    /// reads see both the globals and the builtin namespaces.
+    win_obj: u16,
     rand_state: u32,
 }
 
 impl<'a> Interp<'a> {
     pub fn new(io: &'a mut dyn Io, deadline: u64) -> Interp<'a> {
-        env_reset();
-        let global = env_new(NIL16);
+        // One global environment per page: every classic script shares it, so
+        // globals a bundle defines are visible to the inline scripts after it.
+        // A fresh document clears it through `reset_page_globals`.
+        // SAFETY: single-threaded interpreter state.
+        let mut global = unsafe { PAGE_GLOBAL };
+        if global == NIL16 {
+            env_reset();
+            global = env_new(NIL16);
+            // SAFETY: single-threaded interpreter state.
+            unsafe {
+                PAGE_GLOBAL = global;
+            }
+        }
         let mut it = Interp {
             io,
             steps: 0,
@@ -321,12 +453,14 @@ impl<'a> Interp<'a> {
             console_obj: NIL16,
             json_obj: NIL16,
             doc_obj: NIL16,
+            win_obj: NIL16,
             rand_state: 0x1234_5678,
         };
         it.math_obj = value::obj_new(value::OBJ_MATH);
         it.console_obj = value::obj_new(value::OBJ_CONSOLE);
         it.json_obj = value::obj_new(value::OBJ_JSON);
         it.doc_obj = value::obj_new(value::OBJ_DOCUMENT);
+        it.win_obj = value::obj_new(value::OBJ_PLAIN);
         it
     }
 
@@ -995,8 +1129,266 @@ impl<'a> Interp<'a> {
         })
     }
 
+    // -- promises and network ------------------------------------------------
+
+    /// Settle a promise slot and run the callbacks linked to it.
+    fn settle(&mut self, s: u16, val: Value, rejected: bool) {
+        if slot_state(s) != SLOT_PENDING {
+            return;
+        }
+        // SAFETY: single-threaded interpreter state.
+        unsafe {
+            SLOT_STATE[s as usize] = if rejected { SLOT_ERR } else { SLOT_OK };
+            SLOT_VAL[s as usize] = val;
+        }
+        self.flush_slot(s);
+    }
+
+    /// Link `s`'s value to `link`: used when a callback returned another
+    /// promise, so the outer chain settles when the inner one does.
+    fn add_adapter(&mut self, s: u16, link: u16) {
+        if s as usize >= MAX_PROMISE_SLOTS {
+            return;
+        }
+        // SAFETY: single-threaded interpreter state.
+        let i = unsafe { CB_N };
+        if i >= MAX_PROMISE_CBS {
+            return;
+        }
+        unsafe {
+            CB_FUNC[i] = NIL16;
+            CB_REJ[i] = NIL16;
+            CB_LINK[i] = link;
+            CB_NEXT[i] = NIL16;
+            CB_N = i + 1;
+            let t = s as usize;
+            if SLOT_HEAD[t] == NIL16 {
+                SLOT_HEAD[t] = i as u16;
+            } else {
+                CB_NEXT[SLOT_TAIL[t] as usize] = i as u16;
+            }
+            SLOT_TAIL[t] = i as u16;
+        }
+    }
+
+    /// Run every callback a settled slot holds (including ones added while
+    /// flushing, which keeps `then` chains working).
+    fn flush_slot(&mut self, s: u16) {
+        if s as usize >= MAX_PROMISE_SLOTS {
+            return;
+        }
+        let mut guard = 0u32;
+        loop {
+            guard += 1;
+            if guard > 64 {
+                return;
+            }
+            // SAFETY: single-threaded interpreter state.
+            let c = unsafe { SLOT_HEAD[s as usize] };
+            if c == NIL16 {
+                return;
+            }
+            // SAFETY: `c` was linked by `add_*` and is below `CB_N`.
+            let (next, f, rf, link) = unsafe {
+                let ci = c as usize;
+                (CB_NEXT[ci], CB_FUNC[ci], CB_REJ[ci], CB_LINK[ci])
+            };
+            // SAFETY: single-threaded interpreter state.
+            unsafe {
+                SLOT_HEAD[s as usize] = next;
+                if next == NIL16 {
+                    SLOT_TAIL[s as usize] = NIL16;
+                }
+            }
+            if link == NIL16 || link as usize >= MAX_PROMISE_SLOTS {
+                continue;
+            }
+            let rejected = slot_state(s) == SLOT_ERR;
+            let val = slot_value(s);
+            let handler = if rejected { rf } else { f };
+            if handler == NIL16 {
+                // Identity adapter: forward state and value to the linked slot.
+                self.settle(link, val, rejected);
+                continue;
+            }
+            let mut args = [Value::Undefined; 8];
+            args[0] = val;
+            match self.call_value(Value::Func(handler), args) {
+                Ok(rv) => {
+                    if let Some(p) = slot_of(rv) {
+                        match slot_state(p) {
+                            SLOT_OK => {
+                                let v = slot_value(p);
+                                self.settle(link, v, false);
+                            }
+                            SLOT_ERR => {
+                                let v = slot_value(p);
+                                self.settle(link, v, true);
+                            }
+                            _ => self.add_adapter(p, link),
+                        }
+                    } else {
+                        self.settle(link, rv, false);
+                    }
+                }
+                Err(_) => self.settle(link, Value::Null, true),
+            }
+        }
+    }
+
+    /// `promise.then(onFulfilled, onRejected)`.
+    fn promise_then(&mut self, obj: u16, args: &[Value; 8]) -> Result<Value, JErr> {
+        let s = value::obj_aux(obj);
+        let Some(next) = slot_new() else {
+            return Err(JErr::new(ERR_OVERFLOW));
+        };
+        let ok = match Self::arg(args, 0) {
+            Value::Func(f) => f,
+            _ => NIL16,
+        };
+        let bad = match Self::arg(args, 1) {
+            Value::Func(f) => f,
+            _ => NIL16,
+        };
+        // SAFETY: single-threaded interpreter state.
+        let i = unsafe { CB_N };
+        if i < MAX_PROMISE_CBS && (s as usize) < MAX_PROMISE_SLOTS {
+            unsafe {
+                CB_FUNC[i] = ok;
+                CB_REJ[i] = bad;
+                CB_LINK[i] = next;
+                CB_NEXT[i] = NIL16;
+                CB_N = i + 1;
+                let t = s as usize;
+                if SLOT_HEAD[t] == NIL16 {
+                    SLOT_HEAD[t] = i as u16;
+                } else {
+                    CB_NEXT[SLOT_TAIL[t] as usize] = i as u16;
+                }
+                SLOT_TAIL[t] = i as u16;
+            }
+        }
+        if slot_state(s) != SLOT_PENDING {
+            self.flush_slot(s);
+        }
+        Ok(slot_promise(next))
+    }
+
+    fn resolved(&mut self, v: Value) -> Value {
+        let Some(s) = slot_new() else {
+            return Value::Undefined;
+        };
+        self.settle(s, v, false);
+        slot_promise(s)
+    }
+
+    fn rejected(&mut self, v: Value) -> Value {
+        let Some(s) = slot_new() else {
+            return Value::Undefined;
+        };
+        self.settle(s, v, true);
+        slot_promise(s)
+    }
+
+    fn response_index(&self) -> Result<u8, JErr> {
+        match self.this {
+            Value::Obj(o)
+                if value::obj_kind(o) == value::OBJ_RESPONSE
+                    || value::obj_kind(o) == value::OBJ_HEADERS =>
+            {
+                Ok(value::obj_aux(o) as u8)
+            }
+            _ => Err(JErr::new(ERR_TYPE)),
+        }
+    }
+
+    fn response_value(i: u8) -> Value {
+        Value::Obj(value::obj_new_aux(value::OBJ_RESPONSE, i as u16))
+    }
+
+    fn response_body(i: u8) -> JStr {
+        value::arena_alloc(super::net::resp_bytes(i))
+    }
+
+    /// Fire the `XMLHttpRequest` handlers recorded as object properties.
+    fn xhr_fire(&mut self, xhr: u16, name: &[u8]) {
+        let n = value::arena_str(core::str::from_utf8(name).unwrap_or(""));
+        if let Value::Func(f) = value::prop_get(xhr, n) {
+            let mut args = [Value::Undefined; 8];
+            args[0] = Value::Obj(xhr);
+            let _ = self.call_value(Value::Func(f), args);
+        }
+    }
+
+    fn xhr_complete(&mut self, xhr: u16, i: u8, failed: bool) {
+        let failed_v = Value::Bool(failed);
+        let ready = value::arena_str("readyState");
+        let status = value::arena_str("status");
+        let text = value::arena_str("responseText");
+        let response = value::arena_str("response");
+        value::prop_set(xhr, ready, Value::Num(4.0));
+        value::prop_set(
+            xhr,
+            status,
+            Value::Num(if failed { 0.0 } else { super::net::status(i) as f64 }),
+        );
+        if !failed {
+            let body = Self::response_body(i);
+            value::prop_set(xhr, text, Value::Str(body));
+            value::prop_set(xhr, response, Value::Str(body));
+        } else {
+            value::prop_set(xhr, text, Value::Str(JStr::EMPTY));
+        }
+        self.xhr_fire(xhr, b"readystatechange");
+        self.xhr_fire(xhr, b"onreadystatechange");
+        if failed {
+            self.xhr_fire(xhr, b"onerror");
+        } else {
+            self.xhr_fire(xhr, b"onload");
+        }
+        let _ = failed_v;
+    }
+
+    /// Resolve the requests whose body arrived (called from the engine pump).
+    pub fn pump_network(&mut self) -> bool {
+        let mut ran = false;
+        let mut guard = 0u32;
+        while guard < 16 {
+            guard += 1;
+            let Some(i) = super::net::next_ready() else {
+                break;
+            };
+            let failed = super::net::state(i) == super::net::ST_FAILED;
+            let slot = super::net::slot_of(i);
+            let xhr = super::net::xhr_of(i);
+            if xhr != NIL16 {
+                self.xhr_complete(xhr, i, failed);
+            } else if slot != NIL16 {
+                let v = if failed {
+                    Value::Null
+                } else {
+                    Self::response_value(i)
+                };
+                self.settle(slot, v, failed);
+            }
+            super::net::done(i);
+            ran = true;
+        }
+        if ran {
+            self.run_timers();
+        }
+        ran
+    }
+
+    // -- builtin namespaces --------------------------------------------------
+
     fn builtin(&mut self, name: JStr) -> Option<Value> {
         let b = name.bytes();
+        // `window` and its aliases are the global object. The object itself is
+        // a plain object; `get_member`/`set_member` proxy it to the globals.
+        if b == b"window" || b == b"globalThis" || b == b"self" {
+            return Some(Value::Obj(self.win_obj));
+        }
         if b == b"Math" {
             return Some(Value::Obj(self.math_obj));
         }
@@ -1039,6 +1431,8 @@ impl<'a> Interp<'a> {
         }
         let id = match b {
             b"matchMedia" => N_MATCH_MEDIA,
+            b"fetch" => N_FETCH,
+            b"XMLHttpRequest" => N_XHR_NEW,
             b"setTimeout" => N_TIMER_SET,
             b"clearTimeout" => N_TIMER_CLEAR,
             b"requestAnimationFrame" => N_RAF,
@@ -1058,7 +1452,19 @@ impl<'a> Interp<'a> {
 
     fn get_member(&mut self, obj: Value, name: JStr) -> Value {
         match obj {
-            Value::Obj(o) => self.obj_member(o, name),
+            Value::Obj(o) => {
+                // `window.NAME` reads a global or a builtin namespace; a page
+                // that uses `var answer` and `window.answer` must see one value.
+                if o == self.win_obj {
+                    if let Some(v) = self.builtin(name) {
+                        return v;
+                    }
+                    if let Some(v) = env_find(self.global, name) {
+                        return v;
+                    }
+                }
+                self.obj_member(o, name)
+            }
             Value::Str(s) => {
                 if name.eq_ascii(b"length") {
                     Value::Num(s.bytes().len() as f64)
@@ -1123,6 +1529,73 @@ impl<'a> Interp<'a> {
                     _ => return Value::Undefined,
                 };
                 native_value(id)
+            }
+            value::OBJ_PROMISE => {
+                if name.eq_ascii(b"then") {
+                    return native_value(N_PROMISE_THEN);
+                }
+                if name.eq_ascii(b"catch") {
+                    return native_value(N_PROMISE_CATCH);
+                }
+                Value::Undefined
+            }
+            value::OBJ_RESPONSE => {
+                let i = value::obj_aux(o) as u8;
+                let failed = super::net::state(i) == super::net::ST_FAILED;
+                match name.bytes() {
+                    b"ok" => Value::Bool(!failed && super::net::status(i) < 400),
+                    b"status" => Value::Num(if failed {
+                        0.0
+                    } else {
+                        super::net::status(i) as f64
+                    }),
+                    b"statusText" => Value::Str(value::arena_str(if failed {
+                        "Network request failed"
+                    } else {
+                        "OK"
+                    })),
+                    b"url" => Value::Str(value::arena_alloc(super::net::url(i))),
+                    b"headers" => {
+                        Value::Obj(value::obj_new_aux(value::OBJ_HEADERS, i as u16))
+                    }
+                    b"text" => native_value(N_RESP_TEXT),
+                    b"json" => native_value(N_RESP_JSON),
+                    _ => Value::Undefined,
+                }
+            }
+            value::OBJ_HEADERS => {
+                if name.eq_ascii(b"get") {
+                    return native_value(N_HDR_GET);
+                }
+                Value::Undefined
+            }
+            value::OBJ_XHR => {
+                if name.eq_ascii(b"open") {
+                    return native_value(N_XHR_OPEN);
+                }
+                if name.eq_ascii(b"send") {
+                    return native_value(N_XHR_SEND);
+                }
+                if name.eq_ascii(b"abort") {
+                    return native_value(N_XHR_ABORT);
+                }
+                if name.eq_ascii(b"setRequestHeader") || name.eq_ascii(b"addEventListener") {
+                    return native_value(N_MEDIA_NOP);
+                }
+                let v = value::prop_get(o, name);
+                if !matches!(v, Value::Undefined) {
+                    return v;
+                }
+                if name.eq_ascii(b"readyState") {
+                    return Value::Num(0.0);
+                }
+                if name.eq_ascii(b"status") {
+                    return Value::Num(0.0);
+                }
+                if name.eq_ascii(b"responseText") || name.eq_ascii(b"response") {
+                    return Value::Str(JStr::EMPTY);
+                }
+                Value::Undefined
             }
             value::OBJ_DOCUMENT => {
                 if name.eq_ascii(b"cookie") {
@@ -1591,6 +2064,14 @@ impl<'a> Interp<'a> {
 
     fn set_member(&mut self, obj: Value, name: JStr, v: Value) {
         if let Value::Obj(o) = obj {
+            // `window.NAME = x` defines (or updates) a global, exactly like an
+            // assignment to an undeclared name in classic sloppy-mode script.
+            if o == self.win_obj {
+                if !env_assign(self.global, name, v) {
+                    env_declare(self.global, name, v);
+                }
+                return;
+            }
             match value::obj_kind(o) {
                 value::OBJ_ELEMENT | value::OBJ_STYLE | value::OBJ_CLASSLIST => {
                     self.dom_set(o, name, v);
@@ -1969,15 +2450,137 @@ impl<'a> Interp<'a> {
                 Ok(Value::Num(ms))
             }
             N_MEDIA_NOP => Ok(Value::Undefined),
+            N_PROMISE_THEN => {
+                let obj = match self.this {
+                    Value::Obj(o) if value::obj_kind(o) == value::OBJ_PROMISE => o,
+                    _ => return Err(JErr::new(ERR_TYPE)),
+                };
+                let mut a = [Value::Undefined; 8];
+                let n = args.len().min(8);
+                a[..n].copy_from_slice(&args[..n]);
+                self.promise_then(obj, &a)
+            }
+            N_PROMISE_CATCH => {
+                let obj = match self.this {
+                    Value::Obj(o) if value::obj_kind(o) == value::OBJ_PROMISE => o,
+                    _ => return Err(JErr::new(ERR_TYPE)),
+                };
+                let mut a = [Value::Undefined; 8];
+                a[1] = a0;
+                self.promise_then(obj, &a)
+            }
+            N_FETCH => {
+                let u = match a0 {
+                    Value::Str(s) => s,
+                    _ => return Err(JErr::new(ERR_TYPE)),
+                };
+                let Some(s) = slot_new() else {
+                    return Err(JErr::new(ERR_OVERFLOW));
+                };
+                // Only `{ body }` is honoured; headers/method are recorded but
+                // the transport below is a plain GET of one file.
+                let mut body: &[u8] = b"";
+                if let Value::Obj(o) = a1 {
+                    if value::obj_kind(o) == value::OBJ_PLAIN {
+                        if let Value::Str(b) = value::prop_get(o, value::arena_str("body")) {
+                            body = b.bytes();
+                        }
+                    }
+                }
+                let promise = slot_promise(s);
+                match super::net::begin(u.bytes(), body, s, NIL16) {
+                    Some(_) => Ok(promise),
+                    None => {
+                        self.io.log(2, b"fetch: too many requests");
+                        Ok(self.rejected(Value::Null))
+                    }
+                }
+            }
+            N_RESP_TEXT => {
+                let i = self.response_index()?;
+                let s = Self::response_body(i);
+                Ok(self.resolved(Value::Str(s)))
+            }
+            N_RESP_JSON => {
+                let i = self.response_index()?;
+                let body = super::net::resp_bytes(i);
+                match value::json_parse(value::arena_alloc(body)) {
+                    Some(v) => Ok(self.resolved(v)),
+                    None => {
+                        self.io.log(2, b"fetch: invalid json");
+                        Ok(self.rejected(Value::Null))
+                    }
+                }
+            }
+            N_HDR_GET => {
+                let i = self.response_index()?;
+                let name = match a0 {
+                    Value::Str(s) => s,
+                    _ => return Ok(Value::Null),
+                };
+                if name.eq_ascii(b"content-type") && super::net::resp_len(i) > 0 {
+                    return Ok(Value::Str(value::arena_str("application/json")));
+                }
+                Ok(Value::Null)
+            }
+            N_XHR_NEW => Ok(Value::Obj(value::obj_new_aux(value::OBJ_XHR, 0))),
+            N_XHR_OPEN => {
+                let xhr = match self.this {
+                    Value::Obj(o) if value::obj_kind(o) == value::OBJ_XHR => o,
+                    _ => return Err(JErr::new(ERR_TYPE)),
+                };
+                let url = match Self::arg(args, 1) {
+                    Value::Str(s) => s,
+                    _ => JStr::EMPTY,
+                };
+                value::prop_set(xhr, value::arena_str("__url"), Value::Str(url));
+                value::prop_set(xhr, value::arena_str("readyState"), Value::Num(1.0));
+                Ok(Value::Undefined)
+            }
+            N_XHR_SEND => {
+                let xhr = match self.this {
+                    Value::Obj(o) if value::obj_kind(o) == value::OBJ_XHR => o,
+                    _ => return Err(JErr::new(ERR_TYPE)),
+                };
+                let url = match value::prop_get(xhr, value::arena_str("__url")) {
+                    Value::Str(s) => s,
+                    _ => return Err(JErr::new(ERR_TYPE)),
+                };
+                let body: &[u8] = match a0 {
+                    Value::Str(s) => s.bytes(),
+                    _ => b"",
+                };
+                match super::net::begin(url.bytes(), body, NIL16, xhr) {
+                    Some(_) => Ok(Value::Undefined),
+                    None => {
+                        self.io.log(2, b"xhr: too many requests");
+                        Ok(Value::Undefined)
+                    }
+                }
+            }
+            N_XHR_ABORT => {
+                if let Value::Obj(o) = self.this {
+                    if value::obj_kind(o) == value::OBJ_XHR {
+                        value::prop_set(o, value::arena_str("readyState"), Value::Num(0.0));
+                    }
+                }
+                Ok(Value::Undefined)
+            }
             N_ARRAY_ISARRAY => Ok(Value::Bool(matches!(a0, Value::Obj(o) if value::obj_kind(o) == value::OBJ_ARRAY))),
             _ => Err(JErr::new(ERR_UNSUPPORTED)),
         }
     }
 
     fn log(&mut self, level: u8, args: &[Value]) {
+        // Calls carry a fixed eight-slot argument array, so drop the unused
+        // tail; the interpreter has no separate argument count here.
+        let mut used = args.len();
+        while used > 0 && matches!(args[used - 1], Value::Undefined) {
+            used -= 1;
+        }
         let mut buf = [0u8; 512];
         let mut n = 0usize;
-        for (i, &v) in args.iter().enumerate() {
+        for (i, &v) in args[..used].iter().enumerate() {
             if i > 0 && n < buf.len() {
                 buf[n] = b' ';
                 n += 1;
@@ -2016,16 +2619,18 @@ impl<'a> Interp<'a> {
     /// Run the callbacks queued by `setTimeout` / `requestAnimationFrame`
     /// before the script batch ends. Timers scheduled by timers are also run,
     /// bounded by the queue cap and the interpreter budget.
-    pub fn run_timers(&mut self) {
+    pub fn run_timers(&mut self) -> bool {
+        let mut ran = false;
         let mut guard = 0u32;
         loop {
             let Some(f) = super::platform::timer_pop() else {
-                return;
+                return ran;
             };
             if self.steps >= BUDGET_STEPS || guard >= 64 {
-                return;
+                return ran;
             }
             guard += 1;
+            ran = true;
             let _ = self.call_value(Value::Func(f), [Value::Undefined; 8]);
         }
     }

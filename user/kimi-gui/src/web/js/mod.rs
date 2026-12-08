@@ -17,6 +17,7 @@
 pub mod dom;
 pub mod eval;
 pub mod lex;
+pub mod net;
 pub mod parse;
 pub mod platform;
 pub mod value;
@@ -108,9 +109,32 @@ pub fn reset() {
     parse::ast_reset();
     lex::lit_reset();
     dom::reset();
+    // The page global lived in the env heap that was just cleared.
+    eval::reset_page_globals();
     // Storage, cookies, the recorded history URL and pending timers are all
     // page-scoped, so a new document starts with none of them.
     platform::reset();
+    // Pending fetches and promise chains belong to the page as well.
+    net::reset();
+    eval::reset_promises();
+}
+
+/// Drain promise callbacks and timer callbacks. Called by the engine pump
+/// after a network body arrives, and once after every script batch.
+pub fn pump_jobs(io: &mut dyn Io) -> bool {
+    let mut it = eval::Interp::new(io, deadline_now());
+    let mut ran = false;
+    let mut guard = 0u32;
+    while guard < 64 {
+        guard += 1;
+        let mut did = it.pump_network();
+        did |= it.run_timers();
+        if !did {
+            break;
+        }
+        ran = true;
+    }
+    ran
 }
 
 fn syntax_result() -> RunResult {

@@ -1,0 +1,14 @@
+<!doctype html>
+<html><head><title>fetch blocked</title></head>
+<body>
+<h2 id="t">before</h2>
+<script>
+fetch('http://example.com/x.json').then(function (r) {
+    return r.text();
+}).then(function (v) {
+    document.getElementById('t').textContent = 'unexpected';
+}, function (e) {
+    document.getElementById('t').textContent = 'blocked';
+});
+</script>
+</body></html>

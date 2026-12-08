@@ -101,7 +101,7 @@ fn set_rem_base(px: i32) {
 /// in the enum, so adding a variant after it must move this constant's anchor
 /// too: the `const _` check below fails the build if `ALL_PROPS` then names a
 /// property with no cascade slot.
-const NPROPS: usize = Prop::DecoColor as usize + 1;
+const NPROPS: usize = Prop::TransitionDelay as usize + 1;
 
 /// Every property the cascade can carry must have a slot above.
 const _: () = assert!(ALL_PROPS.len() <= NPROPS);
@@ -3225,7 +3225,7 @@ impl Cascade {
     }
 }
 
-const ALL_PROPS: [Prop; 82] = [
+const ALL_PROPS: [Prop; 86] = [
     Prop::Unknown,
     Prop::Color,
     Prop::BgColor,
@@ -3325,11 +3325,17 @@ const ALL_PROPS: [Prop; 82] = [
     Prop::ObjectPos,
     Prop::Opacity,
     Prop::DecoColor,
+    // CSS transitions: target mask, duration, easing and delay are read by the
+    // timeline in `web::engine`, never by layout.
+    Prop::TransitionProperty,
+    Prop::TransitionDuration,
+    Prop::TransitionTimingFunction,
+    Prop::TransitionDelay,
 ];
 
 // Order in which winning declarations are applied. Flex factors and generated
 // content apply last; `content` only ever fires for `::before`/`::after` rules.
-const APPLY_ORDER: [Prop; 78] = [
+const APPLY_ORDER: [Prop; 82] = [
     Prop::Display,
     // `flex-direction` and `justify-content` apply after `display` so a
     // `display: flex; flex-direction: column` pair ends with `flex = 2`.
@@ -3421,6 +3427,12 @@ const APPLY_ORDER: [Prop; 78] = [
     Prop::ObjectPos,
     Prop::Opacity,
     Prop::DecoColor,
+    // CSS transitions: target mask, duration, easing and delay are read by the
+    // timeline in `web::engine`, never by layout.
+    Prop::TransitionProperty,
+    Prop::TransitionDuration,
+    Prop::TransitionTimingFunction,
+    Prop::TransitionDelay,
 ];
 
 fn apply_val(dom: Option<&Dom>, s: &mut Style, prop: Prop, val: Val, base_fs: i16, vw: i32, vh: i32) {
@@ -4134,6 +4146,31 @@ fn apply_val(dom: Option<&Dom>, s: &mut Style, prop: Prop, val: Val, base_fs: i1
         },
         // Shorthands are expanded while parsing; they never reach this table.
         Prop::Margin | Prop::Padding | Prop::Unknown => {}
+        // `transition-*`. The mask arrives as a bit set, durations and the
+        // delay in whole milliseconds and the timing function as an id, all
+        // through `Val::Px`, so specificity and `!important` are handled by
+        // the cascade like every other property. The timeline in
+        // `web::engine` is the only consumer.
+        Prop::TransitionProperty => match val {
+            Val::Px(v) => s.transition_mask = v.clamp(0, 15) as u8,
+            Val::None => s.transition_mask = 0,
+            _ => {}
+        },
+        Prop::TransitionDuration => match val {
+            Val::Px(v) => s.transition_ms = v.clamp(0, 30_000) as u16,
+            Val::None => s.transition_ms = 0,
+            _ => {}
+        },
+        Prop::TransitionTimingFunction => match val {
+            Val::Px(v) => s.transition_ease = v.clamp(0, 4) as u8,
+            Val::None => s.transition_ease = 0,
+            _ => {}
+        },
+        Prop::TransitionDelay => match val {
+            Val::Px(v) => s.transition_delay = v.clamp(0, 30_000) as u16,
+            Val::None => s.transition_delay = 0,
+            _ => {}
+        },
     }
 }
 
@@ -6779,6 +6816,10 @@ fn copy_prop(dst: &mut Style, p: Prop, src: &Style) {
         Prop::ObjectPos => dst.object_pos = src.object_pos,
         Prop::Opacity => dst.opacity = src.opacity,
         Prop::DecoColor => dst.deco_color = src.deco_color,
+        Prop::TransitionProperty => dst.transition_mask = src.transition_mask,
+        Prop::TransitionDuration => dst.transition_ms = src.transition_ms,
+        Prop::TransitionTimingFunction => dst.transition_ease = src.transition_ease,
+        Prop::TransitionDelay => dst.transition_delay = src.transition_delay,
         Prop::Position => dst.position = src.position,
         Prop::Top | Prop::Right | Prop::Bottom | Prop::Left => {
             let i = match p {
@@ -6998,6 +7039,16 @@ fn parse_declaration(
     // that points at unrelated text.
     let vbase = if has_var { NO_BASE } else { base };
     let value: &[u8] = if has_var { &expanded[..n] } else { orig };
+    // `transition` shorthand: which property animates is written before the
+    // duration, so it is expanded here (the generic value table only sees
+    // values). Only the paint properties this engine can interpolate are
+    // accepted; an unrecognised name is a declaration that never animates,
+    // which is exactly what CSS does with a property the engine cannot
+    // animate.
+    if name.eq_ignore_ascii_case(b"transition") {
+        parse_transition_shorthand(value, spec, order, c);
+        return;
+    }
     // `inset` shorthand: same 1-4 value expansion as margin/padding, but the
     // sides are `top/right/bottom/left`.
     if name.eq_ignore_ascii_case(b"inset")
@@ -7355,6 +7406,23 @@ fn parse_declaration(
             }
             if let Some(v) = parse_len(tok) {
                 c.offer(Prop::BorderRadius, v, spec, order);
+            }
+        }
+        // CSS transitions: the shorthand is expanded before the match (the
+        // `transition` name check higher up), so these arms only ever see the
+        // four longhands.
+        Prop::TransitionProperty => {
+            let mask = trans_property_list(value);
+            c.offer(Prop::TransitionProperty, Val::Px(mask as i16), spec, order);
+        }
+        Prop::TransitionDuration | Prop::TransitionDelay => {
+            if let Some(ms) = trans_ms(value) {
+                c.offer(prop, Val::Px(ms as i16), spec, order);
+            }
+        }
+        Prop::TransitionTimingFunction => {
+            if let Some(e) = trans_ease(value) {
+                c.offer(Prop::TransitionTimingFunction, Val::Px(e as i16), spec, order);
             }
         }
         Prop::Width | Prop::Height | Prop::MaxWidth | Prop::MinWidth | Prop::MaxHeight => {
@@ -9151,12 +9219,282 @@ fn prop_for_name(name: &[u8]) -> Prop {
         Prop::Opacity
     } else if name.eq_ignore_ascii_case(b"text-decoration-color") {
         Prop::DecoColor
+    } else if name.eq_ignore_ascii_case(b"transition-property") {
+        Prop::TransitionProperty
+    } else if name.eq_ignore_ascii_case(b"transition-duration") {
+        Prop::TransitionDuration
+    } else if name.eq_ignore_ascii_case(b"transition-timing-function") {
+        Prop::TransitionTimingFunction
+    } else if name.eq_ignore_ascii_case(b"transition-delay") {
+        Prop::TransitionDelay
     } else if ignored_prop(name) {
         // Parsed and deliberately dropped: paint-only or unimplemented.
         Prop::NoOp
     } else {
         Prop::Unknown
     }
+}
+
+/* ------------------------------------------------------------------ */
+/* CSS transitions                                                     */
+/* ------------------------------------------------------------------ */
+
+/// Bit flags stored in `Style.transition_mask`, one per interpolatable paint
+/// property. The engine's timeline (`web::engine`) owns the actual
+/// interpolation; the cascade only records which properties are eligible.
+pub const TRANS_OPACITY: u8 = 1;
+pub const TRANS_COLOR: u8 = 2;
+pub const TRANS_BG: u8 = 4;
+pub const TRANS_BORDER: u8 = 8;
+/// `transition-property: all` -- every property this engine can animate.
+pub const TRANS_ALL: u8 = TRANS_OPACITY | TRANS_COLOR | TRANS_BG | TRANS_BORDER;
+
+/// One-shot record of transition syntax the parser deliberately approximates.
+/// Bit 0 `steps(...)`/`step-start`/`step-end`, bit 1 `cubic-bezier(...)`.
+/// The host harness reads it through [`trans_warn_mask`] so a fallback is
+/// visible in a test rather than silently wrong.
+static mut TRANS_WARN: u8 = 0;
+
+/// Which transition functions were approximated, for the host harness.
+pub fn trans_warn_mask() -> u8 {
+    unsafe { TRANS_WARN }
+}
+
+fn trans_warn(bit: u8) {
+    unsafe {
+        TRANS_WARN |= bit;
+    }
+}
+
+/// Map one `transition-property` name to its bit. `None` means "not a name
+/// this engine animates"; that is not an error, it is a property that simply
+/// never transitions.
+fn trans_name_mask(name: &[u8]) -> Option<u8> {
+    let n = trim_bytes(name);
+    if n.eq_ignore_ascii_case(b"opacity") {
+        Some(TRANS_OPACITY)
+    } else if n.eq_ignore_ascii_case(b"color") {
+        Some(TRANS_COLOR)
+    } else if n.eq_ignore_ascii_case(b"background-color")
+        || n.eq_ignore_ascii_case(b"background")
+    {
+        Some(TRANS_BG)
+    } else if n.eq_ignore_ascii_case(b"border-color") || n.eq_ignore_ascii_case(b"border") {
+        Some(TRANS_BORDER)
+    } else if n.eq_ignore_ascii_case(b"all") {
+        Some(TRANS_ALL)
+    } else if n.eq_ignore_ascii_case(b"none") {
+        Some(0)
+    } else {
+        None
+    }
+}
+
+/// Parse a CSS `<time>` (`300ms`, `0.3s`, `.3s`) into whole milliseconds.
+/// A bare number is not valid CSS; treat it as milliseconds clamped to the
+/// same range rather than rejecting the whole declaration.
+fn trans_ms(t: &[u8]) -> Option<i32> {
+    let t = trim_bytes(t);
+    let n = t.len();
+    if n == 0 {
+        return None;
+    }
+    let (body, micro) = if n >= 2 && (t[n - 2] | 0x20) == b'm' && (t[n - 1] | 0x20) == b's' {
+        (&t[..n - 2], 1i64)
+    } else if (t[n - 1] | 0x20) == b's' {
+        (&t[..n - 1], 1000i64)
+    } else {
+        (t, 1i64)
+    };
+    let mut i = 0usize;
+    let mut neg = false;
+    if i < body.len() && (body[i] == b'+' || body[i] == b'-') {
+        neg = body[i] == b'-';
+        i += 1;
+    }
+    let mut int_part: i64 = 0;
+    let mut digits = 0usize;
+    while i < body.len() && body[i].is_ascii_digit() {
+        int_part = int_part.saturating_mul(10).saturating_add((body[i] - b'0') as i64);
+        i += 1;
+        digits += 1;
+    }
+    let mut frac: i64 = 0; // thousandths of a unit
+    if i < body.len() && body[i] == b'.' {
+        i += 1;
+        let mut mul = 100i64;
+        while i < body.len() && body[i].is_ascii_digit() && mul > 0 {
+            frac = frac.saturating_add(((body[i] - b'0') as i64) * mul);
+            mul /= 10;
+            i += 1;
+            digits += 1;
+        }
+    }
+    if digits == 0 {
+        return None;
+    }
+    // (units * 1000 + thousandths) * 1000 / 1000 gives microseconds.
+    let unit_thousandths = int_part.saturating_mul(1000).saturating_add(frac);
+    let micros = unit_thousandths.saturating_mul(micro);
+    let mut ms = (micros / 1000) as i32;
+    if neg {
+        ms = -ms;
+    }
+    Some(ms.clamp(0, 30_000))
+}
+
+/// Parse the first timing function of a list into the engine's id. The named
+/// curves are the five CSS keywords; `steps()` and `cubic-bezier()` fall back
+/// to a named curve and are recorded once in [`TRANS_WARN`].
+fn trans_ease(t: &[u8]) -> Option<u8> {
+    let n = trim_bytes(t);
+    if n.eq_ignore_ascii_case(b"linear") {
+        Some(0)
+    } else if n.eq_ignore_ascii_case(b"ease") {
+        Some(1)
+    } else if n.eq_ignore_ascii_case(b"ease-in") {
+        Some(2)
+    } else if n.eq_ignore_ascii_case(b"ease-out") {
+        Some(3)
+    } else if n.eq_ignore_ascii_case(b"ease-in-out") {
+        Some(4)
+    } else if n.eq_ignore_ascii_case(b"step-start") {
+        trans_warn(1);
+        Some(1)
+    } else if n.eq_ignore_ascii_case(b"step-end") {
+        trans_warn(1);
+        Some(0)
+    } else if contains_fold(n, b"steps(") {
+        trans_warn(1);
+        Some(3)
+    } else if contains_fold(n, b"cubic-bezier(") {
+        trans_warn(2);
+        Some(1)
+    } else {
+        None
+    }
+}
+
+/// Union of a `transition-property` comma list into a bit mask.
+fn trans_property_list(value: &[u8]) -> u8 {
+    let mut mask = 0u8;
+    let mut i = 0usize;
+    let v = value;
+    let mut guard = 0usize;
+    while i <= v.len() && guard < 16 {
+        guard += 1;
+        let mut end = i;
+        while end < v.len() && v[end] != b',' {
+            end += 1;
+        }
+        let item = trim_bytes(&v[i..end]);
+        if item.eq_ignore_ascii_case(b"none") {
+            mask = 0;
+        } else if let Some(m) = trans_name_mask(item) {
+            mask |= m;
+        }
+        if end >= v.len() {
+            break;
+        }
+        i = end + 1;
+    }
+    mask
+}
+
+/// Expand `transition: <property> <duration> <timing-function>? <delay>?`
+/// (one item; a comma list keeps its first item, which is what hand-written
+/// reveal rules use). Offers all four longhands so the cascade ranks them
+/// with normal specificity and `!important`.
+fn parse_transition_shorthand(value: &[u8], spec: u16, order: u16, c: &mut Cascade) {
+    let v = trim_bytes(value);
+    if v.is_empty() {
+        return;
+    }
+    // Every comma item contributes its property to the mask; the timing
+    // keyword and duration of the first item that has one drive the whole
+    // declaration (the engine stores one duration/easing/delay per element).
+    let mut mask = 0u8;
+    let mut dur = 0i32;
+    let mut delay = 0i32;
+    let mut ease = 1u8; // CSS initial value
+    let mut have_timing = false;
+    let mut item_start = 0usize;
+    let mut items = 0usize;
+    while items < 8 {
+        let mut item_end = v.len();
+        let mut i = item_start;
+        while i < v.len() {
+            if v[i] == b',' {
+                item_end = i;
+                break;
+            }
+            i += 1;
+        }
+        let item = trim_bytes(&v[item_start..item_end]);
+        if !item.is_empty() {
+            let mut at = 0usize;
+            let mut guard = 0usize;
+            let mut item_dur = 0i32;
+            let mut item_delay = 0i32;
+            let mut item_ease = 1u8;
+            let mut have_dur = false;
+            let mut have_delay = false;
+            let mut have_ease = false;
+            let mut any_timing = false;
+            while guard < 12 {
+                guard += 1;
+                let (t0, t1, next) = match next_token(item, at) {
+                    Some(t) => t,
+                    None => break,
+                };
+                at = next;
+                let tok = trim_bytes(&item[t0..t1]);
+                if tok.is_empty() {
+                    continue;
+                }
+                if let Some(m) = trans_name_mask(tok) {
+                    mask |= m;
+                } else if let Some(ms) = trans_ms(tok) {
+                    if !have_dur {
+                        item_dur = ms;
+                        have_dur = true;
+                        any_timing = true;
+                    } else if !have_delay {
+                        item_delay = ms;
+                        have_delay = true;
+                        any_timing = true;
+                    }
+                } else if let Some(e) = trans_ease(tok) {
+                    if !have_ease {
+                        item_ease = e;
+                        have_ease = true;
+                        any_timing = true;
+                    }
+                }
+            }
+            if any_timing && !have_timing {
+                have_timing = true;
+                dur = item_dur;
+                delay = item_delay;
+                ease = item_ease;
+            }
+        }
+        items += 1;
+        if item_end >= v.len() {
+            break;
+        }
+        item_start = item_end + 1;
+        if item_start >= v.len() {
+            break;
+        }
+    }
+    if mask == 0 {
+        mask = TRANS_ALL;
+    }
+    c.offer(Prop::TransitionProperty, Val::Px(mask as i16), spec, order);
+    c.offer(Prop::TransitionDuration, Val::Px(dur as i16), spec, order);
+    c.offer(Prop::TransitionTimingFunction, Val::Px(ease as i16), spec, order);
+    c.offer(Prop::TransitionDelay, Val::Px(delay as i16), spec, order);
 }
 
 /// Names this engine accepts but does not act on. Keeping them out of

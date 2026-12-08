@@ -402,6 +402,12 @@ pub struct Parser<'a> {
 
 impl<'a> Parser<'a> {
     pub fn new(src: &'a [u8]) -> Parser<'a> {
+        // The literal table survives across the scripts of a page (the arenas
+        // are only cleared when a new document starts), so this script's string
+        // tokens live at the end of it and the parser has to start reading
+        // there. Starting at zero made a second script reuse the first one's
+        // string literals.
+        let lit_base = lex::lit_count();
         let mut lx = lex::Lexer::new(src);
         lx.run();
         Parser {
@@ -409,7 +415,7 @@ impl<'a> Parser<'a> {
             toks: lx.toks,
             n: lx.n,
             t: 0,
-            lit_i: 0,
+            lit_i: lit_base,
             depth: 0,
             err: lx.err,
         }

@@ -1,0 +1,19 @@
+<!doctype html>
+<html><head><title>xhr</title></head>
+<body>
+<h2 id="t">before</h2>
+<p id="o">none</p>
+<script>
+var x = new XMLHttpRequest();
+x.open('GET', 'api.json', true);
+x.onload = function () {
+    document.getElementById('t').textContent = 'xhr ' + x.status;
+    document.getElementById('o').textContent =
+        x.responseText.indexOf('alpha') >= 0 ? 'has alpha' : 'no alpha';
+};
+x.onerror = function () {
+    document.getElementById('t').textContent = 'xhr error';
+};
+x.send();
+</script>
+</body></html>

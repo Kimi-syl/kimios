@@ -1,0 +1,40 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<meta name="viewport" content="width=440">
+<style>
+html, body { margin: 0; padding: 0; background-color: #000000; color: #000000; }
+.box {
+    width: 200px;
+    height: 120px;
+    background-color: #ffffff;
+    color: #000000;
+    opacity: 0;
+    transition: opacity 400ms linear, color 400ms linear, background-color 400ms linear;
+}
+.box.open {
+    opacity: 1;
+    color: #ffffff;
+    background-color: #ff0000;
+}
+.box .label { font-size: 24px; line-height: 32px; padding: 8px; }
+.box2 {
+    width: 100px;
+    height: 40px;
+    background-color: #00ff00;
+    opacity: 0;
+    transition: opacity 400ms ease 100ms;
+}
+.box2.open { opacity: 1; }
+.static {
+    margin-top: 20px;
+    width: 200px;
+    height: 40px;
+    background-color: #0000ff;
+    color: #00ff00;
+}
+</style></head>
+<body>
+<div id="box" class="box"><span class="label">hello transition</span></div>
+<div id="plain" class="static">plain box</div>
+<div id="box2" class="box2"></div>
+</body></html>

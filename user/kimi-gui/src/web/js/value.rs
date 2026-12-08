@@ -549,6 +549,14 @@ pub const OBJ_STORAGE: u8 = 9;
 pub const OBJ_LOCATION: u8 = 10;
 /// A `matchMedia()` result; the methods are no-op natives.
 pub const OBJ_MEDIA: u8 = 11;
+/// A promise: `aux` is the slot in the interpreter's promise table.
+pub const OBJ_PROMISE: u8 = 12;
+/// A `Response`; `aux` is the network request index.
+pub const OBJ_RESPONSE: u8 = 13;
+/// A `Headers` object; `aux` is the network request index.
+pub const OBJ_HEADERS: u8 = 14;
+/// An `XMLHttpRequest`; `aux` is its network request index (0 until `send`).
+pub const OBJ_XHR: u8 = 15;
 
 #[derive(Clone, Copy)]
 pub struct Obj {
@@ -669,6 +677,14 @@ pub fn obj_aux(o: u16) -> u16 {
     match obj_get_opt(o) {
         Some(ob) => ob.aux,
         None => 0,
+    }
+}
+
+/// Set the wrapper payload (`XMLHttpRequest` records its request index here
+/// when `send` runs).
+pub fn obj_set_aux(o: u16, aux: u16) {
+    if let Some(ob) = obj_get_opt(o) {
+        ob.aux = aux;
     }
 }
 

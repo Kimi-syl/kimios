@@ -984,6 +984,16 @@ pub struct Style {
     pub deco: u8,
     /// `text-decoration-color`; 0 means "same as the text colour".
     pub deco_color: u32,
+    /// CSS transition target properties as bit flags: 1 `opacity`, 2 `color`,
+    /// 4 `background-color`, 8 `border-color` (0 = no transition declared).
+    pub transition_mask: u8,
+    /// `transition-duration` in milliseconds.
+    pub transition_ms: u16,
+    /// `transition-delay` in milliseconds.
+    pub transition_delay: u16,
+    /// `transition-timing-function`: 0 linear, 1 ease, 2 ease-in, 3 ease-out,
+    /// 4 ease-in-out.
+    pub transition_ease: u8,
 }
 
 impl Style {
@@ -1072,6 +1082,10 @@ impl Style {
         opacity: 255,
         deco: 0,
         deco_color: 0,
+        transition_mask: 0,
+        transition_ms: 0,
+        transition_delay: 0,
+        transition_ease: 0,
     };
 
     /// Line box height in CSS px.
@@ -1308,6 +1322,15 @@ pub enum Prop {
     Opacity,
     /// `text-decoration-color` as `Val::Color` -> `Style.deco_color`.
     DecoColor,
+    /// `transition-property` -> `Style.transition_mask` (`Val::Px` bit mask).
+    TransitionProperty,
+    /// `transition-duration` -> `Style.transition_ms` (`Val::Px`, ms).
+    TransitionDuration,
+    /// `transition-timing-function` -> `Style.transition_ease` (`Val::Px`,
+    /// 0 linear, 1 ease, 2 ease-in, 3 ease-out, 4 ease-in-out).
+    TransitionTimingFunction,
+    /// `transition-delay` -> `Style.transition_delay` (`Val::Px`, ms).
+    TransitionDelay,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

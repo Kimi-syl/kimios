@@ -8,7 +8,7 @@
  *
  * Syscall numbers (user/libkimi/src/lib.rs):
  *   1 write, 2 exit, 3 read, 4 open, 5 read_file, 6 close, 13 create,
- *   14 write_file, 18 unlink, 25 rename, 26 rtc, 27 stat, 28 listdir,
+ *   14 write_file, 18 unlink, 20 uptime, 25 rename, 26 rtc, 27 stat, 28 listdir,
  *   29 mkdir, 63 fetch_ex.
  */
 #include <stdint.h>
@@ -20,6 +20,7 @@
 #include <errno.h>
 #include <dirent.h>
 #include <sys/stat.h>
+#include <time.h>
 
 #define ERR ((uint64_t)-1)
 
@@ -98,6 +99,14 @@ uint64_t kimi_host_syscall(uint64_t n, uint64_t a0, uint64_t a1, uint64_t a2,
         const char *t = map_path((const void *)a2, a3, q, sizeof(q));
         if (!f || !t) return ERR;
         return rename(f, t) == 0 ? 0 : ERR;
+    }
+    case 20: { /* uptime() -> milliseconds since the guest started */
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        static uint64_t t0_ms = 0;
+        uint64_t now = (uint64_t)ts.tv_sec * 1000ull + (uint64_t)ts.tv_nsec / 1000000ull;
+        if (t0_ms == 0) t0_ms = now;
+        return now - t0_ms;
     }
     case 26: { /* rtc(fields[7]) */
         uint64_t *f = (uint64_t *)a0;

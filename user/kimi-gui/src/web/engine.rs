@@ -192,6 +192,20 @@ fn script_is_js(dom: &Dom, node: u16) -> bool {
     false
 }
 
+/// True when a trimmed byte run equals `want` (used for `type="module"`, which
+/// this engine does not execute: there is no module loader).
+fn bytes_eq_trimmed(bytes: &[u8], want: &[u8]) -> bool {
+    let mut a = 0usize;
+    let mut b = bytes.len();
+    while a < b && (bytes[a] as char).is_ascii_whitespace() {
+        a += 1;
+    }
+    while b > a && (bytes[b - 1] as char).is_ascii_whitespace() {
+        b -= 1;
+    }
+    bytes[a..b].eq_ignore_ascii_case(want)
+}
+
 /// `document.write` sink: fragments parsed by the HTML parser are appended to
 /// the body, so a page that builds its content in JS renders normally.
 struct JsIo<'a> {
@@ -331,15 +345,35 @@ impl Engine {
         self.title_len = n;
     }
 
-    /// Execute the page's inline scripts. Round 1 of the JS engine supports
-    /// `document.write` only: written markup is appended to the body through
-    /// the HTML fragment parser, so anything a script writes is laid out and
-    /// painted like ordinary markup. A failing or runaway script logs one line
-    /// and the rest of the page still renders.
+    /// Execute the page's scripts in document order. External `src` scripts are
+    /// resolved against the page URL; a local target is read immediately, a
+    /// remote one is downloaded through the engine's single fetch slot and the
+    /// order continues from `step_styles` on later frames. One script is
+    /// buffered at a time (`SCRIPT_BUF_LEN`), at most `MAX_EXT_SCRIPTS` are
+    /// queued, a failing script logs one line and counts as done, and
+    /// `type="module"` is skipped with one line because this engine has no
+    /// module loader.
     fn run_scripts(&mut self) {
         let body = self.dom.find(self.dom.root, Tag::Body);
         if body == NIL {
             return;
+        }
+        // A new document starts a new script order, and the first script that
+        // runs clears the JS arenas left over from the previous page.
+        // SAFETY: the script-order statics are single-threaded engine state.
+        unsafe {
+            STEP_N = 0;
+            STEP_POS = 0;
+            RQ_N = 0;
+            SCRIPT_OWNS_FETCH = false;
+            SCRIPT_LEN = 0;
+            SCRIPT_FRESH = true;
+            SCRIPT_RAN = false;
+            let mut r = 0usize;
+            while r < MAX_EXT_SCRIPTS {
+                RQ_STATE[r] = RQ_IDLE;
+                r += 1;
+            }
         }
         const MAX_SCRIPTS: usize = 64;
         let mut ids = [NIL; MAX_SCRIPTS];
@@ -354,19 +388,49 @@ impl Engine {
             i += 1;
         }
         let mut s = 0usize;
-        let mut fresh = true;
+        let mut deferred = false;
+        let mut dropped_src = false;
+        let mut module_logged = false;
         // Expose the page URL to `location` before any script runs.
         let ul = self.url_len.min(self.url.len());
         js::platform::set_page_url(&self.url[..ul]);
         while s < n {
             let id = ids[s];
             s += 1;
-            // A script with `src` would need the network; skip it and keep
-            // rendering. Data blocks (JSON, templates, importmap) are not code.
-            if !self.dom.nodes[id as usize].src.is_empty() {
+            if !script_is_js(&self.dom, id) {
                 continue;
             }
-            if !script_is_js(&self.dom, id) {
+            let kind = self.dom.nodes[id as usize].kind;
+            if bytes_eq_trimmed(self.dom.text.bytes(kind), b"module") {
+                if !module_logged {
+                    k::print("js: module scripts are not supported");
+                    module_logged = true;
+                }
+                continue;
+            }
+            // An external script enters the ordered queue: fetching it must not
+            // hold up the UI, and everything after it has to wait for it.
+            if !self.dom.nodes[id as usize].src.is_empty() {
+                let req = unsafe { RQ_N };
+                if req >= MAX_EXT_SCRIPTS {
+                    if !dropped_src {
+                        k::print("js: error script limit reached");
+                        dropped_src = true;
+                    }
+                    continue;
+                }
+                // SAFETY: single-threaded script-order table.
+                unsafe {
+                    RQ_N = req + 1;
+                }
+                self.push_step(id, req as u8);
+                deferred = true;
+                continue;
+            }
+            if deferred {
+                // Inline script behind an external one: same queue, so the
+                // order the author wrote is the order that runs.
+                self.push_step(id, 0xFF);
                 continue;
             }
             let child = self.dom.nodes[id as usize].first;
@@ -376,42 +440,360 @@ impl Engine {
             let txt = self.dom.nodes[child as usize].text;
             // The arena is a fixed static, so the slice stays valid while the
             // interpreter (and its document writes) run.
+            self.run_script_text(txt, body);
+        }
+        // The finalising step fires DOMContentLoaded and compiles inline
+        // handlers only after every queued script has run.
+        self.push_step(NIL, 0xFF);
+        self.pump_scripts();
+    }
+
+    /// Append one entry to the page's script order.
+    fn push_step(&mut self, node: u16, req: u8) {
+        let at = unsafe { STEP_N };
+        if at >= SCRIPT_STEP_MAX {
+            return;
+        }
+        // SAFETY: single-threaded script-order table.
+        unsafe {
+            let steps = &mut *core::ptr::addr_of_mut!(STEPS);
+            steps[at] = ScriptStep { node, req };
+            STEP_N = at + 1;
+        }
+    }
+
+    /// Run one inline script body (by its text-arena reference) and log its
+    /// outcome. Loading happens first so the arena borrow ends before the
+    /// interpreter needs `&mut self`.
+    fn run_script_text(&mut self, txt: Str, body: u16) {
+        {
             let bytes = self.dom.text.bytes(txt);
             if bytes.is_empty() {
-                continue;
+                return;
             }
             js::load_source(bytes);
-            let mut io = JsIo {
-                dom: &mut self.dom,
-                parent: body,
-            };
-            // `run_keep` keeps the JS arenas alive across scripts so handlers
-            // registered by an earlier script still resolve their closures.
-            // The first script of a page, however, starts from cleared arenas:
-            // wrappers and heap objects from the previous page must not leak
-            // into the new document.
-            let r = if fresh {
-                fresh = false;
-                js::run(&mut io)
-            } else {
-                js::run_keep(&mut io)
-            };
-            if r.budget {
-                k::print("js: budget exceeded");
-            } else if !r.ok {
-                js_log_error(r.err);
-            }
         }
+        self.run_loaded_script(body);
+    }
+
+    /// Run one external script body (already copied into the static script
+    /// buffer) and log its outcome.
+    fn run_script_slice(&mut self, bytes: &[u8], body: u16) {
+        if bytes.is_empty() {
+            return;
+        }
+        js::load_source(bytes);
+        self.run_loaded_script(body);
+    }
+
+    /// Execute the source most recently handed to `js::load_source`.
+    /// `SCRIPT_FRESH` is consumed by the first script of a page so arenas from
+    /// the previous page are cleared.
+    fn run_loaded_script(&mut self, body: u16) {
+        // SAFETY: single-threaded engine state.
+        let fresh = unsafe {
+            SCRIPT_RAN = true;
+            let f = SCRIPT_FRESH;
+            SCRIPT_FRESH = false;
+            f
+        };
         let mut io = JsIo {
             dom: &mut self.dom,
             parent: body,
         };
-        js::fire_dom_content_loaded(&mut io);
-        // Inline `onclick="..."` attributes were kept verbatim by the parser;
-        // compile them into listeners now that the tree and the scripts are
-        // done, so handlers may call functions the page defined.
-        if fresh {
-            // No script ran: clear arenas left over from the previous page.
+        let r = if fresh {
+            js::run(&mut io)
+        } else {
+            js::run_keep(&mut io)
+        };
+        if r.budget {
+            k::print("js: budget exceeded");
+        } else if !r.ok {
+            js_log_error(r.err);
+        }
+    }
+
+    /// Advance the page's script order as far as it can go. Returns true when a
+    /// script ran (the document may have changed and needs a relayout).
+    ///
+    /// Called after parsing and from `step_styles`, which the shell already
+    /// polls every frame, so downloads never block the UI.
+    /// Prefix of an absolute URL up to its path, so two URLs can be compared by
+/// origin. Relative URLs return `None` (they inherit the document's origin).
+fn origin_prefix(url: &[u8]) -> Option<&[u8]> {
+    let sep = url.windows(3).position(|w| w == b"://")?;
+    let rest = &url[sep + 3..];
+    let end = rest.iter().position(|&b| b == b'/').unwrap_or(rest.len());
+    Some(&url[..sep + 3 + end])
+}
+
+/// Advance the `fetch()`/`XMLHttpRequest` queue by one step and run the JS
+/// callbacks whose response arrived. Returns true when the document may have
+/// changed, so the shell keeps pumping and repaints.
+fn pump_net(&mut self) -> bool {
+    let mut ran = false;
+    if let Some(i) = js::net::fetching() {
+        let mut progress = [0u64; 3];
+        if !k::fetch_progress(&mut progress) {
+            return false;
+        }
+        match progress[2] {
+            2 => {
+                let got = read_local(FETCH_TMP, js::net::resp_buf());
+                if got == 0 {
+                    js::net::fail(i);
+                    k::print("js: error fetch failed");
+                } else {
+                    js::net::complete(i, 200, got);
+                }
+                ran = true;
+            }
+            3 => {
+                js::net::fail(i);
+                k::print("js: error fetch failed");
+                ran = true;
+            }
+            _ => return false,
+        }
+    } else if !sheet_busy() && !unsafe { SCRIPT_OWNS_FETCH } {
+        // The fetch slot is shared with stylesheet and script downloads, so
+        // take a new request only when it is free; otherwise try next frame.
+        if let Some(i) = js::net::take() {
+            let target = js::net::url(i);
+            let mut path = [0u8; 512];
+            let plen = resolve_url(&self.base[..self.base_len], target, &mut path);
+            if plen == 0 {
+                js::net::fail(i);
+                k::print("js: error fetch failed");
+                return true;
+            }
+            let url = core::str::from_utf8(&path[..plen]).unwrap_or("");
+            // Same-origin only: a cross-origin target is rejected, per the
+            // round scope (no CORS). Local documents may read the disk.
+            let mut cross = false;
+            if let (Some(a), Some(b)) = (
+                Self::origin_prefix(&self.base[..self.base_len]),
+                Self::origin_prefix(&path[..plen]),
+            ) {
+                cross = !a.eq_ignore_ascii_case(b);
+            }
+            if cross {
+                k::print("js: fetch: cross-origin blocked");
+                js::net::fail(i);
+                return true;
+            }
+            if let Some(local) = local_path(url) {
+                let got = read_local(local, js::net::resp_buf());
+                if got == 0 {
+                    js::net::fail(i);
+                    k::print("js: error fetch failed");
+                } else {
+                    js::net::complete(i, 200, got);
+                }
+                ran = true;
+            } else {
+                let mut jar = [0u8; 512];
+                let jn = cookies::header(url, &mut jar);
+                let cookie = core::str::from_utf8(&jar[..jn]).unwrap_or("");
+                if !k::fetch_async_ex(url, FETCH_TMP, cookie, HDR_TMP) {
+                    js::net::fail(i);
+                    k::print("js: error fetch failed");
+                    ran = true;
+                }
+            }
+        }
+    }
+    // Run the callbacks of every request that is ready.
+    let body = self.dom.find(self.dom.root, Tag::Body);
+    if body != NIL {
+        let mut io = JsIo {
+            dom: &mut self.dom,
+            parent: body,
+        };
+        if js::pump_jobs(&mut io) {
+            ran = true;
+        }
+    }
+    ran
+}
+
+    fn pump_scripts(&mut self) -> bool {
+        let body = self.dom.find(self.dom.root, Tag::Body);
+        if body == NIL {
+            return false;
+        }
+        let mut ran = false;
+        loop {
+            // SAFETY: single-threaded script-order table.
+            let pos = unsafe { STEP_POS };
+            let total = unsafe { STEP_N };
+            if pos >= total {
+                return ran;
+            }
+            let st = unsafe { (&*core::ptr::addr_of!(STEPS))[pos] };
+            if st.req == 0xFF {
+                unsafe {
+                    STEP_POS = pos + 1;
+                }
+                if st.node == NIL {
+                    self.finalise_scripts(body);
+                    ran = true;
+                    continue;
+                }
+                if let Some(txt) = self.inline_script_text(st.node) {
+                    self.run_script_text(txt, body);
+                    ran = true;
+                }
+                continue;
+            }
+            let ri = st.req as usize;
+            // SAFETY: `ri` was allocated below MAX_EXT_SCRIPTS.
+            let state = unsafe { RQ_STATE[ri] };
+            if state == RQ_FAILED {
+                unsafe {
+                    STEP_POS = pos + 1;
+                }
+                continue;
+            }
+            if state == RQ_READY {
+                let len = unsafe { SCRIPT_LEN.min(SCRIPT_BUF_LEN) };
+                let bytes = unsafe { &(&*core::ptr::addr_of!(SCRIPT_BUF))[..len] };
+                self.run_script_slice(bytes, body);
+                unsafe {
+                    RQ_STATE[ri] = RQ_FAILED;
+                    STEP_POS = pos + 1;
+                }
+                ran = true;
+                continue;
+            }
+            if state == RQ_FETCHING {
+                if !unsafe { SCRIPT_OWNS_FETCH } {
+                    // A stylesheet download owns the slot; try again later.
+                    return ran;
+                }
+                let mut progress = [0u64; 3];
+                if !k::fetch_progress(&mut progress) {
+                    return ran;
+                }
+                match progress[2] {
+                    2 => {
+                        unsafe {
+                            SCRIPT_OWNS_FETCH = false;
+                        }
+                        let got = {
+                            let buf = script_buf();
+                            read_local(SCRIPT_TMP, buf)
+                        };
+                        if got == 0 {
+                            unsafe {
+                                RQ_STATE[ri] = RQ_FAILED;
+                            }
+                            k::print("js: error script load failed");
+                            continue;
+                        }
+                        unsafe {
+                            SCRIPT_LEN = got.min(SCRIPT_BUF_LEN);
+                            RQ_STATE[ri] = RQ_READY;
+                        }
+                        continue;
+                    }
+                    3 => {
+                        unsafe {
+                            RQ_STATE[ri] = RQ_FAILED;
+                            SCRIPT_OWNS_FETCH = false;
+                        }
+                        k::print("js: error script load failed");
+                        continue;
+                    }
+                    _ => return ran,
+                }
+            }
+            // RQ_IDLE: this is the next script to fetch or read.
+            if sheet_busy() {
+                return ran;
+            }
+            let node = st.node as usize;
+            if node >= self.dom.count {
+                unsafe {
+                    RQ_STATE[ri] = RQ_FAILED;
+                }
+                continue;
+            }
+            let href = self.dom.nodes[node].src;
+            let mut path = [0u8; 512];
+            let plen = self.resolve(href, &mut path);
+            if plen == 0 {
+                unsafe {
+                    RQ_STATE[ri] = RQ_FAILED;
+                }
+                k::print("js: error script load failed");
+                continue;
+            }
+            let target = core::str::from_utf8(&path[..plen]).unwrap_or("");
+            if let Some(local) = local_path(target) {
+                let got = {
+                    let buf = script_buf();
+                    read_local(local, buf)
+                };
+                if got > 0 {
+                    unsafe {
+                        SCRIPT_LEN = got.min(SCRIPT_BUF_LEN);
+                        RQ_STATE[ri] = RQ_READY;
+                    }
+                    continue;
+                }
+                unsafe {
+                    RQ_STATE[ri] = RQ_FAILED;
+                }
+                k::print("js: error script load failed");
+                continue;
+            }
+            let mut jar = [0u8; 512];
+            let jn = cookies::header(target, &mut jar);
+            let cookie = core::str::from_utf8(&jar[..jn]).unwrap_or("");
+            if k::fetch_async_ex(target, SCRIPT_TMP, cookie, HDR_TMP) {
+                unsafe {
+                    RQ_STATE[ri] = RQ_FETCHING;
+                    SCRIPT_OWNS_FETCH = true;
+                }
+                return ran;
+            }
+            unsafe {
+                RQ_STATE[ri] = RQ_FAILED;
+            }
+            k::print("js: error script load failed");
+        }
+    }
+
+    /// Body of an inline script node, when it has one.
+    fn inline_script_text(&self, node: u16) -> Option<Str> {
+        if (node as usize) >= self.dom.count {
+            return None;
+        }
+        let child = self.dom.nodes[node as usize].first;
+        if child == NIL || (child as usize) >= self.dom.count {
+            return None;
+        }
+        let txt = self.dom.nodes[child as usize].text;
+        if self.dom.text.bytes(txt).is_empty() {
+            None
+        } else {
+            Some(txt)
+        }
+    }
+
+    /// Fire `DOMContentLoaded` and compile inline `onclick` handlers, which is
+    /// only safe once every script on the page has run.
+    fn finalise_scripts(&mut self, body: u16) {
+        {
+            let mut io = JsIo {
+                dom: &mut self.dom,
+                parent: body,
+            };
+            js::fire_dom_content_loaded(&mut io);
+        }
+        // No script ran: clear arenas left over from the previous page.
+        if !unsafe { SCRIPT_RAN } {
             js::reset();
         }
         let nh = html::handlers().len();
@@ -1056,27 +1438,23 @@ fn sheet_log_num(line: &mut [u8; 64], at: &mut usize, mut v: u64) {
         }
         self.styles = crate::web::Styles::EMPTY;
         self.publish_state();
-        css::compute_window(
-            &self.dom,
-            &self.sheet,
-            &mut self.styles,
-            self.vp.width,
-            self.vp.height,
-        );
-        layout::build(
-            &self.dom,
-            &self.styles,
-            &self.images,
-            self.vp.width,
-            self.vp.height,
-            &mut self.frags,
-        );
-        if self.frags.height > MAX_DOC_HEIGHT {
-            self.frags.height = MAX_DOC_HEIGHT;
-        }
+        // Lay out in the *layout* viewport, not the device one, and scale
+        // afterwards exactly like `relayout` does: a page whose stylesheet
+        // arrives late (or fails) used to rebuild its boxes at 440 device px
+        // while the painter still scaled glyphs by the fit zoom, so a 340-px
+        // mobile layout painted 1.29x wide over its own boxes and inline runs
+        // collided ("223 pointsbyArqu"). One coordinate space, always.
+        let lw = if self.layout_w > 0 { self.layout_w as i32 } else { self.vp.width };
+        let lh = self.layout_h();
+        css::compute_window(&self.dom, &self.sheet, &mut self.styles, lw, lh);
+        layout::build(&self.dom, &self.styles, &self.images, lw, lh, &mut self.frags);
         imap_apply(&mut self.frags);
         bmap_apply(&mut self.frags);
         apply_bg_grads(&mut self.frags, &self.dom, &self.styles, &mut self.images);
+        self.scale_frags();
+        if self.frags.height > MAX_DOC_HEIGHT {
+            self.frags.height = MAX_DOC_HEIGHT;
+        }
         self.clamp_scroll();
     }
 
@@ -1086,22 +1464,21 @@ fn sheet_log_num(line: &mut [u8; 64], at: &mut usize, mut v: u64) {
     /// acquired its intrinsic size, and `<img>` without width/height attributes
     /// can only be sized once the decoder has looked at it.
     fn relayout_boxes(&mut self) {
-        layout::build(
-            &self.dom,
-            &self.styles,
-            &self.images,
-            self.vp.width,
-            self.vp.height,
-            &mut self.frags,
-        );
-        if self.frags.height > MAX_DOC_HEIGHT {
-            self.frags.height = MAX_DOC_HEIGHT;
-        }
+        // Same viewport rule as `recompute`: build in layout space, then scale
+        // into the window so rects and painted glyphs share one coordinate
+        // space even after a picture arrives mid-page.
+        let lw = if self.layout_w > 0 { self.layout_w as i32 } else { self.vp.width };
+        let lh = self.layout_h();
+        layout::build(&self.dom, &self.styles, &self.images, lw, lh, &mut self.frags);
         // The rebuilt fragments started out with no image keys; put back the
         // ones the map remembers instead of downloading everything again.
         imap_apply(&mut self.frags);
         bmap_apply(&mut self.frags);
         apply_bg_grads(&mut self.frags, &self.dom, &self.styles, &mut self.images);
+        self.scale_frags();
+        if self.frags.height > MAX_DOC_HEIGHT {
+            self.frags.height = MAX_DOC_HEIGHT;
+        }
         self.clamp_scroll();
     }
 
@@ -1127,6 +1504,24 @@ fn sheet_log_num(line: &mut [u8; 64], at: &mut usize, mut v: u64) {
     /// `Some(true)` means repaint, `Some(false)` means still busy, `None` means
     /// nothing is left to do.
     pub fn step_styles(&mut self) -> Option<bool> {
+        // External scripts run before further stylesheet work: each one can
+        // rewrite the document, and the cascade must see the final DOM. The
+        // shell already polls this every frame, so a script download never
+        // blocks the UI.
+        // fetch()/XHR work rides the same pump: one request in flight, and the
+        // callbacks run when the body arrives.
+        if self.pump_net() {
+            if self.vp.width > 0 && self.vp.height > 0 {
+                self.relayout(self.vp.width, self.vp.height);
+            }
+            return Some(true);
+        }
+        if self.pump_scripts() {
+            if self.vp.width > 0 && self.vp.height > 0 {
+                self.relayout(self.vp.width, self.vp.height);
+            }
+            return Some(true);
+        }
         // The queue position is already past the sheet that is in flight, so
         // the busy test has to come before the "anything left?" test.
         if !sheet_busy() {
@@ -4090,6 +4485,64 @@ pub extern "C" fn kimi_test_frag_stats() -> u64 {
     bg.min(255) | (bg_key.min(255) << 8) | (first.min(255) << 16)
 }
 
+/// Probe: text content of the current document's body, space separated. Lets a
+/// host harness assert what a script did without a screenshot. Text inside
+/// `<script>`/`<style>`/`<title>` is skipped, like the painter does.
+#[no_mangle]
+pub extern "C" fn kimi_test_body_text(out: *mut u8, cap: usize) -> u64 {
+    if out.is_null() || cap == 0 {
+        return 0;
+    }
+    let e = engine();
+    let body = e.dom.find(e.dom.root, Tag::Body);
+    let mut stack = [NIL; 256];
+    let mut sp = 0usize;
+    if body != NIL {
+        stack[0] = body;
+        sp = 1;
+    }
+    let mut w = 0usize;
+    while sp > 0 {
+        let n = stack[sp - 1];
+        if n == NIL {
+            sp -= 1;
+            continue;
+        }
+        let node = *e.dom.node(n);
+        stack[sp - 1] = node.next;
+        if node.is_text {
+            let mut skip = false;
+            if node.parent != NIL {
+                let pt = e.dom.node(node.parent).tag;
+                skip = matches!(pt, Tag::Script | Tag::Style | Tag::Title);
+            }
+            let b = e.dom.bytes(node.text);
+            if !skip && !b.is_empty() && w < cap {
+                if w > 0 {
+                    // SAFETY: `w < cap`, checked above.
+                    unsafe {
+                        *out.add(w) = b' ';
+                    }
+                    w += 1;
+                }
+                let mut i = 0usize;
+                while i < b.len() && w < cap {
+                    // SAFETY: `w < cap`, checked by the loop condition.
+                    unsafe {
+                        *out.add(w) = b[i];
+                    }
+                    w += 1;
+                    i += 1;
+                }
+            }
+        } else if node.first != NIL && sp < stack.len() {
+            stack[sp] = node.first;
+            sp += 1;
+        }
+    }
+    w as u64
+}
+
 /// TEMP probe: fragment boxes of the last loaded page, six words per fragment
 /// `(node, kind, x, y, w, h)`. Read-only; lets a host harness check the size a
 /// layout rule produced (e.g. a `flex: 1` column) without a screenshot.
@@ -4114,6 +4567,30 @@ pub extern "C" fn kimi_test_frag_boxes(out: *mut u64, cap: usize) -> u64 {
         }
         w += 6;
         n += 1;
+    }
+    n as u64
+}
+
+/// TEMP probe: the text fragment `idx` paints, copied as bytes into `out`.
+///
+/// Returns the byte length written (clamped to `cap`), or 0 when the index is
+/// out of range. Read-only: lets a host harness see whether a run's slice still
+/// carries the whitespace the layout reserved for it.
+#[no_mangle]
+pub extern "C" fn kimi_test_frag_text(idx: u64, out: *mut u8, cap: usize) -> u64 {
+    if out.is_null() {
+        return 0;
+    }
+    let e = engine();
+    let i = idx as usize;
+    if i >= e.frags.count {
+        return 0;
+    }
+    let s = e.dom.bytes(e.frags.items[i].text);
+    let n = s.len().min(cap);
+    // SAFETY: `out` has `cap` writable bytes and `n <= cap`.
+    unsafe {
+        core::ptr::copy_nonoverlapping(s.as_ptr(), out, n);
     }
     n as u64
 }
@@ -4859,6 +5336,62 @@ static mut CSS_BUF: [u8; CSS_BUF_LEN] = [0; CSS_BUF_LEN];
 fn css_buf() -> &'static mut [u8] {
     unsafe { &mut *core::ptr::addr_of_mut!(CSS_BUF) }
 }
+
+/// Bytes of an external script we are willing to buffer. One script is held at
+/// a time: a classic script must run before the next one is fetched, so there
+/// is never a second payload alive. 256 KiB covers the bundles on the sites we
+/// target and matches the stylesheet budget (the page source itself gets 2 MiB).
+pub const SCRIPT_BUF_LEN: usize = 262_144;
+/// Where an asynchronous script download lands before it is executed.
+pub const SCRIPT_TMP: &str = "/disk/tmp/web_script.js";
+/// Where a `fetch()`/`XMLHttpRequest` body lands before it is copied into the
+/// JS network buffer. One request is in flight at a time, so one path is
+/// enough.
+pub const FETCH_TMP: &str = "/disk/tmp/web_fetch.bin";
+/// At most this many external scripts per page. The rest are dropped with one
+/// log line; sixteen `<script src>` tags is already an unusually heavy page.
+pub const MAX_EXT_SCRIPTS: usize = 16;
+
+static mut SCRIPT_BUF: [u8; SCRIPT_BUF_LEN] = [0; SCRIPT_BUF_LEN];
+
+fn script_buf() -> &'static mut [u8] {
+    unsafe { &mut *core::ptr::addr_of_mut!(SCRIPT_BUF) }
+}
+
+/// One entry of a page's script order. Scripts execute in document order: an
+/// inline script that follows an external one waits for it, so a page whose
+/// bundle defines a global still sees that global.
+#[derive(Clone, Copy)]
+struct ScriptStep {
+    /// The `<script>` element, or NIL for the finalising step.
+    node: u16,
+    /// Index into the external-request table, or 0xFF for an inline script.
+    req: u8,
+}
+
+const SCRIPT_STEP_MAX: usize = 96;
+
+static mut STEPS: [ScriptStep; SCRIPT_STEP_MAX] = [ScriptStep {
+    node: NIL,
+    req: 0xFF,
+}; SCRIPT_STEP_MAX];
+static mut STEP_N: usize = 0;
+static mut STEP_POS: usize = 0;
+
+// External-request states. A request goes idle -> fetching -> ready/failed.
+const RQ_IDLE: u8 = 0;
+const RQ_FETCHING: u8 = 1;
+const RQ_READY: u8 = 2;
+const RQ_FAILED: u8 = 3;
+
+static mut RQ_STATE: [u8; MAX_EXT_SCRIPTS] = [RQ_IDLE; MAX_EXT_SCRIPTS];
+static mut RQ_N: usize = 0;
+/// True while the engine's single fetch slot is downloading a script.
+static mut SCRIPT_OWNS_FETCH: bool = false;
+static mut SCRIPT_LEN: usize = 0;
+/// Set for the first script executed on a page: its run clears the JS arenas.
+static mut SCRIPT_FRESH: bool = true;
+static mut SCRIPT_RAN: bool = false;
 
 // -- @import splicing -------------------------------------------------------
 
@@ -6841,21 +7374,6 @@ impl Engine {
         }
         count
     }
-}
-
-/// TEMP debug hook (remove before commit): the transition spec a node carries,
-/// packed as mask | ms << 8 | delay << 24 | ease << 40.
-#[no_mangle]
-pub extern "C" fn kimi_test_transition_debug(node: u64) -> u64 {
-    let e = engine();
-    if (node as usize) >= e.dom.count {
-        return 0;
-    }
-    let s = e.styles.get(node as u16);
-    (s.transition_mask as u64)
-        | ((s.transition_ms as u64) << 8)
-        | ((s.transition_delay as u64) << 24)
-        | ((s.transition_ease as u64) << 40)
 }
 
 /// Host test hook: reset the transition timeline (fresh scenario, same page).
