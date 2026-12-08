@@ -1,4 +1,4 @@
-//! A real slippy map — no browser, no webview.
+//! A real slippy map ??no browser, no webview.
 //!
 //! The screen is a Web-Mercator raster map built from standard OpenStreetMap
 //! tiles (`https://tile.openstreetmap.org/{z}/{x}/{y}.png`, 256x256, no key).
@@ -10,14 +10,14 @@
 //!
 //! Everything is static; there is no allocator in this OS. Byte cost:
 //!
-//! * `ENC` — 24 cached encoded tiles x 48 KiB = **1.125 MiB**. Only the encoded
+//! * `ENC` ??24 cached encoded tiles x 48 KiB = **1.125 MiB**. Only the encoded
 //!   PNG is kept in the cache; a decoded 256x256 RGBA tile is 256 KiB, so
 //!   keeping all 24 decoded would cost 6 MiB for no gain.
-//! * `DEC` — 16 decoded tiles x 256 KiB = **4 MiB**, a small ring used for
+//! * `DEC` ??16 decoded tiles x 256 KiB = **4 MiB**, a small ring used for
 //!   painting. A tile is decoded straight into its ring slot (no extra copy)
 //!   the first time it is needed and the least recently painted slot is
 //!   overwritten after that.
-//! * `STORE` — one `ImageStore` (16 MiB of BSS, the same arena the thumbnail
+//! * `STORE` ??one `ImageStore` (16 MiB of BSS, the same arena the thumbnail
 //!   loader keeps; pages are only touched while a decode runs) used as decode
 //!   scratch.
 //! * `MapApp` itself is a few hundred bytes; the download bookkeeping and the
@@ -34,9 +34,9 @@
 //! Tile policy (OSM's Tile Usage Policy): a descriptive User-Agent is
 //! required. The current `libkimi` fetch syscall has no request-header field
 //! for it (only cookies and a response capture), so the UA has to be set by
-//! the host fetch layer; everything this module can control — no bulk
+//! the host fetch layer; everything this module can control ??no bulk
 //! scraping, at most a handful of requests in flight, a small cache and a
-//! per-tile retry backoff — is implemented here.
+//! per-tile retry backoff ??is implemented here.
 
 #![allow(static_mut_refs)]
 
@@ -65,6 +65,13 @@ const TILE_PX: usize = (TILE as usize) * (TILE as usize);
 /// host never clears the done/error state, so it must not be read as "owned").
 const SLOTS: usize = 4;
 const SLOT_ORDER: [usize; SLOTS] = [3, 2, 1, 0];
+/// How long a download may take before its slot is considered wedged. This is
+/// wall-clock seconds on purpose: the shell repaints the map as fast as it can
+/// while `busy()` is true (thousands of polls a second), so a patience counted
+/// in polls would expire in a few milliseconds and restart the transfer before
+/// it could ever finish ??which then kept `busy()` true forever.
+const DL_TIMEOUT_S: u64 = 20;
+/// Fallback patience when the host clock is unavailable (headless harness).
 const DL_PATIENCE: u16 = 300;
 const RETRY_BASE: u16 = 40;
 const RETRY_MAX: u16 = 480;
@@ -72,8 +79,8 @@ const RETRY_MAX: u16 = 480;
 const START_PER_POLL: usize = 2;
 /// Decodes per frame.
 const DECODE_PER_FRAME: usize = 2;
-/// After this many failures a tile stops asking for repaints (backoff still
-/// applies if the user pans back to it).
+/// After this many failures a tile stops asking for repaints and stops being
+/// requested at all, so a tile that cannot be stored cannot hammer the server.
 const MAX_FAILS: u8 = 4;
 /// Double-tap window, wall clock (the shell repaints on demand).
 const DOUBLE_TAP_MS: u64 = 300;
@@ -112,10 +119,12 @@ struct Dl {
     key: u64,
     slot: usize,
     waited: u16,
+    /// Epoch seconds when the transfer started (0 = clock unavailable).
+    started: u64,
     active: bool,
 }
 
-const IDLE_DL: Dl = Dl { key: 0, slot: 0, waited: 0, active: false };
+const IDLE_DL: Dl = Dl { key: 0, slot: 0, waited: 0, started: 0, active: false };
 
 static mut DL: [Dl; SLOTS] = [IDLE_DL; SLOTS];
 
@@ -126,7 +135,7 @@ fn slot_running(state: u64) -> bool {
     state == 1
 }
 
-/// Decode scratch. 16 MiB of BSS, exactly like `hub::thumbs` — pages are only
+/// Decode scratch. 16 MiB of BSS, exactly like `hub::thumbs` ??pages are only
 /// touched while a tile decode runs and the store is cleared afterwards.
 static mut STORE: ImageStore = ImageStore::EMPTY;
 /// Decoded tiles, keyed by [`tile_key`]; `key == 0` means the slot is unused.
@@ -440,6 +449,12 @@ fn cache_slot(key: u64) -> Option<usize> {
     }
 }
 
+/// Should a tile be put in the request queue this poll? Kept as a plain
+/// function so the "no request storm" rules are testable without a network.
+fn wants_tile(have: bool, inflight: bool, retry: u16, fails: u8) -> bool {
+    !have && !inflight && retry == 0 && fails < MAX_FAILS
+}
+
 /// Reserve a cache slot: the LRU one that is not currently downloading.
 fn cache_victim() -> usize {
     unsafe {
@@ -667,8 +682,8 @@ impl MapApp {
                     return;
                 }
                 // Count failures so a tile that will never decode stops asking
-                // for frames. Anything else — not fetched, fetched, or cached
-                // but not yet in the paint ring — means the painter still owes
+                // for frames. Anything else ??not fetched, fetched, or cached
+                // but not yet in the paint ring ??means the painter still owes
                 // this tile a real image.
                 let mut fails = 0u8;
                 for i in 0..CACHE {
@@ -825,6 +840,7 @@ impl MapApp {
 
     fn drive_downloads(&mut self) {
         unsafe {
+            let now = k::local_time().map(|f| f[0]).unwrap_or(0);
             for s in 0..SLOTS {
                 if !DL[s].active {
                     continue;
@@ -837,7 +853,16 @@ impl MapApp {
                 let valid = k::fetch_progress_slot(host_slot as u64, &mut out);
                 DL[s].waited += 1;
                 let done = valid && out[2] == 2;
-                let failed = (valid && out[2] == 3) || DL[s].waited > DL_PATIENCE;
+                // Time-based patience when the clock works, poll-based only as
+                // a fallback: the repaint loop can run thousands of polls per
+                // second, and a poll-count patience restarts a transfer long
+                // before the host had a chance to write one byte.
+                let stale = if now != 0 && DL[s].started != 0 {
+                    now.saturating_sub(DL[s].started) > DL_TIMEOUT_S
+                } else {
+                    DL[s].waited > DL_PATIENCE
+                };
+                let failed = (valid && out[2] == 3) || stale;
                 if !done && !failed {
                     continue;
                 }
@@ -947,7 +972,19 @@ impl MapApp {
                     }
                     r
                 };
-                if !have && !inflight && retry == 0 {
+                let fails = {
+                    let mut f = 0u8;
+                    for i in 0..CACHE {
+                        if META[i].key == key {
+                            f = META[i].fails;
+                        }
+                    }
+                    f
+                };
+                // Give up after the retry budget: a tile that cannot be
+                // stored must not be requested forever (the shell would spin at
+                // 100 % and hammer the tile server).
+                if wants_tile(have, inflight, retry, fails) {
                     wanted[n_wanted] = (key, 0);
                     n_wanted += 1;
                 }
@@ -992,6 +1029,7 @@ impl MapApp {
                         key,
                         slot: s,
                         waited: 0,
+                        started: k::local_time().map(|f| f[0]).unwrap_or(0),
                         active: true,
                     };
                     started += 1;
@@ -1381,7 +1419,7 @@ mod probe {
     }
 
     /// Build an 8-bit RGBA 256x256 PNG using stored (uncompressed) deflate
-    /// blocks — no compressor needed, and the decoder never has to inflate.
+    /// blocks ??no compressor needed, and the decoder never has to inflate.
     fn build_png() -> usize {
         let buf = unsafe { &mut *core::ptr::addr_of_mut!(PNG) };
         buf[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
@@ -1446,7 +1484,7 @@ mod probe {
     /// Build a small 16x16 RGBA PNG (stored deflate) for the "fetched tile
     /// reaches the ring" check. `decode_downsampled` scales it up to 256x256,
     /// and at ~1 KiB it fits the encoded-tile cache slot that a real 256x256
-    /// stored-deflate PNG (256 KiB) cannot — the cache only accepts 48 KiB.
+    /// stored-deflate PNG (256 KiB) cannot ??the cache only accepts 48 KiB.
     fn build_png_small() -> usize {
         const S: usize = 16;
         let buf = unsafe { &mut *core::ptr::addr_of_mut!(PNG) };
@@ -1621,7 +1659,7 @@ mod probe {
         if url == "https://tile.openstreetmap.org/14/13489/6208.png" {
             bits |= 64;
         }
-        // (d) tap → pin round-trip: pin the view centre, then check the stored
+        // (d) tap ??pin round-trip: pin the view centre, then check the stored
         // coordinate matches the centre again.
         let mut m = MapApp::new();
         m.area = (0, 0, 480, 800);
@@ -1654,7 +1692,7 @@ mod probe {
     /// the right place, and `busy` reporting work that is still owed.
     #[no_mangle]
     pub extern "C" fn kimi_test_map_bugs() -> u64 {
-        let mut ok = [false; 14];
+        let mut ok = [false; 15];
         let area = (0i64, 96i64, 480i64, 704i64);
         let mut app = MapApp::new();
         app.set_location(515_074_000, -1_278_000);
@@ -1835,6 +1873,19 @@ mod probe {
         //     the view blank at every zoom level. Only 1 (running) may block.
         ok[13] = !slot_running(0) && !slot_running(2) && !slot_running(3) && slot_running(1);
 
+        // 15. No request storm: a tile that already failed `MAX_FAILS` times
+        //     must be dropped from the queue, and a tile with backoff pending
+        //     must wait. Without this, one unstorable tile was re-requested
+        //     thousands of times (750 `fetchAsyncEx` lines for a single URL on
+        //     the device) and kept the shell at 100 % CPU. The patience for a
+        //     wedged slot is also wall clock now, not poll count, because the
+        //     repaint loop can run thousands of polls a second.
+        ok[14] = wants_tile(false, false, 0, 0)
+            && !wants_tile(false, false, 0, MAX_FAILS)
+            && !wants_tile(false, false, DL_PATIENCE, 0)
+            && !wants_tile(true, false, 0, 0)
+            && !wants_tile(false, true, 0, 0);
+
         let mut passed = 0u64;
         let mut bits = 0u64;
         for (i, good) in ok.iter().enumerate() {
@@ -1844,7 +1895,7 @@ mod probe {
             }
         }
         unsafe {
-            INFO[0] = 14;
+            INFO[0] = 15;
             INFO[1] = passed;
             INFO[2] = app.zoom() as u64;
             INFO[3] = app.center().0 as u64;
