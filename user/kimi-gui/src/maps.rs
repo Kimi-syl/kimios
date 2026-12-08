@@ -662,9 +662,19 @@ const ZOOM_ANIM_FRAMES: u8 = 8;
 /// the fingers so the zoom reads as continuous.
 const PINCH_STEP_PCT: i32 = 25;
 /// Frames without a pinch event after which the pinch scale relaxes to 1.0.
-const PINCH_IDLE_FRAMES: u32 = 20;
+/// A finger lift ends a pinch once no pinch event has arrived for this long
+/// (wall clock; the host stops sending them when the second finger lifts).
+const PINCH_SETTLE_MS: u64 = 200;
+/// A gap longer than this in wall clock ends a pinch gesture. Frame counting
+/// cannot do that job: the zoom animation keeps the repaint loop running at
+/// hundreds of frames a second, so a finger held still would look like a new
+/// gesture between any two events and each event would apply its steps again.
+const PINCH_GESTURE_MS: u64 = 250;
 /// Frames the recentre chip glides the view back to the fix over.
 const GLIDE_FRAMES: u8 = 10;
+/// Frames the pinch settle eases over after the fingers lift.
+const SCALE_SETTLE_FRAMES: u8 = 4;
+
 
 /// A recentre animation: the view eases from the current centre to the
 /// fix/pin instead of jumping.
@@ -718,16 +728,22 @@ pub struct MapApp {
     scale_t: u8,
     scale_len: u8,
     scale_anchor: (i64, i64),
-    /// Pinch accumulation in percent inside one integer zoom step, and the
-    /// frame on which the gesture last moved (0 = no pinch yet).
+    /// Pinch accumulation in percent inside one integer zoom step and the
+    /// number of zoom steps already applied within the current gesture (the
+    /// host reports the cumulative scale change since the fingers went down,
+    /// so steps are applied against that total, never re-accumulated).
     pinch_acc: i32,
-    pinch_last: u32,
+    pinch_applied: i32,
     /// Recentre glide from the current centre to the fix/pin.
     glide: Option<Glide>,
     /// Last tap, for double-tap detection: wall clock (ms) because the shell
     /// repaints on demand, so frame counts are not a reliable time base.
     tap_ms: u64,
     tap_pos: (i64, i64),
+    /// Wall clock of the last pinch event. The host synthesises a single-finger
+    /// click at the lift point when a pinch ends, so taps that arrive inside
+    /// `DOUBLE_TAP_MS` of a pinch belong to the gesture and must be dropped.
+    pinch_ms: u64,
     /// `true` once a tile load has been attempted, so `busy` can stop asking
     /// for repaints when the network is simply unavailable.
     had_activity: bool,
@@ -763,10 +779,11 @@ impl MapApp {
             scale_len: 0,
             scale_anchor: (0, 0),
             pinch_acc: 0,
-            pinch_last: 0,
+            pinch_applied: 0,
             glide: None,
             tap_ms: 0,
             tap_pos: (0, 0),
+            pinch_ms: 0,
             had_activity: false,
         };
         app.set_center_latlon(app.lat7, app.lon7);
@@ -847,21 +864,39 @@ impl MapApp {
         self.scale_len = ZOOM_ANIM_FRAMES;
         self.scale_anchor = anchor;
         self.pinch_acc = 0;
-        self.pinch_last = 0;
+        self.pinch_applied = 0;
+        self.pinch_ms = 0;
         self.vx = 0.0;
         self.vy = 0.0;
     }
 
-    /// Two-finger pinch step from the host shell. `delta_pct` is the scale
-    /// change since the previous event in percent, `(cx, cy)` the midpoint of
-    /// the fingers on screen. Each accumulated ±25 % changes one integer zoom
-    /// level; the remainder keeps the current tile layer scaled around the
-    /// fingers, so a pinch animates under the gesture instead of snapping.
+    /// Two-finger pinch step from the host shell. `delta_pct` is the **total**
+    /// scale change since the fingers went down (the shell divides the current
+    /// finger spread by the spread at the start of the gesture and scales it by
+    /// 100, then passes that on every event), and `(cx, cy)` is the midpoint of
+    /// the fingers on screen.
+    ///
+    /// Because the input is cumulative, this must not accumulate it again: the
+    /// number of whole steps owed by the gesture is `delta_pct / 25`, and only
+    /// the *difference* from the steps already applied becomes a zoom step.
+    /// The leftover percent keeps the current tile layer scaled around the
+    /// fingers, so the map animates under the gesture instead of snapping.
     pub fn pinch(&mut self, delta_pct: i64, cx: i64, cy: i64) {
         let (ax, ay, aw, ah) = self.area;
         if aw <= 0 || ah <= 0 {
             return;
         }
+        let now = k::uptime_ms();
+        // A real pause in the event stream ends the gesture, so the next one
+        // starts counting from zero. This is wall clock, not frame count: the
+        // zoom animation saturates the repaint loop, and frames must not be
+        // mistaken for gesture progress. Decide this before stamping `now`, or
+        // the gap is always zero and a fresh gesture inherits the old count
+        // (which made a new spread start by zooming *out*).
+        if self.pinch_ms == 0 || now.saturating_sub(self.pinch_ms) > PINCH_GESTURE_MS {
+            self.pinch_applied = 0;
+        }
+        self.pinch_ms = now;
         // Clamp the midpoint into the map so a finger drifting over the chrome
         // cannot scale from outside the view.
         let px = cx.clamp(ax, ax + aw - 1);
@@ -869,39 +904,37 @@ impl MapApp {
         self.scale_anchor = (px, py);
         self.scale_t = 0;
         self.scale_len = 0;
-        self.pinch_last = self.frame.max(1);
-        let d = delta_pct.clamp(-200, 200) as i32;
-        self.pinch_acc = (self.pinch_acc + d).clamp(-200, 200);
-        while self.pinch_acc >= PINCH_STEP_PCT {
-            let rem = self.pinch_acc - PINCH_STEP_PCT;
-            self.zoom_at(self.zoom + 1, (px, py));
+        let d = delta_pct.clamp(-600, 600) as i32;
+        let want = d / PINCH_STEP_PCT;
+        let mut applied = self.pinch_applied;
+        while applied < want {
+            self.zoom_at(self.zoom.saturating_add(1), (px, py));
+            applied += 1;
             // zoom_at resets the pinch bookkeeping; the gesture continues and
             // the residual delta keeps the layer scaled under the fingers.
-            self.pinch_acc = rem;
-            self.pinch_last = self.frame.max(1);
             self.scale_t = 0;
             self.scale_len = 0;
             self.scale_anchor = (px, py);
         }
-        while self.pinch_acc <= -PINCH_STEP_PCT {
-            let rem = self.pinch_acc + PINCH_STEP_PCT;
-            self.zoom_at(self.zoom - 1, (px, py));
-            self.pinch_acc = rem;
-            self.pinch_last = self.frame.max(1);
+        while applied > want {
+            self.zoom_at(self.zoom.saturating_sub(1), (px, py));
+            applied -= 1;
             self.scale_t = 0;
             self.scale_len = 0;
             self.scale_anchor = (px, py);
         }
+        // `zoom_at` ends the gesture bookkeeping; a step is still part of the
+        // same gesture, so stamp it after the loop and keep the step count.
+        self.pinch_ms = now;
+        self.pinch_applied = applied;
+        self.pinch_acc = (d - applied * PINCH_STEP_PCT).clamp(-24, 24);
     }
 
     /// True while the pinch layer is still scaled away from 1.0.
     fn pinch_active(&self) -> bool {
-        let since = if self.frame >= self.pinch_last {
-            self.frame - self.pinch_last
-        } else {
-            0
-        };
-        self.pinch_last != 0 && since < PINCH_IDLE_FRAMES && self.pinch_acc != 0
+        self.pinch_ms != 0
+            && self.pinch_acc != 0
+            && k::uptime_ms().saturating_sub(self.pinch_ms) < PINCH_SETTLE_MS
     }
 
     /// Render scale and the point it is applied around. 1.0 = no scaling.
@@ -1135,6 +1168,16 @@ impl MapApp {
             if self.scale_t > self.scale_len {
                 self.scale_t = 0;
             }
+        }
+        // The fingers lifted: ease the residual pinch scale back to 1.0 so the
+        // layer settles under the last frame instead of snapping.
+        if self.pinch_acc != 0 && !self.pinch_active() && self.scale_t == 0 {
+            self.scale_from = 1.0 + self.pinch_acc as f64 / 100.0;
+            self.pinch_acc = 0;
+            self.pinch_applied = 0;
+            self.pinch_ms = 0;
+            self.scale_t = 1;
+            self.scale_len = 4;
         }
         unsafe {
             for i in 0..CACHE {
@@ -1555,7 +1598,7 @@ impl MapApp {
         let pad = 4;
         // Sits just above the shell's centre-coordinate chip, which is painted
         // after the app and would otherwise cover the credits.
-        let axr = ax + aw - tw - pad * 2 - 6;
+        let axr = ax + aw - tw - pad * 2 - 44;
         Self::panel(screen, axr, ay + ah - 54, tw + pad * 2, 14, 4);
         screen.text(axr + pad, ay + ah - 52, attr, 1, theme::MUTED());
     }
@@ -1668,6 +1711,13 @@ impl MapApp {
             return;
         }
         let now = k::uptime_ms();
+        // The shell turns the end of a pinch into a click at the lift point.
+        // That is not a tap: a pinch must not drop a pin or arm a double tap.
+        if self.pinch_ms != 0 && now.saturating_sub(self.pinch_ms) < DOUBLE_TAP_MS + 100 {
+            self.pinch_ms = 0;
+            self.tap_ms = 0;
+            return;
+        }
         let double = self.tap_ms != 0
             && now.saturating_sub(self.tap_ms) < DOUBLE_TAP_MS
             && (x - self.tap_pos.0).abs() < 28
@@ -1702,7 +1752,8 @@ impl MapApp {
         self.tap_ms = 0;
         // A drag also ends any pinch scaling: the fingers are panning now.
         self.pinch_acc = 0;
-        self.pinch_last = 0;
+        self.pinch_applied = 0;
+        self.pinch_ms = 0;
     }
 }
 
@@ -2134,7 +2185,7 @@ mod probe {
     /// the right place, and `busy` reporting work that is still owed.
     #[no_mangle]
     pub extern "C" fn kimi_test_map_bugs() -> u64 {
-        let mut ok = [false; 21];
+        let mut ok = [false; 25];
         let area = (0i64, 96i64, 480i64, 704i64);
         let mut app = MapApp::new();
         app.set_location(515_074_000, -1_278_000);
@@ -2406,6 +2457,79 @@ mod probe {
             && (gc.0 - 374_220_000).abs() < 1000
             && (gc.1 + 1_220_841_000).abs() < 1000;
 
+        // 22. Residual pinch scale settles back to 1.0 instead of snapping.
+        let mut st = MapApp::new();
+        st.set_location(515_074_000, -1_278_000);
+        st.draw(&screen, area);
+        st.pinch(30, cx, cy);
+        let mid = st.render_scale().0;
+        // The settle is wall-clock driven: let the finger-lift window pass.
+        let t0 = k::uptime_ms();
+        while k::uptime_ms().saturating_sub(t0) < PINCH_SETTLE_MS + 40 {
+            core::hint::spin_loop();
+        }
+        let mut saw_anim = false;
+        for _ in 0..(SCALE_SETTLE_FRAMES as u32 + 2) {
+            st.poll();
+            let sv = st.render_scale().0;
+            if sv > 1.0 && sv < mid {
+                saw_anim = true;
+            }
+        }
+        ok[21] = mid > 1.0 && saw_anim && (st.render_scale().0 - 1.0).abs() < 1e-9;
+
+        // 23. The shell reports the *cumulative* scale change since the fingers
+        //     went down (`(dist/start - 1) * 100` on every event), so a gesture
+        //     that grows 10 %, 20 %, 25 %, 60 % owes two zoom steps in total —
+        //     not one per event. Re-accumulating it turned a single spread into
+        //     six levels on the device.
+        let mut cum = MapApp::new();
+        cum.set_location(515_074_000, -1_278_000);
+        cum.draw(&screen, area);
+        let cz0 = cum.zoom();
+        cum.pinch(10, cx, cy);
+        let s10 = cum.render_scale().0;
+        cum.pinch(20, cx, cy);
+        let s20 = cum.render_scale().0;
+        cum.pinch(25, cx, cy);
+        let z25 = cum.zoom();
+        cum.pinch(60, cx, cy);
+        let s60 = cum.render_scale().0;
+        ok[22] = z25 == cz0 + 1
+            && cum.zoom() == cz0 + 2
+            && s10 > 1.05
+            && s20 > 1.15
+            && s60 > 1.05
+            && s60 < 1.15;
+
+        // 24. The shell synthesises a click where the first finger lifts, so a
+        //     pinch would otherwise drop a pin (or arm a double tap) as it ends.
+        //     A tap right after a pinch must be swallowed.
+        let mut pt = MapApp::new();
+        pt.set_location(515_074_000, -1_278_000);
+        pt.draw(&screen, area);
+        pt.pinch(30, cx, cy);
+        let zt = pt.zoom();
+        pt.tap((cx, cy));
+        ok[23] = pt.pin.is_none() && pt.zoom() == zt && pt.tap_ms == 0;
+
+        // 25. Zoom animation frames do not start a new gesture. The old code
+        //     counted frames since the last pinch event, so with the animation
+        //     loop running the step count reset between events and every event
+        //     applied its steps again — one spread went five levels on device.
+        let mut fr = MapApp::new();
+        fr.set_location(515_074_000, -1_278_000);
+        fr.draw(&screen, area);
+        let fz = fr.zoom();
+        fr.pinch(30, cx, cy);
+        for _ in 0..(ZOOM_ANIM_FRAMES as u32 + 30) {
+            fr.poll();
+        }
+        fr.pinch(30, cx, cy);
+        let same = fr.zoom();
+        fr.pinch(60, cx, cy);
+        ok[24] = same == fz + 1 && fr.zoom() == fz + 2;
+
         let mut passed = 0u64;
         let mut bits = 0u64;
         for (i, good) in ok.iter().enumerate() {
@@ -2415,7 +2539,7 @@ mod probe {
             }
         }
         unsafe {
-            INFO[0] = 21;
+            INFO[0] = 25;
             INFO[1] = passed;
             INFO[2] = app.zoom() as u64;
             INFO[3] = app.center().0 as u64;

@@ -1,6 +1,6 @@
 // Host harness for the Maps *interaction* regressions found on the device.
 //
-// Checks the fifteen behaviours behind `maps::probe::kimi_test_map_bugs`:
+// Checks the twenty-five behaviours behind `maps::probe::kimi_test_map_bugs`:
 //   1  double tap zooms in by one level
 //   2  two far-apart taps are not a double tap
 //   3  a drag between taps cancels the armed tap
@@ -25,11 +25,12 @@
 //     -lpthread -lm -static
 //   qemu-aarch64-static $HOME/harness-out/map_bugs
 //
-// Expected: `[map_bugs] checks=21 passed=21`, `HARNESS_EXIT=0`.
+// Expected: `[map_bugs] checks=25 passed=25`, `HARNESS_EXIT=0`.
 
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <time.h>
 
 extern uint64_t kimi_test_map_bugs(void);
 extern uint64_t kimi_test_map_bugs_info(uint64_t *out, uint64_t cap);
@@ -53,6 +54,14 @@ uint64_t kimi_host_syscall(uint64_t n, uint64_t a, uint64_t b, uint64_t c,
     if (n == 2) {
         exit((int)a);
     }
+    // SYS_UPTIME (20): the guest's wall-clock gestures (pinch settle, double
+    // tap) need a clock that actually advances. A frozen -1 made
+    // `pinch_active()` true forever, so the settle spin loop never ended.
+    if (n == 20) {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+    }
     (void)a;
     return (uint64_t)-1;
 }
@@ -68,8 +77,8 @@ int main(void) {
            (unsigned long long)info[0], (unsigned long long)info[1],
            (unsigned long long)info[2], (long long)info[3], (long long)info[4],
            (long long)info[5]);
-    printf("[map_bugs] bits=0x%llx (want 0x1fffff)\n", (unsigned long long)bits);
-    int ok = info[0] == 21 && info[1] == 21 && (bits & 0x1fffff) == 0x1fffff;
+    printf("[map_bugs] bits=0x%llx (want 0x1ffffff)\n", (unsigned long long)bits);
+    int ok = info[0] == 25 && info[1] == 25 && (bits & 0x1ffffff) == 0x1ffffff;
     printf("HARNESS_EXIT=%d\n", ok ? 0 : 1);
     return ok ? 0 : 1;
 }

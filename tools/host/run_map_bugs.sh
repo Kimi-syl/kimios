@@ -4,7 +4,7 @@
 # (double tap, tap arming/cancel, recentre following the OS fix, edge taps,
 # and `busy` reporting owed work).
 #
-# Expected: `[map_bugs] checks=21 passed=21`, `HARNESS_EXIT=0`. The runner is
+# Expected: `[map_bugs] checks=25 passed=25`, `HARNESS_EXIT=0`. The runner is
 set -e
 REPO=/mnt/c/Users/Siu/Documents/kimios
 SCRATCH=$HOME/kimios-m/use
