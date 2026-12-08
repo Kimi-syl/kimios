@@ -3912,6 +3912,7 @@ pub fn key(apps: &mut Apps, app: AppKind, code: u16, shift: bool) -> bool {
                 return true;
             }
             // Line editor: type a command, Enter executes it via the loader.
+
             match code {
                 28 => { terminal_run(apps); true }
                 _ => match key_event(code, shift) {
@@ -5245,8 +5246,21 @@ fn draw_terminal(screen: &Screen, terminal: &Terminal, osk: bool) {
     let vt = &terminal.vt;
     let cw = TERM_CELL_W;
     let chh = TERM_CELL_H;
+    // The grid is taller than the space left above the keyboard, so only the
+    // bottom rows are drawn: the cursor row and the input line must stay
+    // visible while typing.
+    let limit = if osk { 440 } else { screen.height() - 30 };
+    let room = ((limit - TERM_Y0 - 44) / chh).max(4);
+    let visible = room.min(crate::vt::ROWS as i64);
+    // Follow the cursor instead of pinning the window to the bottom: an empty
+    // screen has its output at the top, and the input line stays just below.
+    let last = ((vt.cy as i64) + 1).max(visible).min(crate::vt::ROWS as i64);
+    let first = last - visible;
     for row in 0..crate::vt::ROWS {
-        let y = TERM_Y0 + row as i64 * chh;
+        if (row as i64) < first {
+            continue;
+        }
+        let y = TERM_Y0 + (row as i64 - first) * chh;
         let mut x = 0usize;
         while x < crate::vt::COLS {
             let c = vt.cells[row][x];
@@ -5285,12 +5299,12 @@ fn draw_terminal(screen: &Screen, terminal: &Terminal, osk: bool) {
         }
     }
     // Cursor (underline block).
-    if vt.cursor_visible && vt.cy < crate::vt::ROWS && vt.cx < crate::vt::COLS {
+    if vt.cursor_visible && (vt.cy as i64) >= first && vt.cy < crate::vt::ROWS && vt.cx < crate::vt::COLS {
         let cx = TERM_X0 + vt.cx as i64 * cw;
-        let cy = TERM_Y0 + vt.cy as i64 * chh;
+        let cy = TERM_Y0 + (vt.cy as i64 - first) * chh;
         screen.fill(cx, cy + chh - 2, cw, 2, GREEN());
     }
-    let iy = TERM_Y0 + crate::vt::ROWS as i64 * chh;
+    let iy = TERM_Y0 + visible * chh;
     if terminal.tui {
         // TUI running under the PTY: control strip instead of an input line.
         let labels = ["ESC", "TAB", "^C", "<", "^", "v", ">"];

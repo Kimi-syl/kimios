@@ -4297,9 +4297,8 @@ fn draw_slot_icon(screen: &Screen, ui: &Ui, slot: Slot, cx: i64, cy: i64, size: 
                 draw_glyph(screen, folder.members[m], gx, gy, size * 2 / 5, TEXT());
             }
         }
-        Slot::Empty => {
-            screen.ring(cx, cy, size / 3, 2, OUTLINE());
-        }
+        // An empty grid slot draws nothing; a lone ring read as a stray icon.
+        Slot::Empty => {}
     }
 }
 
