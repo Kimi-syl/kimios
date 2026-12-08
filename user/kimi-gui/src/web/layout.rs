@@ -993,6 +993,17 @@ struct Flow<'a> {
     /// it. Every new line starts from these (see `begin_line`).
     base_x: i32,
     base_right: i32,
+    /// Inline-blocks on the line being built that asked for
+    /// `vertical-align: middle|bottom`. Their fragments are emitted at the line
+    /// top (the top case), so once the line height is known `emit_line` shifts
+    /// the recorded range down by half or all of the leftover. Kept small on
+    /// purpose: more than a handful of such boxes on one line falls back to
+    /// the top case.
+    va_n: u8,
+    va_start: [u16; 8],
+    va_end: [u16; 8],
+    va_h: [i32; 8],
+    va_kind: [u8; 8],
 }
 
 impl<'a> Flow<'a> {
@@ -1028,6 +1039,11 @@ impl<'a> Flow<'a> {
             float_bottom: 0,
             base_x: x,
             base_right: right,
+            va_n: 0,
+            va_start: [0; 8],
+            va_end: [0; 8],
+            va_h: [0; 8],
+            va_kind: [0; 8],
         }
     }
 
@@ -1275,6 +1291,7 @@ impl<'a> Flow<'a> {
                 WIDTH_FIXED = node;
             }
         }
+        let va_from = self.frags.count;
         let bh = layout_block(
             dom,
             styles,
@@ -1295,10 +1312,23 @@ impl<'a> Flow<'a> {
         unsafe {
             WIDTH_FIXED = NIL;
         }
+        let outer = bh.saturating_add(mt).saturating_add(mb);
+        if st.valign_kw >= 2 && st.valign_kw <= 3 && self.va_n < self.va_start.len() as u8
+        {
+            // `vertical-align: middle|bottom` on an inline-level box: the box
+            // sits at the line top for now (top case) and `emit_line` moves it
+            // once the line height is final.
+            let k = self.va_n as usize;
+            self.va_start[k] = va_from.min(self.frags.count) as u16;
+            self.va_end[k] = self.frags.count as u16;
+            self.va_h[k] = outer;
+            self.va_kind[k] = st.valign_kw;
+            self.va_n += 1;
+        }
         self.line.pen = bx.saturating_add(box_w).saturating_add(mr);
         self.line.last = self.line.pen;
         self.line.any = true;
-        self.line.h = self.line.h.max(bh.saturating_add(mt).saturating_add(mb));
+        self.line.h = self.line.h.max(outer);
         self.wrap_reset();
         self.last_ch = ' ';
     }
@@ -1478,13 +1508,17 @@ impl<'a> Flow<'a> {
         }
         let avail = (self.line.right - self.line.x).max(0);
         let mut off = 0i32;
-        if n > 0 && used < avail {
+        if n > 0 {
+            // A browser keeps the alignment edge fixed even when a line is
+            // wider than its box (`white-space: nowrap` in a narrow cell): a
+            // right-aligned run overflows to the LEFT, so the offset may be
+            // negative. Clamping it at 0 made such a label spill to the right
+            // into the neighbouring cell (Wikipedia navbox group labels).
             off = match self.align {
                 Align::Center => (avail - used) / 2,
                 Align::Right => avail - used,
                 _ => 0,
-            }
-            .max(0);
+            };
         }
         let y = self.y;
         let mut i = 0usize;
@@ -1599,6 +1633,29 @@ impl<'a> Flow<'a> {
             i = j;
         }
         self.emitted = true;
+        // `vertical-align: middle|bottom` on inline-level boxes: the fragments
+        // were emitted at the line top, so move each recorded range down by the
+        // leftover inside the finished line box (middle = half, bottom = all).
+        let mut k = 0usize;
+        while k < self.va_n as usize && k < self.va_start.len() {
+            let top = self.va_start[k] as usize;
+            let end = (self.va_end[k] as usize).min(self.frags.count);
+            let dy = if self.va_kind[k] == 2 {
+                (h - self.va_h[k]) / 2
+            } else {
+                h - self.va_h[k]
+            };
+            if dy > 0 {
+                let mut j = top;
+                while j < end {
+                    let f = &mut self.frags.items[j];
+                    f.rect.y = f.rect.y.saturating_add(dy);
+                    j += 1;
+                }
+            }
+            k += 1;
+        }
+        self.va_n = 0;
         self.y = self.y.saturating_add(h);
         self.begin_line();
         self.last_ch = ' ';
@@ -3811,11 +3868,25 @@ fn measure_leaf(dom: &Dom, styles: &Styles, node: u16, m: &mut Measure) {
             }
             i += adv;
             if matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0c') {
-                m.break_word();
-                m.line = m
-                    .line
-                    .saturating_add(adv_64(' ', size))
-                    .min(MEASURE_CAP);
+                // Break opportunities follow `white-space`: `nowrap` has none at
+                // all (the whole run is one word for min-content sizing), `pre`
+                // breaks only at newlines (the run to the newline is one word),
+                // and normal/pre-wrap break at every whitespace character.
+                let adv_space = adv_64(' ', size);
+                let nowrap = st.white == WhiteSpace::NoWrap;
+                let pre = st.white == WhiteSpace::Pre;
+                if pre && ch == '\n' {
+                    m.break_word();
+                    m.break_line();
+                    continue;
+                }
+                if !nowrap && !pre {
+                    m.break_word();
+                }
+                m.line = m.line.saturating_add(adv_space).min(MEASURE_CAP);
+                if nowrap || pre {
+                    m.word = m.word.saturating_add(adv_space).min(MEASURE_CAP);
+                }
             } else {
                 let w = adv_64(ch, size);
                 m.line = m.line.saturating_add(w).min(MEASURE_CAP);
@@ -4217,9 +4288,9 @@ fn solve_columns(
             if w > d {
                 d = w;
             }
-            if w > mn {
-                mn = w.min(d);
-            }
+            // A percentage is a share of the table width, not a hard floor:
+            // a 100% cell next to a nowrap label must give way to the label's
+            // min-content width instead of squeezing it out of its own box.
         }
         des[c] = d;
         mins[c] = mn.min(d);
