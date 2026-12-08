@@ -12,6 +12,9 @@ $ndk  = "$sdk\ndk\26.1.10909125\toolchains\llvm\prebuilt\windows-x86_64"
 $repo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $AD   = "$repo\android"
 $t    = "$env:TEMP\x86test"
+# An alternate scratch directory lets two people build without contending for
+# the shared one (the lock below would otherwise serialise them completely).
+if ($env:KIMIOS_APK_DIR) { $t = $env:KIMIOS_APK_DIR }
 $out  = "$t\build"
 $env:JAVA_HOME = "$env:LOCALAPPDATA\Programs\jdk17"
 $env:PATH = "$env:JAVA_HOME\bin;$env:USERPROFILE\.cargo\bin;$env:PATH"
@@ -30,6 +33,28 @@ if (Test-Path $cred) {
 }
 
 New-Item -ItemType Directory -Force -Path $out,"$out\classes","$out\dex" | Out-Null
+
+# One build at a time. The scratch directory is shared by everybody who builds
+# this APK, and two concurrent runs overwrite each other's libkimios.so and
+# artifact mid-flight (a ZIP landing in place of the .so makes Android refuse
+# to dlopen it). A lock file in the scratch dir serialises them.
+$lock = "$t\build.lock"
+for ($i = 0; $i -lt 60; $i++) {
+    try {
+        $fd = [IO.File]::Open($lock, 'CreateNew', 'Write', 'None')
+        $fd.Close()
+        break
+    } catch {
+        # A crashed build leaves the lock behind; expire it after 15 minutes.
+        $stale = Get-Item $lock -ErrorAction SilentlyContinue
+        if ($stale -and ((Get-Date) - $stale.LastWriteTime).TotalMinutes -gt 15) {
+            Remove-Item $lock -Force -ErrorAction SilentlyContinue
+            continue
+        }
+        if ($i -eq 59) { Write-Host "BUILD_LOCKED: another build holds $lock"; exit 1 }
+        Start-Sleep -Seconds 2
+    }
+}
 
 Write-Host "[1/6] rust staticlib (x86_64-linux-android)"
 $env:CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER = "$ndk\bin\x86_64-linux-android26-clang.cmd"
@@ -62,6 +87,18 @@ if (Test-Path $strip) {
     Write-Host ("  stripped libkimios.so: {0:N0} -> {1:N0} bytes" -f $before, $after)
 }
 
+# Judge the linked object by its magic, not by its existence: a ZIP (50 4b 03
+# 04) or a truncated file also "exists" and gets packaged happily, then the
+# device dies with 'has bad ELF magic: 504b0304' on the first dlopen.
+$magic = New-Object byte[] 4
+$fs = [IO.File]::OpenRead("$t\libkimios.so"); [void]$fs.Read($magic, 0, 4); $fs.Close()
+if ($magic[0] -ne 0x7f -or $magic[1] -ne 0x45 -or $magic[2] -ne 0x4c -or $magic[3] -ne 0x46) {
+    Write-Host ("NOT_AN_ELF: {0}\libkimios.so starts {1:x2} {2:x2} {3:x2} {4:x2}" -f $t, $magic[0], $magic[1], $magic[2], $magic[3])
+    exit 1
+}
+$soLen = (Get-Item "$t\libkimios.so").Length
+if ($soLen -lt 5000000) { Write-Host "NOT_AN_ELF: libkimios.so is only $soLen bytes"; exit 1 }
+
 Write-Host "[3/6] javac + d8"
 if (Test-Path "$out\classes") { Remove-Item "$out\classes" -Recurse -Force }
 if (Test-Path "$out\dex")     { Remove-Item "$out\dex" -Recurse -Force }
@@ -93,4 +130,5 @@ if (-not $signed -or $signed.Length -lt 1000000) {
     Write-Host ("SIGN_FAILED (apksigner exit {0}, output {1} bytes)" -f $LASTEXITCODE, $(if ($signed) { $signed.Length } else { 0 }))
     exit 1
 }
+Remove-Item $lock -Force -ErrorAction SilentlyContinue
 "OK: $t\KimiOS-x86_64.apk ($([math]::Round($signed.Length/1KB,1)) KB)"
