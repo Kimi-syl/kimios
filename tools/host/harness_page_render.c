@@ -33,7 +33,11 @@ __attribute__((weak)) uint64_t kimi_host_syscall(uint64_t number, uint64_t a0, u
 #define W 480
 #define H 800
 
-static uint8_t g_html[1 << 20];
+/* 2 MB: the largest fixture (wiki_minerva.htm, ~1.05 MB) used to be silently
+ * truncated by a 1 MB buffer, which quietly changed its baseline. */
+#define HTML_CAP (2u << 20)
+
+static uint8_t g_html[HTML_CAP];
 static uint32_t g_fb[W * H];
 
 int main(int argc, char **argv)
@@ -56,6 +60,10 @@ int main(int argc, char **argv)
     if (n <= 0) {
         fprintf(stderr, "empty page\n");
         return 2;
+    }
+    if ((size_t)n >= sizeof(g_html)) {
+        fprintf(stderr, "[render] warning: %s truncated to %u bytes\n", argv[1],
+                (unsigned)sizeof(g_html));
     }
 
     uint64_t got = kimi_test_render_page((uint64_t)g_html, (uint64_t)n,

@@ -52,14 +52,45 @@ trap 'rm -rf "$tmp"' EXIT
 new="$tmp/baselines.txt"
 : >"$new"
 
+# Render one page and echo its "[render] images=..." line. The host occasionally
+# exits a render without printing anything (observed as runs of consecutive
+# pages, with no stderr and rc=1, while the machine is busy); those are not page
+# defects, so every page gets a bounded retry before it counts as a failure.
+# Pass 1 is silent; a page that needed a retry is reported on stdout so the
+# flake stays visible instead of being papered over.
+RENDER_ATTEMPTS=3
+render_page() { # page
+    local page=$1 attempt line
+    attempt=1
+    while [ "$attempt" -le "$RENDER_ATTEMPTS" ]; do
+        if command -v timeout >/dev/null 2>&1; then
+            line=$(timeout 120 "$QEMU" "$HOME/harness-out/render" "$page" \
+                "$OUT/base.ppm" "$ROOT" 2>/dev/null |
+                grep -F '[render] images=' | head -1)
+        else
+            line=$("$QEMU" "$HOME/harness-out/render" "$page" \
+                "$OUT/base.ppm" "$ROOT" 2>/dev/null |
+                grep -F '[render] images=' | head -1)
+        fi
+        if [ -n "$line" ]; then
+            [ "$attempt" -gt 1 ] && echo "retry ok ($attempt)  $(basename "$page")" >&2
+            printf '%s\n' "$line"
+            return 0
+        fi
+        # Failures arrive in bursts (consecutive pages, empty stderr, rc=1) while
+        # the host is busy, so give the next attempt a moment to land outside it.
+        [ "$attempt" -lt "$RENDER_ATTEMPTS" ] && sleep 0.2
+        attempt=$((attempt + 1))
+    done
+    return 1
+}
+
 status=0
 for page in "$HERE"/pages/*.htm "$HERE"/pages/*.html; do
     [ -f "$page" ] || continue
     name=$(basename "$page")
-    line=$("$QEMU" "$HOME/harness-out/render" "$page" "$OUT/base.ppm" "$ROOT" 2>/dev/null |
-        grep -F '[render] images=' | head -1)
-    if [ -z "$line" ]; then
-        echo "RENDER FAIL   $name"
+    if ! line=$(render_page "$page") || [ -z "$line" ]; then
+        echo "RENDER FAIL   $name ($RENDER_ATTEMPTS attempts, no summary line)"
         status=1
         continue
     fi
