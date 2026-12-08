@@ -16,13 +16,32 @@ use crate::k3d::model::{Node, BONE_NONE};
 use crate::k3d::skin::{self, Pose, BONE_COUNT};
 use crate::k3d::{Camera, Mat4, Quat, Target, Vec3, MAX_JOINTS, MAX_TRIS, MAX_VERTS};
 
+/// Outline expansion as a fraction of the model's height. Because the camera
+/// distance is proportional to the model's bounding sphere, a fixed fraction of
+/// the height projects to a fixed *screen* width, whatever the model's scale: a
+/// 1.63 m VRoid and a 0.9 m chibi get the same apparent rim (0.55 % of the height
+/// is 8.9 mm at 1.63 m, the value the old fixed 9 mm constant was tuned for).
+const OUTLINE_FRACTION: f32 = 0.0055;
+/// The hull keeps this fraction of the model's own albedo, so the rim is a darker
+/// version of the local colour (a white garment gets a grey rim) instead of one
+/// flat pale blue that read as a glow.
+const OUTLINE_DARKEN: f32 = 0.58;
+/// Contact shadow: width as a fraction of the pet rect, semi-axis height in
+/// *logical* pixels, and peak opacity at rest.
+const SHADOW_WIDTH_FRAC: f32 = 0.66;
+const SHADOW_RY_LOGICAL: f32 = 6.5;
+const SHADOW_ALPHA: f32 = 0.35;
+/// Hop height (metres) that fades the shadow out completely; matches the peak of
+/// `bounce_offset()`.
+const SHADOW_LIFT_FULL: f32 = 0.16;
 /// Offscreen render target size. Fixed: the blit scales it to the pet's rect.
-/// Outline expansion in model units (the character is ~1.7 m tall).
-const OUTLINE_SCALE: f32 = 0.009;
-/// Outline colour: near-black with a hint of the palette's blue.
-const OUTLINE_COLOR: u32 = 0xb8c2d8;
 pub const RT_W: usize = 384;
 pub const RT_H: usize = 512;
+
+/// Target-space y of the model's feet in the last `render_frame`, or -1 when the
+/// projection failed. The contact shadow anchors to it instead of guessing a
+/// fraction of the rect, so it stays under the feet whatever the model's height.
+static mut FEET_SY: f32 = -1.0;
 
 static mut COLOR: [u32; RT_W * RT_H] = [0; RT_W * RT_H];
 static mut DEPTH: [u16; RT_W * RT_H] = [0; RT_W * RT_H];
@@ -259,6 +278,44 @@ fn write_load_diag(err: u32) {
             n += 1;
         }
         n = push_u32(&mut buf, n, value);
+        if n < buf.len() {
+            buf[n] = b'\n';
+            n += 1;
+        }
+    }
+    // Texture drops are silent in the counters above (a model whose images were
+    // all skipped still reports the same material count but renders flat), so
+    // name the reason the first time it happens.
+    let skip_count = unsafe { crate::k3d::gltf::TEX_SKIP_COUNT };
+    if skip_count > 0 {
+        // One `texture_skipped=<reason>` line per distinct cause, then the total.
+        let n_reasons = unsafe { crate::k3d::gltf::TEX_SKIP_N };
+        for k in 0..n_reasons {
+            let reason = unsafe { crate::k3d::gltf::TEX_SKIP_LIST[k] };
+            for &b in b"texture_skipped=" {
+                if n < buf.len() {
+                    buf[n] = b;
+                    n += 1;
+                }
+            }
+            for &b in reason.as_bytes() {
+                if n < buf.len() {
+                    buf[n] = b;
+                    n += 1;
+                }
+            }
+            if n < buf.len() {
+                buf[n] = b'\n';
+                n += 1;
+            }
+        }
+        for &b in b"texture_skipped_count=" {
+            if n < buf.len() {
+                buf[n] = b;
+                n += 1;
+            }
+        }
+        n = push_u32(&mut buf, n, skip_count);
         if n < buf.len() {
             buf[n] = b'\n';
             n += 1;
@@ -528,6 +585,16 @@ fn render_frame(arena: &ModelArena, yaw: f32, pitch: f32, bounce: f32) -> DrawSt
     };
     target.clear(0);
     let morph = update_morphs();
+    // Where the feet land on screen, for the contact shadow in `draw`.
+    let feet = raster::project_point(
+        mvp,
+        Vec3::new(centre.x, arena.min.y, centre.z),
+        RT_W,
+        RT_H,
+    );
+    unsafe {
+        FEET_SY = feet.map(|(_, y)| y).unwrap_or(-1.0);
+    }
     // Cel outline first: back faces pushed out along their normals, then the
     // model draws over them and leaves a crisp silhouette ring.
     raster::draw_outline(
@@ -536,8 +603,9 @@ fn render_frame(arena: &ModelArena, yaw: f32, pitch: f32, bounce: f32) -> DrawSt
         mvp,
         skin_slice,
         morph,
-        OUTLINE_SCALE,
-        OUTLINE_COLOR,
+        OUTLINE_FRACTION * (arena.max.y - arena.min.y).max(0.001),
+        camera_dir,
+        OUTLINE_DARKEN,
     );
     let stats = raster::draw(DrawParams {
         target: &mut target,
@@ -687,7 +755,8 @@ pub fn draw(screen: &Screen, x: i64, y: i64, w: i64, h: i64, yaw: f32, pitch: f3
         return false;
     }
 
-    render_frame(arena, yaw, pitch, bounce_offset());
+    let bounce = bounce_offset();
+    render_frame(arena, yaw, pitch, bounce);
 
     // Blit with a box filter: the render target is larger than the display rect,
     // so averaging the covered source pixels gives anti-aliased edges instead of
@@ -708,12 +777,54 @@ pub fn draw(screen: &Screen, x: i64, y: i64, w: i64, h: i64, yaw: f32, pitch: f3
     let color = unsafe { &*core::ptr::addr_of!(COLOR) };
     let depth = unsafe { &*core::ptr::addr_of!(DEPTH) };
 
-    // Soft contact shadow directly under the character, so it sits on the
-    // wallpaper instead of floating.
-    let shadow_cx = dw as f32 * 0.5;
-    let shadow_cy = dh as f32 * 0.9;
-    let shadow_rx = dw as f32 * 0.33;
-    let shadow_ry = dh as f32 * 0.085;
+    // Contact shadow, composited *before* the model so the character occludes it
+    // and the ellipse reads as ground rather than a sticker. Anchored to the
+    // projected feet, faded by the idle hop, and restricted to its own bounding
+    // box so the cost is a few hundred pixels.
+    let feet_sy = unsafe { FEET_SY };
+    let shadow_cy = if feet_sy >= 0.0 {
+        feet_sy / RT_H as f32 * dh as f32
+    } else {
+        dh as f32 * 0.9
+    };
+    let lift = (bounce / SHADOW_LIFT_FULL).clamp(0.0, 1.0);
+    let peak = SHADOW_ALPHA * (1.0 - 0.85 * lift);
+    if peak > 0.004 {
+        let rx = (dw as f32 * SHADOW_WIDTH_FRAC * 0.5).max(2.0);
+        let ry = (SHADOW_RY_LOGICAL * (dw as f32 / w.max(1) as f32) * (1.0 - 0.35 * lift)).max(1.0);
+        let oy0 = ((shadow_cy - ry) as i64).max(0);
+        let oy1 = ((shadow_cy + ry) as i64 + 1).min(dh);
+        let ox0 = ((dw as f32 * 0.5 - rx) as i64).max(0);
+        let ox1 = ((dw as f32 * 0.5 + rx) as i64 + 1).min(dw);
+        for oy in oy0..oy1 {
+            let dy = py0 + oy;
+            if dy < 0 || dy >= ph {
+                continue;
+            }
+            let ny = (oy as f32 - shadow_cy) / ry;
+            for ox in ox0..ox1 {
+                let dx = px0 + ox;
+                if dx < 0 || dx >= pw {
+                    continue;
+                }
+                let nx = (ox as f32 - dw as f32 * 0.5) / rx;
+                let rr = nx * nx + ny * ny;
+                if rr >= 1.0 {
+                    continue;
+                }
+                let a = (1.0 - rr) * crate::k3d::sqrt(1.0 - rr) * peak;
+                let idx = (dy as i64 * stride + dx as i64) as isize;
+                unsafe {
+                    let base = *dst.offset(idx);
+                    let k = 1.0 - a;
+                    let r = (((base >> 16) & 0xff) as f32 * k) as u32;
+                    let g = (((base >> 8) & 0xff) as f32 * k) as u32;
+                    let b = ((base & 0xff) as f32 * k) as u32;
+                    *dst.offset(idx) = (r << 16) | (g << 8) | b;
+                }
+            }
+        }
+    }
 
     for oy in 0..dh {
         let dy = py0 + oy;
@@ -753,25 +864,6 @@ pub fn draw(screen: &Screen, x: i64, y: i64, w: i64, h: i64, yaw: f32, pitch: f3
             let mut out_rgb: Option<u32> = None;
             if n > 0 {
                 out_rgb = Some(((r / n) << 16) | ((g / n) << 8) | (b / n));
-            } else {
-                // No geometry here: fall back to the shadow if this pixel is
-                // inside its ellipse.
-                let nx = (ox as f32 - shadow_cx) / shadow_rx.max(1.0);
-                let ny = (oy as f32 - shadow_cy) / shadow_ry.max(1.0);
-                let rr = nx * nx + ny * ny;
-                if rr < 1.0 {
-                    let a = (1.0 - rr) * 0.42;
-                    let dst_index = (dy as i64 * stride + dx as i64) as isize;
-                    let base = unsafe { *dst.offset(dst_index) };
-                    let dr = ((base >> 16) & 0xff) as f32;
-                    let dg = ((base >> 8) & 0xff) as f32;
-                    let db = (base & 0xff) as f32;
-                    out_rgb = Some(
-                        (((dr * (1.0 - a)) as u32) << 16)
-                            | (((dg * (1.0 - a)) as u32) << 8)
-                            | ((db * (1.0 - a)) as u32),
-                    );
-                }
             }
 
             if let Some(rgb) = out_rgb {

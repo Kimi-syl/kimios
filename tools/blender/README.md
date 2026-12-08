@@ -46,7 +46,7 @@ Default run writes the GLB **and** all three proof renders.
 
 | output | what |
 |---|---|
-| `assets/models/testchar.glb` | 138,412-byte skinned GLB, 1,310 tris / 931 verts, 3 morphs |
+| `assets/models/testchar.glb` | 138,336-byte skinned GLB, 1,310 tris / 931 verts, 3 morphs |
 | `assets/models/testchar_contact.png` | 1920×700 four-pose contact sheet (IDLE / WAVE / WALK / KICK) |
 | `assets/models/testchar_beauty.png` | 2160×960 beauty sheet: front, three-quarter, face close-up |
 | `assets/models/testchar_app.png` | 798×512 runtime-accurate preview: the model shaded and outlined exactly like the device, shown at 190 / 150 / 120 logical px on light and dark backdrops |
@@ -265,7 +265,7 @@ Writes `frame_00.png` … `frame_15.png` (96×96 cells, row-major) and
 
 ## What `testchar.glb` contains
 
-* **Container** — GLB v2 (138,412 B total), one JSON chunk (5,296 B) + one BIN
+* **Container** — GLB v2 (138,336 B total), one JSON chunk (5,220 B) + one BIN
   chunk (133,088 B), one self-contained buffer, no external URIs, no
   `extensionsUsed` (no Draco / meshopt decoder needed).
 * **Mesh** — one primitive, `mode` 4 (TRIANGLES), **1,310 triangles**, 931
@@ -288,11 +288,10 @@ Writes `frame_00.png` … `frame_15.png` (96×96 cells, row-major) and
   `baseColorTexture`; the UV layout is a palette atlas (face, hair, trim, skin,
   cloth regions).
 * **Material** — one `pbrMetallicRoughness` material, `metallicFactor` 0,
-  `roughnessFactor` 0.8, `doubleSided: true`, and
-  `baseColorFactor = [0.844, 0.844, 0.844, 1]`. That factor is not a colour: it is
-  `1 / 1.185`, the reciprocal of the runtime's front-face shade (see *Device
-  exposure* below), so the painted albedo arrives on screen at the brightness it
-  was painted at.
+  `roughnessFactor` 0.8, `doubleSided: true`, and no `baseColorFactor` (identity).
+  It used to carry `0.844 = 1/1.185` to cancel the renderer's fixed front-face
+  gain; the rasteriser now rolls the light sum off instead (see *Device exposure*
+  below), so the albedo is exported at the brightness it was painted at.
 * **Orientation** — +Y up, character faces +Z, metres, feet at y = 0, bbox
   `(-0.599, 0, -0.228) … (0.599, 1.628, 0.221)`. Rest pose is a **42° A-pose
   (idle)**, not a T-pose; no animations are exported.
@@ -336,20 +335,23 @@ The renderer also downsamples every texture to `128×128` and samples with neare
 neighbouring, so the atlas is painted in bold, ring-aligned shapes rather than
 fine detail.
 
-### Device exposure (why `baseColorFactor` is 0.844)
+### Device exposure (why the material is exported with no `baseColorFactor`)
 
-The rasteriser shades with `texel * (ambient + ndl·0.55 + rim²·0.38)` where
-`ambient = 0.80`, so a front-facing texel is multiplied by ≈1.185 and a grazing one
-by up to ≈1.73, with no roll-off before the clamp. Two consequences worth knowing
-when authoring:
+The rasteriser used to shade with `texel * (ambient + ndl·0.55 + rim²·0.38)`
+(`ambient = 0.80`), i.e. ≈1.185× on a front face and up to ≈1.73× at grazing
+angles, with no roll-off before the clamp — so any albedo above ~215 sRGB clipped
+to flat white and stock VRoid avatars read as pale mannequins (see
+[DEVICE_ART_QA.md](DEVICE_ART_QA.md)).
 
-* Any albedo above ~215 sRGB clips to flat white. Realistic VRoid models, whose
-  skin and white cloth sit at 230–255, lose ~40 % of their pixels to white and read
-  as pale mannequins on device (see [DEVICE_ART_QA.md](DEVICE_ART_QA.md)).
-* The honest fix inside the asset is to divide that constant out, which is why the
-  material carries `baseColorFactor ≈ 1/1.185 = 0.844`. The palette therefore stays
-  at its intended brightness and the Blender renders multiply their sun energies by
-  `SHADE_FRONT` so they match what the device shows.
+That is fixed in the renderer now: the light sum goes through `1 - exp(-k·x)` with
+`k = ln5 / 0.80`, which maps 0.80 → 0.80 (shadows untouched), 1.73 → 0.969 (peak
+247, cannot clip) and is strictly monotonic. The asset therefore carries no
+compensation: `EXPOSURE = 1.0` in `make_test_character.py`, the `ShaderNodeMix`
+multiply node stays at factor 1.0 (the exporter only writes `baseColorFactor` for
+that node shape, so removing it changes the output), and the studio sun energies
+are no longer multiplied by `SHADE_FRONT`. The runtime-accurate preview in
+`_runtime_material` replays the same roll-off, so `testchar_app.png` keeps matching
+the device.
 
 ---
 

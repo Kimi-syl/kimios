@@ -129,10 +129,10 @@ PART_BONES = {
 # sRGB 0..255. A soft mint/coral/navy palette: warm skin and hair that read
 # against the light GUI backdrop, one saturated accent (coral) for the ribbon,
 # socks trim and shoes, and a deep navy for the skirt so the silhouette reads.
-# These are painted at *intended* brightness; the runtime's fixed ~1.185x
-# front-face shade is divided back out by EXPOSURE in the material (see
-# build_character), which is exported as baseColorFactor. Do not "pre-dim" the
-# artwork to fight the shading model -- that just desaturates the character.
+# These are painted at *intended* brightness and exported as-is: the rasteriser
+# rolls the light sum off (1 - exp(-k*x)) so nothing clips on device. Do not
+# "pre-dim" the artwork to fight the shading model -- that just desaturates the
+# character.
 C = {
     "skin":       (252, 224, 202),
     "skin_hi":    (255, 240, 226),
@@ -1446,12 +1446,12 @@ def build_character(atlas_image):
     tex.image = atlas_image
     tex.location = (-320, 260)
     # Atlas colours are painted at their intended brightness; this Mix node (RGBA,
-    # MULTIPLY, Factor 1) divides the runtime's fixed ~1.185x front-face shade back
-    # out. The glTF exporter recognises exactly this shape and writes it as
-    # materials[].pbrMetallicRoughness.baseColorFactor -- the runtime multiplies
-    # texel by base_color (k3d/raster.rs:510), so exposure is compensated on
-    # device instead of by dimming the artwork. (ShaderNodeMixRGB, the legacy
-    # node, is NOT recognised: it exports factor 1.0 -- verified by probe.)
+    # MULTIPLY, Factor 1) is the hook the glTF exporter recognises as
+    # materials[].pbrMetallicRoughness.baseColorFactor, which the runtime multiplies
+    # into the texel (k3d/raster.rs). Factor is 1.0 since the rasteriser's roll-off
+    # now protects the highlights, so the painted colour lands unchanged on device.
+    # Kept in place because removing it changes what the exporter writes.
+    # (ShaderNodeMixRGB, the legacy node, is NOT recognised: it exports 1.0.)
     expo = nt.nodes.new("ShaderNodeMix")
     expo.data_type = 'RGBA'
     expo.blend_type = 'MULTIPLY'
@@ -1608,11 +1608,11 @@ def _sun(name, toward_light, energy):
 def _studio_lights(scene, key=3.6, fill=1.15, rim=2.6):
     # key from the character's front-upper-left (the runtime's light direction),
     # cool fill from the opposite side and a warm rim from behind. The material
-    # carries EXPOSURE as its base colour, so the studio is lit SHADE_FRONT times
-    # hotter to keep these documentation renders at the painted brightness.
-    _sun("Key", (0.42, -0.72, 0.75), key * SHADE_FRONT)
-    _sun("Fill", (-0.65, -0.45, 0.30), fill * SHADE_FRONT)
-    _sun("Rim", (0.10, 0.85, 0.35), rim * SHADE_FRONT)
+    # carries baseColorFactor 1.0, so these documentation renders are lit at the
+    # painted brightness with no compensation factor.
+    _sun("Key", (0.42, -0.72, 0.75), key)
+    _sun("Fill", (-0.65, -0.45, 0.30), fill)
+    _sun("Rim", (0.10, 0.85, 0.35), rim)
     return None
 
 
@@ -1934,11 +1934,13 @@ RUNTIME_RIM = 0.38
 # which is the *negative Blender Y* of the vector above, not its Z.
 RUNTIME_LIGHT_FRONT = -RUNTIME_LIGHT.y                             # ~0.701
 SHADE_FRONT = RUNTIME_AMBIENT + RUNTIME_NDL * RUNTIME_LIGHT_FRONT  # ~1.185
-# ...so the atlas keeps the artist's bright colours and the material carries the
-# inverse exposure, exported as pbrMetallicRoughness.baseColorFactor. Device
-# front faces then land on the painted colour exactly, and the studio renders are
-# lit SHADE_FRONT times brighter to compensate.
-EXPOSURE = (1.0 / SHADE_FRONT) * 1.0
+# The rasteriser now maps the raw light sum through 1 - exp(-k*x) instead of
+# multiplying straight through (raster.rs, LIGHT_ROLLOFF_K = ln5/0.80), so it is
+# the *renderer* that keeps highlights from clipping and the asset no longer
+# carries an inverse exposure. EXPOSURE stays as a hook for the baseColorFactor
+# multiply node: 1.0 means "paint it at the intended brightness".
+RUNTIME_ROLLOFF_K = 2.011_797_2
+EXPOSURE = 1.0
 
 
 def _runtime_material(atlas_png):
@@ -1996,10 +1998,15 @@ def _runtime_material(atlas_png):
     t1 = mathnode('MULTIPLY', 300, -60, ndl_pos, RUNTIME_NDL)
     t2 = mathnode('MULTIPLY', 300, -200, rim2, RUNTIME_RIM)
     s1 = mathnode('ADD', 440, -120, t1, t2)
-    shade = mathnode('ADD', 560, -120, s1, RUNTIME_AMBIENT)
+    raw = mathnode('ADD', 560, -120, s1, RUNTIME_AMBIENT)
+    # 1 - exp(-k*raw): the roll-off the rasteriser applies, so this preview keeps
+    # agreeing with the device now that the material is no longer pre-dimmed.
+    scaled = mathnode('MULTIPLY', 700, -120, raw, -RUNTIME_ROLLOFF_K)
+    e_neg = mathnode('EXPONENT', 840, -120, scaled, 0.0)
+    shade = mathnode('SUBTRACT', 980, -120, 1.0, e_neg)
 
     comb = nt.nodes.new("ShaderNodeCombineXYZ")
-    comb.location = (700, -120)
+    comb.location = (1120, -120)
     for sock in ("X", "Y", "Z"):
         nt.links.new(shade, comb.inputs[sock])
     mul = nt.nodes.new("ShaderNodeVectorMath")

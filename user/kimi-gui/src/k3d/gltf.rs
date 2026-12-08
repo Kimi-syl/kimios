@@ -911,6 +911,61 @@ struct Acc {
 struct Img {
     view: i16,
     valid: bool,
+    /// Why this image will be dropped, as `SKIP_*`; 0 when it may decode.
+    skip: u8,
+}
+
+/// `Img::skip` values, so the diagnostics can name the reason.
+const SKIP_NONE: u8 = 0;
+const SKIP_JPEG: u8 = 1;
+const SKIP_EXTERNAL: u8 = 2;
+const SKIP_NO_VIEW: u8 = 3;
+
+/// First texture-skip reason of the last load (`""` when every image decoded)
+/// and how many were dropped. A model that silently loses its textures used to
+/// render flat and look like an art problem; now `load_diag.txt` names the cause.
+pub static mut TEX_SKIP: &'static str = "";
+/// Number of images dropped by the last load.
+pub static mut TEX_SKIP_COUNT: u32 = 0;
+/// Every distinct reason seen by the last load, in first-seen order.
+pub const TEX_SKIP_MAX: usize = 8;
+pub static mut TEX_SKIP_LIST: [&'static str; TEX_SKIP_MAX] = [""; TEX_SKIP_MAX];
+/// How many entries of [`TEX_SKIP_LIST`] are used.
+pub static mut TEX_SKIP_N: usize = 0;
+
+/// Record one dropped image. Keeps the first reason, counts every one, and keeps
+/// up to eight distinct reasons so a model that fails for several causes says so.
+fn note_tex_skip(reason: &'static str) {
+    unsafe {
+        TEX_SKIP_COUNT = TEX_SKIP_COUNT.wrapping_add(1);
+        let first = TEX_SKIP;
+        if first.is_empty() {
+            TEX_SKIP = reason;
+        }
+        let n = TEX_SKIP_N;
+        let mut seen = false;
+        for k in 0..n {
+            if TEX_SKIP_LIST[k] == reason {
+                seen = true;
+            }
+        }
+        if !seen && n < TEX_SKIP_MAX {
+            TEX_SKIP_LIST[n] = reason;
+            TEX_SKIP_N = n + 1;
+        }
+    }
+}
+
+/// Clear the skip record; called once at the start of [`load`].
+fn reset_tex_skip() {
+    unsafe {
+        TEX_SKIP = "";
+        TEX_SKIP_COUNT = 0;
+        TEX_SKIP_N = 0;
+        for k in 0..TEX_SKIP_MAX {
+            TEX_SKIP_LIST[k] = "";
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -978,6 +1033,7 @@ const EMPTY_SPARSE: Sparse = Sparse {
 const EMPTY_IMG: Img = Img {
     view: -1,
     valid: false,
+    skip: SKIP_NONE,
 };
 const EMPTY_BONE: BonePair = BonePair {
     node: 0,
@@ -1035,6 +1091,7 @@ fn state_store() -> &'static mut State {
 /// `loaded == false` and must not be drawn from.
 pub fn load(read: &mut dyn ReadAt, size: u64, arena: &mut ModelArena) -> Result<(), LoadError> {
     arena.reset();
+    reset_tex_skip();
     if size < 20 {
         return Err(LoadError::BadContainer);
     }
@@ -1668,6 +1725,7 @@ fn parse_images(s: &mut Src, st: &mut State) -> Result<(), LoadError> {
         let mut img = Img {
             view: -1,
             valid: true,
+            skip: SKIP_NONE,
         };
         let mut mime_png = true;
         let mut has_mime = false;
@@ -1695,6 +1753,7 @@ fn parse_images(s: &mut Src, st: &mut State) -> Result<(), LoadError> {
                 // External and data-URI images are not supported.
                 b"uri" => {
                     img.valid = false;
+                    img.skip = SKIP_EXTERNAL;
                     s.skip_value(MAX_DEPTH)?;
                 }
                 _ => s.skip_value(MAX_DEPTH)?,
@@ -1702,9 +1761,13 @@ fn parse_images(s: &mut Src, st: &mut State) -> Result<(), LoadError> {
         }
         if has_mime && !mime_png {
             img.valid = false;
+            img.skip = SKIP_JPEG;
         }
         if img.view < 0 {
             img.valid = false;
+            if img.skip == SKIP_NONE {
+                img.skip = SKIP_NO_VIEW;
+            }
         }
         st.images[index] = img;
         st.nimages = index + 1;
@@ -3437,20 +3500,31 @@ fn decode_textures(read: &mut dyn ReadAt, st: &State, arena: &mut ModelArena, gl
         }
         let im = st.images[ii];
         if !im.valid || im.view < 0 {
+            note_tex_skip(match im.skip {
+                SKIP_JPEG => "jpeg",
+                SKIP_EXTERNAL => "external",
+                _ => "no-view",
+            });
             continue;
         }
         let vi = im.view as usize;
         if vi >= st.nviews {
+            note_tex_skip("bad-view");
             continue;
         }
         let v = st.views[vi];
         if v.len < 8 || v.off.saturating_add(v.len) > glb.bin_len {
+            note_tex_skip("truncated");
             continue;
         }
         let base = glb.bin_off.saturating_add(v.off);
         // A failed texture decode keeps the material's base colour; it is not
-        // worth rejecting an otherwise good model over.
-        let _ = decode_png(&mut *read, base, v.len, &mut arena.textures[t]);
+        // worth rejecting an otherwise good model over ??but it is worth saying
+        // so in `load_diag.txt`, because the symptom is "the model looks flat".
+        let why = decode_png(&mut *read, base, v.len, &mut arena.textures[t]);
+        if !why.is_empty() {
+            note_tex_skip(why);
+        }
     }
 }
 
@@ -3499,15 +3573,15 @@ fn fabs_i32(x: i32) -> i32 {
 /// a static row buffer, and every pixel is accumulated straight into the
 /// 128x128 destination. Memory is constant (the four `PNG_*` statics plus one
 /// row accumulator) whether the source is 256 px or 4096 px wide.
-fn decode_png(read: &mut dyn ReadAt, base: u64, len: u64, out: &mut Texture) -> bool {
+fn decode_png(read: &mut dyn ReadAt, base: u64, len: u64, out: &mut Texture) -> &'static str {
     const SIG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
     let end = base.saturating_add(len);
     if len < 8 + 25 {
-        return false;
+        return "truncated";
     }
     let mut sig = [0u8; 8];
     if read.read_at(base, &mut sig) != 8 || sig != SIG {
-        return false;
+        return "not-png";
     }
 
     // --- chunk walk: keep the IHDR fields and remember where IDAT starts ---
@@ -3521,21 +3595,21 @@ fn decode_png(read: &mut dyn ReadAt, base: u64, len: u64, out: &mut Texture) -> 
     let mut hdr = [0u8; 8];
     while off.saturating_add(12) <= end {
         if read.read_at(off, &mut hdr) != 8 {
-            return false;
+            return "truncated";
         }
         let clen = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
         let data = off.saturating_add(8);
         if data.saturating_add(clen).saturating_add(4) > end {
-            return false;
+            return "truncated";
         }
         let kind = [hdr[4], hdr[5], hdr[6], hdr[7]];
         if kind == *b"IHDR" {
             if clen < 13 {
-                return false;
+                return "truncated";
             }
             let mut b = [0u8; 13];
             if read.read_at(data, &mut b) != 13 {
-                return false;
+                return "truncated";
             }
             w = u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize;
             h = u32::from_be_bytes([b[4], b[5], b[6], b[7]]) as usize;
@@ -3553,24 +3627,27 @@ fn decode_png(read: &mut dyn ReadAt, base: u64, len: u64, out: &mut Texture) -> 
     }
 
     if w == 0 || h == 0 || depth != 8 || interlace != 0 {
-        return false;
+        return if interlace != 0 { "interlaced" } else { "16bit" };
     }
     let bpp = match colour {
         2 => 3usize, // RGB
         6 => 4usize, // RGBA
-        _ => return false,
+        _ => return "colour-type",
     };
-    if idat_hdr == 0 || w > PNG_MAX_W || h > PNG_MAX_H {
-        return false;
+    if idat_hdr == 0 {
+        return "no-idat";
+    }
+    if w > PNG_MAX_W || h > PNG_MAX_H {
+        return "too-large";
     }
     if w.saturating_mul(h) > PNG_MAX_PIXELS {
-        return false;
+        return "too-large";
     }
     let stride = w * bpp;
     let dw = if w < TEX_MAX_DIM { w } else { TEX_MAX_DIM };
     let dh = if h < TEX_MAX_DIM { h } else { TEX_MAX_DIM };
     if dw == 0 || dh == 0 || stride == 0 || stride > PNG_ROW_CAP {
-        return false;
+        return "row-too-wide";
     }
 
     let mut dec = PngDec {
@@ -3608,20 +3685,20 @@ fn decode_png(read: &mut dyn ReadAt, base: u64, len: u64, out: &mut Texture) -> 
     // Skip the 2-byte zlib header; the CMF/FLG check rejects non-deflate data.
     let z = dec.bits(16);
     if dec.inp_eof {
-        return false;
+        return "truncated";
     }
     let cmf = (z & 0xff) as u32;
     let flg = (z >> 8) as u32;
     if (cmf & 0x0f) != 8 || (cmf * 256 + flg) % 31 != 0 {
-        return false;
+        return "zlib";
     }
     if !dec.inflate() {
-        return false;
+        return "inflate";
     }
     out.w = dw as u16;
     out.h = dh as u16;
     out.loaded = true;
-    true
+    ""
 }
 
 /// `emit` result: the byte was consumed and more are expected.

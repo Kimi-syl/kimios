@@ -15,6 +15,59 @@ use super::{Mat4, Target, Vec3, Vec4};
 /// Near plane epsilon in clip space.
 const NEAR_EPS: f32 = 1e-4;
 
+/// Roll-off for the light sum. The raw sum is
+/// `ambient + ndl*0.55 + rim*rim*0.38`, which spans 0.80 (grazing, no key light)
+/// to 1.73 (fully lit, edge-on), so pale albedo clipped to flat white: a VRoid
+/// skin texel of 240 landed at 284. `1 - exp(-k*x)` with `k = ln 5 / 0.80` fixes
+/// that at the two ends that matter:
+///   * `x = 0.80` maps to exactly 0.80 (identity), so the ambient floor and every
+///     shadow keep the value they had ??nothing goes muddy;
+///   * `x = 1.73` maps to 0.969, so the brightest texel of any albedo peaks at
+///     247 and *cannot* clip;
+///   * the curve is strictly increasing, so shade ordering is preserved (a
+///     dimmer face is still dimmer), unlike a hard clamp.
+/// Chosen over dividing by 1.19 because a fixed divisor still clips 255/1.19+rim
+/// and would darken the shadows along with the highlights.
+const LIGHT_ROLLOFF_K: f32 = 2.011_797_2; // ln 5 / 0.80
+
+/// `e^-x` for `x >= 0`, without libm (`no_std` target). Halve the argument eight
+/// times, use the 5th-order series where it is exact to ~1e-7, square back.
+#[inline]
+fn exp_neg(x: f32) -> f32 {
+    let t = x * (1.0 / 256.0);
+    let mut y = 1.0
+        - t * (1.0
+            - t * (0.5 - t * (0.166_666_67 - t * (0.041_666_668 - t * 0.008_333_334))));
+    y *= y;
+    y *= y;
+    y *= y;
+    y *= y;
+    y *= y;
+    y *= y;
+    y *= y;
+    y *= y;
+    y
+}
+
+/// Map the raw light sum onto `[0, 0.969]`. See [`LIGHT_ROLLOFF_K`].
+#[inline]
+fn light_rolloff(x: f32) -> f32 {
+    1.0 - exp_neg(LIGHT_ROLLOFF_K * x)
+}
+
+/// Faces whose normal is within this much of perpendicular to the view are
+/// dropped by the outline pass: inflating an edge-on face does not widen the
+/// silhouette, it pushes a sliver of the back surface towards the lens, and a
+/// garment built from thin open shells then paints as the wide pale slab that
+/// read as a "curtain".
+const OUTLINE_MIN_SLOPE: f32 = 0.139_173; // sin 8°
+
+/// Between [`OUTLINE_MIN_SLOPE`] and this, the inflation ramps up instead of
+/// switching on. A hard cut left the rim dotted wherever a sleeve curved away
+/// from the lens (the faces straddling the threshold alternated between "full
+/// hull" and "gone"); a ramp keeps the ring continuous.
+const OUTLINE_FULL_SLOPE: f32 = 0.342_020; // sin 20°
+
 /// Post-transform vertex in screen space.
 #[derive(Clone, Copy, Default)]
 pub struct ScreenVert {
@@ -70,6 +123,10 @@ pub struct DrawStats {
 /// silhouette ring ??the classic cel-shading look, at one extra pass.
 ///
 /// Call this *before* [`draw`] on the same target.
+///
+/// `darken` scales the primitive's own albedo (texture ? base colour), so the rim
+/// is a darker version of the local colour rather than one flat tone; `view_dir`
+/// is the camera forward direction, used to drop edge-on faces that would smear.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_outline(
     target: &mut Target<'_>,
@@ -78,25 +135,37 @@ pub fn draw_outline(
     skin: Option<&[Mat4]>,
     morph: Option<&[Vec3]>,
     expand: f32,
-    color: u32,
+    view_dir: Vec3,
+    darken: f32,
 ) {
     if expand <= 0.0 {
         return;
     }
     let light = Vec3::new(0.0, 1.0, 0.0);
-    let view_dir = Vec3::new(0.0, 0.0, -1.0);
-    let mat = Material {
-        base_color: [1.0, 1.0, 1.0, 1.0],
-        texture: NO_TEXTURE,
-        alpha_mode: AlphaMode::Opaque,
-        alpha_cutoff: 0.5,
-        double_sided: true,
-        unlit: true,
-    };
     let mut stats = DrawStats::default();
 
     for p in 0..arena.primitive_count {
         let prim = arena.primitives[p];
+        // The hull carries the model's own albedo, darkened, so a white garment
+        // gets a grey rim and a dark skirt gets a darker one.
+        let mut mat = Material {
+            base_color: [1.0, 1.0, 1.0, 1.0],
+            texture: NO_TEXTURE,
+            alpha_mode: AlphaMode::Mask,
+            alpha_cutoff: 0.5,
+            double_sided: true,
+            unlit: true,
+        };
+        if arena.material_count > 0 {
+            let src = arena.materials[(prim.material as usize).min(arena.material_count - 1)];
+            mat.base_color = src.base_color;
+            mat.texture = src.texture;
+        }
+        let tex = if mat.texture != NO_TEXTURE {
+            arena.textures.get(mat.texture as usize).filter(|t| t.loaded)
+        } else {
+            None
+        };
         let first = prim.first_index as usize;
         let count = prim.index_count as usize;
         let mut i = 0usize;
@@ -116,6 +185,22 @@ pub fn draw_outline(
             let (pa, na) = skinned(morphed(va.pos, ia, morph), va.normal, va.joints, va.weights, skin, base);
             let (pb, nb) = skinned(morphed(vb.pos, ib, morph), vb.normal, vb.joints, vb.weights, skin, base);
             let (pc, nc) = skinned(morphed(vc.pos, ic, morph), vc.normal, vc.joints, vc.weights, skin, base);
+            // Drop faces that are edge-on to the camera, and ramp the inflation
+            // back in as the face turns towards the lens.
+            let face_n = pb.sub(pa).cross(pc.sub(pa)).normalised();
+            let slope = crate::k3d::abs(face_n.dot(view_dir));
+            if slope < OUTLINE_MIN_SLOPE {
+                continue;
+            }
+            let t = (slope - OUTLINE_MIN_SLOPE) / (OUTLINE_FULL_SLOPE - OUTLINE_MIN_SLOPE);
+            let ramp = if t > 1.0 {
+                1.0
+            } else if t < 0.0 {
+                0.0
+            } else {
+                t
+            };
+            let expand = expand * (0.65 + 0.35 * ramp);
             // Push each vertex out along its own normal.
             let pa = pa.add(na.normalised().scale(expand));
             let pb = pb.add(nb.normalised().scale(expand));
@@ -167,14 +252,24 @@ pub fn draw_outline(
                     1.0,
                     view_dir,
                     &mat,
+                    tex,
                     None,
-                    Some(color),
+                    darken,
                     &mut stats,
                 );
             }
         }
     }
 }
+/// Project one world-space point into target pixel space, for effects that need
+/// to know where a body part landed without a second render pass (the contact
+/// shadow needs the feet). `None` when the point is behind the near plane.
+pub fn project_point(mvp: Mat4, p: Vec3, w: usize, h: usize) -> Option<(f32, f32)> {
+    let c = clip(mvp, p, Vec3::new(0.0, 0.0, 1.0), [0.0, 0.0]);
+    let s = project(&c, w, h)?;
+    Some((s.x, s.y))
+}
+
 /// Rasterise every primitive in the model.
 pub fn draw(params: DrawParams<'_>) -> DrawStats {
     let DrawParams {
@@ -272,7 +367,7 @@ pub fn draw(params: DrawParams<'_>) -> DrawStats {
                 if !mat.double_sided && area > 0.0 {
                     continue;
                 }
-                if fill(target, &a, &b, &c, area, light, ambient, view_dir, &mat, tex, flat_color, &mut stats) {
+                if fill(target, &a, &b, &c, area, light, ambient, view_dir, &mat, tex, flat_color, 1.0, &mut stats) {
                     stats.drawn += 1;
                 }
             }
@@ -421,6 +516,7 @@ fn fill(
     mat: &Material,
     tex: Option<&Texture>,
     flat_color: Option<u32>,
+    albedo_scale: f32,
     stats: &mut DrawStats,
 ) -> bool {
     let inv_area = 1.0 / area;
@@ -493,7 +589,8 @@ fn fill(
                 )
             } else {
                 let shade = if mat.unlit {
-                    ambient + 0.35
+                    // Unlit means *no* shading: exact albedo, no ambient gain.
+                    1.0
                 } else {
                     let nx = (a.normal.x * wa + b.normal.x * wb + c.normal.x * wc) * iw;
                     let ny = (a.normal.y * wa + b.normal.y * wb + c.normal.y * wc) * iw;
@@ -504,12 +601,14 @@ fn fill(
                     // stylised outline without a second render pass.
                     let ndv = super::abs(n.dot(view_dir));
                     let rim = (1.0 - ndv).max(0.0);
-                    ambient + ndl * 0.55 + rim * rim * 0.38
+                    // One curve over the whole sum, so the ordering of faces is
+                    // preserved and nothing can clip. See [`LIGHT_ROLLOFF_K`].
+                    light_rolloff(ambient + ndl * 0.55 + rim * rim * 0.38)
                 };
                 (
-                    texel[0] as f32 * mat.base_color[0] * shade,
-                    texel[1] as f32 * mat.base_color[1] * shade,
-                    texel[2] as f32 * mat.base_color[2] * shade,
+                    texel[0] as f32 * mat.base_color[0] * shade * albedo_scale,
+                    texel[1] as f32 * mat.base_color[1] * shade * albedo_scale,
+                    texel[2] as f32 * mat.base_color[2] * shade * albedo_scale,
                 )
             };
 
