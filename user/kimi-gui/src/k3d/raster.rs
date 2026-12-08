@@ -694,8 +694,15 @@ fn fill(
                             None => [255, 255, 255, 255],
                         };
                         for c in 0..3 {
-                            let shaded =
-                                albedo[c] * mat.shade_color[c] * (stex[c] as f32 / 255.0);
+                            // MToon authors `shade_color` as a *linear-light*
+                            // multiply, but the sampler hands back the sRGB
+                            // bytes the PNG stored, so multiplying the two
+                            // directly double-darkens the shadow side: 0.81
+                            // authored reads as ~0.66 once re-encoded, which
+                            // turned VRoid skin into flat mauve.  sqrt() is the
+                            // 1/2.2 re-encode folded into a single multiply.
+                            let sc = super::sqrt(mat.shade_color[c]);
+                            let shaded = albedo[c] * sc * (stex[c] as f32 / 255.0);
                             albedo[c] = shaded + (albedo[c] - shaded) * toon;
                         }
                     }
