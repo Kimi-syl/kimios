@@ -668,7 +668,8 @@ impl Gallery {
 
     fn draw_grid(&mut self, screen: &Screen, w: i64, _h: i64) {
         screen.fill(0, 0, w, SCREEN_H, 0x0000_0000);
-        screen.text(MARGIN, HEADER_H - 30, "PHOTOS", 1, crate::theme::MUTED());
+        // No heading of its own: the shell draws the app title and the back chip
+        // above this module, and a second "PHOTOS" label collided with it.
         if self.count == 0 {
             screen.text(MARGIN, HEADER_H + 12, "No photos yet", 1, crate::theme::MUTED());
             screen.text(MARGIN, HEADER_H + 30, "Camera photos appear here", 1, crate::theme::MUTED());

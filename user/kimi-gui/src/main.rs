@@ -4800,10 +4800,10 @@ fn draw_app(
     // rule underneath. The old bar drew a hard 1 px divider across the whole
     // width at y=92, which is what made every app read as a desktop window
     // with a menu rather than a phone app.
-    screen.round_rect(x + 16, 46, 40, 38, 19, SURFACE_HI());
-    draw_back(screen, x + 36, 65);
-    screen.text(x + 68, 52, app.label(), 3, TEXT());
-
+    //
+    // It is painted after the app body: modules that own the whole screen
+    // (Photos fills 0..h, the photo viewer fills 0..h) would otherwise paint
+    // over the chip and the title.
     let osk = x_offset == 0 && ui.osk && apps::text_focused(&ui.apps, app);
     if app == AppKind::Monitor {
         apps::monitor_sync(&mut ui.apps, &ui.recents[..ui.recent_count], ui.fps_x10);
@@ -4815,6 +4815,9 @@ fn draw_app(
         AppKind::Pet => draw_pet_app(screen, ui, x),
         _ => apps::draw(screen, &mut ui.apps, app, clock, osk),
     }
+    screen.round_rect(x + 16, 46, 40, 38, 19, SURFACE_HI());
+    draw_back(screen, x + 36, 65);
+    screen.text(x + 68, 52, app.label(), 3, TEXT());
     if osk {
         let pressed = ui
             .press
