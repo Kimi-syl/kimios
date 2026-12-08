@@ -1203,14 +1203,14 @@ pub extern "C" fn kimi_test_font() -> u64 {
             if end > fb.alpha.len() {
                 fail |= 512;
             } else {
-                // The bitmap must carry real ink, and the top row of 可 is a
+                // The bitmap must carry real ink, and the top row of ??is a
                 // horizontal bar, so it should be mostly covered.
                 let mut ink = 0usize;
                 for i in start..end {
                     if fb.alpha[i] > 128 { ink += 1; }
                 }
                 if ink * 8 < w * h { fail |= 1024; }
-                // 可 starts with a full-width horizontal stroke: no row at all
+                // ??starts with a full-width horizontal stroke: no row at all
                 // reaching ~80% of the glyph width means the mask is misaligned
                 // (wrong atlas offset) or its polarity is inverted.
                 let mut wide = false;
@@ -4447,19 +4447,71 @@ fn draw_recents(screen: &Screen, ui: &Ui, y_offset: i64) {
     draw_home_indicator(screen);
 }
 
+/// One accent colour per app, so the grid reads as a set of products instead
+/// of twenty identical grey squares. Values are chosen to stay distinguishable
+/// on the near-black wallpaper and to sit under a white glyph.
+fn app_accent(app: AppKind) -> u32 {
+    match app {
+        AppKind::Browser => 0x002f6fed,
+        AppKind::Market => 0x007a5cf6,
+        AppKind::Photos => 0x00f2762e,
+        AppKind::Files => 0x00d9a416,
+        AppKind::Terminal => 0x004b5566,
+        AppKind::Pet => 0x0012a594,
+        AppKind::Maps => 0x000f9e6f,
+        AppKind::Clock => 0x005b63e8,
+        AppKind::Settings => 0x006b7280,
+        AppKind::Notes => 0x00d9a416,
+        AppKind::Calculator => 0x00088ec2,
+        AppKind::Music => 0x00c026d3,
+        AppKind::Weather => 0x00188fd8,
+        AppKind::AiStudio => 0x00933ce8,
+        AppKind::Monitor => 0x00cf4040,
+        AppKind::Apk => 0x00d63a5a,
+        AppKind::Dvm => 0x00e0652a,
+        AppKind::OpenCode => 0x000f7a6e,
+        AppKind::Plugins => 0x00567084,
+    }
+}
+
+/// Mix `color` toward white by `percent` (0..=100), for the lit top of a tile.
+fn lighten(color: u32, percent: u32) -> u32 {
+    let p = if percent > 100 { 100 } else { percent };
+    let mut out = 0u32;
+    for shift in [16u32, 8, 0] {
+        let channel = (color >> shift) & 0xff;
+        let lifted = channel + (255 - channel) * p / 100;
+        out |= (lifted.min(255)) << shift;
+    }
+    out
+}
+
 fn draw_app_icon(screen: &Screen, app: AppKind, cx: i64, cy: i64, size: i64, pressed: bool) {
-    let tile = if pressed { SURFACE_MAX() } else { SURFACE_HI() };
-    screen.round_rect(cx - size / 2, cy - size / 2, size, size, size / 4, tile);
-    screen.round_rect(
-        cx - size / 2 + 1,
-        cy - size / 2 + 1,
-        size - 2,
-        size - 2,
-        size / 4 - 1,
-        tile,
-    );
-    let glyph = if app == AppKind::Music { RED() } else { TEXT() };
-    draw_glyph(screen, app, cx, cy, size, glyph);
+    let base = app_accent(app);
+    let x = cx - size / 2;
+    let y = cy - size / 2;
+    let radius = size / 4;
+    // Soft contact shadow: the grid sits on the wallpaper, not on a card.
+    screen.round_rect_blend(x, y + 3, size, size, radius, 0x0000_0000, 90);
+    screen.round_rect(x, y, size, size, radius, base);
+    // Lit-from-above shading as a few soft bands inset from the border, so the
+    // tile keeps its rounded corners and never shows a hard seam across the
+    // middle the way a single gloss rectangle did.
+    let lit = size * 62 / 100;
+    let steps = [16u32, 11, 7, 3];
+    let mut band = 0i64;
+    while band < steps.len() as i64 {
+        let top = y + 3 + lit * band / steps.len() as i64;
+        let next = y + 3 + lit * (band + 1) / steps.len() as i64;
+        if next > top {
+            screen.fill(x + 3, top, size - 6, next - top, lighten(base, steps[band as usize]));
+        }
+        band += 1;
+    }
+    if pressed {
+        screen.round_rect_blend(x, y, size, size, radius, 0x0000_0000, 60);
+    }
+    draw_glyph(screen, app, cx, cy, size, 0x00ff_ffff);
 }
 
 fn draw_glyph(screen: &Screen, app: AppKind, cx: i64, cy: i64, size: i64, color: u32) {
@@ -4714,10 +4766,13 @@ fn draw_app(
         screen.fill(x, 0, width - x, height, BLACK());
     }
 
-    // Large Material 3 top app bar.
-    draw_back(screen, x + 40, 64);
-    screen.text(x + 78, 48, app.label(), 2, TEXT());
-    screen.fill(x, 92, width, 1, 0x0020_2026);
+    // Compact floating header: a round back chip and a large title, with no
+    // rule underneath. The old bar drew a hard 1 px divider across the whole
+    // width at y=92, which is what made every app read as a desktop window
+    // with a menu rather than a phone app.
+    screen.round_rect(x + 16, 46, 40, 38, 19, SURFACE_HI());
+    draw_back(screen, x + 36, 65);
+    screen.text(x + 68, 55, app.label(), 2, TEXT());
 
     let osk = x_offset == 0 && ui.osk && apps::text_focused(&ui.apps, app);
     if app == AppKind::Monitor {
