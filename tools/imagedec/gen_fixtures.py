@@ -835,6 +835,34 @@ def main():
               quality=75)
 
     # -- real-world files --------------------------------------------------
+    # `image.rs` decodes anything taller/wider than a per-image cap at a
+    # power-of-two reduction (nearest neighbour), so references for such
+    # files must be reduced the same way.
+    def scale_div(rw, rh):
+        cap = (2 * 1024 * 1024) // 8
+        d = 1
+        while (rw // d) * (rh // d) > cap and d < 8:
+            d *= 2
+        return d, rw // d, rh // d
+
+    def reduce_ref(rim, rd):
+        # Must match `image.rs`: the decoder keeps the source pixel at
+        # (x * d, y * d), it does not use Pillow's half-pixel NEAREST rule.
+        if rd == 1:
+            return rim, rim.tobytes()
+        rw, rh = rim.size
+        sw, sh = rw // rd, rh // rd
+        raw = rim.tobytes()
+        out = bytearray(sw * sh * 4)
+        i = 0
+        for y in range(sh):
+            row = (y * rd) * rw * 4
+            for x in range(sw):
+                o = row + (x * rd) * 4
+                out[i:i + 4] = raw[o:o + 4]
+                i += 4
+        return None, bytes(out)
+
     real = []
     png_paths = []
     for dirpath, dirnames, filenames in os.walk(REPO):
@@ -861,16 +889,20 @@ def main():
         except Exception:
             continue
         w, h = im.size
-        if w <= 0 or h <= 0 or w > 4096 or h > 4096 or w * h > 512 * 1024:
+        if w <= 0 or h <= 0 or w > 4096 or h > 4096:
             continue
         if im.mode not in ("1", "L", "LA", "P", "RGB", "RGBA"):
             continue
         try:
             im2 = im.convert("RGBA")
-            exp = im2.tobytes()
         except Exception:
             continue
-        if len(exp) != w * h * 4:
+        rd, sw, sh = scale_div(w, h)
+        try:
+            _, exp = reduce_ref(im2, rd)
+        except Exception:
+            continue
+        if len(exp) != sw * sh * 4:
             continue
         name = path
         if path.lower().endswith((".jpg", ".jpeg")):

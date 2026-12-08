@@ -3155,13 +3155,8 @@ pub fn intrinsic_size(d: &[u8]) -> Option<(u16, u16)> {
     if h > MAX_DIM as f32 {
         h = MAX_DIM as f32;
     }
-    let area = w as f64 * h as f64;
-    let store_cap = super::super::MAX_IMG_PX as f64;
-    if area > store_cap {
-        let s = fsqrt((INTRINSIC_PX_BUDGET as f64 / area) as f32);
-        w *= s;
-        h *= s;
-    }
+    // Intrinsic size is what layout sees; the decoder is what reduces the
+    // bitmap (`image::scale_of`), so do not shrink it here.
     if !(w >= 1.0) {
         w = 1.0;
     }

@@ -1501,8 +1501,13 @@ pub struct Viewport {
 pub struct Image {
     /// Source URL as interned in the page arena.
     pub key: Str,
+    /// Intrinsic size reported by the file, in CSS pixels. Layout uses this.
     pub w: i32,
     pub h: i32,
+    /// Size of the decoded bitmap actually stored below, after any
+    /// decode-time reduction. Sampling uses this, never `w`/`h`.
+    pub src_w: i32,
+    pub src_h: i32,
     /// Offset into `ImageStore::px`.
     pub off: u32,
     /// `0xRRGGBBAA`.
@@ -1514,6 +1519,8 @@ impl Image {
         key: Str::EMPTY,
         w: 0,
         h: 0,
+        src_w: 0,
+        src_h: 0,
         off: 0,
         px: 0,
     };
@@ -1555,10 +1562,18 @@ impl ImageStore {
     }
     /// Reserve space for `w*h` pixels; `None` when the arena is full.
     pub fn alloc(&mut self, w: i32, h: i32) -> Option<(u16, u32)> {
-        if w <= 0 || h <= 0 {
+        self.alloc_scaled(w, h, w, h)
+    }
+
+    /// Reserve `sw*sh` pixels for a bitmap that reports `w`x`h` as its
+    /// intrinsic size. Decoders reduce large pictures before they reach the
+    /// arena; layout still lays out the original size, sampling reads the
+    /// bitmap, so the two pairs must never be conflated.
+    pub fn alloc_scaled(&mut self, w: i32, h: i32, sw: i32, sh: i32) -> Option<(u16, u32)> {
+        if w <= 0 || h <= 0 || sw <= 0 || sh <= 0 {
             return None;
         }
-        let n = (w as usize).checked_mul(h as usize)?;
+        let n = (sw as usize).checked_mul(sh as usize)?;
         if self.used + n > MAX_IMG_PX || self.count >= MAX_IMAGES {
             return None;
         }
@@ -1570,6 +1585,8 @@ impl ImageStore {
             key: Str::EMPTY,
             w,
             h,
+            src_w: sw,
+            src_h: sh,
             off,
             px: n as u32,
         };

@@ -14,9 +14,28 @@ use std::process::ExitCode;
 mod expected;
 
 #[allow(dead_code)]
+#[path = "../../../user/kimi-gui/src/font_data.rs"]
+mod font_data;
+
+/// The harness has no font store: SVG text falls back to the built-in atlas.
+#[allow(dead_code)]
+mod font_store {
+    use crate::font_data::Font;
+
+    pub fn font() -> Option<&'static Font> {
+        None
+    }
+
+    pub fn cjk() -> Option<&'static Font> {
+        None
+    }
+}
+
+#[allow(dead_code)]
 mod web {
     pub const MAX_IMAGES: usize = 24;
-    pub const MAX_IMG_PX: usize = 512 * 1024;
+    // Mirrors `web/mod.rs` (`MAX_IMG_PX = 2 * 1024 * 1024` since 5adb8de).
+    pub const MAX_IMG_PX: usize = 2 * 1024 * 1024;
 
     #[derive(Clone, Copy)]
     pub struct Str {
@@ -33,6 +52,8 @@ mod web {
         pub key: Str,
         pub w: i32,
         pub h: i32,
+        pub src_w: i32,
+        pub src_h: i32,
         pub off: u32,
         pub px: u32,
     }
@@ -42,6 +63,8 @@ mod web {
             key: Str::EMPTY,
             w: 0,
             h: 0,
+            src_w: 0,
+            src_h: 0,
             off: 0,
             px: 0,
         };
@@ -75,10 +98,15 @@ mod web {
         }
 
         pub fn alloc(&mut self, w: i32, h: i32) -> Option<(u16, u32)> {
-            if w <= 0 || h <= 0 {
+            self.alloc_scaled(w, h, w, h)
+        }
+
+        /// `w/h` are the intrinsic (layout) size, `sw/sh` the decoded bitmap.
+        pub fn alloc_scaled(&mut self, w: i32, h: i32, sw: i32, sh: i32) -> Option<(u16, u32)> {
+            if w <= 0 || h <= 0 || sw <= 0 || sh <= 0 {
                 return None;
             }
-            let n = (w as usize).checked_mul(h as usize)?;
+            let n = (sw as usize).checked_mul(sh as usize)?;
             if n == 0 || self.used + n > MAX_IMG_PX || self.count >= MAX_IMAGES {
                 return None;
             }
@@ -90,6 +118,8 @@ mod web {
                 key: Str::EMPTY,
                 w,
                 h,
+                src_w: sw,
+                src_h: sh,
                 off,
                 px: n as u32,
             };
@@ -162,6 +192,17 @@ impl Stats {
     }
 }
 
+/// Same rule as `image.rs`: the smallest power of two that brings the
+/// decoded bitmap under `MAX_IMG_PX / 8`, never below 1.
+fn scale_div(w: usize, h: usize) -> (usize, usize, usize) {
+    let cap = (web::MAX_IMG_PX / 8).max(1);
+    let mut d = 1usize;
+    while (w / d).saturating_mul(h / d) > cap && d < 8 {
+        d *= 2;
+    }
+    (d, w / d, h / d)
+}
+
 /// Decode one file and compare its pixels. `tol == 0` means exact checksum,
 /// `hash == 0` means only dimensions are checked (no pixel reference),
 /// otherwise the `.rgba` sidecar is compared channel by channel.
@@ -173,8 +214,8 @@ fn check_pixels(st: &mut Stats, c: &expected::Case, label: &str) {
             return;
         }
     };
-    // One fresh store per case: the arena is only 512K pixels in total, which
-    // is far less than the sum of all fixtures.
+    // One fresh store per case: the arena is 2 Mi px in total, which is far
+    // less than the sum of all fixtures.
     let mut store = Box::new(ImageStore::new());
     let store = &mut *store;
     let used0 = store.used;
@@ -189,8 +230,15 @@ fn check_pixels(st: &mut Stats, c: &expected::Case, label: &str) {
             return;
         }
     };
-    let (w, h, off, n) = match store.get(id) {
-        Some(img) => (img.w as usize, img.h as usize, img.off as usize, img.px as usize),
+    let (w, h, sw, sh, off, n) = match store.get(id) {
+        Some(img) => (
+            img.w as usize,
+            img.h as usize,
+            img.src_w as usize,
+            img.src_h as usize,
+            img.off as usize,
+            img.px as usize,
+        ),
         None => {
             st.bad(label, "store.get(id) returned None");
             return;
@@ -203,7 +251,18 @@ fn check_pixels(st: &mut Stats, c: &expected::Case, label: &str) {
         );
         return;
     }
-    if n != w * h || off + n > store.px.len() {
+    let (want_d, want_sw, want_sh) = scale_div(c.w as usize, c.h as usize);
+    if sw != want_sw || sh != want_sh {
+        st.bad(
+            label,
+            &format!(
+                "decoded bitmap {}x{} expected {}x{} (div {})",
+                sw, sh, want_sw, want_sh, want_d
+            ),
+        );
+        return;
+    }
+    if n != sw * sh || off + n > store.px.len() {
         st.bad(label, "pixel arena range is inconsistent");
         return;
     }
@@ -211,12 +270,18 @@ fn check_pixels(st: &mut Stats, c: &expected::Case, label: &str) {
     let hash = fnv(px);
     let sum = px_sum(px);
     if c.hash == 0 {
-        st.ok(&format!("{}  {}x{} sum={}  (dims only)", label, w, h, sum));
+        st.ok(&format!(
+            "{}  {}x{} bitmap {}x{} sum={}  (dims only)",
+            label, w, h, sw, sh, sum
+        ));
         return;
     }
     if c.tol == 0 {
         if hash == c.hash && sum == c.sum {
-            st.ok(&format!("{}  {}x{} hash={:016x} sum={}", label, w, h, hash, sum));
+            st.ok(&format!(
+                "{}  {}x{} bitmap {}x{} hash={:016x} sum={}",
+                label, w, h, sw, sh, hash, sum
+            ));
         } else {
             st.bad(
                 label,
@@ -280,6 +345,51 @@ fn check_pixels(st: &mut Stats, c: &expected::Case, label: &str) {
             label, w, h, maxdiff, mean, c.tol
         ));
     }
+}
+
+/// Minimal solid-colour PNG (stored deflate blocks) so the reduced path can
+/// be exercised at sizes no checked-in fixture ships.
+fn solid_png(w: u32, h: u32, px: [u8; 4]) -> Vec<u8> {
+    fn chunk(out: &mut Vec<u8>, ty: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(ty);
+        out.extend_from_slice(data);
+        out.extend_from_slice(&[0, 0, 0, 0]);
+    }
+    let mut raw = Vec::new();
+    for _ in 0..h {
+        raw.push(0);
+        for _ in 0..w {
+            raw.extend_from_slice(&px);
+        }
+    }
+    let mut adler_a: u32 = 1;
+    let mut adler_b: u32 = 0;
+    for &b in raw.iter() {
+        adler_a = (adler_a + b as u32) % 65521;
+        adler_b = (adler_b + adler_a) % 65521;
+    }
+    let mut z = vec![0x78u8, 0x01];
+    let mut i = 0usize;
+    while i < raw.len() {
+        let n = (raw.len() - i).min(65535);
+        let last = i + n == raw.len();
+        z.push(if last { 1 } else { 0 });
+        z.extend_from_slice(&(n as u16).to_le_bytes());
+        z.extend_from_slice(&(!(n as u16)).to_le_bytes());
+        z.extend_from_slice(&raw[i..i + n]);
+        i += n;
+    }
+    z.extend_from_slice(&((adler_b << 16) | adler_a).to_be_bytes());
+    let mut v = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&w.to_be_bytes());
+    ihdr.extend_from_slice(&h.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    chunk(&mut v, b"IHDR", &ihdr);
+    chunk(&mut v, b"IDAT", &z);
+    chunk(&mut v, b"IEND", &[]);
+    v
 }
 
 fn fake_png(w: u32, h: u32, depth: u8, ctype: u8) -> Vec<u8> {
@@ -413,7 +523,6 @@ fn run() -> bool {
 
     expect_none(&mut st, &mut store, &fake_png(5000, 10, 8, 0), "reject width 5000");
     expect_none(&mut st, &mut store, &fake_png(10, 5000, 8, 0), "reject height 5000");
-    expect_none(&mut st, &mut store, &fake_png(1024, 600, 8, 0), "reject 614400 px > budget");
     expect_none(&mut st, &mut store, &fake_png(0, 4, 8, 0), "reject width 0");
     expect_none(&mut st, &mut store, &fake_png(4, 4, 4, 0), "reject depth 4 without palette");
     expect_none(&mut st, &mut store, b"\x89PNG\r\n\x1a\n", "PNG signature only");
@@ -434,24 +543,31 @@ fn run() -> bool {
         expect_none(&mut st, &mut store, &prog, "progressive JPEG returns None");
     }
 
-    // Exact budget: 512x512 twice fills MAX_IMG_PX exactly, a third fails.
+    // Exact budget: 512x512 is exactly MAX_IMG_PX / 8, so eight of them fill
+    // the 2 Mi px arena exactly and the ninth is rejected.
     println!("== budget / arena limits ==");
     let big = fs::read(format!("{}{}", dir, "big512.png")).unwrap_or_default();
     let mut store3 = Box::new(ImageStore::new());
     let store3 = &mut *store3;
-    let a = decode(&big, store3);
-    let b = decode(&big, store3);
+    let mut eight = 0;
+    while eight < 8 {
+        if decode(&big, store3).is_some() {
+            eight += 1;
+        } else {
+            break;
+        }
+    }
     st.expect(
-        a.is_some() && b.is_some(),
-        "512x512 decodes twice (262144 px each)",
-        "one of the two decodes failed",
+        eight == 8,
+        "512x512 decodes eight times (262144 px each)",
+        &format!("only {} decodes fitted", eight),
     );
     st.expect(
-        store3.used == 512 * 1024,
+        store3.used == web::MAX_IMG_PX,
         &format!("arena exactly full ({})", store3.used),
         "arena accounting differs",
     );
-    expect_none(&mut st, store3, &big, "third 512x512 rejected when arena is full");
+    expect_none(&mut st, store3, &big, "ninth 512x512 rejected when arena is full");
 
     let mut store2 = Box::new(ImageStore::new());
     let tiny = fs::read(format!("{}{}", dir, "rgba64.png")).unwrap_or_default();
@@ -465,6 +581,42 @@ fn run() -> bool {
         "early failure before MAX_IMAGES",
     );
     expect_none(&mut st, &mut store2, &tiny, "image rejected past MAX_IMAGES");
+
+    // == downscaled decode ==========================================
+    println!("== downscaled decode ==");
+    {
+        let solid = solid_png(1024, 600, [10, 20, 30, 255]);
+        let mut ds = Box::new(ImageStore::new());
+        match decode(&solid, &mut ds) {
+            Some(id) => match ds.get(id) {
+                Some(img)
+                    if img.w == 1024
+                        && img.h == 600
+                        && img.src_w == 512
+                        && img.src_h == 300 =>
+                {
+                    let base = img.off as usize;
+                    let n = (img.px as usize).min(ds.px.len() - base);
+                    let all = ds.px[base..base + n].iter().all(|p| *p == 0x0A14_1EFF);
+                    st.expect(
+                        all,
+                        "1024x600 solid PNG decodes at 512x300 with its colour",
+                        "reduced pixels differ",
+                    );
+                    st.expect(
+                        ds.used == 512 * 300,
+                        "downscaled PNG uses 153600 px",
+                        "arena accounting differs",
+                    );
+                }
+                _ => st.bad(
+                    "1024x600 solid PNG decodes at 512x300",
+                    "bitmap dimensions differ",
+                ),
+            },
+            None => st.bad("1024x600 solid PNG decodes at 512x300", "decode returned None"),
+        }
+    }
 
     svg_tests(&mut st);
     grad_tests(&mut st);
@@ -718,14 +870,36 @@ fn svg_tests(st: &mut Stats) {
         None => st.bad("svg data uri", "decode failed"),
     }
 
-    // Oversized SVGs are rejected by the image budget, not clipped.
+    // Oversized SVGs are downscaled (4096/8 = 512), not rejected.
     let huge = "<svg width=\"4096\" height=\"4096\" viewBox=\"0 0 1 1\"><rect width=\"1\" height=\"1\"/></svg>";
     {
         let mut store = Box::new(ImageStore::new());
-        let used = store.used;
-        let r = decode(huge.as_bytes(), &mut store);
-        st.expect(r.is_none(), "svg over budget rejected", "4096x4096 accepted");
-        st.expect(store.used == used, "svg reject leaves arena untouched", "arena leaked");
+        match decode(huge.as_bytes(), &mut store) {
+            Some(id) => match store.get(id) {
+                Some(img)
+                    if img.w == 4096
+                        && img.h == 4096
+                        && img.src_w == 512
+                        && img.src_h == 512 =>
+                {
+                    st.ok("svg 4096x4096 decodes at 512x512")
+                }
+                Some(img) => st.bad(
+                    "svg 4096x4096 decodes at 512x512",
+                    &format!(
+                        "intrinsic {}x{} bitmap {}x{}",
+                        img.w, img.h, img.src_w, img.src_h
+                    ),
+                ),
+                None => st.bad("svg 4096x4096 decodes at 512x512", "store.get failed"),
+            },
+            None => st.bad("svg 4096x4096 decodes at 512x512", "decode returned None"),
+        }
+        st.expect(
+            store.used == 512 * 512,
+            "svg oversize uses one capped bitmap",
+            "arena accounting differs",
+        );
     }
 
     // Malformed paths must not panic and must leave the picture intact.
@@ -1139,16 +1313,18 @@ fn grad_tests(st: &mut Stats) {
         "gradient rejects oversized width",
         "5000 px wide gradient was accepted",
     );
+    let mut gs2 = Box::new(ImageStore::new());
     st.expect(
-        web::image::gradient_image(&mut gs, &v, 1024, 513).is_none(),
-        "gradient rejects over-budget area",
-        "1024x513 gradient exceeded the pixel budget",
+        web::image::gradient_image(&mut gs2, &v, 1024, 513).is_some(),
+        "gradient accepts 1024x513 (2 Mi px arena)",
+        "a 525312 px gradient was rejected",
     );
     st.expect(
-        gs.used == used,
-        "gradient oversize keeps budget",
-        "a rejected gradient consumed arena pixels",
+        gs2.used == 1024 * 513,
+        "gradient uses exactly its pixels",
+        "gradient arena accounting differs",
     );
+    let _ = used;
 
     // Deterministic output: two fills of the same spec are byte identical.
     let mut a = [0u32; 16];

@@ -226,13 +226,14 @@ fn svg_decode(data: &[u8], store: &mut ImageStore, tint: Option<u32>) -> Option<
     if !dims_ok(w, h) {
         return None;
     }
-    let (key, off) = store.alloc(w as i32, h as i32)?;
-    let n = w * h;
+    let (_, sw, sh) = scale_of(w, h);
+    let (key, off) = store.alloc_scaled(w as i32, h as i32, sw as i32, sh as i32)?;
+    let n = sw * sh;
     let off = off as usize;
     if off + n > store.px.len() {
         return None;
     }
-    if !svg::rasterize(data, w, h, tint, &mut store.px[off..off + n]) {
+    if !svg::rasterize(data, sw, sh, tint, &mut store.px[off..off + n]) {
         return None;
     }
     Some(key)
@@ -269,7 +270,35 @@ fn le32(d: &[u8], p: usize) -> u32 {
 
 /// Both side limits and the shared pixel-arena budget.
 fn dims_ok(w: usize, h: usize) -> bool {
-    w > 0 && h > 0 && w <= MAX_DIM && h <= MAX_DIM && w * h <= MAX_IMG_PX
+    w > 0 && h > 0 && w <= MAX_DIM && h <= MAX_DIM
+}
+
+/// Largest bitmap kept for one picture after decode-time reduction. Eight of
+/// these fit the arena, which is what lets a page of 1024x576 photographs
+/// decode: each lands at 512x288 (147 Ki px) instead of 589 Ki px.
+const IMG_ONE_CAP: usize = MAX_IMG_PX / 8;
+
+/// Integer reduction factor for a `w`x`h` picture: the smallest power of two
+/// (1, 2, 4 or 8) whose reduced bitmap fits `IMG_ONE_CAP`. Never upscales; at
+/// the 4096 px side limit a factor of 8 always fits.
+fn scale_div(w: usize, h: usize) -> usize {
+    let mut d = 1usize;
+    while d < 8 {
+        let (sw, sh) = (w / d, h / d);
+        if sw * sh <= IMG_ONE_CAP {
+            break;
+        }
+        d <<= 1;
+    }
+    d
+}
+
+/// `(divisor, bitmap width, bitmap height)` for one picture.
+fn scale_of(w: usize, h: usize) -> (usize, usize, usize) {
+    let d = scale_div(w, h);
+    let sw = if w / d > 0 { w / d } else { 1 };
+    let sh = if h / d > 0 { h / d } else { 1 };
+    (d, sw, sh)
 }
 
 /// Bounds-checked forward reader.
@@ -741,11 +770,13 @@ impl<'a> PngSink<'a> {
         let depth = self.depth as usize;
         let ctype = self.ctype;
         let npx = self.px.len();
+        let d = scale_div(self.w, self.h);
+        let sw = if d > 0 { self.w / d } else { self.w };
         let mut i = 0;
         while i < pw {
             let x = x0 + i * dx;
             let idx = y * self.w + x;
-            if idx >= npx {
+            if d == 1 && idx >= npx {
                 return false;
             }
             let v = if ctype == 3 {
@@ -844,7 +875,14 @@ impl<'a> PngSink<'a> {
                     )
                 }
             };
-            self.px[idx] = v;
+            if d == 1 {
+                self.px[idx] = v;
+            } else if x % d == 0 && y % d == 0 {
+                let o = (y / d) * sw + x / d;
+                if o < npx {
+                    self.px[o] = v;
+                }
+            }
             i += 1;
         }
         true
@@ -1298,8 +1336,14 @@ fn png_decode(d: &[u8], store: &mut ImageStore) -> Option<u16> {
     if hd.ctype == 3 && !have_plte {
         return None;
     }
-    let n = hd.w * hd.h;
-    let (id, off) = store.alloc(hd.w as i32, hd.h as i32)?;
+    let (_pd, _psw, _psh) = scale_of(hd.w, hd.h);
+    let n = _psw * _psh;
+    let (id, off) = store.alloc_scaled(
+        hd.w as i32,
+        hd.h as i32,
+        _psw as i32,
+        _psh as i32,
+    )?;
     let off = off as usize;
     let px = &mut store.px[off..off + n];
     let mut sink = PngSink::new(
@@ -1362,6 +1406,9 @@ struct GifOut<'a> {
     px: &'a mut [u32],
     cw: usize,
     ch: usize,
+    /// Decode-time reduction factor and reduced bitmap stride.
+    d: usize,
+    sw: usize,
     x0: usize,
     y0: usize,
     fw: usize,
@@ -1381,16 +1428,18 @@ impl<'a> GifOut<'a> {
         let gx = self.x0 + self.col;
         let gy = self.y0 + self.row;
         if gx < self.cw && gy < self.ch {
-            let o = gy * self.cw + gx;
-            if o >= self.px.len() {
-                return false;
+            if gx % self.d == 0 && gy % self.d == 0 {
+                let o = (gy / self.d) * self.sw + gx / self.d;
+                if o >= self.px.len() {
+                    return false;
+                }
+                let pi = idx as usize;
+                if pi * 3 + 2 >= pal_n {
+                    return false;
+                }
+                let a = if transparent >= 0 && idx as i32 == transparent { 0 } else { 255 };
+                self.px[o] = rgba(pal[pi * 3], pal[pi * 3 + 1], pal[pi * 3 + 2], a);
             }
-            let pi = idx as usize;
-            if pi * 3 + 2 >= pal_n {
-                return false;
-            }
-            let a = if transparent >= 0 && idx as i32 == transparent { 0 } else { 255 };
-            self.px[o] = rgba(pal[pi * 3], pal[pi * 3 + 1], pal[pi * 3 + 2], a);
         }
         self.col += 1;
         if self.col >= self.fw {
@@ -1634,9 +1683,10 @@ fn gif_decode(d: &[u8], store: &mut ImageStore) -> Option<u16> {
                     Some(v) => v,
                     None => return None,
                 };
-                let (id, off) = store.alloc(w as i32, h as i32)?;
+                let (gd, gsw, gsh) = scale_of(w, h);
+                let (id, off) = store.alloc_scaled(w as i32, h as i32, gsw as i32, gsh as i32)?;
                 let off = off as usize;
-                let n = w * h;
+                let n = gsw * gsh;
                 let px = &mut store.px[off..off + n];
                 for v in px.iter_mut() {
                     *v = 0;
@@ -1645,6 +1695,8 @@ fn gif_decode(d: &[u8], store: &mut ImageStore) -> Option<u16> {
                     px,
                     cw: w,
                     ch: h,
+                    d: gd,
+                    sw: gsw,
                     x0: left,
                     y0: top,
                     fw,
@@ -2181,6 +2233,7 @@ impl<'a> JpegDec<'a> {
     fn scan(&self, start: usize, order: &[usize; 3], px: &mut [u32]) -> bool {
         let w = self.w;
         let h = self.h;
+        let (sd, ssw, ssh) = scale_of(w, h);
         let hmax = self.hmax;
         let vmax = self.vmax;
         let mw = 8 * hmax;
@@ -2253,7 +2306,17 @@ impl<'a> JpegDec<'a> {
                         } else {
                             ycbcr(s[0], s[1], s[2])
                         };
-                        px[y * w + x] = v;
+                        if sd == 1 {
+                            px[y * w + x] = v;
+                        } else if y % sd == 0 && x % sd == 0 {
+                            // The reduced bitmap is `ssw x ssh` = floor(w/d) x
+                            // floor(h/d); the sample loop runs over the full
+                            // image, so the last partial strip lands outside it.
+                            let (rx, ry) = (x / sd, y / sd);
+                            if rx < ssw && ry < ssh {
+                                px[ry * ssw + rx] = v;
+                            }
+                        }
                     }
                 }
                 mcu += 1;
@@ -2344,8 +2407,10 @@ fn jpeg_decode(d: &[u8], store: &mut ImageStore) -> Option<u16> {
                 if !jd.have_frame {
                     return None;
                 }
-                let n = jd.w * jd.h;
-                let (id, off) = store.alloc(jd.w as i32, jd.h as i32)?;
+                let (_jd, _jsw, _jsh) = scale_of(jd.w, jd.h);
+                let n = _jsw * _jsh;
+                let (id, off) =
+                    store.alloc_scaled(jd.w as i32, jd.h as i32, _jsw as i32, _jsh as i32)?;
                 let off = off as usize;
                 let px = &mut store.px[off..off + n];
                 if !jd.scan(start, &order, px) {
@@ -2415,21 +2480,29 @@ fn bmp_decode(d: &[u8], store: &mut ImageStore) -> Option<u16> {
             y += 1;
         }
     }
-    let n = w * h;
-    let (id, off) = store.alloc(w as i32, h as i32)?;
+    let (bd, bsw, bsh) = scale_of(w, h);
+    let n = bsw * bsh;
+    let (id, off) = store.alloc_scaled(w as i32, h as i32, bsw as i32, bsh as i32)?;
     let off = off as usize;
     let px = &mut store.px[off..off + n];
     for y in 0..h {
         let src_y = if top_down { y } else { h - 1 - y };
         let row = data_off + src_y * stride;
         for x in 0..w {
+            if x % bd != 0 || y % bd != 0 {
+                continue;
+            }
+            let o2 = (y / bd) * bsw + x / bd;
+            if o2 >= n {
+                continue;
+            }
             if bpp == 24 {
                 let o = row + x * 3;
-                px[y * w + x] = rgba(d[o + 2], d[o + 1], d[o], 255);
+                px[o2] = rgba(d[o + 2], d[o + 1], d[o], 255);
             } else {
                 let o = row + x * 4;
                 let a = if use_alpha { d[o + 3] } else { 255 };
-                px[y * w + x] = rgba(d[o + 2], d[o + 1], d[o], a);
+                px[o2] = rgba(d[o + 2], d[o + 1], d[o], a);
             }
         }
     }
@@ -3713,6 +3786,27 @@ fn webp_decode(d: &[u8], store: &mut ImageStore) -> Option<u16> {
     while k < n {
         px[k] = px[k].rotate_left(8);
         k += 1;
+    }
+    // Lossless WebP decodes into the whole plane because its predictors read
+    // neighbours; reduce afterwards, in place, and hand the arena back the
+    // pixels the reduced bitmap does not need.
+    let (wd, wsw, wsh) = scale_of(w, h);
+    if wd > 1 {
+        let mut y = 0usize;
+        while y < wsh {
+            let mut x = 0usize;
+            while x < wsw {
+                px[y * wsw + x] = px[(y * wd) * w + x * wd];
+                x += 1;
+            }
+            y += 1;
+        }
+        let sn = wsw * wsh;
+        let item = &mut store.items[id as usize];
+        item.src_w = wsw as i32;
+        item.src_h = wsh as i32;
+        item.px = sn as u32;
+        store.used = off + sn;
     }
     Some(id)
 }

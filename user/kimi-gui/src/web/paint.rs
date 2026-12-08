@@ -1990,22 +1990,25 @@ fn draw_image(
     if img.w <= 0 || img.h <= 0 || dw <= 0 || dh <= 0 {
         return;
     }
-    let pixels = img.w as i64 * img.h as i64;
+    // `w`/`h` are the intrinsic size layout used; `src_w`/`src_h` are the
+    // decoded bitmap, which the decoder may have reduced (a 1024x576 photo is
+    // stored at 512x288 to fit the arena). Sampling must use the bitmap size.
+    let (sw, sh) = bitmap_size(img);
+    let pixels = sw * sh;
     let off = img.off as usize;
     if pixels <= 0 || off >= images.px.len() || pixels as usize > images.px.len() - off {
         return;
     }
     let src = &images.px[off..];
-    screen.image_scaled(
-        dx,
-        dy,
-        dw,
-        dh,
-        src,
-        img.w as i64,
-        img.h as i64,
-        clip,
-    );
+    screen.image_scaled(dx, dy, dw, dh, src, sw, sh, clip);
+}
+
+/// Decoded-bitmap size of an image: the reduced size when the decoder stored
+/// one, else the intrinsic size.
+fn bitmap_size(img: &Image) -> (i64, i64) {
+    let w = if img.src_w > 0 { img.src_w as i64 } else { img.w as i64 };
+    let h = if img.src_h > 0 { img.src_h as i64 } else { img.h as i64 };
+    (w, h)
 }
 
 /// `background-size` / `background-position` / `background-repeat` parsed from
@@ -2430,23 +2433,14 @@ fn draw_image_clipped(
     if img.w <= 0 || img.h <= 0 || dw <= 0 || dh <= 0 {
         return;
     }
-    let pixels = img.w as i64 * img.h as i64;
+    let (sw, sh) = bitmap_size(img);
+    let pixels = sw * sh;
     let off = img.off as usize;
     if pixels <= 0 || off >= images.px.len() || pixels as usize > images.px.len() - off {
         return;
     }
     let src = &images.px[off..];
-    screen.image_rounded(
-        dx,
-        dy,
-        dw,
-        dh,
-        src,
-        img.w as i64,
-        img.h as i64,
-        radius,
-        clip,
-    );
+    screen.image_rounded(dx, dy, dw, dh, src, sw, sh, radius, clip);
 }
 
 /// Corner radius an image inherits from its own box or from the nearest
