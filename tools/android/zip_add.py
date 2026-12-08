@@ -48,9 +48,12 @@ def main(argv):
                 sys.stderr.write("zip_add: %s already present\n" % name)
                 continue
             zf.write(os.path.join(dexdir, name), name)
-        # Native library: store uncompressed so it can be mapped in place.
+        # Native library: deflated. The manifest sets
+        # android:extractNativeLibs="true", so the loader extracts the file at
+        # install time and there is no reason to ship 55 MB of mostly-zero
+        # segments verbatim (it compresses by roughly 4x).
         info = zipfile.ZipInfo("lib/x86_64/libkimios.so")
-        info.compress_type = zipfile.ZIP_STORED
+        info.compress_type = zipfile.ZIP_DEFLATED
         info.external_attr = 0o100644 << 16
         info.create_system = 3
         with open(solib, "rb") as fh:
