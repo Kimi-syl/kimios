@@ -435,16 +435,16 @@ fn music(p: &Pen) {
 }
 
 /// Sun behind a cloud.
-fn weather(p: &mut Pen) {
-    // Sun sits clear of the cloud: at 24 px an overlapping pair merges into a
-    // single blob, so the two are separated along the diagonal and the cloud
-    // bottom is a straight line the eye can read as the horizon of the shape.
+fn weather(p: &Pen) {
+    // Sun clear of the cloud along the diagonal: at 24 px an overlapping pair
+    // merges into one blob, and a straight cloud bottom gives the shape an
+    // unmistakable horizon.
     p.ring(72, 74, 30);
     let mut k = 0;
     while k < 8 {
         let a = k * 45;
-        let (sa, ca) = (p.sin(a), p.cos(a));
-        p.seg(p.gx(72 + ca * 44 / 100), p.gy(74 + sa * 44 / 100), p.gx(72 + ca * 62 / 100), p.gy(74 + sa * 62 / 100));
+        let (c, s) = (cos_deg(a), sin_deg(a));
+        p.seg(72 + c * 46 / 1000, 74 + s * 46 / 1000, 72 + c * 66 / 1000, 74 + s * 66 / 1000);
         k += 1;
     }
     p.line(84, 184, 200, 184);
