@@ -13,8 +13,13 @@
 //! per-segment quads with round joins. Rows are supersampled four times and
 //! horizontal coverage is measured exactly, so the result is anti-aliased.
 //!
-//! `<use href="#id">` is resolved for ids in the same document (shapes and one
-//! level of `<g>` wrappers), which is how MediaWiki builds the spinner.
+//! `<use href="#id">` is resolved for ids in the same document (shapes,
+//! `<g>`/`<a>` wrappers and `<symbol>`/nested `<svg>` templates). A symbol's
+//! `viewBox` is fitted into the box the `<use>` asks for (`width`/`height` on
+//! the use, else the symbol's own attributes) before its content is drawn, and
+//! `x`/`y`/`transform` on the `<use>` itself compose as usual. Nested
+//! instances resolve too; ids already being expanded are dropped, so a
+//! self-referencing `<use>` draws once and stops instead of recursing.
 //!
 //! Paint servers: `linearGradient`/`radialGradient` (plus their `repeating-`
 //! forms via `spreadMethod`) are collected from anywhere in the document and
@@ -274,6 +279,11 @@ struct Ctx {
     fill_grad: u32,
     /// Hash of a `url(#id)` stroke paint server, 0 for a plain colour stroke.
     stroke_grad: u32,
+    /// User-space viewport size, the reference for percentage lengths on inner
+    /// elements (`width="50%"`): the root `viewBox` size, or the document's
+    /// natural size when there is no viewBox. 0 means "unknown".
+    vw: f32,
+    vh: f32,
 }
 
 const CTX_INIT: Ctx = Ctx {
@@ -293,6 +303,8 @@ const CTX_INIT: Ctx = Ctx {
     color: 0x000000ff,
     fill_grad: 0,
     stroke_grad: 0,
+    vw: 0.0,
+    vh: 0.0,
 };
 
 /// Path building state (current point in user space).
@@ -541,6 +553,25 @@ fn length_px(v: &[u8]) -> Option<f32> {
         return None;
     };
     Some(n * scale)
+}
+
+/// Parse a length that may be a percentage of `base` (`"50%"`), else a plain
+/// length. `base <= 0.0` means the viewport is unknown, so a percentage is
+/// ignored rather than resolved against zero.
+fn pct_px(v: &[u8], base: f32) -> Option<f32> {
+    let v = trim(v);
+    if v.is_empty() {
+        return None;
+    }
+    if v[v.len() - 1] == b'%' {
+        if !(base > 0.0) {
+            return None;
+        }
+        let mut p = 0usize;
+        let n = num(&v[..v.len() - 1], &mut p)?;
+        return Some(n * base / 100.0);
+    }
+    length_px(v)
 }
 
 /// Parse an opacity value: 0..1 or a percentage, clamped to a byte.
@@ -2244,36 +2275,52 @@ fn draw_shape(
     let mut pb = PB { cur: (0.0, 0.0), start: (0.0, 0.0), have: false };
     pb_reset(b, &mut pb);
     let tol = ctx.tol;
-    fn nf(d: &[u8], attrs: &[Attr], nattr: usize, key: &[u8], def: f32) -> f32 {
+    // Shape lengths may be percentages of the user-space viewport ("50%"),
+    // which is the root `viewBox` size (or the document's natural size when
+    // there is no viewBox), so the horizontal and vertical references differ.
+    let nf = |key: &[u8], def: f32, vert: bool| -> f32 {
         match attr_val(d, attrs, nattr, key) {
-            Some(v) => length_px(v).unwrap_or(def),
+            Some(v) => {
+                let base = if vert { ctx.vh } else { ctx.vw };
+                pct_px(v, base).unwrap_or(def)
+            }
             None => def,
         }
-    }
+    };
+    // `r` percentages resolve against the "normalized diagonal".
+    let nr = |key: &[u8], def: f32| -> f32 {
+        match attr_val(d, attrs, nattr, key) {
+            Some(v) => {
+                let diag = fsqrt((ctx.vw * ctx.vw + ctx.vh * ctx.vh) / 2.0);
+                pct_px(v, diag).unwrap_or(def)
+            }
+            None => def,
+        }
+    };
     if eq_ci(name, b"rect") {
-        let x = nf(d, attrs, nattr, b"x", 0.0);
-        let y = nf(d, attrs, nattr, b"y", 0.0);
-        let rw = nf(d, attrs, nattr, b"width", 0.0);
-        let rh = nf(d, attrs, nattr, b"height", 0.0);
-        let rx = nf(d, attrs, nattr, b"rx", 0.0);
-        let ry = nf(d, attrs, nattr, b"ry", 0.0);
+        let x = nf(b"x", 0.0, false);
+        let y = nf(b"y", 0.0, true);
+        let rw = nf(b"width", 0.0, false);
+        let rh = nf(b"height", 0.0, true);
+        let rx = nf(b"rx", 0.0, false);
+        let ry = nf(b"ry", 0.0, true);
         geom_rect(b, &mut pb, x, y, rw, rh, rx, ry, tol);
     } else if eq_ci(name, b"circle") {
-        let cx = nf(d, attrs, nattr, b"cx", 0.0);
-        let cy = nf(d, attrs, nattr, b"cy", 0.0);
-        let r = nf(d, attrs, nattr, b"r", 0.0);
+        let cx = nf(b"cx", 0.0, false);
+        let cy = nf(b"cy", 0.0, true);
+        let r = nr(b"r", 0.0);
         geom_ellipse(b, &mut pb, cx, cy, r, r, tol);
     } else if eq_ci(name, b"ellipse") {
-        let cx = nf(d, attrs, nattr, b"cx", 0.0);
-        let cy = nf(d, attrs, nattr, b"cy", 0.0);
-        let rx = nf(d, attrs, nattr, b"rx", 0.0);
-        let ry = nf(d, attrs, nattr, b"ry", 0.0);
+        let cx = nf(b"cx", 0.0, false);
+        let cy = nf(b"cy", 0.0, true);
+        let rx = nf(b"rx", 0.0, false);
+        let ry = nf(b"ry", 0.0, true);
         geom_ellipse(b, &mut pb, cx, cy, rx, ry, tol);
     } else if eq_ci(name, b"line") {
-        let x1 = nf(d, attrs, nattr, b"x1", 0.0);
-        let y1 = nf(d, attrs, nattr, b"y1", 0.0);
-        let x2 = nf(d, attrs, nattr, b"x2", 0.0);
-        let y2 = nf(d, attrs, nattr, b"y2", 0.0);
+        let x1 = nf(b"x1", 0.0, false);
+        let y1 = nf(b"y1", 0.0, true);
+        let x2 = nf(b"x2", 0.0, false);
+        let y2 = nf(b"y2", 0.0, true);
         pb_move_to(b, &mut pb, x1, y1);
         pb_line_to(b, &mut pb, x2, y2);
     } else if eq_ci(name, b"polyline") || eq_ci(name, b"polygon") {
@@ -2374,8 +2421,24 @@ fn draw_shape(
 /// Draw the element whose `id` matches, in `ctx`: the target of `<use>`.
 ///
 /// Shape elements are drawn directly; a `<g>`/`<a>` wrapper is walked and its
-/// nested shapes are drawn too. Anything else (symbols, images, text) is left
-/// alone rather than guessed at, and recursion is capped by `depth`.
+/// nested shapes are drawn too. A `<symbol>`/nested `<svg>` is instantiated the
+/// way SVG defines it: its `viewBox` is fitted into the box the `<use>` asked
+/// for (`width`/`height` on the use, else the symbol's own), and its children
+/// are drawn through that matrix. `<use>` targets may themselves contain a
+/// `<use>`, so `guard` carries the 64-bit hashes of the ids already being
+/// expanded and an id seen twice is dropped instead of recursing forever.
+fn id_hash(id: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut i = 0;
+    while i < id.len() {
+        h ^= id[i] as u64;
+        h = h.wrapping_mul(0x100_0000_01b3);
+        i += 1;
+    }
+    h
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_ref(
     b: &mut Buf,
     out: &mut [u32],
@@ -2385,17 +2448,28 @@ fn draw_ref(
     id: &[u8],
     ctx: &Ctx,
     tint: Option<u32>,
+    inst_w: f32,
+    inst_h: f32,
+    guard: &[u64],
     depth: usize,
 ) -> bool {
+    let my_hash = id_hash(id);
+    let mut g = 0usize;
+    while g < guard.len() {
+        if guard[g] == my_hash {
+            return false;
+        }
+        g += 1;
+    }
     if depth > 4 {
         return false;
     }
     let mut p = 0usize;
     let mut attrs = [ATTR_ZERO; MAX_ATTRS];
-    let mut guard = 0usize;
+    let mut guardn = 0usize;
     while let Some(t) = read_tag(d, &mut p, &mut attrs) {
-        guard += 1;
-        if guard > MAX_TAGS {
+        guardn += 1;
+        if guardn > MAX_TAGS {
             return false;
         }
         if t.end {
@@ -2413,11 +2487,39 @@ fn draw_ref(
         if let Some(tv) = attr_val(d, &attrs, t.nattr, b"transform") {
             el.tf = ctx.tf.mul(&parse_transform(tv, &Mat::ID));
         }
-        if !(eq_ci(name, b"g") || eq_ci(name, b"a")) {
+        let groupy = eq_ci(name, b"g")
+            || eq_ci(name, b"a")
+            || eq_ci(name, b"symbol")
+            || eq_ci(name, b"svg");
+        if eq_ci(name, b"symbol") || eq_ci(name, b"svg") {
+            // A symbol is a template: its viewBox fits the box the caller asked
+            // for (the <use> width/height, else the symbol's own attributes),
+            // and the content is then drawn through that matrix.
+            let mut iw = inst_w;
+            let mut ih = inst_h;
+            if iw <= 0.0 {
+                iw = attr_val(d, &attrs, t.nattr, b"width")
+                    .and_then(length_px)
+                    .unwrap_or(0.0);
+            }
+            if ih <= 0.0 {
+                ih = attr_val(d, &attrs, t.nattr, b"height")
+                    .and_then(length_px)
+                    .unwrap_or(0.0);
+            }
+            if let Some(vb) = attr_val(d, &attrs, t.nattr, b"viewBox").and_then(parse_viewbox) {
+                if iw > 0.0 && ih > 0.0 {
+                    let par = attr_val(d, &attrs, t.nattr, b"preserveAspectRatio").unwrap_or(b"");
+                    let m = view_matrix(vb.0, vb.1, vb.2, vb.3, par, iw as usize, ih as usize);
+                    el.tf = el.tf.mul(&m);
+                }
+            }
+        } else if !groupy {
             draw_shape(b, out, w, h, name, d, &attrs, t.nattr, &el, tint);
             return true;
         }
-        // Walk a referenced group's children, honouring nested groups.
+        // Walk a referenced group's children, honouring nested groups and
+        // instances (<use href="#other">) inside them.
         let mut q = p;
         let mut a2 = [ATTR_ZERO; MAX_ATTRS];
         let mut g2 = 0usize;
@@ -2453,7 +2555,42 @@ fn draw_ref(
             if let Some(tv) = attr_val(d, &a2, t2.nattr, b"transform") {
                 m2.tf = owner.tf.mul(&parse_transform(tv, &Mat::ID));
             }
-            if eq_ci(nm, b"g") || eq_ci(nm, b"a") || eq_ci(nm, b"svg") {
+            if eq_ci(nm, b"text") {
+                draw_text(out, w, h, d, &mut q, &a2, t2.nattr, &m2, tint);
+                continue;
+            }
+            if eq_ci(nm, b"use") {
+                if let Some(href) = attr_val(d, &a2, t2.nattr, b"xlink:href")
+                    .or_else(|| attr_val(d, &a2, t2.nattr, b"href"))
+                {
+                    if href.len() > 1 && href[0] == b'#' {
+                        let x = attr_val(d, &a2, t2.nattr, b"x")
+                            .and_then(length_px)
+                            .unwrap_or(0.0);
+                        let y = attr_val(d, &a2, t2.nattr, b"y")
+                            .and_then(length_px)
+                            .unwrap_or(0.0);
+                        let mut uc = m2;
+                        if x != 0.0 || y != 0.0 {
+                            let tm = Mat { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: x, f: y };
+                            uc.tf = m2.tf.mul(&tm);
+                        }
+                        let uw = attr_val(d, &a2, t2.nattr, b"width")
+                            .and_then(length_px)
+                            .unwrap_or(0.0);
+                        let uh = attr_val(d, &a2, t2.nattr, b"height")
+                            .and_then(length_px)
+                            .unwrap_or(0.0);
+                        let mut g2l = [0u64; 8];
+                        let n = guard.len().min(7);
+                        g2l[..n].copy_from_slice(&guard[..n]);
+                        g2l[n] = my_hash;
+                        draw_ref(b, out, w, h, d, &href[1..], &uc, tint, uw, uh, &g2l[..n + 1], depth + 1);
+                    }
+                }
+                continue;
+            }
+            if groupy && (eq_ci(nm, b"g") || eq_ci(nm, b"a") || eq_ci(nm, b"svg")) {
                 if !t2.self_close {
                     owner = m2;
                     close += 1;
@@ -2778,8 +2915,12 @@ fn draw_text(
     tint: Option<u32>,
 ) {
     let mut run = TextRun {
-        x: attr_val(d, attrs, nattr, b"x").and_then(length_px).unwrap_or(0.0),
-        y: attr_val(d, attrs, nattr, b"y").and_then(length_px).unwrap_or(0.0),
+        x: attr_val(d, attrs, nattr, b"x")
+            .and_then(|v| pct_px(v, ctx.vw))
+            .unwrap_or(0.0),
+        y: attr_val(d, attrs, nattr, b"y")
+            .and_then(|v| pct_px(v, ctx.vh))
+            .unwrap_or(0.0),
         size: attr_val(d, attrs, nattr, b"font-size").and_then(length_px).unwrap_or(16.0),
         anchor: attr_val(d, attrs, nattr, b"text-anchor").map(anchor_parse).unwrap_or(0),
         bold: attr_val(d, attrs, nattr, b"font-weight").map(weight_bold).unwrap_or(false),
@@ -2828,12 +2969,12 @@ fn draw_text(
             len = 0;
             cur = style_element(ctx, d, &a2, t.nattr);
             if let Some(v) = attr_val(d, &a2, t.nattr, b"x") {
-                if let Some(x) = length_px(v) {
+                if let Some(x) = pct_px(v, cur.vw) {
                     run.x = x;
                 }
             }
             if let Some(v) = attr_val(d, &a2, t.nattr, b"y") {
-                if let Some(y) = length_px(v) {
+                if let Some(y) = pct_px(v, cur.vh) {
                     run.y = y;
                 }
             }
@@ -3076,6 +3217,14 @@ pub fn rasterize(d: &[u8], w: usize, h: usize, tint: Option<u32>, out: &mut [u32
         }
     };
     root.tf = base;
+    // Percentage lengths inside the document resolve against the user-space
+    // viewport: the viewBox size when there is one, else the natural size.
+    let (rvw, rvh) = match vb {
+        Some((_, _, vw, vh)) => (vw, vh),
+        None => natural_size(d, &attrs, nattr),
+    };
+    root.vw = rvw;
+    root.vh = rvh;
     root.tol = 0.3 / base.scale().max(0.02);
     if root.tol < 0.02 {
         root.tol = 0.02;
@@ -3160,7 +3309,11 @@ pub fn rasterize(d: &[u8], w: usize, h: usize, tint: Option<u32>, out: &mut [u32
                         let m = Mat { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: x, f: y };
                         uctx.tf = el.tf.mul(&m);
                     }
-                    draw_ref(b, out, w, h, d, &href[1..], &uctx, tint, 0);
+                    let uw = attr_val(d, &attrs, t.nattr, b"width")
+                        .and_then(length_px).unwrap_or(0.0);
+                    let uh = attr_val(d, &attrs, t.nattr, b"height")
+                        .and_then(length_px).unwrap_or(0.0);
+                    draw_ref(b, out, w, h, d, &href[1..], &uctx, tint, uw, uh, &[], 0);
                 }
             }
             continue;
