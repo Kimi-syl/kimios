@@ -177,6 +177,7 @@ impl Engine {
             lh,
             &mut self.frags,
         );
+        self.scale_frags();
         if self.frags.height > MAX_DOC_HEIGHT {
             self.frags.height = MAX_DOC_HEIGHT;
         }
@@ -716,9 +717,10 @@ impl Engine {
     /// becomes 440 px wide.
     ///
     /// Doing this once, right after `layout::build`, is what keeps the rest of
-    /// the browser simple: every later stage (painting, hit testing, scrolling,
-    /// sticky/fixed handling, the scrollbar maths in `apps.rs`) sees one
-    /// coordinate space, so only glyph sizes have to know about the zoom.
+    /// the browser simple: painting, hit testing, scrolling, the sticky/fixed
+    /// offsets and the scrollbar maths in `apps.rs` all see one coordinate
+    /// space, so only paint.rs has to know about the zoom (it scales glyph
+    /// sizes and the form-control insets).
     fn scale_frags(&mut self) {
         let z = self.zoom;
         if z == 1000 {
@@ -729,15 +731,17 @@ impl Engine {
         let mut i = 0usize;
         while i < n {
             let r = self.frags.items[i].rect;
-            let x = (r.x as i64 * z + 500) / 1000;
-            let y = (r.y as i64 * z + 500) / 1000;
+            let x = (r.x as i64 * z) / 1000;
+            let y = (r.y as i64 * z) / 1000;
             let w = (r.w as i64 * z + 500) / 1000;
             let h = (r.h as i64 * z + 500) / 1000;
             let f = &mut self.frags.items[i];
             f.rect.x = x.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
             f.rect.y = y.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
-            f.rect.w = w.clamp(0, i32::MAX as i64) as i32;
-            f.rect.h = h.clamp(0, i32::MAX as i64) as i32;
+            // A visible box must keep at least one pixel so borders and 1 px
+            // rules survive a 0.45 scale.
+            f.rect.w = if r.w > 0 { w.max(1) } else { 0 }.clamp(0, i32::MAX as i64) as i32;
+            f.rect.h = if r.h > 0 { h.max(1) } else { 0 }.clamp(0, i32::MAX as i64) as i32;
             i += 1;
         }
         let h = (self.frags.height as i64 * z + 500) / 1000;
@@ -796,6 +800,7 @@ impl Engine {
             self.focus,
             self.caret,
             &self.ph[..self.ph_count as usize],
+            self.zoom,
         );
         if self.select != NIL && self.sel_n > 0 {
             paint::draw_select_menu(
@@ -807,6 +812,7 @@ impl Engine {
                 self.sel_row(),
                 &self.sel_opts[..self.sel_n as usize],
                 self.sel_sel,
+                self.zoom,
             );
         }
     }
@@ -1256,9 +1262,19 @@ impl Engine {
         true
     }
 
-    /// Row height of the open `<select>` menu in document px.
+    /// Row height of the open `<select>` menu, in the same (zoomed) document
+    /// pixels as the fragments it is anchored to.
     fn sel_row(&self) -> i32 {
-        SEL_ROW_H
+        self.zoom_px(SEL_ROW_H)
+    }
+
+    /// Scale a layout-space length by the per-mille paint zoom.
+    fn zoom_px(&self, v: i32) -> i32 {
+        if self.zoom == 1000 {
+            return v;
+        }
+        let z = self.zoom.clamp(1, 4000);
+        ((v as i64 * z + 500) / 1000).clamp(1, i32::MAX as i64) as i32
     }
 
     fn close_select(&mut self) {
@@ -1316,15 +1332,16 @@ impl Engine {
             }
             i += 1;
         }
-        let h = n as i32 * SEL_ROW_H + 4;
-        let mut y = rect.bottom() + 2;
-        if y + h > self.frags.height.max(rect.bottom()) && rect.y - h - 2 >= 0 {
-            y = rect.y - h - 2;
+        let gap = self.zoom_px(2);
+        let h = n as i32 * self.sel_row() + self.zoom_px(4);
+        let mut y = rect.bottom() + gap;
+        if y + h > self.frags.height.max(rect.bottom()) && rect.y - h - gap >= 0 {
+            y = rect.y - h - gap;
         }
         self.sel_rect = Rect {
             x: rect.x,
             y,
-            w: rect.w.max(72),
+            w: rect.w.max(self.zoom_px(72)),
             h,
         };
         self.sel_opts = opts;
@@ -4128,4 +4145,223 @@ pub extern "C" fn kimi_test_forms_probe(
         *out.add(n) = 0;
     }
     n as u64
+}
+
+// --- Host test hook: paint zoom -------------------------------------------
+//
+// Drives the per-mille paint scale from a host harness: reads the scaled
+// fragment geometry at the default 449 (a 980 px page in a 440 px window),
+// re-lays out at 1000, and checks that a tap at a screen point lands on the
+// same element both times. See `tools/host/harness_zoom.c`.
+
+/// First text fragment belonging to `node` (what `link_at` sees).
+fn zoom_text_frag(e: &Engine, node: u16) -> Rect {
+    let mut i = 0usize;
+    while i < e.frags.count && i < e.frags.items.len() {
+        if e.frags.items[i].kind == FragKind::Text {
+            let mut n = e.frags.items[i].node;
+            let mut depth = 0u32;
+            while n != NIL && depth < 8 {
+                if n == node {
+                    return e.frags.items[i].rect;
+                }
+                n = e.dom.node(n).parent;
+                depth += 1;
+            }
+        }
+        i += 1;
+    }
+    Rect::ZERO
+}
+
+/// First fragment belonging to `node` (the one a hit test would see).
+fn zoom_frag(e: &Engine, node: u16) -> Rect {
+    // The fragment may belong to a descendant (text runs are their own node),
+    // so match against the subtree rooted at `node`.
+    let mut i = 0usize;
+    while i < e.frags.count && i < e.frags.items.len() {
+        let mut n = e.frags.items[i].node;
+        let mut depth = 0u32;
+        while n != NIL && depth < 8 {
+            if n == node {
+                return e.frags.items[i].rect;
+            }
+            n = e.dom.node(n).parent;
+            depth += 1;
+        }
+        i += 1;
+    }
+    Rect::ZERO
+}
+
+#[no_mangle]
+pub extern "C" fn kimi_test_zoom(html: *const u8, len: usize, out: *mut u8, cap: usize) -> u64 {
+    const W: i32 = 440;
+    const H: i32 = 800;
+    if html.is_null() || out.is_null() || cap < 64 {
+        return 0;
+    }
+    let page = unsafe { core::slice::from_raw_parts(html, len) };
+    let e = engine();
+    if !e.load_bytes(page, "file:///disk/zoom_probe.html", W, H) {
+        return 0;
+    }
+    let content = Rect {
+        x: 0,
+        y: 0,
+        w: W,
+        h: H,
+    };
+    let a = e.dom.find(e.dom.root, Tag::A);
+    let fld = ui_find(e, Tag::Input, super::CTL_TEXT as u8, 0);
+    let mut bits = 1u64;
+
+    // Default state: no viewport meta, so layout is 980 CSS px wide and the
+    // engine paints it at 449 per mille.
+    let t449 = zoom_text_frag(e, a);
+    let r449 = if a != NIL { zoom_frag(e, a) } else { Rect::ZERO };
+    let f449 = if fld != NIL { zoom_frag(e, fld) } else { Rect::ZERO };
+    let h449 = e.frags.height;
+    let ms449 = e.max_scroll();
+    let l449 = if t449.w > 0 {
+        e.link_at(content, 200, t449.y + t449.h / 2)
+    } else {
+        None
+    };
+    let fld_hit = fld != NIL && f449.w > 0 && e.field_at(200, f449.y + f449.h / 2) == fld;
+
+    e.set_zoom(1000);
+    let t1000 = zoom_text_frag(e, a);
+    let r1000 = if a != NIL { zoom_frag(e, a) } else { Rect::ZERO };
+    let h1000 = e.frags.height;
+    let ms1000 = e.max_scroll();
+    let l1000 = if t1000.w > 0 {
+        // At 1:1 the link sits at document x ~438, still just inside the
+        // 440 px content rect: tap its leading edge.
+        let x = (t1000.x + 1).min(content.right() - 1);
+        e.link_at(content, x, t1000.y + t1000.h / 2)
+    } else {
+        None
+    };
+    // Back to the natural scale so a later draw sees the real page.
+    e.set_zoom(449);
+
+    // The link resolved from a 449-per-mille tap at screen x = 200 must be the
+    // same href the anchor itself carries (and the one a 1:1 tap resolves).
+    let own = e.dom.node(a).href;
+    let same = match (l449, l1000) {
+        (Some(x), Some(y)) => {
+            let xb = e.dom.text.bytes(x);
+            xb == e.dom.text.bytes(y) && xb == e.dom.text.bytes(own)
+        }
+        _ => false,
+    };
+    if r449.w > 0 && r1000.w > 0 && (r449.w as i64) * 2 < (r1000.w as i64) * 3 {
+        bits |= 2;
+    }
+    if h1000 > h449 && (h449 as i64) * 2 < (h1000 as i64) * 3 {
+        bits |= 4;
+    }
+    if same {
+        bits |= 8;
+    }
+    if l449.is_some() {
+        bits |= 16;
+    }
+    if fld_hit {
+        bits |= 32;
+    }
+    if ms449 > 0 && ms449 < ms1000 {
+        bits |= 64;
+    }
+
+    let mut rep = [0u8; 768];
+    let mut rn = 0usize;
+    ui_put(&mut rep, &mut rn, b" tap 200->doc 445");
+    ui_put(&mut rep, &mut rn, b" w ");
+    ui_put_int(&mut rep, &mut rn, r1000.w);
+    ui_put(&mut rep, &mut rn, b"/");
+    ui_put_int(&mut rep, &mut rn, r449.w);
+    ui_put(&mut rep, &mut rn, b" h ");
+    ui_put_int(&mut rep, &mut rn, h1000);
+    ui_put(&mut rep, &mut rn, b"/");
+    ui_put_int(&mut rep, &mut rn, h449);
+    ui_put(&mut rep, &mut rn, b" ms ");
+    ui_put_int(&mut rep, &mut rn, ms1000);
+    ui_put(&mut rep, &mut rn, b"/");
+    ui_put_int(&mut rep, &mut rn, ms449);
+    ui_put(&mut rep, &mut rn, b" link ");
+    ui_put(
+        &mut rep,
+        &mut rn,
+        if l1000.is_some() { b"1" } else { b"0" },
+    );
+    ui_put(
+        &mut rep,
+        &mut rn,
+        if l449.is_some() { b"1" } else { b"0" },
+    );
+    ui_put(&mut rep, &mut rn, b" same ");
+    ui_put(&mut rep, &mut rn, if same { b"1" } else { b"0" });
+    ui_put(&mut rep, &mut rn, b" fld ");
+    ui_put(&mut rep, &mut rn, if fld_hit { b"1" } else { b"0" });
+    ui_put(&mut rep, &mut rn, b" bit=");
+    let mut n = 0usize;
+    let mut tmp = [0u8; 8];
+    let mut v = bits;
+    loop {
+        tmp[n] = b'0' + (v % 10) as u8;
+        v /= 10;
+        n += 1;
+        if v == 0 || n == 8 {
+            break;
+        }
+    }
+    while n > 0 {
+        n -= 1;
+        rep[rn] = tmp[n];
+        rn += 1;
+    }
+    let n = rn.min(cap - 1);
+    unsafe {
+        core::ptr::copy_nonoverlapping(rep.as_ptr(), out, n);
+        *out.add(n) = 0;
+    }
+    n as u64
+}
+
+// --- Host test hook: paint zoom -> pixels ---------------------------------
+//
+// Draws the probe page at an explicit zoom into a 480x800 ARGB buffer so the
+// host harness can eyeball (and diff) 1:1 against 0.45 text. Returns the
+// number of bytes written, 0 on failure.
+
+#[no_mangle]
+pub extern "C" fn kimi_test_zoom_shot(
+    html: *const u8,
+    len: usize,
+    out: *mut u32,
+    cap: usize,
+    zoom: u32,
+) -> u64 {
+    const W: i32 = 480;
+    const H: i32 = 800;
+    if html.is_null() || out.is_null() || cap < (W as usize) * (H as usize) * 4 {
+        return 0;
+    }
+    let page = unsafe { core::slice::from_raw_parts(html, len) };
+    let e = engine();
+    if !e.load_bytes(page, "file:///disk/zoom_probe.html", W, H) {
+        return 0;
+    }
+    e.set_zoom(zoom as i64);
+    let screen = crate::draw::Screen::new(out as u64, W as u64, H as u64, (W * 4) as u64);
+    let content = Rect {
+        x: 0,
+        y: 0,
+        w: W,
+        h: H,
+    };
+    e.draw(&screen, content);
+    (W as u64) * (H as u64) * 4
 }
