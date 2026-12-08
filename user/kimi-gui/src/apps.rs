@@ -5323,7 +5323,9 @@ fn draw_terminal(screen: &Screen, terminal: &Terminal, osk: bool) {
     push_str(&mut line, &mut ln, &terminal.input[..n]);
     screen.text_mono(12, iy, slice_str(&line[..ln]), 1, TEXT());
     if !osk && terminal.input_len == 0 {
-        screen.text_mono(12, iy + 16, "try: ls   cat etc/alpine-release   npm install cowsay   node -e 1   python3", 1, MUTED());
+        // Short enough to fit 480 px of mono: a 79-character hint ran off the
+        // right edge (the screen gallery caught it clipped).
+        screen.text_mono(12, iy + 16, "try: ls  cat etc/alpine-release  python3", 1, MUTED());
     }
 }
 
@@ -7269,7 +7271,13 @@ fn market_tap(screen: &Screen, apps: &mut Apps, point: (i64, i64), osk: bool) {
         return;
     }
     if point.1 >= 100 && point.1 <= 142 {
-        let tab = ((point.0 - 20) / 100).clamp(0, 3) as usize;
+        let rects = market_tab_rects();
+        let mut tab = 3usize;
+        for t in 0..4 {
+            if point.0 >= rects[t].0 && point.0 < rects[t].0 + rects[t].1 {
+                tab = t;
+            }
+        }
         if tab != m.tab {
             m.tab = tab;
             m.searching = false;
@@ -7553,6 +7561,35 @@ fn draw_toast(screen: &Screen, m: &Market) {
     screen.text(32, 740, slice_str(&m.toast[..m.toast_len]), 1, TEXT());
 }
 
+/// Tab pills sized to their own labels. They used to be a fixed 96 px, which
+/// clipped the last letters of "Avatars" (the widest label) against the pill
+/// edge; the row still has to stay inside the 440 px content width, so the
+/// padding shrinks before any label would be cut.
+fn market_tab_rects() -> [(i64, i64); 4] {
+    const LABELS: [&str; 4] = ["Themes", "Fonts", "Store", "Avatars"];
+    let mut widths = [0i64; 4];
+    let mut total = 0i64;
+    for t in 0..4 {
+        widths[t] = Screen::text_width(LABELS[t], 2) + 30;
+        total += widths[t];
+    }
+    let gap = if total + 3 * 8 <= 440 { 8 } else { 6 };
+    let avail = 440 - 3 * gap;
+    if total > avail {
+        let extra = (total - avail) / 4 + 1;
+        for t in 0..4 {
+            widths[t] = (widths[t] - extra).max(40);
+        }
+    }
+    let mut out = [(0i64, 0i64); 4];
+    let mut x = 20i64;
+    for t in 0..4 {
+        out[t] = (x, widths[t]);
+        x += widths[t] + gap;
+    }
+    out
+}
+
 fn draw_market(screen: &Screen, m: &mut Market, osk: bool) {
     m.sync_download_status();
     let width = screen.width();
@@ -7601,9 +7638,9 @@ fn draw_market(screen: &Screen, m: &mut Market, osk: bool) {
     }
 
     let tabs = ["Themes", "Fonts", "Store", "Avatars"];
+    let rects = market_tab_rects();
     for t in 0..4 {
-        let x = 20 + t as i64 * 100;
-        let w = 96;
+        let (x, w) = rects[t];
         let active = m.tab == t;
         screen.round_rect(x, 100, w, 42, 21, if active { RED_DIM() } else { SURFACE() });
         screen.text_centered(x + w / 2, 110, tabs[t], 2, if active { TEXT() } else { MUTED() });
@@ -7877,7 +7914,16 @@ fn draw_market(screen: &Screen, m: &mut Market, osk: bool) {
             idx += 1;
         }
         if n == 0 {
-            screen.text_centered(width / 2, 300, "No model catalog", 2, MUTED());
+            // An empty list is a state, not an error: say what the two ways to
+            // fill it are instead of printing a bare "no catalog" in the void.
+            // Centred in the list area (roughly y 196..740), not at its top.
+            screen.text_centered(width / 2, 420, "No avatars yet", 2, TEXT());
+            let hint = if crate::oauthflow::signed_in() {
+                "Tap Refresh to load the Hub, or install a model from a file"
+            } else {
+                "Sign in to VRoid Hub, or tap Refresh to retry the catalog"
+            };
+            screen.text_centered(width / 2, 454, hint, 1, MUTED());
         }
         draw_toast(screen, m);
         return;
