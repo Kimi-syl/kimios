@@ -343,6 +343,175 @@ def build_pillow(name, fmt, size, mode, make, save_kw=None, expected=None):
     return name, size[0], size[1], expected
 
 
+PROG_TOL = {
+    "progressive.jpg": 16,
+    "prog420_odd.jpg": 72,
+    "prog422_odd.jpg": 48,
+    "prog2048.jpg": 16,
+    "prog1024x576.jpg": 48,
+    "progressive_live.jpg": 16,
+}
+
+# `image.rs` keeps every coefficient while the frame's blocks fit this arena
+# (any 4:4:4 frame up to 1024x1024, and larger subsampled frames); larger
+# frames keep only the DC of each block, which paints an 8x8 block mean.
+PROG_FULL_BLOCKS = 49152
+
+
+def prog_scale_div(w, h):
+    """`image.rs::scale_div` with the `MAX_IMG_PX / 8` reduced-decode cap."""
+    cap = (4 * 1024 * 1024) // 8
+    d = 1
+    while (w // d) * (h // d) > cap and d < 8:
+        d *= 2
+    return d, w // d, h // d
+
+
+def jpeg_sampling(path):
+    """Component sampling factors from the SOF marker of a JPEG file."""
+    data = open(path, "rb").read()
+    p = 2
+    while p + 4 <= len(data):
+        if data[p] != 0xFF:
+            p += 1
+            continue
+        m = data[p + 1]
+        if m in (0xD8, 0xD9) or 0xD0 <= m <= 0xD7:
+            p += 2
+            continue
+        ln = (data[p + 2] << 8) | data[p + 3]
+        if m in (0xC0, 0xC1, 0xC2):
+            seg = data[p + 4:p + 2 + ln]
+            w = (seg[3] << 8) | seg[4]
+            h = (seg[1] << 8) | seg[2]
+            comps = [(seg[7 + i * 3] >> 4, seg[7 + i * 3] & 15) for i in range(seg[5])]
+            hmax = max(c[0] for c in comps)
+            vmax = max(c[1] for c in comps)
+            total = 0
+            for (ch, cv) in comps:
+                cw = (w * ch + hmax - 1) // hmax
+                chh = (h * cv + vmax - 1) // vmax
+                total += ((cw + 7) // 8) * ((chh + 7) // 8)
+            return total
+        p += 2 + ln
+    raise SystemExit("no SOF marker in %s" % path)
+
+
+def prog_point_ref(im, d):
+    """Pixel (x * d, y * d) of the full decode: the frame kept every block."""
+    rgba = im.convert("RGB")
+    w, h = rgba.size
+    raw = rgba.tobytes()
+    sw, sh = w // d, h // d
+    out = bytearray()
+    for y in range(sh):
+        row = y * d * w * 3
+        for x in range(sw):
+            o = row + x * d * 3
+            out += bytes((raw[o], raw[o + 1], raw[o + 2], 255))
+    return bytes(out)
+
+
+def prog_block_mean(im, d):
+    """Reduced reference for a DC-only frame.
+
+    Only the DC coefficient of each block is kept, so an 8x8 block paints flat
+    and a reduced pixel is that block's mean.  Output pixel (x, y) of a decode
+    reduced by `d` comes from the block at ((x * d) // 8 * 8, (y * d) // 8 * 8).
+    """
+    rgb = im.convert("RGB")
+    sw, sh = rgb.width // d, rgb.height // d
+    raw = rgb.tobytes()
+    stride = rgb.width * 3
+    out = bytearray()
+    for y in range(sh):
+        y0 = ((y * d) // 8) * 8
+        yend = min(y0 + 8, rgb.height)
+        for x in range(sw):
+            x0 = ((x * d) // 8) * 8
+            xend = min(x0 + 8, rgb.width)
+            tr = tg = tb = n = 0
+            for yy in range(y0, yend):
+                base = yy * stride
+                for xx in range(x0, xend):
+                    o = base + xx * 3
+                    tr += raw[o]
+                    tg += raw[o + 1]
+                    tb += raw[o + 2]
+                    n += 1
+            out += bytes((tr // n, tg // n, tb // n, 255))
+    return bytes(out)
+
+
+def prog_cases(tolerant):
+    """Progressive (SOF2) fixtures and their references.
+
+    4:2:0 and 4:2:2 with odd dimensions exercise partial blocks and the
+    subsampled grids; the three large frames exercise the reduced decode (a
+    1024x576 frame must land at 512x288).  A frame whose blocks fit the
+    coefficient arena keeps every coefficient and reduces to a point sample;
+    one that does not keeps only DC and reduces to a block mean.
+    """
+
+    def mk_blocks(size, mode):
+        # 8-pixel squares on a diagonal gradient: every block owns its own DC.
+        w, h = size
+        im = Image.new("RGB", size)
+        im.putdata([(((x // 8) * 37 + 40) & 0xFF,
+                     ((y // 8) * 53 + 30) & 0xFF,
+                     ((x * 233) // max(w - 1, 1) + (y * 197) // max(h - 1, 1)) // 2)
+                    for y in range(h) for x in range(w)])
+        return im
+
+    for (name, size, q, sub) in (("prog420_odd.jpg", (61, 47), 85, 2),
+                                 ("prog422_odd.jpg", (61, 47), 88, 1)):
+        buf = io.BytesIO()
+        mk_blocks(size, "RGB").save(buf, format="JPEG", quality=q,
+                                    subsampling=sub, progressive=True)
+        write(name, buf.getvalue())
+
+    live = os.path.join(FIX, "progressive_live.jpg")
+    if os.path.exists(live):
+        photo = Image.open(live).convert("RGB").resize((1024, 576), Image.LANCZOS)
+        buf = io.BytesIO()
+        photo.save(buf, format="JPEG", quality=85, subsampling=2, progressive=True)
+        write("prog1024x576.jpg", buf.getvalue())
+    else:
+        print("  progressive_live.jpg missing, skipped the 1024x576 case")
+
+    # Too many blocks for the coefficient arena (101376), so this one keeps only
+    # the DC of each block and reduces to a 512x264 block mean.  Flat 8x8
+    # squares make each block mean its own colour and keep the file small; 4:4:4
+    # keeps one chroma block per square, so replication does not smear them.
+    small = Image.new("RGB", (2048 // 8, 1056 // 8))
+    small.putdata([(((x * 37) + 40) & 0xFF, ((y * 53) + 30) & 0xFF,
+                    ((x * 233) // 255 + (y * 197) // 131) // 2)
+                   for y in range(1056 // 8) for x in range(2048 // 8)])
+    buf = io.BytesIO()
+    small.resize((2048, 1056), Image.NEAREST).save(
+        buf, format="JPEG", quality=80, subsampling=0, progressive=True)
+    write("prog2048.jpg", buf.getvalue())
+
+
+    for name, tol in PROG_TOL.items():
+        path = os.path.join(FIX, name)
+        if not os.path.exists(path):
+            continue
+        im = Image.open(path)
+        d, sw, sh = prog_scale_div(im.width, im.height)
+        full = jpeg_sampling(path) <= PROG_FULL_BLOCKS
+        if full:
+            exp = prog_point_ref(im, d)
+        else:
+            exp = prog_block_mean(im, d)
+        assert len(exp) == sw * sh * 4, (name, len(exp), sw * sh * 4)
+        write_rgba(name, exp)
+        tolerant.append((name, im.width, im.height, exp, tol))
+        print("  progressive %-22s %4dx%-4d div %d -> %dx%d %s tol %d"
+              % (name, im.width, im.height, d, sw, sh,
+                 "point" if full else "block mean", tol))
+
+
 def main():
     os.makedirs(FIX, exist_ok=True)
     os.makedirs(SRC, exist_ok=True)
@@ -763,6 +932,10 @@ def main():
 
     jpeg_case("progressive.jpg", (96, 64), mk_grad, 85, progressive=True)
 
+    # Progressive scans are compared against a block-mean reference: the
+    # decode keeps only DC, so a block paints flat.
+    prog_cases(tolerant)
+
     # -- WebP --------------------------------------------------------------
     # Lossless files must decode bit-exactly; the lossy VP8 key frame payload
     # is rejected by the decoder, so it is only checked for None.
@@ -839,7 +1012,9 @@ def main():
     # power-of-two reduction (nearest neighbour), so references for such
     # files must be reduced the same way.
     def scale_div(rw, rh):
-        cap = (2 * 1024 * 1024) // 8
+        # Mirrors `image.rs::scale_div`, whose cap is `MAX_IMG_PX / 8` with
+        # `MAX_IMG_PX = 4 * 1024 * 1024` in `web/mod.rs`.
+        cap = (4 * 1024 * 1024) // 8
         d = 1
         while (rw // d) * (rh // d) > cap and d < 8:
             d *= 2

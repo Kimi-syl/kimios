@@ -20,11 +20,18 @@
 //!   chunks, optional/missing IEND. 16-bit samples keep the high byte.
 //! - GIF87a/89a: LZW, global/local colour tables, Graphics Control extension
 //!   transparency, interlace. Only the first frame is decoded (v1 behaviour).
-//! - Baseline JPEG: SOF0/SOF1, 8-bit, 1 or 3 components, sampling factors up to
-//!   4x4 (4:4:4, 4:2:0, 4:2:2, ...), integer IDCT, restart intervals, both
-//!   Huffman table classes. Progressive and arithmetic-coded JPEG are not
-//!   supported and return `None`, as do multi-scan (non-interleaved) baseline
-//!   files and 4-component (CMYK) files.
+//! - JPEG: SOF0/SOF1 (baseline, single interleaved scan) and SOF2
+//!   (progressive, any number of scans, spectral selection and successive
+//!   approximation, interleaved or one-component scans), 8-bit, 1 or 3
+//!   components, sampling factors up to 4x4 (4:4:4, 4:2:0, 4:2:2, ...),
+//!   integer IDCT, restart intervals, both Huffman table classes. Lossless,
+//!   hierarchical and arithmetic-coded frames return `None`, as do 4-component
+//!   (CMYK) files and 12/16-bit precision.
+//!
+//!   A progressive frame cannot be painted until its last scan, so its
+//!   coefficients accumulate in the static arena described at `PROG_COEF`; a
+//!   frame too large for that arena keeps the DC of each block only and paints
+//!   8x8 block means, which is all a reduced decode needs anyway.
 //! - BMP: "BM", BITMAPINFO header, 24/32 bpp, BI_RGB uncompressed, bottom-up
 //!   or top-down.
 //! - SVG: static subset rasterised by `svg` (see `svg.rs`); sizes come from
@@ -1726,7 +1733,8 @@ fn gif_decode(d: &[u8], store: &mut ImageStore) -> Option<u16> {
 }
 
 // ---------------------------------------------------------------------------
-// Baseline JPEG
+// JPEG (baseline SOF0/SOF1, progressive SOF2)
+
 // ---------------------------------------------------------------------------
 
 /// Zig-zag position -> natural (raster) coefficient index.
@@ -1745,6 +1753,101 @@ const IDCT_A: [i32; 64] = [
     -15137, 15137, -6270, -6270, 15137, -15137, 6270, 3196, -9102, 13623, -16069, 16069,
     -13623, 9102, -3196,
 ];
+
+/// Progressive (`SOF2`) frames send their coefficients in several scans, so a
+/// frame has to be accumulated in a static arena between scans. Two layouts:
+///
+/// * a frame with at most `PROG_FULL_BLOCKS` blocks keeps all 64 quantised
+///   coefficients of every block. Every frame that can be drawn full size fits
+///   here: the widest case is three 4:4:4 components at `IMG_ONE_CAP` pixels,
+///   which is 24 576 blocks plus at most a row and column of block rounding.
+///   The rest of the room covers three 4:4:4 components up to 1024x1024 (49 152
+///   blocks), so a 4:4:4 photo that only fits the screen at half size keeps its
+///   detail instead of painting a block mean.
+/// * a bigger frame is only ever drawn reduced (`scale_div` > 1), where one DC
+///   coefficient decides each output pixel, so it keeps an i16 DC and a 63-bit
+///   "coefficient is nonzero" map per block. The map is what an AC refinement
+///   scan needs: it must read one correction bit for every coefficient that is
+///   already nonzero, and no other AC value is used.
+///
+/// Both are `.bss` and only the frame's own block count is touched. The last
+/// slot of each layout is the scratch block for an MCU's padding blocks, which
+/// are decoded (to consume their bits) but lie outside the image.
+const PROG_FULL_BLOCKS: usize = 49_152;
+const PROG_RED_BLOCKS: usize = 262_144;
+const PROG_FULL_LEN: usize = PROG_FULL_BLOCKS * 64 + 64;
+
+static mut PROG_COEF: [i16; PROG_FULL_LEN] = [0; PROG_FULL_LEN];
+static mut PROG_DC: [i16; PROG_RED_BLOCKS + 1] = [0; PROG_RED_BLOCKS + 1];
+static mut PROG_SIG: [u64; PROG_RED_BLOCKS + 1] = [0; PROG_RED_BLOCKS + 1];
+
+/// Quantised coefficient `k` of block `b`; AC values read as 0 in the reduced
+/// layout, which keeps none.
+fn pc_get(full: bool, b: usize, k: usize) -> i32 {
+    unsafe {
+        if full {
+            (*core::ptr::addr_of!(PROG_COEF))[b * 64 + k] as i32
+        } else if k == 0 {
+            (*core::ptr::addr_of!(PROG_DC))[b] as i32
+        } else {
+            0
+        }
+    }
+}
+
+/// Store a coefficient sent by an AC first scan, or just mark it nonzero when
+/// the layout keeps no AC values.
+fn pc_put(full: bool, b: usize, k: usize, v: i32) {
+    unsafe {
+        if full {
+            let a = &mut *core::ptr::addr_of_mut!(PROG_COEF);
+            a[b * 64 + k] = v as i16;
+        } else if k > 0 {
+            let s = &mut *core::ptr::addr_of_mut!(PROG_SIG);
+            s[b] |= 1u64 << (k - 1);
+        }
+    }
+}
+
+fn pc_set_dc(full: bool, b: usize, v: i32) {
+    unsafe {
+        if full {
+            let a = &mut *core::ptr::addr_of_mut!(PROG_COEF);
+            a[b * 64] = v as i16;
+        } else {
+            let a = &mut *core::ptr::addr_of_mut!(PROG_DC);
+            a[b] = v as i16;
+        }
+    }
+}
+
+fn pc_sig(full: bool, b: usize, k: usize) -> bool {
+    unsafe {
+        if full {
+            (*core::ptr::addr_of!(PROG_COEF))[b * 64 + k] != 0
+        } else if k > 0 {
+            (*core::ptr::addr_of!(PROG_SIG))[b] & (1u64 << (k - 1)) != 0
+        } else {
+            true
+        }
+    }
+}
+
+/// Add one refinement bit to an already-nonzero AC coefficient; a no-op in the
+/// reduced layout, which keeps no AC values.
+fn pc_refine(full: bool, b: usize, k: usize, p1: i32) {
+    if !full {
+        return;
+    }
+    unsafe {
+        let a = &mut *core::ptr::addr_of_mut!(PROG_COEF);
+        let i = b * 64 + k;
+        let v = a[i] as i32;
+        if (v & p1) == 0 {
+            a[i] = (if v >= 0 { v + p1 } else { v - p1 }) as i16;
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 struct JComp {
@@ -2022,6 +2125,21 @@ fn ycbcr(y: u8, cb: u8, cr: u8) -> u32 {
     rgba(clip_u8(r), clip_u8(g), clip_u8(b), 255)
 }
 
+/// One SOS header, plus the byte offset where its entropy-coded data starts.
+///
+/// A baseline file has exactly one scan of all components covering every
+/// coefficient; a progressive file has one scan per component band and
+/// successive-approximation step, and the frame is only complete at EOI.
+struct Scan {
+    order: [usize; 3],
+    ns: usize,
+    ss: usize,
+    se: usize,
+    ah: u32,
+    al: u32,
+    start: usize,
+}
+
 struct JpegDec<'a> {
     d: &'a [u8],
     qt: [[u16; 64]; 4],
@@ -2037,6 +2155,14 @@ struct JpegDec<'a> {
     rgb: bool,
     have_frame: bool,
     dri: usize,
+    // Progressive (SOF2) frame state; all zero for a baseline frame.
+    prog: bool,
+    p_full: bool,
+    p_n: usize,
+    p_bw: [usize; 3],
+    p_bh: [usize; 3],
+    p_off: [usize; 3],
+    scans: usize,
 }
 
 impl<'a> JpegDec<'a> {
@@ -2056,6 +2182,13 @@ impl<'a> JpegDec<'a> {
             rgb: false,
             have_frame: false,
             dri: 0,
+            prog: false,
+            p_full: false,
+            p_n: 0,
+            p_bw: [0; 3],
+            p_bh: [0; 3],
+            p_off: [0; 3],
+            scans: 0,
         }
     }
 
@@ -2124,7 +2257,7 @@ impl<'a> JpegDec<'a> {
         true
     }
 
-    fn sof(&mut self, b: &[u8]) -> bool {
+    fn sof(&mut self, b: &[u8], prog: bool) -> bool {
         if self.have_frame || b.len() < 6 {
             return false;
         }
@@ -2173,6 +2306,56 @@ impl<'a> JpegDec<'a> {
         if nc == 3 && comps[0].id == b'R' && comps[1].id == b'G' && comps[2].id == b'B' {
             rgb = true;
         }
+        // Progressive frames need a coefficient arena; size it now, from the
+        // frame's own block grid, and clear what this frame will write. A
+        // refinement scan reads coefficients earlier scans stored, so nothing
+        // of a previous decode may survive.
+        let mut p_full = false;
+        let mut p_bw = [0usize; 3];
+        let mut p_bh = [0usize; 3];
+        let mut p_off = [0usize; 3];
+        let mut p_n = 0usize;
+        if prog {
+            let mut total = 0usize;
+            for i in 0..nc {
+                let c = comps[i];
+                let cw = (w * c.h + hmax - 1) / hmax;
+                let ch = (h * c.v + vmax - 1) / vmax;
+                p_bw[i] = (cw + 7) / 8;
+                p_bh[i] = (ch + 7) / 8;
+                total += p_bw[i] * p_bh[i];
+            }
+            if total == 0 {
+                return false;
+            }
+            p_full = total <= PROG_FULL_BLOCKS;
+            if !p_full && total > PROG_RED_BLOCKS {
+                return false;
+            }
+            let mut acc = 0usize;
+            for i in 0..nc {
+                p_off[i] = acc;
+                acc += p_bw[i] * p_bh[i];
+            }
+            p_n = total;
+            if p_full {
+                unsafe {
+                    let a = &mut *core::ptr::addr_of_mut!(PROG_COEF);
+                    for i in 0..(total + 1) * 64 {
+                        a[i] = 0;
+                    }
+                }
+            } else {
+                unsafe {
+                    let a = &mut *core::ptr::addr_of_mut!(PROG_DC);
+                    let s = &mut *core::ptr::addr_of_mut!(PROG_SIG);
+                    for i in 0..total + 1 {
+                        a[i] = 0;
+                        s[i] = 0;
+                    }
+                }
+            }
+        }
         self.w = w;
         self.h = h;
         self.ncomp = nc;
@@ -2181,6 +2364,12 @@ impl<'a> JpegDec<'a> {
         self.comps = comps;
         self.rgb = rgb;
         self.have_frame = true;
+        self.prog = prog;
+        self.p_full = p_full;
+        self.p_n = p_n;
+        self.p_bw = p_bw;
+        self.p_bh = p_bh;
+        self.p_off = p_off;
         true
     }
 
@@ -2192,19 +2381,20 @@ impl<'a> JpegDec<'a> {
         true
     }
 
-    /// Parse SOS; returns (entropy offset, scan component order).
-    fn sos(&mut self, b: &[u8], start: usize) -> Option<([usize; 3], usize)> {
+    /// Parse SOS; returns the scan header and the entropy offset.
+    fn sos(&mut self, b: &[u8], start: usize) -> Option<Scan> {
         if !self.have_frame || b.len() < 1 {
             return None;
         }
         let ns = b[0] as usize;
-        if ns != self.ncomp || ns > 3 {
+        if ns < 1 || ns > self.ncomp || ns > 3 {
             return None;
         }
         if b.len() < 1 + ns * 2 + 3 {
             return None;
         }
         let mut order = [0usize; 3];
+        let mut seen = [false; 3];
         for i in 0..ns {
             let id = b[1 + i * 2];
             let sel = b[2 + i * 2];
@@ -2216,6 +2406,10 @@ impl<'a> JpegDec<'a> {
                 }
             }
             let ci = found?;
+            if seen[ci] {
+                return None;
+            }
+            seen[ci] = true;
             order[i] = ci;
             self.comps[ci].td = (sel >> 4) as usize;
             self.comps[ci].ta = (sel & 15) as usize;
@@ -2224,10 +2418,18 @@ impl<'a> JpegDec<'a> {
             }
         }
         let o = 1 + ns * 2;
-        if b[o] != 0 || b[o + 1] != 63 || b[o + 2] != 0 {
+        let ss = b[o] as usize;
+        let se = b[o + 1] as usize;
+        let ah = (b[o + 2] >> 4) as u32;
+        let al = (b[o + 2] & 15) as u32;
+        if ss > se || se > 63 || al > 13 {
             return None;
         }
-        Some((order, start))
+        // A refinement scan sends the bits just below the previous one.
+        if ah != 0 && al + 1 != ah {
+            return None;
+        }
+        Some(Scan { order, ns, ss, se, ah, al, start })
     }
 
     fn scan(&self, start: usize, order: &[usize; 3], px: &mut [u32]) -> bool {
@@ -2324,6 +2526,363 @@ impl<'a> JpegDec<'a> {
         }
         true
     }
+
+    /// Decode one progressive scan into the coefficient arena.
+    ///
+    /// An interleaved scan (more than one component, only legal for DC) walks
+    /// the frame's MCU grid, decoding every component block in the MCU; a
+    /// single-component scan walks that component's own block grid. Blocks in
+    /// the padding fringe of an MCU are decoded into the scratch slot so the
+    /// bitstream stays in step even though they are not part of the image.
+    fn pscan(&mut self, sc: &Scan) -> Option<usize> {
+        let hmax = self.hmax;
+        let vmax = self.vmax;
+        let (mcux, mcuy) = if sc.ns > 1 {
+            ((self.w + 8 * hmax - 1) / (8 * hmax), (self.h + 8 * vmax - 1) / (8 * vmax))
+        } else {
+            let ci = sc.order[0];
+            (self.p_bw[ci], self.p_bh[ci])
+        };
+        let mut ent = Ent::new(self.d, sc.start);
+        let mut preds = [0i32; 3];
+        let mut eobrun: u32 = 0;
+        let mut mcu = 0usize;
+        for my in 0..mcuy {
+            for mx in 0..mcux {
+                if self.dri > 0 && mcu > 0 && mcu % self.dri == 0 {
+                    ent.align();
+                    if !ent.restart() {
+                        return None;
+                    }
+                    preds = [0i32; 3];
+                    eobrun = 0;
+                }
+                if sc.ns > 1 {
+                    for k in 0..sc.ns {
+                        let ci = sc.order[k];
+                        let c = self.comps[ci];
+                        for by in 0..c.v {
+                            for bx in 0..c.h {
+                                let bx = mx * c.h + bx;
+                                let by = my * c.v + by;
+                                let b = if bx < self.p_bw[ci] && by < self.p_bh[ci] {
+                                    self.p_off[ci] + by * self.p_bw[ci] + bx
+                                } else {
+                                    self.p_n
+                                };
+                                if !self.pblock(&mut ent, ci, b, &mut preds[ci], &mut eobrun, sc) {
+                                    return None;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let ci = sc.order[0];
+                    let b = self.p_off[ci] + my * self.p_bw[ci] + mx;
+                    if !self.pblock(&mut ent, ci, b, &mut preds[ci], &mut eobrun, sc) {
+                        return None;
+                    }
+                }
+                mcu += 1;
+            }
+        }
+        // The marker loop resumes where the entropy data ended.
+        Some(ent.p)
+    }
+
+    /// One block of one progressive scan: the DC band, the DC refinement band,
+    /// or an AC band at either approximation level.
+    fn pblock(
+        &mut self,
+        ent: &mut Ent,
+        ci: usize,
+        b: usize,
+        pred: &mut i32,
+        eobrun: &mut u32,
+        sc: &Scan,
+    ) -> bool {
+        let c = self.comps[ci];
+        let full = self.p_full;
+        if sc.ss == 0 {
+            if sc.ah == 0 {
+                if !self.hdc[c.td].valid {
+                    return false;
+                }
+                let s = match jh_decode(&self.hdc[c.td], ent) {
+                    Some(v) => v as u32,
+                    None => return false,
+                };
+                if s > 16 {
+                    return false;
+                }
+                let diff = if s > 0 {
+                    match ent.receive_extend(s) {
+                        Some(v) => v,
+                        None => return false,
+                    }
+                } else {
+                    0
+                };
+                *pred += diff;
+                // 8-bit coefficients fit i16 with room to spare; anything
+                // beyond this is a corrupt stream, not a coefficient.
+                if *pred < -32767 || *pred > 32767 {
+                    return false;
+                }
+                let v = *pred << sc.al;
+                if v < -32768 || v > 32767 {
+                    return false;
+                }
+                pc_set_dc(full, b, v);
+                true
+            } else {
+                // DC refinement sends the next bit of the two's-complement
+                // value, so OR-ing it into place is the decode.
+                let bit = match ent.bit() {
+                    Some(v) => v,
+                    None => return false,
+                };
+                if bit != 0 {
+                    let v = pc_get(full, b, 0) | (1 << sc.al);
+                    pc_set_dc(full, b, v);
+                }
+                true
+            }
+        } else if sc.ah == 0 {
+            if !self.hac[c.ta].valid {
+                return false;
+            }
+            // A block inside an end-of-band run carries no symbols at all.
+            if *eobrun > 0 {
+                *eobrun -= 1;
+                return true;
+            }
+            let mut k = sc.ss;
+            while k <= sc.se {
+                let rs = match jh_decode(&self.hac[c.ta], ent) {
+                    Some(v) => v,
+                    None => return false,
+                };
+                let r = (rs >> 4) as usize;
+                let s = rs & 15;
+                if s != 0 {
+                    k += r;
+                    if k > sc.se {
+                        return false;
+                    }
+                    let v = match ent.receive_extend(s as u32) {
+                        Some(v) => v,
+                        None => return false,
+                    };
+                    let v = v << sc.al;
+                    if v < -32768 || v > 32767 {
+                        return false;
+                    }
+                    pc_put(full, b, k, v);
+                    k += 1;
+                } else if r == 15 {
+                    k += 16;
+                } else {
+                    // End of band: this block and the next (1 << r) + bits - 1
+                    // ones are all zero from here on.
+                    *eobrun = 1u32 << r;
+                    if r > 0 {
+                        let extra = match ent.receive(r as u32) {
+                            Some(v) => v,
+                            None => return false,
+                        };
+                        *eobrun += extra as u32;
+                    }
+                    *eobrun -= 1;
+                    break;
+                }
+            }
+            true
+        } else {
+            if !self.hac[c.ta].valid {
+                return false;
+            }
+            pac_refine(ent, &self.hac[c.ta], full, b, sc, eobrun)
+        }
+    }
+
+    /// Paint a progressive frame; called at EOI, after every scan has written
+    /// its coefficients.
+    fn prender(&self, sd: usize, ssw: usize, ssh: usize, px: &mut [u32]) -> bool {
+        let w = self.w;
+        let h = self.h;
+        let hmax = self.hmax;
+        let vmax = self.vmax;
+        let mw = 8 * hmax;
+        let mh = 8 * vmax;
+        let mcux = (w + mw - 1) / mw;
+        let mcuy = (h + mh - 1) / mh;
+        for ci in 0..self.ncomp {
+            if !self.qt_ok[self.comps[ci].tq] {
+                return false;
+            }
+        }
+        let mut blocks = [[[0u8; 64]; 16]; 3];
+        for my in 0..mcuy {
+            for mx in 0..mcux {
+                for ci in 0..self.ncomp {
+                    let c = self.comps[ci];
+                    let qt = &self.qt[c.tq];
+                    let nk = if self.p_full { 64 } else { 1 };
+                    for by in 0..c.v {
+                        for bx in 0..c.h {
+                            let bi = by * c.h + bx;
+                            if bi >= 16 {
+                                return false;
+                            }
+                            let bxx = mx * c.h + bx;
+                            let byy = my * c.v + by;
+                            let b = if bxx < self.p_bw[ci] && byy < self.p_bh[ci] {
+                                self.p_off[ci] + byy * self.p_bw[ci] + bxx
+                            } else {
+                                self.p_n
+                            };
+                            let mut coef = [0i32; 64];
+                            for k in 0..nk {
+                                // The scan index is in zigzag order; quantisation
+                                // tables are stored in natural order.
+                                coef[ZIGZAG[k]] = pc_get(self.p_full, b, k) * qt[ZIGZAG[k]] as i32;
+                            }
+                            idct(&coef, &mut blocks[ci][bi]);
+                        }
+                    }
+                }
+                for py in 0..mh {
+                    let y = my * mh + py;
+                    if y >= h {
+                        continue;
+                    }
+                    for pxx in 0..mw {
+                        let x = mx * mw + pxx;
+                        if x >= w {
+                            continue;
+                        }
+                        let mut s = [0u8; 3];
+                        for ci in 0..self.ncomp {
+                            let c = self.comps[ci];
+                            let sx = pxx * c.h / hmax;
+                            let sy = py * c.v / vmax;
+                            let bi = (sy / 8) * c.h + sx / 8;
+                            if bi >= 16 {
+                                return false;
+                            }
+                            s[ci] = blocks[ci][bi][(sy % 8) * 8 + (sx % 8)];
+                        }
+                        let v = if self.ncomp == 1 {
+                            rgba(s[0], s[0], s[0], 255)
+                        } else if self.rgb {
+                            rgba(s[0], s[1], s[2], 255)
+                        } else {
+                            ycbcr(s[0], s[1], s[2])
+                        };
+                        if sd == 1 {
+                            px[y * w + x] = v;
+                        } else if y % sd == 0 && x % sd == 0 {
+                            let (rx, ry) = (x / sd, y / sd);
+                            if rx < ssw && ry < ssh {
+                                px[ry * ssw + rx] = v;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+/// One block of an AC successive-approximation refinement scan.
+///
+/// The scan repeats the previous one one bit lower: every coefficient that is
+/// already nonzero takes one correction bit, and the run-length symbols skip
+/// over them. Parsing therefore needs the set of already-nonzero coefficients,
+/// which is all the reduced layout stores.
+fn pac_refine(
+    ent: &mut Ent,
+    ac: &JHuff,
+    full: bool,
+    b: usize,
+    sc: &Scan,
+    eobrun: &mut u32,
+) -> bool {
+    let p1: i32 = 1 << sc.al;
+    let mut k = sc.ss;
+    if *eobrun == 0 {
+        while k <= sc.se {
+            let rs = match jh_decode(ac, ent) {
+                Some(v) => v,
+                None => return false,
+            };
+            let mut r = (rs >> 4) as i32;
+            let s = rs & 15;
+            let mut newv = 0i32;
+            if s != 0 {
+                // The size is one in a refinement scan; the next bit is the
+                // sign of the newly nonzero coefficient.
+                let bit = match ent.bit() {
+                    Some(v) => v,
+                    None => return false,
+                };
+                newv = if bit != 0 { p1 } else { -p1 };
+            } else if r != 15 {
+                *eobrun = 1u32 << r;
+                if r > 0 {
+                    let extra = match ent.receive(r as u32) {
+                        Some(v) => v,
+                        None => return false,
+                    };
+                    *eobrun += extra as u32;
+                }
+                break;
+            }
+            // Walk to the target, handing each already-nonzero coefficient its
+            // correction bit and counting off `r` still-zero positions.
+            while k <= sc.se {
+                if pc_sig(full, b, k) {
+                    let bit = match ent.bit() {
+                        Some(v) => v,
+                        None => return false,
+                    };
+                    if bit != 0 {
+                        pc_refine(full, b, k, p1);
+                    }
+                } else {
+                    r -= 1;
+                    if r < 0 {
+                        break;
+                    }
+                }
+                k += 1;
+            }
+            // A run that leaves the band is tolerated the way libjpeg tolerates
+            // it: the new coefficient would land past `se`, so drop it.
+            if s != 0 && k <= sc.se {
+                pc_put(full, b, k, newv);
+            }
+            k += 1;
+        }
+    }
+    if *eobrun > 0 {
+        while k <= sc.se {
+            if pc_sig(full, b, k) {
+                let bit = match ent.bit() {
+                    Some(v) => v,
+                    None => return false,
+                };
+                if bit != 0 {
+                    pc_refine(full, b, k, p1);
+                }
+            }
+            k += 1;
+        }
+        *eobrun -= 1;
+    }
+    true
 }
 
 fn jpeg_marker(d: &[u8], p: &mut usize) -> Option<u8> {
@@ -2371,7 +2930,24 @@ fn jpeg_decode(d: &[u8], store: &mut ImageStore) -> Option<u16> {
         let m = jpeg_marker(d, &mut p)?;
         match m {
             0xd8 | 0x01 | 0xd0..=0xd7 => {}
-            0xd9 => return None,
+            0xd9 => {
+                // A progressive frame is only complete at EOI: every scan adds
+                // coefficients to the same blocks, and the picture is painted
+                // from the arena once, here.
+                if !jd.prog || jd.scans == 0 {
+                    return None;
+                }
+                let (sd, ssw, ssh) = scale_of(jd.w, jd.h);
+                let n = ssw * ssh;
+                let (id, off) =
+                    store.alloc_scaled(jd.w as i32, jd.h as i32, ssw as i32, ssh as i32)?;
+                let off = off as usize;
+                let px = &mut store.px[off..off + n];
+                if !jd.prender(sd, ssw, ssh, px) {
+                    return None;
+                }
+                return Some(id);
+            }
             0xdb => {
                 let b = jpeg_seg(d, &mut p)?;
                 if !jd.dqt(b) {
@@ -2380,12 +2956,18 @@ fn jpeg_decode(d: &[u8], store: &mut ImageStore) -> Option<u16> {
             }
             0xc0 | 0xc1 => {
                 let b = jpeg_seg(d, &mut p)?;
-                if !jd.sof(b) {
+                if !jd.sof(b, false) {
                     return None;
                 }
             }
-            // Progressive, lossless, hierarchical and arithmetic frames.
-            0xc2 | 0xc3 | 0xc5 | 0xc6 | 0xc7 | 0xc9 | 0xca | 0xcb | 0xcd | 0xce | 0xcf => {
+            0xc2 => {
+                let b = jpeg_seg(d, &mut p)?;
+                if !jd.sof(b, true) {
+                    return None;
+                }
+            }
+            // Lossless, hierarchical and arithmetic frames.
+            0xc3 | 0xc5 | 0xc6 | 0xc7 | 0xc9 | 0xca | 0xcb | 0xcd | 0xce | 0xcf => {
                 return None
             }
             0xc4 => {
@@ -2403,20 +2985,39 @@ fn jpeg_decode(d: &[u8], store: &mut ImageStore) -> Option<u16> {
             0xda => {
                 let b = jpeg_seg(d, &mut p)?;
                 let start = p;
-                let (order, _) = jd.sos(b, start)?;
+                let sc = match jd.sos(b, start) {
+                    Some(v) => v,
+                    None => {
+                        return None;
+                    }
+                };
                 if !jd.have_frame {
                     return None;
                 }
-                let (_jd, _jsw, _jsh) = scale_of(jd.w, jd.h);
-                let n = _jsw * _jsh;
-                let (id, off) =
-                    store.alloc_scaled(jd.w as i32, jd.h as i32, _jsw as i32, _jsh as i32)?;
-                let off = off as usize;
-                let px = &mut store.px[off..off + n];
-                if !jd.scan(start, &order, px) {
-                    return None;
+                if jd.prog {
+                    p = match jd.pscan(&sc) {
+                        Some(np) => np,
+                        None => {
+                            return None;
+                        }
+                    };
+                    jd.scans += 1;
+                } else {
+                    // Baseline carries one interleaved scan of the whole frame.
+                    if sc.ns != jd.ncomp || sc.ss != 0 || sc.se != 63 || sc.ah != 0 || sc.al != 0 {
+                        return None;
+                    }
+                    let (_sd, _jsw, _jsh) = scale_of(jd.w, jd.h);
+                    let n = _jsw * _jsh;
+                    let (id, off) =
+                        store.alloc_scaled(jd.w as i32, jd.h as i32, _jsw as i32, _jsh as i32)?;
+                    let off = off as usize;
+                    let px = &mut store.px[off..off + n];
+                    if !jd.scan(start, &sc.order, px) {
+                        return None;
+                    }
+                    return Some(id);
                 }
-                return Some(id);
             }
             _ => {
                 let _ = jpeg_seg(d, &mut p)?;

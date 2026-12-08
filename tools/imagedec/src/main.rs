@@ -34,8 +34,10 @@ mod font_store {
 #[allow(dead_code)]
 mod web {
     pub const MAX_IMAGES: usize = 24;
-    // Mirrors `web/mod.rs` (`MAX_IMG_PX = 2 * 1024 * 1024` since 5adb8de).
-    pub const MAX_IMG_PX: usize = 2 * 1024 * 1024;
+    // Mirrors `web/mod.rs` (`MAX_IMG_PX = 4 * 1024 * 1024` since 89049c9).
+    // Keep it in step: `image.rs` derives `IMG_ONE_CAP` from this, so a
+    // fixture decodes at the reduction the shipped library would pick.
+    pub const MAX_IMG_PX: usize = 4 * 1024 * 1024;
 
     #[derive(Clone, Copy)]
     pub struct Str {
@@ -214,7 +216,7 @@ fn check_pixels(st: &mut Stats, c: &expected::Case, label: &str) {
             return;
         }
     };
-    // One fresh store per case: the arena is 2 Mi px in total, which is far
+    // One fresh store per case: the arena is 4 Mi px in total, which is far
     // less than the sum of all fixtures.
     let mut store = Box::new(ImageStore::new());
     let store = &mut *store;
@@ -540,17 +542,57 @@ fn run() -> bool {
     if prog.is_empty() {
         st.bad("progressive.jpg", "fixture missing");
     } else {
-        expect_none(&mut st, &mut store, &prog, "progressive JPEG returns None");
+        match decode_pixels(&prog) {
+            Some((w, h, px)) => {
+                st.ok("progressive JPEG decodes");
+                if (w, h) == (96, 64) {
+                    st.ok("progressive JPEG keeps its stated size");
+                } else {
+                    st.bad(
+                        "progressive JPEG keeps its stated size",
+                        &format!("got {}x{}, want 96x64", w, h),
+                    );
+                }
+                if px.windows(2).any(|q| q[0] != q[1]) {
+                    st.ok("progressive JPEG paints more than one colour");
+                } else {
+                    st.bad("progressive JPEG paints more than one colour", "flat");
+                }
+                // The coefficient arena is static: a second decode must not see
+                // anything the first one left behind.
+                match decode_pixels(&prog) {
+                    Some((w2, h2, px2)) if (w2, h2, &px2) == (w, h, &px) => {
+                        st.ok("progressive JPEG decodes identically twice");
+                    }
+                    _ => st.bad("progressive JPEG decodes identically twice", "pixels differ"),
+                }
+            }
+            None => st.bad("progressive JPEG decodes", "returned None"),
+        }
+        // A scan header with no scan data behind it must not paint.
+        expect_none(
+            &mut st,
+            &mut store,
+            &prog[..prog.len() / 4],
+            "progressive JPEG with no complete scan",
+        );
+        expect_none(
+            &mut st,
+            &mut store,
+            &prog[..prog.len() / 2],
+            "progressive JPEG truncated mid-frame",
+        );
     }
 
-    // Exact budget: 512x512 is exactly MAX_IMG_PX / 8, so eight of them fill
-    // the 2 Mi px arena exactly and the ninth is rejected.
+    // Exact budget: 512x512 is exactly MAX_IMG_PX / 16, so the arena fills
+    // exactly and one more 512x512 is rejected.
     println!("== budget / arena limits ==");
     let big = fs::read(format!("{}{}", dir, "big512.png")).unwrap_or_default();
     let mut store3 = Box::new(ImageStore::new());
     let store3 = &mut *store3;
+    let fits = web::MAX_IMG_PX / (512 * 512);
     let mut eight = 0;
-    while eight < 8 {
+    while eight < fits {
         if decode(&big, store3).is_some() {
             eight += 1;
         } else {
@@ -558,8 +600,8 @@ fn run() -> bool {
         }
     }
     st.expect(
-        eight == 8,
-        "512x512 decodes eight times (262144 px each)",
+        eight == fits,
+        &format!("512x512 decodes {} times (262144 px each)", fits),
         &format!("only {} decodes fitted", eight),
     );
     st.expect(
@@ -1316,7 +1358,7 @@ fn grad_tests(st: &mut Stats) {
     let mut gs2 = Box::new(ImageStore::new());
     st.expect(
         web::image::gradient_image(&mut gs2, &v, 1024, 513).is_some(),
-        "gradient accepts 1024x513 (2 Mi px arena)",
+        "gradient accepts 1024x513 (within the 4 Mi px arena)",
         "a 525312 px gradient was rejected",
     );
     st.expect(
@@ -1374,9 +1416,11 @@ fn cssgrad(text: &str, w: &str, h: &str) -> bool {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
-    // The faithful fixed-size ImageStore is 2 MiB; give the test thread room.
+    // The faithful fixed-size ImageStore is 16 MiB and every `ImageStore::new()`
+    // passes through a stack temporary before landing in its Box; give the test
+    // thread room for several of those at once.
     let handle = std::thread::Builder::new()
-        .stack_size(64 * 1024 * 1024)
+        .stack_size(256 * 1024 * 1024)
         .spawn(move || {
             if args.len() >= 4 && args[1] == "dump" {
                 dump(&args[2], &args[3])
