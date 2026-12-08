@@ -644,6 +644,45 @@ void kimi_env_refresh(kimi_w32_ctx *c);
     X(kernel32, Beep, shim_Beep)                               \
     X(kernel32, SetConsoleTextAttribute, shim_SetConsoleTextAttribute) \
     X(kernel32, SetConsoleCursorPosition, shim_SetConsoleCursorPosition) \
+    X(kernel32, SetConsoleWindowInfo, shim_SetConsoleWindowInfo) \
+    X(kernel32, GetConsoleScreenBufferInfoEx, shim_GetConsoleScreenBufferInfoEx) \
+    X(kernel32, SetConsoleScreenBufferInfoEx, shim_SetConsoleScreenBufferInfoEx) \
+    X(kernel32, GetLargestConsoleWindowSize, shim_GetLargestConsoleWindowSize) \
+    X(kernel32, AttachConsole, shim_AttachConsole) \
+    X(kernel32, GetConsoleCursorInfo, shim_GetConsoleCursorInfo) \
+    X(kernel32, SetConsoleCursorInfo, shim_SetConsoleCursorInfo) \
+    X(kernel32, FillConsoleOutputCharacterW, shim_FillConsoleOutputCharacterW) \
+    X(kernel32, WriteConsoleOutputCharacterW, shim_WriteConsoleOutputCharacterW) \
+    X(kernel32, WriteConsoleOutputAttribute, shim_WriteConsoleOutputAttribute) \
+    X(kernel32, ReadConsoleOutputCharacterW, shim_ReadConsoleOutputCharacterW) \
+    X(kernel32, ReadConsoleOutputAttribute, shim_ReadConsoleOutputAttribute) \
+    X(kernel32, ScrollConsoleScreenBufferW, shim_ScrollConsoleScreenBufferW) \
+    X(kernel32, GetCurrentConsoleFontEx, shim_GetCurrentConsoleFontEx) \
+    X(kernel32, SetCurrentConsoleFontEx, shim_SetCurrentConsoleFontEx) \
+    X(kernel32, GetNumberOfConsoleMouseButtons, shim_GetNumberOfConsoleMouseButtons) \
+    X(kernel32, WriteConsoleInputA, shim_WriteConsoleInputA) \
+    X(kernel32, WriteConsoleOutputW, shim_WriteConsoleOutputW) \
+    X(kernel32, ReadConsoleOutputW, shim_ReadConsoleOutputW) \
+    X(kernel32, ScrollConsoleScreenBufferA, shim_ScrollConsoleScreenBufferA) \
+    X(kernel32, LocalHandle, shim_LocalHandle) \
+    X(kernel32, GetShortPathNameW, shim_GetShortPathNameW) \
+    X(kernel32, GetUserPreferredUILanguages, shim_GetUserPreferredUILanguages) \
+    X(kernel32, MulDiv, shim_MulDiv) \
+    X(kernel32, IsBadReadPtr, shim_IsBadReadPtr) \
+    X(kernel32, GlobalAlloc, shim_GlobalAlloc) \
+    X(kernel32, GlobalLock, shim_GlobalLock) \
+    X(kernel32, GlobalUnlock, shim_GlobalUnlock) \
+    X(kernel32, GlobalFree, shim_GlobalFree) \
+    X(kernel32, GlobalSize, shim_GlobalSize) \
+    X(kernel32, GlobalReAlloc, shim_GlobalReAlloc) \
+    X(kernel32, CreateJobObjectA, shim_CreateJobObjectA) \
+    X(kernel32, AssignProcessToJobObject, shim_AssignProcessToJobObject) \
+    X(kernel32, TerminateJobObject, shim_TerminateJobObject) \
+    X(kernel32, CreateTimerQueueTimer, shim_CreateTimerQueueTimer) \
+    X(kernel32, DeleteTimerQueueTimer, shim_DeleteTimerQueueTimer) \
+    X(kernel32, BackupRead, shim_BackupRead) \
+    X(kernel32, BackupSeek, shim_BackupSeek) \
+    X(kernel32, DebugBreakProcess, shim_DebugBreakProcess) \
     X(kernel32, GetConsoleCP, shim_GetConsoleCP)               \
     X(kernel32, AllocConsole, shim_AllocConsole)               \
     X(kernel32, FreeConsole, shim_FreeConsole)                 \
@@ -1027,10 +1066,10 @@ void kimi_env_refresh(kimi_w32_ctx *c);
     X(ws2, gethostbyaddr, shim_gethostbyaddr) \
     X(ws2, getnameinfo, shim_getnameinfo) \
     X(ws2, WSAAddressToStringA, shim_WSAAddressToStringA) \
-    /* ---- kernel32 wave 2: the surface sqlite3 / vim / rg ask for ----
-     *
-     * These are answered from the host (paths, clock, randomness, stat) or
-     * with the honest synchronous answer; the no-ops are listed in
+    /* ---- kernel32 wave 2: the surface sqlite3 / vim / rg ask for ---- \
+     * \
+     * These are answered from the host (paths, clock, randomness, stat) or \
+     * with the honest synchronous answer; the no-ops are listed in \
      * tools/win32/README.md under "Deliberate no-ops". */ \
     X(kernel32, SetCurrentDirectoryW, shim_SetCurrentDirectoryW) \
     X(kernel32, SetEnvironmentVariableW, shim_SetEnvironmentVariableW) \
@@ -1069,7 +1108,7 @@ void kimi_env_refresh(kimi_w32_ctx *c);
     X(kernel32, WriteFileEx, shim_WriteFileEx) \
     X(kernel32, CreateNamedPipeW, shim_CreateNamedPipeW) \
     X(kernel32, CreateProcessW, shim_CreateProcessW) \
-    /* ntdll exports these, but the imports come from kernel32.dll (sqlite3
+    /* ntdll exports these, but the imports come from kernel32.dll (sqlite3 \
      * does exactly this), so the same shim is bound under both keys. */ \
     X(kernel32, RtlUnwind, shim_RtlUnwind) \
     X(kernel32, RtlPcToFileHeader, shim_RtlPcToFileHeader) \
@@ -1150,6 +1189,90 @@ void kimi_env_refresh(kimi_w32_ctx *c);
     X(kernel32, GetHandleInformation, shim_GetHandleInformation)  \
     X(kernel32, TerminateThread, shim_TerminateThread)            \
     X(ucrt, _lseek, shim__lseek)                                  \
+    X(msvcrt, _assert, shim_msvcrt__assert) \
+    X(msvcrt, _fstat, shim_msvcrt__fstat) \
+    X(msvcrt, _wcsdup, shim_msvcrt__wcsdup) \
+    X(msvcrt, fwprintf, shim_msvcrt_fwprintf) \
+    X(msvcrt, _wgetcwd, shim_msvcrt__wgetcwd) \
+    X(msvcrt, _wopen, shim_msvcrt__wopen) \
+    X(msvcrt, fputwc, shim_msvcrt_fputwc) \
+    X(msvcrt, mbstowcs, shim_msvcrt_mbstowcs) \
+    X(kernel32, EnumResourceLanguagesA, shim_kernel32_EnumResourceLanguagesA) \
+    X(kernel32, EnumSystemLocalesA, shim_kernel32_EnumSystemLocalesA) \
+    X(kernel32, GetLocaleInfoA, shim_kernel32_GetLocaleInfoA) \
+    X(gdi32, GetNearestColor, shim_gdi32_GetNearestColor) \
+    X(gdi32, StartPage, shim_gdi32_StartPage) \
+    X(gdi32, EndDoc, shim_gdi32_EndDoc) \
+    X(gdi32, EnumFontFamiliesW, shim_gdi32_EnumFontFamiliesW) \
+    X(gdi32, GetTextExtentPointW, shim_gdi32_GetTextExtentPointW) \
+    X(gdi32, GetTextExtentPoint32W, shim_gdi32_GetTextExtentPoint32W) \
+    X(gdi32, SelectObject, shim_gdi32_SelectObject) \
+    X(gdi32, CreateFontIndirectA, shim_gdi32_CreateFontIndirectA) \
+    X(gdi32, CreateFontIndirectW, shim_gdi32_CreateFontIndirectW) \
+    X(gdi32, DeleteDC, shim_gdi32_DeleteDC) \
+    X(gdi32, TextOutW, shim_gdi32_TextOutW) \
+    X(gdi32, SetTextColor, shim_gdi32_SetTextColor) \
+    X(gdi32, SetBkMode, shim_gdi32_SetBkMode) \
+    X(gdi32, SetBkColor, shim_gdi32_SetBkColor) \
+    X(gdi32, DeleteObject, shim_gdi32_DeleteObject) \
+    X(gdi32, ExtTextOutW, shim_gdi32_ExtTextOutW) \
+    X(gdi32, ExtTextOutA, shim_gdi32_ExtTextOutA) \
+    X(gdi32, GetTextMetricsA, shim_gdi32_GetTextMetricsA) \
+    X(gdi32, SetTextAlign, shim_gdi32_SetTextAlign) \
+    X(gdi32, SetAbortProc, shim_gdi32_SetAbortProc) \
+    X(gdi32, StartDocW, shim_gdi32_StartDocW) \
+    X(gdi32, EndPage, shim_gdi32_EndPage) \
+    X(gdi32, SetPixel, shim_gdi32_SetPixel) \
+    X(gdi32, GetDCOrgEx, shim_gdi32_GetDCOrgEx) \
+    X(gdi32, CreateCompatibleDC, shim_gdi32_CreateCompatibleDC) \
+    X(gdi32, CreateFontA, shim_gdi32_CreateFontA) \
+    X(gdi32, BitBlt, shim_gdi32_BitBlt) \
+    X(gdi32, GetCurrentObject, shim_gdi32_GetCurrentObject) \
+    X(gdi32, GetBkMode, shim_gdi32_GetBkMode) \
+    X(gdi32, CreateSolidBrush, shim_gdi32_CreateSolidBrush) \
+    X(gdi32, MoveToEx, shim_gdi32_MoveToEx) \
+    X(gdi32, GetObjectW, shim_gdi32_GetObjectW) \
+    X(gdi32, CreatePen, shim_gdi32_CreatePen) \
+    X(gdi32, LineTo, shim_gdi32_LineTo) \
+    X(gdi32, GetTextExtentPointA, shim_gdi32_GetTextExtentPointA) \
+    X(gdi32, GetPixel, shim_gdi32_GetPixel) \
+    X(gdi32, CreateDCA, shim_gdi32_CreateDCA) \
+    X(gdi32, GdiFlush, shim_gdi32_GdiFlush) \
+    X(gdi32, GetDeviceCaps, shim_gdi32_GetDeviceCaps) \
+    X(gdi32, CreateBitmap, shim_gdi32_CreateBitmap) \
+    X(shell32, Shell_NotifyIconA, shim_shell32_Shell_NotifyIconA) \
+    X(shell32, ShellExecuteW, shim_shell32_ShellExecuteW) \
+    X(shell32, CommandLineToArgvW, shim_shell32_CommandLineToArgvW) \
+    X(shell32, ExtractIconA, shim_shell32_ExtractIconA) \
+    X(shell32, DragQueryFileW, shim_shell32_DragQueryFileW) \
+    X(shell32, DragQueryFileA, shim_shell32_DragQueryFileA) \
+    X(shell32, DragQueryPoint, shim_shell32_DragQueryPoint) \
+    X(shell32, DragAcceptFiles, shim_shell32_DragAcceptFiles) \
+    X(shell32, DragFinish, shim_shell32_DragFinish) \
+    X(ole32, CoInitialize, shim_ole32_CoInitialize) \
+    X(ole32, CoUninitialize, shim_ole32_CoUninitialize) \
+    X(ole32, OleUninitialize, shim_ole32_OleUninitialize) \
+    X(ole32, CoCreateInstance, shim_ole32_CoCreateInstance) \
+    X(ole32, StringFromCLSID, shim_ole32_StringFromCLSID) \
+    X(ole32, CoTaskMemFree, shim_ole32_CoTaskMemFree) \
+    X(ole32, CoRegisterClassObject, shim_ole32_CoRegisterClassObject) \
+    X(ole32, CoRevokeClassObject, shim_ole32_CoRevokeClassObject) \
+    X(ole32, OleInitialize, shim_ole32_OleInitialize) \
+    X(comctl32, CreateToolbarEx, shim_comctl32_CreateToolbarEx) \
+    X(netapi32, NetUserEnum, shim_netapi32_NetUserEnum) \
+    X(netapi32, NetApiBufferFree, shim_netapi32_NetApiBufferFree) \
+    X(winmm, mciSendStringW, shim_winmm_mciSendStringW) \
+    X(winmm, mciSendStringA, shim_winmm_mciSendStringA) \
+    X(winmm, mciGetDeviceIDA, shim_winmm_mciGetDeviceIDA) \
+    X(winmm, PlaySoundW, shim_winmm_PlaySoundW) \
+    X(comdlg32, GetSaveFileNameW, shim_comdlg32_GetSaveFileNameW) \
+    X(comdlg32, GetOpenFileNameW, shim_comdlg32_GetOpenFileNameW) \
+    X(comdlg32, ReplaceTextW, shim_comdlg32_ReplaceTextW) \
+    X(comdlg32, FindTextW, shim_comdlg32_FindTextW) \
+    X(comdlg32, ChooseFontW, shim_comdlg32_ChooseFontW) \
+    X(comdlg32, CommDlgExtendedError, shim_comdlg32_CommDlgExtendedError) \
+    X(comdlg32, PrintDlgW, shim_comdlg32_PrintDlgW) \
+    X(ws2, inet_ntop, shim_ws2_inet_ntop) \
     X(ucrt, _kbhit, shim__kbhit)                                  \
     X(kernel32, GetThreadContext, shim_GetThreadContext)          \
     X(kernel32, GetThreadPriority, shim_GetThreadPriority)        \
@@ -1208,11 +1331,11 @@ void kimi_env_refresh(kimi_w32_ctx *c);
     X(ucrt, _jn, shim_math__jn)                                   \
     X(ucrt, _y0, shim_math__y0)                                   \
     X(ucrt, _y1, shim_math__y1)                                   \
-    X(ucrt, _yn, shim_math__yn)
-/* Ordinal exports.  These entries are also consulted by name lookup, so a
- * binary that imports an ordinal and one that imports the same function by
- * name both resolve.  ws2_32's ordinals 1..23 are the classic BSD socket set;
- * 57/111/112/115/116/151 are the other ordinals Microsoft's curl.exe imports.
+    X(ucrt, _yn, shim_math__yn) \
+/* Ordinal exports.  These entries are also consulted by name lookup, so a \
+ * binary that imports an ordinal and one that imports the same function by \
+ * name both resolve.  ws2_32's ordinals 1..23 are the classic BSD socket set; \
+ * 57/111/112/115/116/151 are the other ordinals Microsoft's curl.exe imports. \
  * Keep this table in sync with the comment at the top of win32_ws2.c. */
 #define KIMI_W32_ORDINALS(O)                                      \
     O(ws2, 1, accept, shim_ws2_accept)                             \
@@ -1241,6 +1364,15 @@ void kimi_env_refresh(kimi_w32_ctx *c);
     O(ws2, 57, gethostname, shim_ws2_gethostname)                  \
     O(ws2, 51, gethostbyaddr, shim_ws2_gethostbyaddr)              \
     O(ws2, 52, gethostbyname, shim_ws2_gethostbyname)              \
+    O(oleaut32, 2, o2, shim_oleaut32_o2) \
+    O(oleaut32, 33, o33, shim_oleaut32_o33) \
+    O(oleaut32, 34, o34, shim_oleaut32_o34) \
+    O(oleaut32, 161, o161, shim_oleaut32_o161) \
+    O(oleaut32, 162, o162, shim_oleaut32_o162) \
+    O(oleaut32, 163, o163, shim_oleaut32_o163) \
+    O(oleaut32, 186, o186, shim_oleaut32_o186) \
+    O(oleaut32, 201, o201, shim_oleaut32_o201) \
+    O(comctl32, 17, o17, shim_comctl32_o17) \
     O(ws2, 55, getservbyname, shim_ws2_getservbyname)              \
     O(ws2, 56, getservbyport, shim_ws2_getservbyport)              \
     O(ws2, 111, WSAGetLastError, shim_ws2_WSAGetLastError)         \
@@ -1865,6 +1997,140 @@ KIMI_WINAPI w32_bool shim_GetNumberOfConsoleInputEvents(w32_handle h, w32_dword 
 KIMI_WINAPI w32_bool shim_Beep(w32_dword freq, w32_dword dur);
 KIMI_WINAPI w32_bool shim_SetConsoleTextAttribute(w32_handle h, uint16_t attr);
 KIMI_WINAPI w32_bool shim_SetConsoleCursorPosition(w32_handle h, w32_dword pos);
+KIMI_WINAPI w32_bool shim_SetConsoleWindowInfo(w32_handle h, w32_bool absolute, const void *rect);
+KIMI_WINAPI w32_bool shim_GetConsoleScreenBufferInfoEx(w32_handle h, void *info);
+KIMI_WINAPI w32_bool shim_SetConsoleScreenBufferInfoEx(w32_handle h, const void *info);
+KIMI_WINAPI w32_dword shim_GetLargestConsoleWindowSize(w32_handle h);
+KIMI_WINAPI w32_bool shim_AttachConsole(w32_dword pid);
+KIMI_WINAPI w32_bool shim_GetConsoleCursorInfo(w32_handle h, void *info);
+KIMI_WINAPI w32_bool shim_SetConsoleCursorInfo(w32_handle h, const void *info);
+KIMI_WINAPI w32_bool shim_FillConsoleOutputCharacterW(w32_handle h, uint16_t ch, w32_dword count, w32_dword coord, w32_dword *written);
+KIMI_WINAPI w32_bool shim_WriteConsoleOutputCharacterW(w32_handle h, const void *buf, w32_dword count, w32_dword coord, w32_dword *written);
+KIMI_WINAPI w32_bool shim_WriteConsoleOutputAttribute(w32_handle h, const uint16_t *attrs, w32_dword count, w32_dword coord, w32_dword *written);
+KIMI_WINAPI w32_bool shim_ReadConsoleOutputCharacterW(w32_handle h, void *buf, w32_dword count, w32_dword coord, w32_dword *read);
+KIMI_WINAPI w32_bool shim_ReadConsoleOutputAttribute(w32_handle h, uint16_t *attrs, w32_dword count, w32_dword coord, w32_dword *read);
+KIMI_WINAPI w32_bool shim_ScrollConsoleScreenBufferW(w32_handle h, const void *scroll, const void *clip, w32_dword coord, const void *fill);
+KIMI_WINAPI w32_bool shim_GetCurrentConsoleFontEx(w32_handle h, w32_bool maximum, void *info);
+KIMI_WINAPI w32_bool shim_SetCurrentConsoleFontEx(w32_handle h, w32_bool maximum, const void *info);
+KIMI_WINAPI w32_bool shim_GetNumberOfConsoleMouseButtons(w32_dword *buttons);
+KIMI_WINAPI w32_bool shim_WriteConsoleInputA(w32_handle h, const void *records, w32_dword count, w32_dword *written);
+KIMI_WINAPI w32_bool shim_WriteConsoleOutputW(w32_handle h, const void *buf, w32_dword cells, w32_dword coord, w32_dword *written);
+KIMI_WINAPI w32_bool shim_GetShortPathNameW(const uint16_t *long_path, uint16_t *short_path, w32_dword cap);
+KIMI_WINAPI w32_bool shim_GetUserPreferredUILanguages(w32_dword flags, w32_dword *count, void *langs, w32_dword *size);
+KIMI_WINAPI w32_intptr shim_MulDiv(w32_intptr number, w32_intptr numerator, w32_intptr denominator);
+KIMI_WINAPI w32_bool shim_IsBadReadPtr(const void *ptr, size_t size);
+KIMI_WINAPI void *shim_GlobalAlloc(w32_dword flags, size_t size);
+KIMI_WINAPI void *shim_GlobalLock(void *h);
+KIMI_WINAPI w32_bool shim_GlobalUnlock(void *h);
+KIMI_WINAPI void *shim_GlobalFree(void *h);
+KIMI_WINAPI size_t shim_GlobalSize(void *h);
+KIMI_WINAPI void *shim_GlobalReAlloc(void *h, size_t size, w32_dword flags);
+KIMI_WINAPI w32_handle shim_CreateJobObjectA(void *sa, const char *name);
+KIMI_WINAPI w32_bool shim_AssignProcessToJobObject(w32_handle job, w32_handle process);
+KIMI_WINAPI w32_bool shim_TerminateJobObject(w32_handle job, w32_dword exit_code);
+KIMI_WINAPI w32_bool shim_CreateTimerQueueTimer(w32_handle *timer, w32_handle queue, void *callback, void *param, w32_dword due, w32_dword period, w32_dword flags);
+KIMI_WINAPI w32_bool shim_DeleteTimerQueueTimer(w32_handle queue, w32_handle timer, w32_handle event);
+KIMI_WINAPI w32_bool shim_BackupRead(w32_handle h, void *buffer, w32_dword count, w32_dword *read, w32_bool abort, w32_bool *context);
+KIMI_WINAPI w32_bool shim_BackupSeek(w32_handle h, w32_dword low, w32_dword high, w32_dword *moved_low, w32_dword *moved_high, void *context);
+KIMI_WINAPI w32_bool shim_ReadConsoleOutputW(w32_handle h, void *buf, w32_dword size, w32_dword coord, void *region);
+KIMI_WINAPI w32_bool shim_ScrollConsoleScreenBufferA(w32_handle h, const void *scroll, const void *clip, w32_dword coord, const void *fill);
+KIMI_WINAPI w32_handle shim_LocalHandle(const void *ptr);
+KIMI_WINAPI w32_bool shim_DebugBreakProcess(w32_handle process);
+
+KIMI_WINAPI void shim_msvcrt__assert(const char *msg, const char *file, unsigned line);
+KIMI_WINAPI w32_long shim_msvcrt__fstat(w32_long fd, void *buf);
+KIMI_WINAPI uint16_t *shim_msvcrt__wcsdup(const uint16_t *s);
+KIMI_WINAPI int shim_msvcrt_fwprintf(FILE *fp, const uint16_t *fmt);
+KIMI_WINAPI uint16_t *shim_msvcrt__wgetcwd(uint16_t *buf, int maxlen);
+KIMI_WINAPI int shim_msvcrt__wopen(const uint16_t *path, int flags, int mode);
+KIMI_WINAPI int shim_msvcrt_fputwc(w32_dword wc, FILE *fp);
+KIMI_WINAPI size_t shim_msvcrt_mbstowcs(uint16_t *dst, const char *src, size_t n);
+KIMI_WINAPI w32_long shim_kernel32_EnumResourceLanguagesA(void *mod, const char *type, const char *name, void *proc, w32_intptr param);
+KIMI_WINAPI w32_long shim_kernel32_EnumSystemLocalesA(void *proc, w32_dword flags);
+KIMI_WINAPI w32_long shim_kernel32_GetLocaleInfoA(w32_dword lcid, w32_dword type, char *buf, w32_long cap);
+
+KIMI_WINAPI w32_dword shim_gdi32_GetNearestColor(w32_handle hdc, w32_dword color);
+KIMI_WINAPI w32_long shim_gdi32_StartPage(w32_handle hdc);
+KIMI_WINAPI w32_long shim_gdi32_EndDoc(w32_handle hdc);
+KIMI_WINAPI w32_long shim_gdi32_EnumFontFamiliesW(w32_handle hdc, const uint16_t *face, void *proc, void *param);
+KIMI_WINAPI w32_long shim_gdi32_GetTextExtentPointW(w32_handle hdc, const uint16_t *s, w32_long n, void *size);
+KIMI_WINAPI w32_long shim_gdi32_GetTextExtentPoint32W(w32_handle hdc, const uint16_t *s, w32_long n, void *size);
+KIMI_WINAPI w32_handle shim_gdi32_SelectObject(w32_handle hdc, w32_handle obj);
+KIMI_WINAPI w32_handle shim_gdi32_CreateFontIndirectA(const void *lf);
+KIMI_WINAPI w32_handle shim_gdi32_CreateFontIndirectW(const void *lf);
+KIMI_WINAPI w32_long shim_gdi32_DeleteDC(w32_handle hdc);
+KIMI_WINAPI w32_long shim_gdi32_TextOutW(w32_handle hdc, w32_long x, w32_long y, const uint16_t *s, w32_long n);
+KIMI_WINAPI w32_dword shim_gdi32_SetTextColor(w32_handle hdc, w32_dword color);
+KIMI_WINAPI w32_long shim_gdi32_SetBkMode(w32_handle hdc, w32_long mode);
+KIMI_WINAPI w32_dword shim_gdi32_SetBkColor(w32_handle hdc, w32_dword color);
+KIMI_WINAPI w32_long shim_gdi32_DeleteObject(w32_handle obj);
+KIMI_WINAPI w32_long shim_gdi32_ExtTextOutW(w32_handle hdc, w32_long x, w32_long y, w32_dword opts, const void *rect, const uint16_t *s, w32_dword n, const void *dx);
+KIMI_WINAPI w32_long shim_gdi32_ExtTextOutA(w32_handle hdc, w32_long x, w32_long y, w32_dword opts, const void *rect, const char *s, w32_dword n, const void *dx);
+KIMI_WINAPI w32_long shim_gdi32_GetTextMetricsA(w32_handle hdc, void *tm);
+KIMI_WINAPI w32_dword shim_gdi32_SetTextAlign(w32_handle hdc, w32_dword align);
+KIMI_WINAPI w32_long shim_gdi32_SetAbortProc(w32_handle hdc, void *proc);
+KIMI_WINAPI w32_long shim_gdi32_StartDocW(w32_handle hdc, const void *doc);
+KIMI_WINAPI w32_long shim_gdi32_EndPage(w32_handle hdc);
+KIMI_WINAPI w32_dword shim_gdi32_SetPixel(w32_handle hdc, w32_long x, w32_long y, w32_dword color);
+KIMI_WINAPI w32_long shim_gdi32_GetDCOrgEx(w32_handle hdc, void *pt);
+KIMI_WINAPI w32_handle shim_gdi32_CreateCompatibleDC(w32_handle hdc);
+KIMI_WINAPI w32_handle shim_gdi32_CreateFontA(w32_long h, w32_long w, w32_long esc, w32_long orient, w32_long weight, w32_dword italic, w32_dword underline, w32_dword strike, w32_dword charset, w32_dword prec, w32_dword clip, w32_dword pitch, const char *face);
+KIMI_WINAPI w32_long shim_gdi32_BitBlt(w32_handle dst, w32_long x, w32_long y, w32_long w, w32_long h, w32_handle src, w32_long sx, w32_long sy, w32_dword rop);
+KIMI_WINAPI w32_handle shim_gdi32_GetCurrentObject(w32_handle hdc, w32_dword type);
+KIMI_WINAPI w32_long shim_gdi32_GetBkMode(w32_handle hdc);
+KIMI_WINAPI w32_handle shim_gdi32_CreateSolidBrush(w32_dword color);
+KIMI_WINAPI w32_long shim_gdi32_MoveToEx(w32_handle hdc, w32_long x, w32_long y, void *old);
+KIMI_WINAPI w32_long shim_gdi32_GetObjectW(w32_handle obj, w32_long size, void *buf);
+KIMI_WINAPI w32_handle shim_gdi32_CreatePen(w32_long style, w32_long width, w32_dword color);
+KIMI_WINAPI w32_long shim_gdi32_LineTo(w32_handle hdc, w32_long x, w32_long y);
+KIMI_WINAPI w32_long shim_gdi32_GetTextExtentPointA(w32_handle hdc, const char *s, w32_long n, void *size);
+KIMI_WINAPI w32_dword shim_gdi32_GetPixel(w32_handle hdc, w32_long x, w32_long y);
+KIMI_WINAPI w32_handle shim_gdi32_CreateDCA(const char *driver, const char *device, const char *port, const void *init);
+KIMI_WINAPI w32_long shim_gdi32_GdiFlush(void);
+KIMI_WINAPI w32_long shim_gdi32_GetDeviceCaps(w32_handle hdc, w32_long index);
+KIMI_WINAPI w32_handle shim_gdi32_CreateBitmap(w32_long w, w32_long h, w32_dword planes, w32_dword bits, const void *data);
+KIMI_WINAPI w32_long shim_shell32_Shell_NotifyIconA(w32_dword msg, const void *data);
+KIMI_WINAPI w32_handle shim_shell32_ShellExecuteW(w32_handle hwnd, const uint16_t *op, const uint16_t *file, const uint16_t *params, const uint16_t *dir, w32_long show);
+KIMI_WINAPI void *shim_shell32_CommandLineToArgvW(const uint16_t *cmd, w32_long *argc);
+KIMI_WINAPI w32_handle shim_shell32_ExtractIconA(w32_handle inst, const char *exe, w32_long index);
+KIMI_WINAPI w32_dword shim_shell32_DragQueryFileW(w32_handle drop, w32_dword index, uint16_t *buf, w32_dword cap);
+KIMI_WINAPI w32_dword shim_shell32_DragQueryFileA(w32_handle drop, w32_dword index, char *buf, w32_dword cap);
+KIMI_WINAPI w32_long shim_shell32_DragQueryPoint(w32_handle drop, void *pt);
+KIMI_WINAPI void shim_shell32_DragAcceptFiles(w32_handle hwnd, w32_long accept);
+KIMI_WINAPI void shim_shell32_DragFinish(w32_handle drop);
+KIMI_WINAPI w32_long shim_ole32_CoInitialize(void *reserved);
+KIMI_WINAPI void shim_ole32_CoUninitialize(void);
+KIMI_WINAPI w32_long shim_ole32_OleUninitialize(void);
+KIMI_WINAPI w32_long shim_ole32_CoCreateInstance(const void *clsid, void *outer, w32_dword ctx, const void *iid, void **out);
+KIMI_WINAPI w32_long shim_ole32_StringFromCLSID(const void *clsid, uint16_t **out);
+KIMI_WINAPI void shim_ole32_CoTaskMemFree(void *p);
+KIMI_WINAPI w32_long shim_ole32_CoRegisterClassObject(const void *clsid, void *unk, w32_dword ctx, w32_dword flags, w32_dword *reg);
+KIMI_WINAPI w32_long shim_ole32_CoRevokeClassObject(w32_dword reg);
+KIMI_WINAPI w32_long shim_ole32_OleInitialize(void *reserved);
+KIMI_WINAPI w32_handle shim_comctl32_CreateToolbarEx(w32_handle hwnd, w32_dword style, w32_dword id, w32_long nbuttons, w32_dword buttons, w32_handle inst, w32_long bitmap, w32_long bmpcount, w32_long bwidth, w32_long bheight, w32_long uwidth, w32_long uheight, w32_long buttonwidth, w32_long buttonheight, w32_dword imagecount);
+KIMI_WINAPI w32_long shim_netapi32_NetUserEnum(const uint16_t *server, w32_dword level, w32_dword filter, void **buf, w32_dword maxlen, w32_dword *read, w32_dword *total, w32_dword *resume);
+KIMI_WINAPI w32_long shim_netapi32_NetApiBufferFree(void *buf);
+KIMI_WINAPI w32_dword shim_winmm_mciSendStringW(const uint16_t *cmd, uint16_t *ret, w32_dword cap, w32_handle cb);
+KIMI_WINAPI w32_dword shim_winmm_mciSendStringA(const char *cmd, char *ret, w32_dword cap, w32_handle cb);
+KIMI_WINAPI w32_dword shim_winmm_mciGetDeviceIDA(const char *name);
+KIMI_WINAPI w32_long shim_winmm_PlaySoundW(const uint16_t *sound, w32_handle inst, w32_dword flags);
+KIMI_WINAPI w32_long shim_comdlg32_GetSaveFileNameW(void *ofn);
+KIMI_WINAPI w32_long shim_comdlg32_GetOpenFileNameW(void *ofn);
+KIMI_WINAPI w32_long shim_comdlg32_ReplaceTextW(void *fr);
+KIMI_WINAPI w32_long shim_comdlg32_FindTextW(void *fr);
+KIMI_WINAPI w32_long shim_comdlg32_ChooseFontW(void *cf);
+KIMI_WINAPI w32_dword shim_comdlg32_CommDlgExtendedError(void);
+KIMI_WINAPI w32_long shim_comdlg32_PrintDlgW(void *pd);
+KIMI_WINAPI const char *shim_ws2_inet_ntop(w32_long family, const void *addr, char *buf, size_t len);
+KIMI_WINAPI w32_long shim_oleaut32_o2(void *a);
+KIMI_WINAPI w32_long shim_oleaut32_o33(void *a);
+KIMI_WINAPI w32_long shim_oleaut32_o34(void *a);
+KIMI_WINAPI w32_long shim_oleaut32_o161(void *a);
+KIMI_WINAPI w32_long shim_oleaut32_o162(void *a);
+KIMI_WINAPI w32_long shim_oleaut32_o163(void *a);
+KIMI_WINAPI w32_long shim_oleaut32_o186(void *a);
+KIMI_WINAPI w32_long shim_oleaut32_o201(void *a);
+KIMI_WINAPI w32_long shim_comctl32_o17(void *a);
 KIMI_WINAPI w32_dword shim_GetConsoleCP(void);
 KIMI_WINAPI w32_bool shim_AllocConsole(void);
 KIMI_WINAPI w32_bool shim_FreeConsole(void);
@@ -2441,3 +2707,4 @@ KIMI_WINAPI w32_bool shim_TerminateThread(w32_handle thread, w32_dword exit_code
 KIMI_WINAPI int32_t shim__lseek(int32_t fd, int32_t off, int32_t whence);
 KIMI_WINAPI int32_t shim__kbhit(void);
 #endif /* KIMI_WIN32_SHIMS_H */
+

@@ -305,7 +305,8 @@ int kimi_module_supported(const char *key)
         "kernel32", "msvcrt",  "ucrt",    "ws2",     "bcrypt",
         "crypt32",  "cryptoapi", "iphlpapi", "sspicli", "wldap32",
         "ntdll",    "ulib",    "advapi32", "user32", "version",
-        "shlwapi",  "userenv",
+        "shlwapi",  "userenv",  "gdi32",   "shell32", "ole32",
+        "oleaut32", "comctl32", "netapi32", "winmm",  "comdlg32",
     };
     size_t i;
 

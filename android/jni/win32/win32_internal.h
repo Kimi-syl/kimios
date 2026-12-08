@@ -344,6 +344,25 @@ size_t kimi_utf8_to_utf16(const char *in, uint16_t *out, size_t out_cap);
    programs wait for console input. */
 int kimi_console_wait_stdin(void);
 
+/* win32_console.c: the ANSI-backed console surface (geometry, colours,
+ * cursor and UTF-16 output).  The terminal owns the real size. */
+void kimi_console_init(void);
+int kimi_console_cols(void);
+int kimi_console_rows(void);
+void kimi_console_set_attr(w32_handle h, uint16_t attr);
+void kimi_console_set_cursor(w32_handle h, int x, int y);
+void kimi_console_put_units(w32_handle h, const uint16_t *units, size_t n);
+void kimi_console_put_bytes(w32_handle h, const char *s, size_t n);
+uint16_t kimi_console_attr(void);
+int kimi_console_cursor(int *x, int *y);
+void kimi_console_set_mode_in(uint32_t mode);
+void kimi_console_set_mode_out(uint32_t mode);
+uint32_t kimi_console_mode_in(void);
+uint32_t kimi_console_mode_out(void);
+void kimi_console_set_cursor_info(int size, int visible);
+int kimi_console_cursor_info(int *size, int *visible);
+void kimi_console_set_geometry(int cols, int rows);
+
 /* UTF-16LE -> UTF-8.  Returns number of bytes written (no terminator). */
 size_t kimi_utf16_to_utf8(const uint16_t *in, size_t in_len, char *out, size_t out_cap);
 

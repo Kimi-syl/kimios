@@ -278,15 +278,14 @@ KIMI_WINAPI w32_bool shim_Beep(w32_dword freq, w32_dword dur)
 
 KIMI_WINAPI w32_bool shim_SetConsoleTextAttribute(w32_handle h, uint16_t attr)
 {
-    (void)h;
-    (void)attr;
+    kimi_console_set_attr(h, attr);
     return 1;
 }
 
 KIMI_WINAPI w32_bool shim_SetConsoleCursorPosition(w32_handle h, w32_dword pos)
 {
-    (void)h;
-    (void)pos;
+    /* Bit-packed COORD: low 16 bits X, high 16 bits Y. */
+    kimi_console_set_cursor(h, (int)(pos & 0xFFFFu), (int)(pos >> 16));
     return 1;
 }
 

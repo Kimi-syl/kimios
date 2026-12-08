@@ -746,20 +746,24 @@ KIMI_WINAPI w32_bool shim_GetConsoleScreenBufferInfo(w32_handle h, void *info)
     (void)h;
     if (!c || !p || !kimi_ptr_ok(p, 22))
         return fail(c, ERROR_INVALID_PARAMETER);
-    /* There is no real console: report a plain 80x25 text buffer with the
-     * default grey-on-black attribute.  busybox and curl probe this to pick
-     * a line width, and a hard failure makes them assume "piped output". */
-    *(int16_t *)(p + 0) = 80;   /* dwSize.X */
-    *(int16_t *)(p + 2) = 25;   /* dwSize.Y */
-    *(int16_t *)(p + 4) = 0;    /* dwCursorPosition.X */
-    *(int16_t *)(p + 6) = 24;   /* dwCursorPosition.Y */
-    *(uint16_t *)(p + 8) = 7;   /* wAttributes */
-    *(int16_t *)(p + 10) = 0;   /* srWindow.Left */
-    *(int16_t *)(p + 12) = 0;   /* srWindow.Top */
-    *(int16_t *)(p + 14) = 79;  /* srWindow.Right */
-    *(int16_t *)(p + 16) = 24;  /* srWindow.Bottom */
-    *(int16_t *)(p + 18) = 80;  /* dwMaximumWindowSize.X */
-    *(int16_t *)(p + 20) = 25;  /* dwMaximumWindowSize.Y */
+    /* The terminal app is the console: report its real geometry (rows/cols
+     * come from the UI / tty), not an invented 80x25 buffer. */
+    {
+        int cols = kimi_console_cols(), rows = kimi_console_rows();
+        int cx = 0, cy = 0;
+        kimi_console_cursor(&cx, &cy);
+        *(int16_t *)(p + 0) = (int16_t)cols;
+        *(int16_t *)(p + 2) = (int16_t)rows;
+        *(int16_t *)(p + 4) = (int16_t)cx;
+        *(int16_t *)(p + 6) = (int16_t)cy;
+        *(uint16_t *)(p + 8) = kimi_console_attr();
+        *(int16_t *)(p + 10) = 0;
+        *(int16_t *)(p + 12) = 0;
+        *(int16_t *)(p + 14) = (int16_t)(cols - 1);
+        *(int16_t *)(p + 16) = (int16_t)(rows - 1);
+        *(int16_t *)(p + 18) = (int16_t)cols;
+        *(int16_t *)(p + 20) = (int16_t)rows;
+    }
     return 1;
 }
 
@@ -2577,10 +2581,12 @@ KIMI_WINAPI w32_bool shim_GetConsoleMode(w32_handle h, w32_dword *mode)
     if (h == c->std_in && !isatty(fileno(stdin)))
         return (fail(c, ERROR_INVALID_HANDLE), 0);
     if (mode && kimi_ptr_ok(mode, 4)) {
+        /* Report what we can honour: VT processing on output, and the input
+           modes the terminal shims implement. */
         if (h == c->std_in)
-            *mode = 0x0006; /* ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT */
+            *mode = kimi_console_mode_in();
         else
-            *mode = 0x0003; /* ENABLE_PROCESSED_OUTPUT | ENABLE_WRAP_AT_EOL_OUTPUT */
+            *mode = kimi_console_mode_out();
     }
     return 1;
 }
@@ -2589,9 +2595,12 @@ KIMI_WINAPI w32_bool shim_SetConsoleMode(w32_handle h, w32_dword mode)
 {
     kimi_w32_ctx *c = CX();
 
-    (void)mode;
     if (!is_std_handle(h))
         return (fail(c, ERROR_INVALID_HANDLE), 0);
+    if (h == c->std_in)
+        kimi_console_set_mode_in(mode);
+    else
+        kimi_console_set_mode_out(mode);
     return 1;
 }
 
