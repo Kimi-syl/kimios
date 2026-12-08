@@ -647,6 +647,8 @@ struct Settings {
     pet: bool,
     /// Render the pet as real-time 3D instead of the sprite pack.
     pet3d: bool,
+    /// Home/lock wallpaper style, 0..=3 (see `wallpaper.rs`).
+    wallpaper: u8,
 }
 
 impl Settings {
@@ -658,9 +660,17 @@ impl Settings {
             dnd: false,
             torch: false,
             brightness: 70,
-            animations: false,
+            // The shell is built around motion: opening an app, closing it and
+            // entering the switcher all animate. Shipping with this off meant
+            // every navigation was an instant cut, which reads as broken rather
+            // than as "fast", and the switch lives in Settings for anyone who
+            // genuinely wants it.
+            animations: true,
             pet: true,
             pet3d: true,
+            // Aurora is the style that makes the shell read as a designed OS;
+            // the flat default looked like a debug backdrop.
+            wallpaper: 1,
         }
     }
 }
@@ -3857,6 +3867,9 @@ fn go_home(screen: &Screen, ui: &mut Ui, clock: [u64; 7]) {
 }
 
 fn render(screen: &Screen, ui: &mut Ui, clock: [u64; 7]) {
+    // Settings can change the wallpaper, and the cached bitmap is keyed on the
+    // style, so push the choice through before anything paints.
+    set_wallpaper_style(ui.settings.wallpaper);
     screen.reset_dirty();
     // The splash owns the frame for the first moments: it is drawn before the
     // scene so a slow start shows the product mark instead of a half-built
@@ -3957,7 +3970,8 @@ fn draw_scene(screen: &Screen, ui: &mut Ui, clock: [u64; 7], paint_bg: bool) {
 }
 
 static mut WP_CACHE: [u32; 1080 * 1920] = [0; 1080 * 1920];
-static mut WP_STATE: u8 = 0; // 0 invalid, 1 dark, 2 light
+/// 0 invalid, otherwise `1 + style * 2 + (0 dark / 1 light)`.
+static mut WP_STATE: u8 = 0;
 
 fn draw_wallpaper(screen: &Screen, y_offset: i64, dark: bool) {
     let (pw, ph) = screen.physical_size();
@@ -3966,7 +3980,7 @@ fn draw_wallpaper(screen: &Screen, y_offset: i64, dark: bool) {
     // hundreds of dots every frame.
     if y_offset == 0 && pw == 1080 && ph == 1920 {
         unsafe {
-            let want = if dark { 1 } else { 2 };
+            let want = 1 + wallpaper_style() * 2 + if dark { 0 } else { 1 };
             if WP_STATE != want {
                 let cs = Screen::new(WP_CACHE.as_mut_ptr() as u64, 1080, 1920, 1080 * 4);
                 paint_wallpaper(&cs, 0, dark);
@@ -3990,12 +4004,31 @@ fn draw_wallpaper(screen: &Screen, y_offset: i64, dark: bool) {
 
 /// Wallpaper style, from `wallpaper`: 0 deep indigo, 1 aurora, 2 dusk,
 /// 3 graphite. The light theme keeps the flat pale backdrop.
-const WALLPAPER_STYLE: u8 = 0;
+///
+/// This is runtime state rather than a constant because Settings can change it;
+/// `draw_wallpaper` reads it through `WP_STYLE` so the cached bitmap can be
+/// keyed on it.
+static WP_STYLE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(1);
+const WALLPAPER_STYLES: usize = 4;
+
+fn wallpaper_style() -> u8 {
+    WP_STYLE.load(core::sync::atomic::Ordering::Relaxed).min(WALLPAPER_STYLES as u8 - 1)
+}
+
+fn set_wallpaper_style(style: u8) {
+    let style = style.min(WALLPAPER_STYLES as u8 - 1);
+    if wallpaper_style() != style {
+        WP_STYLE.store(style, core::sync::atomic::Ordering::Relaxed);
+        unsafe {
+            WP_STATE = 0;
+        }
+    }
+}
 
 fn paint_wallpaper(screen: &Screen, y_offset: i64, dark: bool) {
     if dark {
         if y_offset == 0 {
-            crate::wallpaper::draw(screen, WALLPAPER_STYLE);
+            crate::wallpaper::draw(screen, wallpaper_style());
             return;
         }
         // Partial repaint behind an app: the wallpaper module draws whole
@@ -4956,8 +4989,21 @@ fn draw_settings(screen: &Screen, settings: &Settings, x_offset: i64) {
     draw_switch(screen, x + width - 92, 668, settings.pet);
 
     screen.round_rect(x + 20, 740, width - 40, 56, 28, SURFACE());
-    screen.text(x + 44, 756, "About KimiOS", 2, TEXT());
-    screen.text(x + 44, 780, "ARM64 - Material 3 / Nothing", 1, MUTED());
+    screen.text(x + 44, 756, "Wallpaper", 2, TEXT());
+    screen.text(x + 44, 780, "Tap a style", 1, MUTED());
+    let swatch = [0x0010_1418u32, 0x0030_478c, 0x0035_1f3a, 0x0020_2026];
+    for (index, color) in swatch.iter().enumerate() {
+        let sx = wallpaper_swatch_x(x, width, index);
+        screen.round_rect(sx, 752, 28, 28, 9, *color);
+        if settings.wallpaper as usize == index {
+            screen.ring(sx + 14, 766, 16, 2, RED());
+        }
+    }
+}
+
+/// Left edge of wallpaper swatch `index` on the Settings screen.
+fn wallpaper_swatch_x(x: i64, width: i64, index: usize) -> i64 {
+    x + width - 40 - (WALLPAPER_STYLES as i64 - index as i64) * 36
 }
 
 /// Pet manager: show/hide the pet, preview its state, and install or remove an
@@ -5230,6 +5276,14 @@ fn settings_hit(screen: &Screen, point: (i64, i64)) -> Option<usize> {
     if point.0 >= 20 && point.0 < screen.width() - 20 && point.1 >= 664 && point.1 < 728 {
         return Some(5);
     }
+    if point.1 >= 744 && point.1 < 786 {
+        for index in 0..WALLPAPER_STYLES {
+            let sx = wallpaper_swatch_x(0, screen.width(), index);
+            if point.0 >= sx - 2 && point.0 < sx + 30 {
+                return Some(6 + index);
+            }
+        }
+    }
     None
 }
 
@@ -5240,7 +5294,8 @@ fn toggle_settings(settings: &mut Settings, row: usize) {
         2 => settings.dnd = !settings.dnd,
         3 => settings.dark = !settings.dark,
         4 => settings.animations = !settings.animations,
-        _ => settings.pet = !settings.pet,
+            5 => settings.pet = !settings.pet,
+        row => settings.wallpaper = (row.clamp(6, 9) - 6) as u8,
     }
 }
 
