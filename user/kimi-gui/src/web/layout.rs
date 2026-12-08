@@ -294,6 +294,10 @@ pub struct StickyBox {
     pub node: u16,
     pub y: i32,
     pub top: i32,
+    /// Bottom of the nearest block ancestor (the containing block), or 0 while
+    /// that ancestor has not finished laying out. The painter clamps the sticky
+    /// offset to `end - (y + height)`.
+    pub end: i32,
 }
 
 /// Empty sticky entry (`node == NIL`).
@@ -301,6 +305,7 @@ pub const STICKY_EMPTY: StickyBox = StickyBox {
     node: NIL,
     y: 0,
     top: 0,
+    end: 0,
 };
 
 /// Sticky boxes of the last layout pass (a stack sized by `MAX_STICKY`;
@@ -331,8 +336,43 @@ fn sticky_push(node: u16, y: i32, top: i32) {
     // SAFETY: single-threaded GUI; bounds checked here.
     unsafe {
         if STICKY_N < MAX_STICKY {
-            STICKY[STICKY_N] = StickyBox { node, y, top };
+            STICKY[STICKY_N] = StickyBox {
+                node,
+                y,
+                top,
+                end: 0,
+            };
             STICKY_N += 1;
+        }
+    }
+}
+
+/// Tell the sticky table that `node`'s box ends at `bottom`, so a sticky
+/// descendant stops sticking at its containing block instead of at the page
+/// end. Only the innermost block ancestor fills this in (the first call wins):
+/// layout finishes children before parents, so the nearest ancestor records
+/// first and outer boxes leave the entry alone.
+fn sticky_close_box(dom: &Dom, node: u16, bottom: i32) {
+    if bottom <= 0 {
+        return;
+    }
+    // SAFETY: single-threaded GUI; every index is bounds checked.
+    unsafe {
+        let mut k = 0usize;
+        while k < STICKY_N && k < MAX_STICKY {
+            if STICKY[k].end == 0 && STICKY[k].node != NIL {
+                let mut cur = dom.node(STICKY[k].node).parent;
+                let mut guard = 0u32;
+                while cur != NIL && guard < 64 {
+                    if cur == node {
+                        STICKY[k].end = bottom;
+                        break;
+                    }
+                    cur = dom.node(cur).parent;
+                    guard += 1;
+                }
+            }
+            k += 1;
         }
     }
 }
@@ -3624,6 +3664,9 @@ fn layout_block(
     if border_at != usize::MAX && border_at < frags.count {
         frags.items[border_at].rect.h = h;
     }
+    // A sticky descendant must stop sticking when this box (its containing
+    // block) scrolls past: record the bottom while it is known here.
+    sticky_close_box(dom, node, y.saturating_add(h));
     h
 }
 

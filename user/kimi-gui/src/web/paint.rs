@@ -128,8 +128,12 @@ fn sticky_offsets(
     dom: &Dom,
     frags: &FragList,
     scroll_y: i32,
+    zoom: i64,
     out: &mut [i64; MAX_STICKY_BOXES],
 ) -> usize {
+    // Layout records the sticky box in layout px; fragments are already scaled
+    // to screen px, so the box's flow position and inset need the same scale.
+    let z = zoom.max(1) as i64;
     let n = crate::web::layout::sticky_count().min(MAX_STICKY_BOXES);
     let mut k = 0usize;
     while k < n {
@@ -153,13 +157,20 @@ fn sticky_offsets(
                 }
                 idx += 1;
             }
-            let end = ancestor_bg_bottom(dom, frags, sb.node);
-            let limit = if end == i32::MAX {
+            let end = if sb.end > 0 {
+                (sb.end as i64 * z) / 1000
+            } else {
+                let a = ancestor_bg_bottom(dom, frags, sb.node);
+                if a == i32::MAX { i32::MAX as i64 } else { (a as i64 * z) / 1000 }
+            };
+            let y = (sb.y as i64 * z) / 1000;
+            let top = (sb.top as i64 * z + 500) / 1000;
+            let limit = if end == i32::MAX as i64 {
                 i64::MAX
             } else {
-                (end as i64 - (sb.y as i64 + h as i64)).max(0)
+                (end - (y + h as i64)).max(0)
             };
-            let want = scroll_y as i64 + sb.top as i64 - sb.y as i64;
+            let want = scroll_y as i64 + top - y;
             out[j] = want.clamp(0, limit);
         }
         j += 1;
@@ -241,7 +252,7 @@ pub fn draw(
     // `position: sticky` boxes: one offset per box for this frame (constant
     // while the scroll position is), applied to the box's whole subtree.
     let mut sticky_dy = [0i64; MAX_STICKY_BOXES];
-    let sticky_n = sticky_offsets(dom, frags, scroll_y, &mut sticky_dy);
+    let sticky_n = sticky_offsets(dom, frags, scroll_y, zoom, &mut sticky_dy);
     let mut paint_bits = [0u64; PAINT_WORDS];
     let mut k = 0usize;
     while k < n_frags {
@@ -2713,4 +2724,74 @@ pub extern "C" fn kimi_test_deco_bits(id: *const u8, idlen: usize) -> u64 {
         i += 1;
     }
     0
+}
+/// Host harness hook for the fixed/sticky/overflow fixture: load the page at
+/// 480x800 (its `<meta name=viewport>` keeps the layout 1:1) and paint the
+/// page content only into `out`, scrolled by `scroll_y`. Returns the bytes
+/// written, or 0 when the page could not be loaded.
+#[no_mangle]
+#[cfg(not(target_os = "none"))]
+pub extern "C" fn kimi_test_scene_render(
+    html: *const u8,
+    len: usize,
+    out: *mut u32,
+    cap: usize,
+    scroll_y: i32,
+) -> u64 {
+    const SCREEN_W: i32 = 480;
+    const W: i32 = 440;
+    const H: i32 = 800;
+    if html.is_null() || out.is_null() || cap < (SCREEN_W as usize) * (H as usize) * 4 {
+        return 0;
+    }
+    // SAFETY: the host harness passes a readable page and a framebuffer.
+    let page = unsafe { core::slice::from_raw_parts(html, len) };
+    let e = super::engine::engine();
+    if !e.load_bytes(page, "file:///disk/fixed_sticky.html", W, H) {
+        return 0;
+    }
+    e.vp.scroll_y = scroll_y.max(0).min(e.max_scroll());
+    let screen = crate::draw::Screen::new(out as u64, SCREEN_W as u64, H as u64, (SCREEN_W as u64) * 4);
+    e.draw(
+        &screen,
+        Rect {
+            x: 0,
+            y: 0,
+            w: W,
+            h: H,
+        },
+    );
+    (W as u64) * (H as u64) * 4
+}
+
+
+
+/// Host harness probe: the engine's current layout width and paint zoom,
+/// packed as `(layout_w << 32) | zoom`.
+#[no_mangle]
+#[cfg(not(target_os = "none"))]
+pub extern "C" fn kimi_test_zoom_now() -> u64 {
+    let e = super::engine::engine();
+    ((e.layout_w as u64) << 32) | (e.zoom as u64 & 0xFFFF_FFFF)
+}
+/// Host harness probe: the engine's geometry after a scene render, so a
+/// failing pixel assertion can be told apart from a failing layout.
+/// `out` receives: scroll_y, vp.w, vp.h, layout_w, zoom, frags.height,
+/// sticky_count, sticky0.node, sticky0.y, sticky0.top, sticky0.end.
+#[no_mangle]
+#[cfg(not(target_os = "none"))]
+pub extern "C" fn kimi_test_scene_info(out: *mut i64, cap: usize) -> u64 {
+    if out.is_null() || cap < 11 {
+        return 0;
+    }
+    let e = super::engine::engine();
+    let n = crate::web::layout::sticky_count();
+    let sb = crate::web::layout::sticky_at(0);
+    let vals = [e.vp.scroll_y as i64, e.vp.width as i64, e.vp.height as i64, e.layout_w, e.zoom, e.frags.height as i64, n as i64, sb.node as i64, sb.y as i64, sb.top as i64, sb.end as i64];
+    let mut i = 0usize;
+    while i < 11 {
+        unsafe { *out.add(i) = vals[i]; }
+        i += 1;
+    }
+    11
 }

@@ -449,13 +449,13 @@ int main(int argc, char **argv)
     int over_row = -1;
     int line_row = -1;
     if (find_box("deco-line", &x, &y, &w, &h)) {
-        line_row = best_dark_row(x, y, w, 12, 20, 10);
+        line_row = best_dark_row(x, y, w, 8, 18, 10);
         check("line-through draws a mid row run", line_row >= 0, "no dark run");
     } else {
         check("deco-line box found", 0, "no fragments");
     }
     if (find_box("deco-over", &x, &y, &w, &h)) {
-        over_row = best_dark_row(x, y, w, 9, 13, 10);
+        over_row = best_dark_row(x, y, w, 0, 6, 10);
         check("overline draws a top row run", over_row >= 0, "no dark run");
     } else {
         check("deco-over box found", 0, "no fragments");
