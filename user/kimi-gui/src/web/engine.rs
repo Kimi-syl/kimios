@@ -17,6 +17,13 @@ use libkimi as k;
 /// Document height cap so a pathological page cannot make scrolling absurd.
 pub const MAX_DOC_HEIGHT: i32 = 200_000;
 
+/// `<select>` menu rows handled per open menu (matches `Engine::sel_opts`).
+pub const MAX_SEL_OPTS: usize = 12;
+/// Row height of the `<select>` menu, in CSS px (matches paint's field font).
+pub const SEL_ROW_H: i32 = 16;
+/// Placeholder strings paired per document (matches `Engine::ph`).
+pub const MAX_PH: usize = 16;
+
 pub struct Engine {
     pub dom: Dom,
     pub sheet: Sheet,
@@ -45,6 +52,21 @@ pub struct Engine {
     pub dbg_fail_len: usize,
     /// Form control that owns the keyboard, `NIL` when nothing is focused.
     pub focus: u16,
+    /// Byte offset of the caret inside the focused control's value.
+    pub caret: u16,
+    /// Node of the `<select>` whose menu is open, `NIL` when closed.
+    pub select: u16,
+    /// Option nodes of the open menu, in display order (capped).
+    pub sel_opts: [u16; MAX_SEL_OPTS],
+    pub sel_n: u8,
+    /// Highlighted row of the open menu (index into `sel_opts`).
+    pub sel_sel: u8,
+    /// Menu box in document coordinates and its row height.
+    pub sel_rect: Rect,
+    /// Placeholder text per control node, paired out of the raw HTML by
+    /// `capture_placeholders` (a stopgap until `Node` stores `placeholder`).
+    pub ph: [(u16, Str); MAX_PH],
+    pub ph_count: u8,
 }
 
 impl Engine {
@@ -72,6 +94,14 @@ impl Engine {
         dbg_fail: [0; 192],
         dbg_fail_len: 0,
         focus: NIL,
+        caret: 0,
+        select: NIL,
+        sel_opts: [NIL; MAX_SEL_OPTS],
+        sel_n: 0,
+        sel_sel: 0,
+        sel_rect: Rect::ZERO,
+        ph: [(NIL, Str::EMPTY); MAX_PH],
+        ph_count: 0,
     };
 
     /// Run HTML, CSS and layout for the current viewport.
@@ -83,6 +113,17 @@ impl Engine {
         self.images.clear();
         self.sheet.clear();
         self.ok = html::parse(&mut self.dom, bytes);
+        self.focus = NIL;
+        self.caret = 0;
+        self.close_select();
+        // Stopgap for the missing `Node.placeholder`: pair the raw markup's
+        // `placeholder` attributes with the parsed controls in document order.
+        self.capture_placeholders(bytes);
+        self.capture_option_labels();
+        // Splice `@import` rules into the <style> text before the cascade reads
+        // it; without this every page that keeps its sheet in an import renders
+        // half-unstyled.
+        self.expand_inline_imports();
         css::collect(&self.dom, &mut self.sheet);
         // External stylesheets are what make modern pages look like
         // themselves; they are downloaded while the page is already visible.
@@ -114,6 +155,201 @@ impl Engine {
         self.title_len = n;
     }
 
+    /// Give `<option>` nodes their label in `Node.text` when the parser left it
+    /// empty (options keep their label in a text child; the select menu and the
+    /// pick path read `text`).
+    fn capture_option_labels(&mut self) {
+        let count = self.dom.count as u16;
+        let mut id = 0u16;
+        while id < count {
+            if self.dom.node(id).tag == Tag::Option && self.dom.node(id).text.is_empty() {
+                let mut buf = [0u8; 128];
+                let mut n = 0usize;
+                let mut c = self.dom.node(id).first;
+                let mut guard = 0u32;
+                while c != NIL && guard < 8 && n < buf.len() {
+                    guard += 1;
+                    let cd = self.dom.node(c);
+                    if cd.is_text {
+                        let b = self.dom.text.bytes(cd.text);
+                        let k = b.len().min(buf.len() - n);
+                        buf[n..n + k].copy_from_slice(&b[..k]);
+                        n += k;
+                    }
+                    c = cd.next;
+                }
+                // Collapse surrounding whitespace the way the parser does.
+                let mut s = 0usize;
+                let mut e = n;
+                while s < e && is_html_ws(buf[s]) {
+                    s += 1;
+                }
+                while e > s && is_html_ws(buf[e - 1]) {
+                    e -= 1;
+                }
+                if e > s {
+                    let label = self.dom.text.intern(&buf[s..e]);
+                    self.dom.node_mut(id).text = label;
+                }
+            }
+            id += 1;
+        }
+    }
+
+    /// Pair `<input placeholder>` / `<textarea placeholder>` attributes from the
+    /// raw markup with the parsed control nodes, in document order.
+    ///
+    /// STOPGAP: the DOM has nowhere to store a placeholder (`Node` has no
+    /// `placeholder` field and the parser interns only a fixed attribute set),
+    /// so the engine keeps its own node -> `Str` table here. Pairing is done
+    /// only when the scanner and the DOM agree on how many control tags there
+    /// are; on a mismatch the page still works, just without placeholders.
+    /// Remove this once `Node.placeholder` exists.
+    fn capture_placeholders(&mut self, bytes: &[u8]) {
+        // Byte range of the `placeholder` value per input/textarea tag, in
+        // source order ((u32::MAX, 0) = no placeholder on that tag).
+        let mut spans = [(u32::MAX, 0u32); MAX_PH];
+        let mut tags = 0usize;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] != b'<' {
+                i += 1;
+                continue;
+            }
+            // Comments, scripts and styles are skipped wholesale: an `<input`
+            // inside them is not a control.
+            if starts_with_at(bytes, i, b"<!--") {
+                i = find_from(bytes, i + 4, b"-->").map(|p| p + 3).unwrap_or(bytes.len());
+                continue;
+            }
+            let mut j = i + 1;
+            let closing = j < bytes.len() && bytes[j] == b'/';
+            if closing {
+                j += 1;
+            }
+            let name_start = j;
+            while j < bytes.len() && bytes[j].is_ascii_alphanumeric() {
+                j += 1;
+            }
+            let name = &bytes[name_start..j];
+            if !closing && (name.eq_ignore_ascii_case(b"script") || name.eq_ignore_ascii_case(b"style")) {
+                let close: &[u8] = if name.eq_ignore_ascii_case(b"script") {
+                    b"</script"
+                } else {
+                    b"</style"
+                };
+                i = find_ci_from(bytes, j, close).unwrap_or(bytes.len());
+                continue;
+            }
+            let is_control = !closing
+                && (name.eq_ignore_ascii_case(b"input") || name.eq_ignore_ascii_case(b"textarea"));
+            if !is_control {
+                i = j.max(i + 1);
+                continue;
+            }
+            let tag_index = tags;
+            tags += 1;
+            let mut k = j;
+            let mut ph: Option<(usize, usize)> = None;
+            loop {
+                while k < bytes.len()
+                    && (is_html_ws(bytes[k]) || bytes[k] == b'/')
+                {
+                    k += 1;
+                }
+                if k >= bytes.len() || bytes[k] == b'>' {
+                    k += 1;
+                    break;
+                }
+                let an_start = k;
+                while k < bytes.len()
+                    && bytes[k] != b'='
+                    && bytes[k] != b'>'
+                    && !is_html_ws(bytes[k])
+                    && bytes[k] != b'/'
+                {
+                    k += 1;
+                }
+                let an = &bytes[an_start..k];
+                while k < bytes.len() && is_html_ws(bytes[k]) {
+                    k += 1;
+                }
+                let mut val_start = k;
+                let mut val_end = k;
+                if k < bytes.len() && bytes[k] == b'=' {
+                    k += 1;
+                    while k < bytes.len() && is_html_ws(bytes[k]) {
+                        k += 1;
+                    }
+                    if k < bytes.len() && (bytes[k] == b'"' || bytes[k] == b'\'') {
+                        let quote = bytes[k];
+                        k += 1;
+                        val_start = k;
+                        while k < bytes.len() && bytes[k] != quote {
+                            k += 1;
+                        }
+                        val_end = k;
+                        if k < bytes.len() {
+                            k += 1;
+                        }
+                    } else {
+                        val_start = k;
+                        while k < bytes.len() && bytes[k] != b'>' && !is_html_ws(bytes[k]) {
+                            k += 1;
+                        }
+                        val_end = k;
+                    }
+                }
+                if an.eq_ignore_ascii_case(b"placeholder") && val_end > val_start && tag_index < MAX_PH
+                {
+                    ph = Some((val_start, val_end));
+                }
+                if k >= bytes.len() {
+                    break;
+                }
+            }
+            if tag_index < MAX_PH {
+                spans[tag_index] = match ph {
+                    Some((s, e)) => (s as u32, e as u32),
+                    None => (u32::MAX, 0),
+                };
+            }
+            i = k;
+        }
+        // The controls the parser produced, in document order.
+        let mut nodes = [(NIL, u32::MAX, 0u32); MAX_PH];
+        let mut count = 0usize;
+        let mut id = self.dom.root;
+        while id != NIL {
+            let nd = self.dom.node(id);
+            if nd.is_element() && (nd.tag == Tag::Input || nd.tag == Tag::Textarea) {
+                if count < MAX_PH {
+                    nodes[count] = (id, spans[count].0, spans[count].1);
+                }
+                count += 1;
+            }
+            id = self.dom.next_in_tree(id);
+        }
+        if count != tags {
+            self.ph_count = 0;
+            return;
+        }
+        let mut n = 0usize;
+        let mut k = 0usize;
+        while k < count && k < MAX_PH {
+            let (node, s, e) = nodes[k];
+            if s != u32::MAX && (s as usize) < (e as usize) && (e as usize) <= bytes.len() {
+                let text = self.dom.text.intern(&bytes[s as usize..e as usize]);
+                if !text.is_empty() {
+                    self.ph[n] = (node, text);
+                    n += 1;
+                }
+            }
+            k += 1;
+        }
+        self.ph_count = n as u8;
+    }
+
     /// Collect the document's `<link rel=stylesheet>` sheets.
     ///
     /// Fetching them synchronously here would freeze the UI for as long as the
@@ -134,12 +370,70 @@ impl Engine {
         }
     }
 
+    /// Splice `@import` rules found in the document's `<style>` elements.
+    ///
+    /// The expanded text replaces the element's text in the arena, so
+    /// `css::collect` (which runs right after this) sees the imported rules at
+    /// the exact position the `@import` occupied.
+    fn expand_inline_imports(&mut self) {
+        let mut node = 0u16;
+        while node != NIL {
+            if self.dom.node(node).tag == Tag::Style {
+                let first = self.dom.node(node).first;
+                if first != NIL {
+                    let off = self.dom.node(first).text.off as usize;
+                    let len = self.dom.node(first).text.len as usize;
+                    if len > 0 && off + len <= self.dom.text.buf.len() {
+                        let bl = self.base_len.min(self.base.len());
+                        let mut base = [0u8; 512];
+                        base[..bl].copy_from_slice(&self.base[..bl]);
+                        let out_len = {
+                            let ptr =
+                                unsafe { core::ptr::addr_of!(self.dom.text.buf) } as *const u8;
+                            let src = unsafe { core::slice::from_raw_parts(ptr.add(off), len) };
+                            let out = css_expand_buf();
+                            let mut seen = [0u32; 8];
+                            expand_css_imports(
+                                &mut self.dom,
+                                src,
+                                &base[..bl],
+                                out,
+                                0,
+                                &mut seen,
+                            )
+                        };
+                        if out_len > 0 {
+                            let text = {
+                                let out = unsafe { &*core::ptr::addr_of!(CSS_EXPAND) };
+                                self.dom.text.intern(&out[..out_len])
+                            };
+                            self.dom.nodes[first as usize].text = text;
+                        }
+                    }
+                }
+            }
+            node = self.dom.next_in_tree(node);
+        }
+    }
+
     /// Intern `got` bytes of CSS out of `css_buf()` and add the rules.
-    fn absorb_bytes(&mut self, got: usize) {
-        let buf = css_buf();
-        let text = self.dom.text.intern(&buf[..got]);
+    fn absorb_bytes(&mut self, got: usize, base: &[u8]) {
+        let out_len = {
+            let buf = css_buf();
+            let out = css_expand_buf();
+            let mut seen = [0u32; 8];
+            expand_css_imports(&mut self.dom, &buf[..got], base, out, 0, &mut seen)
+        };
+        if out_len == 0 {
+            return;
+        }
+        let text = {
+            let out = unsafe { &*core::ptr::addr_of!(CSS_EXPAND) };
+            self.dom.text.intern(&out[..out_len])
+        };
         if !text.is_empty() {
-            css::add_external(&mut self.sheet, &buf[..got], text.off);
+            let out = unsafe { &*core::ptr::addr_of!(CSS_EXPAND) };
+            css::add_external(&mut self.sheet, &out[..out_len], text.off);
         }
     }
 
@@ -227,19 +521,31 @@ impl Engine {
             let mut started = false;
             if plen > 1 {
                 let target = core::str::from_utf8(&path[..plen]).unwrap_or("");
+                // `@import` inside this sheet resolves next to the sheet.
+                let dlen = dir_len(target.as_bytes()).min(512);
+                let mut base = [0u8; 512];
+                base[..dlen].copy_from_slice(&target.as_bytes()[..dlen]);
                 if let Some(local) = local_path(target) {
                     let got = {
                         let buf = css_buf();
                         read_local(local, buf)
                     };
                     if got > 0 {
-                        self.absorb_bytes(got);
+                        self.absorb_bytes(got, &base[..dlen]);
                     }
                 } else {
                     let mut jar = [0u8; 512];
                     let jn = cookies::header(target, &mut jar);
                     let cookie = core::str::from_utf8(&jar[..jn]).unwrap_or("");
                     if k::fetch_async_ex(target, CSS_TMP, cookie, HDR_TMP) {
+                        // Remember where the fetched sheet lives: its own
+                        // @import rules resolve against this directory.
+                        unsafe {
+                            let p = core::ptr::addr_of_mut!(SHEET_DIR);
+                            let dir: &mut [u8; 512] = &mut *p;
+                            dir[..dlen].copy_from_slice(&base[..dlen]);
+                            SHEET_DIR_LEN = dlen;
+                        }
                         sheet_set_busy(true);
                         started = true;
                     }
@@ -265,7 +571,14 @@ impl Engine {
                     read_local(CSS_TMP, buf)
                 };
                 if got > 0 {
-                    self.absorb_bytes(got);
+                    let mut base = [0u8; 512];
+                    let n = unsafe { (*core::ptr::addr_of!(SHEET_DIR_LEN)).min(512) };
+                    unsafe {
+                        let p = core::ptr::addr_of!(SHEET_DIR);
+                        let dir: &[u8; 512] = &*p;
+                        base[..n].copy_from_slice(&dir[..n]);
+                    }
+                    self.absorb_bytes(got, &base[..n]);
                 }
                 self.recompute();
                 Some(true)
@@ -381,7 +694,22 @@ impl Engine {
             &self.images,
             content,
             self.vp.scroll_y,
+            self.focus,
+            self.caret,
+            &self.ph[..self.ph_count as usize],
         );
+        if self.select != NIL && self.sel_n > 0 {
+            paint::draw_select_menu(
+                screen,
+                &self.dom,
+                content,
+                self.vp.scroll_y,
+                self.sel_rect,
+                self.sel_row(),
+                &self.sel_opts[..self.sel_n as usize],
+                self.sel_sel,
+            );
+        }
     }
 
     /// Link (`<a href>`) under an app-space screen point, if any.
@@ -517,7 +845,19 @@ impl Engine {
     }
 
     /// Node of the form control under a point in document coordinates.
+    ///
+    /// While a `<select>` menu is open its rows win, so the app's tap path can
+    /// treat a row like any other control (the option nodes are not controls).
     pub fn field_at(&self, x: i32, y: i32) -> u16 {
+        if self.select != NIL && self.sel_n > 0 && self.sel_row() > 0 {
+            let r = self.sel_rect;
+            if x >= r.x && x < r.right() && y >= r.y && y < r.bottom() {
+                let row = ((y - r.y - 3) / self.sel_row()).max(0);
+                if (row as usize) < self.sel_n as usize {
+                    return self.sel_opts[row as usize];
+                }
+            }
+        }
         let mut i = 0usize;
         while i < self.frags.count {
             let f = &self.frags.items[i];
@@ -535,6 +875,27 @@ impl Engine {
     /// What a tap on a control does. The app decides whether to raise the
     /// keyboard; submission happens here because it needs the DOM.
     pub fn activate_field(&mut self, node: u16, width: i32, height: i32) -> u8 {
+        if self.select != NIL {
+            // A tap on the open menu picks a row; anywhere else closes it.
+            if node == self.select {
+                self.close_select();
+                return 3;
+            }
+            let mut pick = NIL;
+            let mut i = 0usize;
+            while i < self.sel_n as usize {
+                if self.sel_opts[i] == node {
+                    pick = node;
+                    break;
+                }
+                i += 1;
+            }
+            if pick != NIL {
+                self.pick_option(pick);
+                return 3;
+            }
+            self.close_select();
+        }
         if !self.styles.clickable(node) {
             return 0;
         }
@@ -545,7 +906,14 @@ impl Engine {
         match kind & 0xff {
             super::CTL_TEXT | super::CTL_PASSWORD | super::CTL_TEXTAREA => {
                 self.focus = node;
+                // Tapping puts the caret at the end of the value (there is no
+                // x position in this entry point to hit-test inside the text).
+                self.caret = self.dom.str(self.dom.node(node).value).len() as u16;
                 1
+            }
+            super::CTL_SELECT => {
+                self.open_select(node);
+                3
             }
             super::CTL_CHECKBOX | super::CTL_RADIO => {
                 let now = !self.dom.node(node).checked;
@@ -586,15 +954,28 @@ impl Engine {
         if self.focus == NIL || text.is_empty() {
             return false;
         }
+        // A `<select>` has no editable text: typing would corrupt its value.
+        if self.dom.node(self.focus).ctl == super::CTL_SELECT as u8 {
+            return false;
+        }
         let mut buf = [0u8; 512];
         let cur = self.dom.str(self.dom.node(self.focus).value);
-        let mut n = cur.len().min(buf.len());
+        let mut n = cur.len().min(buf.len() - 2);
         buf[..n].copy_from_slice(&cur.as_bytes()[..n]);
-        for b in text.bytes() {
-            if n + 1 < buf.len() {
-                buf[n] = b;
-                n += 1;
+        let mut at = (self.caret as usize).min(n);
+        while at > 0 && !cur.is_char_boundary(at) {
+            at -= 1;
+        }
+        let add = text.bytes().len().min(buf.len() - n);
+        if add > 0 {
+            let mut i = n;
+            while i > at {
+                i -= 1;
+                buf[i + add] = buf[i];
             }
+            buf[at..at + add].copy_from_slice(&text.as_bytes()[..add]);
+            n += add;
+            self.caret = (at + add) as u16;
         }
         let value = self.dom.text.intern(&buf[..n]);
         self.dom.node_mut(self.focus).value = value;
@@ -602,7 +983,7 @@ impl Engine {
         true
     }
 
-    /// Delete one byte from the focused control.
+    /// Delete the character before the caret.
     pub fn backspace(&mut self) -> bool {
         if self.focus == NIL {
             return false;
@@ -611,12 +992,24 @@ impl Engine {
         let cur = self.dom.str(self.dom.node(self.focus).value);
         let mut n = cur.len().min(buf.len());
         buf[..n].copy_from_slice(&cur.as_bytes()[..n]);
-        if n > 0 {
-            n -= 1;
-            // Do not leave half a UTF-8 sequence behind.
-            while n > 0 && core::str::from_utf8(&buf[..n]).is_err() {
-                n -= 1;
+        let mut at = (self.caret as usize).min(n);
+        while at > 0 && !cur.is_char_boundary(at) {
+            at -= 1;
+        }
+        if at > 0 {
+            // Never leave half a UTF-8 sequence behind.
+            let mut del = at - 1;
+            while del > 0 && !cur.is_char_boundary(del) {
+                del -= 1;
             }
+            let removed = at - del;
+            let mut i = at;
+            while i < n {
+                buf[i - removed] = buf[i];
+                i += 1;
+            }
+            n -= removed;
+            self.caret = del as u16;
         }
         let value = self.dom.text.intern(&buf[..n]);
         self.dom.node_mut(self.focus).value = value;
@@ -626,6 +1019,247 @@ impl Engine {
 
     pub fn clear_focus(&mut self) {
         self.focus = NIL;
+        self.caret = 0;
+        self.close_select();
+    }
+
+    /// True when the focused control is a `<textarea>`: Enter makes a newline
+    /// there instead of submitting the form.
+    pub fn focus_is_textarea(&self) -> bool {
+        self.focus != NIL && self.dom.node(self.focus).ctl == super::CTL_TEXTAREA as u8
+    }
+
+    /// Insert a newline at the caret in the focused `<textarea>`.
+    pub fn newline(&mut self) -> bool {
+        if !self.focus_is_textarea() {
+            return false;
+        }
+        self.type_text("\n")
+    }
+
+    /// Move the caret one character left. `false` at the start of the value.
+    pub fn caret_left(&mut self) -> bool {
+        if self.focus == NIL {
+            return false;
+        }
+        let cur = self.dom.str(self.dom.node(self.focus).value);
+        let mut at = (self.caret as usize).min(cur.len());
+        while at > 0 && !cur.is_char_boundary(at) {
+            at -= 1;
+        }
+        if at == 0 {
+            return false;
+        }
+        at -= 1;
+        while at > 0 && !cur.is_char_boundary(at) {
+            at -= 1;
+        }
+        self.caret = at as u16;
+        true
+    }
+
+    /// Move the caret one character right. `false` at the end of the value.
+    pub fn caret_right(&mut self) -> bool {
+        if self.focus == NIL {
+            return false;
+        }
+        let cur = self.dom.str(self.dom.node(self.focus).value);
+        let mut at = (self.caret as usize).min(cur.len());
+        while at > 0 && !cur.is_char_boundary(at) {
+            at -= 1;
+        }
+        if at >= cur.len() {
+            return false;
+        }
+        at += 1;
+        while at < cur.len() && !cur.is_char_boundary(at) {
+            at += 1;
+        }
+        self.caret = at as u16;
+        true
+    }
+
+    /// Vertical caret motion inside a `<textarea>`.
+    ///
+    /// Not implemented yet: it needs the visual line the caret sits on, which
+    /// only the painter computes (from the field's laid-out width). The app's
+    /// key map calls these so the handlers exist; they report "not consumed"
+    /// and the arrow keys fall through to page scrolling.
+    pub fn caret_up(&mut self) -> bool {
+        false
+    }
+
+    pub fn caret_down(&mut self) -> bool {
+        false
+    }
+
+    /// Move keyboard focus to the next (or previous) text control: Tab order.
+    pub fn focus_next(&mut self, back: bool) -> bool {
+        let mut list = [NIL; 32];
+        let mut n = 0usize;
+        let mut id = self.dom.root;
+        while id != NIL && n < list.len() {
+            let ctl = self.dom.node(id).ctl;
+            if ctl == super::CTL_TEXT as u8
+                || ctl == super::CTL_PASSWORD as u8
+                || ctl == super::CTL_TEXTAREA as u8
+                || ctl == super::CTL_SELECT as u8
+            {
+                list[n] = id;
+                n += 1;
+            }
+            id = self.dom.next_in_tree(id);
+        }
+        if n == 0 {
+            return false;
+        }
+        let mut idx = if back { n - 1 } else { 0 };
+        let mut k = 0usize;
+        while k < n {
+            if list[k] == self.focus {
+                idx = if back { (k + n - 1) % n } else { (k + 1) % n };
+                break;
+            }
+            k += 1;
+        }
+        self.close_select();
+        self.focus = list[idx];
+        if self.dom.node(self.focus).ctl != super::CTL_SELECT as u8 {
+            self.caret = self.dom.str(self.dom.node(self.focus).value).len() as u16;
+        } else {
+            self.caret = 0;
+        }
+        true
+    }
+
+    /// Row height of the open `<select>` menu in document px.
+    fn sel_row(&self) -> i32 {
+        SEL_ROW_H
+    }
+
+    fn close_select(&mut self) {
+        self.select = NIL;
+        self.sel_n = 0;
+        self.sel_sel = 0;
+        self.sel_rect = Rect::ZERO;
+    }
+
+    /// Option nodes of `select`, flattening one level of `<optgroup>`.
+    fn collect_options(&self, select: u16, out: &mut [u16; MAX_SEL_OPTS]) -> usize {
+        let mut n = 0usize;
+        let mut child = self.dom.node(select).first;
+        let mut guard = 0u32;
+        while child != NIL && guard < 64 {
+            guard += 1;
+            let nd = self.dom.node(child);
+            if nd.tag == Tag::Option {
+                if n < out.len() {
+                    out[n] = child;
+                    n += 1;
+                }
+            } else if nd.tag == Tag::Optgroup {
+                let mut g = nd.first;
+                let mut g2 = 0u32;
+                while g != NIL && g2 < 64 {
+                    g2 += 1;
+                    if self.dom.node(g).tag == Tag::Option && n < out.len() {
+                        out[n] = g;
+                        n += 1;
+                    }
+                    g = self.dom.node(g).next;
+                }
+            }
+            child = nd.next;
+        }
+        n
+    }
+
+    /// Open the menu of a `<select>`, anchored under its box.
+    fn open_select(&mut self, node: u16) {
+        let mut opts = [NIL; MAX_SEL_OPTS];
+        let n = self.collect_options(node, &mut opts);
+        if n == 0 {
+            self.close_select();
+            return;
+        }
+        let mut rect = Rect::ZERO;
+        let mut i = 0usize;
+        while i < self.frags.count {
+            let f = &self.frags.items[i];
+            if f.kind == FragKind::Field && f.node == node {
+                rect = f.rect;
+                break;
+            }
+            i += 1;
+        }
+        let h = n as i32 * SEL_ROW_H + 4;
+        let mut y = rect.bottom() + 2;
+        if y + h > self.frags.height.max(rect.bottom()) && rect.y - h - 2 >= 0 {
+            y = rect.y - h - 2;
+        }
+        self.sel_rect = Rect {
+            x: rect.x,
+            y,
+            w: rect.w.max(72),
+            h,
+        };
+        self.sel_opts = opts;
+        self.sel_n = n as u8;
+        // Highlight the option matching the current value (or the one the
+        // parser marked selected next to it).
+        let mut want = [0u8; 96];
+        let mut want_text = [0u8; 96];
+        let wn = copy_bytes(self.dom.text.bytes(self.dom.node(node).value), &mut want);
+        let tn = copy_bytes(self.dom.text.bytes(self.dom.node(node).text), &mut want_text);
+        let mut sel = 0u8;
+        let mut k = 0usize;
+        while k < n {
+            let od = self.dom.node(opts[k]);
+            let v = self.dom.text.bytes(od.value);
+            let t = self.dom.text.bytes(od.text);
+            let val_match = (v == &want[..wn]) && wn > 0;
+            let text_match = v.is_empty() && (t == &want_text[..tn]) && tn > 0;
+            if od.checked || val_match || text_match {
+                sel = k as u8;
+                break;
+            }
+            k += 1;
+        }
+        self.sel_sel = sel;
+        self.select = node;
+        self.focus = node;
+        self.caret = 0;
+    }
+
+    /// Commit a `<select>` row: the option's value (or label) becomes the
+    /// select's value, and its label becomes the visible text.
+    fn pick_option(&mut self, opt: u16) {
+        let sel = self.select;
+        if sel == NIL {
+            self.close_select();
+            return;
+        }
+        let od = self.dom.node(opt);
+        let mut val = [0u8; 128];
+        let mut label = [0u8; 128];
+        let vn = copy_bytes(self.dom.text.bytes(od.value), &mut val);
+        let ln = copy_bytes(self.dom.text.bytes(od.text), &mut label);
+        let picked: &[u8] = if vn > 0 { &val[..vn] } else { &label[..ln] };
+        let v = self.dom.text.intern(picked);
+        let t = self.dom.text.intern(&label[..ln]);
+        self.dom.node_mut(sel).value = v;
+        self.dom.node_mut(sel).text = t;
+        // Mirror the choice onto the option nodes.
+        let mut i = 0usize;
+        while i < self.sel_n as usize {
+            let o = self.sel_opts[i];
+            self.dom.node_mut(o).checked = o == opt;
+            i += 1;
+        }
+        self.close_select();
+        self.focus = sel;
+        self.caret = 0;
+        self.refresh_layout();
     }
 
     fn reset_form(&mut self, node: u16) {
@@ -689,6 +1323,11 @@ impl Engine {
     /// Submit the form that owns `node` (GET appends to the URL, POST sends a
     /// body) and load the answer. Returns false when nothing was submitted.
     pub fn submit_form(&mut self, node: u16, width: i32, height: i32) -> bool {
+        // Enter while a textarea is focused inserts a newline; it must not
+        // submit the enclosing form (apps.rs routes the Enter key here).
+        if node == self.focus && self.focus_is_textarea() {
+            return self.newline();
+        }
         let form = self.form_of(node);
         let mut data = [0u8; 1024];
         let dn = self.encode_pairs(form, node, &mut data);
@@ -731,6 +1370,8 @@ impl Engine {
             self.load(u, width, height)
         };
         self.focus = NIL;
+        self.caret = 0;
+        self.close_select();
         ok
     }
 
@@ -862,6 +1503,9 @@ impl Engine {
     /// considered so a gallery cannot stall the UI for minutes.
     pub fn load_images(&mut self) {
         self.dbg = [0; 8];
+        unsafe {
+            *core::ptr::addr_of_mut!(BG_STAGE) = [0; 6];
+        }
         queue_reset();
         let mut buf = image_buf();
         let mut node = 0u16;
@@ -935,6 +1579,9 @@ impl Engine {
         while snode != NIL && bmap_len() < BMAP_MAX {
             let st = self.styles.get(snode);
             if !st.bg_img.is_empty() || !st.mask_img.is_empty() {
+                unsafe {
+                    (*core::ptr::addr_of_mut!(BG_STAGE))[0] += 1;
+                }
                 let mut kind = 1u8;
                 while kind <= 2u8 {
                     let src = if kind == 1 { st.bg_img } else { st.mask_img };
@@ -951,10 +1598,15 @@ impl Engine {
                         continue;
                     }
                     if bytes.len() > 5 && bytes[..5].eq_ignore_ascii_case(b"data:") {
-                        if let Some(key) = image::decode_tinted(bytes, &mut self.images, tint) {
+                        if let Some(key) =
+                            decode_data_uri(bytes, &mut self.images, tint, buf)
+                        {
                             bmap_add(snode, key, if kind == 2 { 1 } else { 0 });
                             set_relayout_dirty(true);
                             self.dbg[0] += 1;
+                            unsafe {
+                                (*core::ptr::addr_of_mut!(BG_STAGE))[4] += 1;
+                            }
                         }
                         kind += 1;
                         continue;
@@ -962,16 +1614,28 @@ impl Engine {
                     let mut path = [0u8; 512];
                     let plen = self.resolve(src, &mut path);
                     if plen > 1 {
+                        unsafe {
+                            (*core::ptr::addr_of_mut!(BG_STAGE))[1] += 1;
+                        }
                         let target = core::str::from_utf8(&path[..plen]).unwrap_or("");
                         if let Some(local) = local_path(target) {
+                            unsafe {
+                                (*core::ptr::addr_of_mut!(BG_STAGE))[2] += 1;
+                            }
                             let got = read_local(local, buf);
                             if got > 0 {
+                                unsafe {
+                                    (*core::ptr::addr_of_mut!(BG_STAGE))[3] += 1;
+                                }
                                 if let Some(key) =
                                     image::decode_tinted(&buf[..got], &mut self.images, tint)
                                 {
                                     bmap_add(snode, key, if kind == 2 { 1 } else { 0 });
                                     set_relayout_dirty(true);
                                     self.dbg[0] += 1;
+                                    unsafe {
+                                        (*core::ptr::addr_of_mut!(BG_STAGE))[4] += 1;
+                                    }
                                 }
                             }
                         } else if (queue_len() as usize) < IMG_Q_MAX {
@@ -982,6 +1646,9 @@ impl Engine {
                 }
             }
             snode = self.dom.next_in_tree(snode);
+        }
+        unsafe {
+            (*core::ptr::addr_of_mut!(BG_STAGE))[5] = bmap_len() as u32;
         }
         // Local pictures are already decoded, so their boxes are known now;
         // remote ones settle later through settle().
@@ -1319,6 +1986,52 @@ pub const BMAP_MASK_BIT: u16 = 0x8000;
 pub const BMAP_KEY_MASK: u16 = 0x7fff;
 static mut BMAP: [(u16, u16, u8); BMAP_MAX] = [(0, 0, 0); BMAP_MAX];
 static mut BMAP_N: usize = 0;
+
+/// Host-harness counters for the background-image preload pass.
+/// 0 styled nodes, 1 resolve ok, 2 local path, 3 read ok, 4 decode ok.
+static mut BG_STAGE: [u32; 6] = [0; 6];
+
+/// Host harness probe: background-image preload stage counters.
+#[no_mangle]
+pub extern "C" fn kimi_test_bg_stats() -> u64 {
+    let mut v = 0u64;
+    let mut i = 0usize;
+    unsafe {
+        let s = core::ptr::addr_of!(BG_STAGE);
+        while i < 6 {
+            v |= ((*s)[i].min(255) as u64) << (i * 8);
+            i += 1;
+        }
+        v |= (bmap_len() as u64) << 48;
+    }
+    v
+}
+
+/// Host harness probe: fragment bookkeeping for background images.
+/// byte0 = Bg fragments, byte1 = Bg fragments carrying a key,
+/// byte2 = node id of the first Bg fragment with a key.
+#[no_mangle]
+pub extern "C" fn kimi_test_frag_stats() -> u64 {
+    let e = crate::web::engine::engine();
+    let mut bg = 0u64;
+    let mut bg_key = 0u64;
+    let mut first = 0u64;
+    let mut i = 0usize;
+    while i < e.frags.count {
+        let f = &e.frags.items[i];
+        if f.kind == crate::web::FragKind::Bg {
+            bg += 1;
+            if f.img & BMAP_KEY_MASK != 0 {
+                bg_key += 1;
+                if first == 0 {
+                    first = f.node as u64 + 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    bg.min(255) | (bg_key.min(255) << 8) | (first.min(255) << 16)
+}
 
 fn bmap_reset() {
     unsafe {
@@ -1720,6 +2433,244 @@ fn css_buf() -> &'static mut [u8] {
     unsafe { &mut *core::ptr::addr_of_mut!(CSS_BUF) }
 }
 
+// -- @import splicing -------------------------------------------------------
+
+/// Expanded text of one stylesheet after its `@import` rules were replaced by
+/// the imported sheets.  A page's own sheet plus its imports has to fit here;
+/// when it does not, the tail is dropped (a truncated stylesheet still beats
+/// rendering the page with no styles at all).
+pub const CSS_EXPAND_LEN: usize = 98_304;
+static mut CSS_EXPAND: [u8; CSS_EXPAND_LEN] = [0; CSS_EXPAND_LEN];
+
+fn css_expand_buf() -> &'static mut [u8] {
+    unsafe { &mut *core::ptr::addr_of_mut!(CSS_EXPAND) }
+}
+
+/// One imported sheet is read here before it is interned in the text arena
+/// (interning keeps the bytes valid while a nested import recurses).
+const IMPORT_SRC_LEN: usize = 32_768;
+static mut IMPORT_SRC: [u8; IMPORT_SRC_LEN] = [0; IMPORT_SRC_LEN];
+
+fn import_src_buf() -> &'static mut [u8] {
+    unsafe { &mut *core::ptr::addr_of_mut!(IMPORT_SRC) }
+}
+
+/// Directory of the sheet currently being downloaded, so its own `@import`
+/// rules resolve next to the sheet instead of next to the page.
+static mut SHEET_DIR: [u8; 512] = [0; 512];
+static mut SHEET_DIR_LEN: usize = 0;
+
+/// How deep `@import` chains are followed.  Browsers have no formal limit;
+/// eight levels is far more than real sheets use and bound the recursion.
+const IMPORT_DEPTH_MAX: u8 = 8;
+
+/// Index just past the last `/` in `url` (0 when there is none).
+fn dir_len(url: &[u8]) -> usize {
+    let mut i = url.len();
+    while i > 0 {
+        if url[i - 1] == b'/' {
+            return i;
+        }
+        i -= 1;
+    }
+    0
+}
+
+/// Tiny FNV-1a over a path, used to spot `@import` cycles.
+fn import_hash(path: &[u8]) -> u32 {
+    let mut h = 2166136261u32;
+    for &b in path {
+        h ^= b as u32;
+        h = h.wrapping_mul(16777619);
+    }
+    h
+}
+
+/// If `src[i]` starts an `@import` rule, return the byte range of its URL
+/// (quoted, `url(...)` or bare `url()`) plus the index just past the rule's
+/// terminating `;`.
+fn import_target(src: &[u8], i: usize) -> Option<(usize, usize, usize)> {
+    if i >= src.len() || src[i] != b'@' {
+        return None;
+    }
+    let rest = &src[i + 1..];
+    if rest.len() < 6 || !rest[..6].eq_ignore_ascii_case(b"import") {
+        return None;
+    }
+    let mut j = i + 7;
+    // Whitespace between the keyword and the URL.
+    while j < src.len() && (src[j] as char).is_ascii_whitespace() {
+        j += 1;
+    }
+    let (start, end) = if j + 4 <= src.len() && src[j..j + 4].eq_ignore_ascii_case(b"url(") {
+        let mut k = j + 4;
+        while k < src.len() && (src[k] as char).is_ascii_whitespace() {
+            k += 1;
+        }
+        if k < src.len() && (src[k] == b'"' || src[k] == b'\'') {
+            let q = src[k];
+            let s = k + 1;
+            k = s;
+            while k < src.len() && src[k] != q {
+                k += 1;
+            }
+            (s, k)
+        } else {
+            let s = k;
+            while k < src.len() && src[k] != b')' {
+                k += 1;
+            }
+            let mut e = k;
+            while e > s && (src[e - 1] as char).is_ascii_whitespace() {
+                e -= 1;
+            }
+            (s, e)
+        }
+    } else if j < src.len() && (src[j] == b'"' || src[j] == b'\'') {
+        let q = src[j];
+        let s = j + 1;
+        let mut k = s;
+        while k < src.len() && src[k] != q {
+            k += 1;
+        }
+        (s, k)
+    } else {
+        return None;
+    };
+    // Find the end of the statement.  `url(...)` is already closed above, so a
+    // plain `;` scan is enough; a stray `{` means this was not an @import.
+    let mut k = end;
+    while k < src.len() && src[k] != b';' && src[k] != b'{' {
+        k += 1;
+    }
+    if k >= src.len() || src[k] == b'{' {
+        return None;
+    }
+    Some((start, end, k + 1))
+}
+
+/// Copy `src` into `out`, replacing every top-level `@import` with the rules
+/// of the imported sheet (recursively), and return the bytes written.
+fn expand_css_imports(
+    dom: &mut crate::web::Dom,
+    src: &[u8],
+    base: &[u8],
+    out: &mut [u8],
+    depth: u8,
+    seen: &mut [u32; 8],
+) -> usize {
+    let mut o = 0usize;
+    let mut i = 0usize;
+    let mut braces = 0i32;
+    let mut quote = 0u8;
+    while i < src.len() && o < out.len() {
+        let c = src[i];
+        if quote != 0 {
+            out[o] = c;
+            o += 1;
+            i += 1;
+            if c == quote {
+                quote = 0;
+            }
+            continue;
+        }
+        // Comments are copied verbatim and never searched for @import.
+        if c == b'/' && i + 1 < src.len() && src[i + 1] == b'*' {
+            let mut k = i + 2;
+            while k + 1 < src.len() && !(src[k] == b'*' && src[k + 1] == b'/') {
+                k += 1;
+            }
+            let end = if k + 1 < src.len() { k + 2 } else { src.len() };
+            while i < end && o < out.len() {
+                out[o] = src[i];
+                o += 1;
+                i += 1;
+            }
+            continue;
+        }
+        if c == b'"' || c == b'\'' {
+            quote = c;
+            out[o] = c;
+            o += 1;
+            i += 1;
+            continue;
+        }
+        if c == b'{' {
+            braces += 1;
+        } else if c == b'}' {
+            braces -= 1;
+        }
+        if c == b'@' && braces <= 0 {
+            if let Some((ts, te, end)) = import_target(src, i) {
+                // Only same-origin/local imports can be fetched synchronously;
+                // a remote import is dropped rather than stalling the page.
+                if depth < IMPORT_DEPTH_MAX && te > ts {
+                    let mut url = [0u8; 512];
+                    let n = resolve_url(base, &src[ts..te], &mut url);
+                    if n > 0 {
+                        if let Ok(url_str) = core::str::from_utf8(&url[..n]) {
+                            if let Some(local) = local_path(url_str) {
+                                let h = import_hash(local.as_bytes());
+                                let mut dup = false;
+                                let mut s = 0usize;
+                                while s < depth as usize {
+                                    if seen[s] == h {
+                                        dup = true;
+                                    }
+                                    s += 1;
+                                }
+                                if !dup {
+                                    let got = {
+                                        let b = import_src_buf();
+                                        read_local(local, b)
+                                    };
+                                    if got > 0 {
+                                        let sub_text = {
+                                            let b = unsafe {
+                                                &*core::ptr::addr_of!(IMPORT_SRC)
+                                            };
+                                            dom.text.intern(&b[..got])
+                                        };
+                                        if !sub_text.is_empty() {
+                                            let d = dir_len(&url[..n]);
+                                            let sub_base = &url[..d];
+                                            let bytes = dom.text.bytes(sub_text);
+                                            let ptr = bytes.as_ptr();
+                                            let len = bytes.len();
+                                            // The arena never moves, so the
+                                            // interned sheet stays valid while
+                                            // the recursion appends to it.
+                                            let sub_src = unsafe {
+                                                core::slice::from_raw_parts(ptr, len)
+                                            };
+                                            seen[depth as usize] = h;
+                                            let wrote = expand_css_imports(
+                                                dom,
+                                                sub_src,
+                                                sub_base,
+                                                &mut out[o..],
+                                                depth + 1,
+                                                seen,
+                                            );
+                                            o += wrote;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                i = end;
+                continue;
+            }
+        }
+        out[o] = c;
+        o += 1;
+        i += 1;
+    }
+    o
+}
+
 /// Percent-encode one form field for `application/x-www-form-urlencoded`.
 ///
 /// Spaces become `+` (the HTML form convention) and everything outside the
@@ -1834,6 +2785,79 @@ pub fn read_local(path: &str, buf: &mut [u8]) -> usize {
     let got = k::read_file(handle, 0, &mut buf[..want]);
     k::close(handle);
     got
+}
+
+/// Decode the alphabet of RFC 4648 base64 into `out`; returns the byte count.
+fn base64_decode(src: &[u8], out: &mut [u8]) -> Option<usize> {
+    let mut acc = 0u32;
+    let mut bits = 0u32;
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < src.len() {
+        let c = src[i];
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            b' ' | b'\n' | b'\r' | b'\t' | b'\x0c' => {
+                i += 1;
+                continue;
+            }
+            _ => return None,
+        } as u32;
+        acc = (acc << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            if n >= out.len() {
+                return None;
+            }
+            out[n] = (acc >> bits) as u8;
+            n += 1;
+        }
+        i += 1;
+    }
+    if n == 0 {
+        None
+    } else {
+        Some(n)
+    }
+}
+
+/// Decode a `data:` URI into the image store. Base64 payloads are expanded
+/// into `scratch` first (the image decoders only see raw file bytes);
+/// percent-encoded SVG is handed to `image::decode_tinted` untouched.
+fn decode_data_uri(
+    src: &[u8],
+    store: &mut crate::web::ImageStore,
+    tint: Option<u32>,
+    scratch: &mut [u8],
+) -> Option<u16> {
+    let mut comma = 0usize;
+    while comma < src.len() && src[comma] != b',' {
+        comma += 1;
+    }
+    if comma >= src.len() {
+        return None;
+    }
+    let meta = &src[5..comma];
+    let mut is_base64 = false;
+    let mut i = 0usize;
+    while i + 7 <= meta.len() {
+        if meta[i..i + 7].eq_ignore_ascii_case(b";base64") {
+            is_base64 = true;
+            break;
+        }
+        i += 1;
+    }
+    if !is_base64 {
+        return image::decode_tinted(src, store, tint);
+    }
+    let n = base64_decode(&src[comma + 1..], scratch)?;
+    image::decode_tinted(&scratch[..n], store, tint)
 }
 
 /// Path of a local document if `url` names one, else None.
@@ -2135,9 +3159,351 @@ fn trim_bytes(b: &[u8]) -> &[u8] {
     &b[s..e]
 }
 
+fn is_html_ws(b: u8) -> bool {
+    b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' || b == 0x0c
+}
+
+fn starts_with_at(hay: &[u8], at: usize, needle: &[u8]) -> bool {
+    at <= hay.len() && hay.len() - at >= needle.len() && hay[at..at + needle.len()] == *needle
+}
+
+fn find_from(hay: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || from >= hay.len() {
+        return None;
+    }
+    let mut i = from;
+    while i + needle.len() <= hay.len() {
+        if hay[i..i + needle.len()] == *needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_ci_from(hay: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || from >= hay.len() {
+        return None;
+    }
+    let mut i = from;
+    while i + needle.len() <= hay.len() {
+        if hay[i..i + needle.len()].eq_ignore_ascii_case(needle) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Copy as much of `src` as fits into `out`; returns the bytes written.
+fn copy_bytes(src: &[u8], out: &mut [u8]) -> usize {
+    let n = src.len().min(out.len());
+    out[..n].copy_from_slice(&src[..n]);
+    n
+}
+
 pub static mut ENGINE: Engine = Engine::EMPTY;
 
 /// The one page the browser owns.
 pub fn engine() -> &'static mut Engine {
     unsafe { &mut *core::ptr::addr_of_mut!(ENGINE) }
+}
+
+// --- Host test hook --------------------------------------------------------
+//
+// `tools/host/harness_forms_ui.c` links the host staticlib and calls the
+// function below to drive the form-control state machine without going through
+// the shell input path. It is inert in the product (nothing calls it) and is
+// the only way to assert caret insertion, textarea Enter, the select menu and
+// Tab order from a host process.
+
+fn ui_find(e: &Engine, tag: Tag, ctl: u8, nth: usize) -> u16 {
+    let mut id = e.dom.root;
+    let mut seen = 0usize;
+    while id != NIL {
+        let nd = e.dom.node(id);
+        if nd.tag == tag && (ctl == 0 || nd.ctl == ctl) {
+            if seen == nth {
+                return id;
+            }
+            seen += 1;
+        }
+        id = e.dom.next_in_tree(id);
+    }
+    NIL
+}
+
+fn ui_value_is(e: &Engine, node: u16, want: &[u8]) -> bool {
+    node != NIL && e.dom.text.bytes(e.dom.node(node).value) == want
+}
+
+fn ui_put(rep: &mut [u8; 768], at: &mut usize, bytes: &[u8]) {
+    let n = bytes.len().min(rep.len() - *at);
+    rep[*at..*at + n].copy_from_slice(&bytes[..n]);
+    *at += n;
+}
+
+fn ui_put_int(rep: &mut [u8; 768], at: &mut usize, v: i32) {
+    let mut digits = [0u8; 12];
+    let mut n = 0usize;
+    let mut x = v;
+    let neg = x < 0;
+    if neg {
+        x = -x;
+    }
+    loop {
+        digits[n] = b'0' + (x % 10) as u8;
+        n += 1;
+        x /= 10;
+        if x == 0 || n == digits.len() {
+            break;
+        }
+    }
+    if neg {
+        ui_put(rep, at, b"-");
+    }
+    while n > 0 {
+        n -= 1;
+        ui_put(rep, at, &digits[n..n + 1]);
+    }
+}
+
+/// Bits: 1 loaded, 2 text field typing, 4 caret insertion, 8 placeholder,
+/// 16 backspace-before-caret, 32 textarea newline + Enter not navigated,
+/// 64 select menu opens and hit-tests, 128 select pick, 256 checkbox toggle,
+/// 512 radio group clear, 1024 Tab order.
+#[no_mangle]
+pub extern "C" fn kimi_test_forms_ui(html: *const u8, len: usize, out: *mut u8, cap: usize) -> u64 {
+    if html.is_null() || out.is_null() || len == 0 {
+        return 0;
+    }
+    let page = unsafe { core::slice::from_raw_parts(html, len) };
+    let e = engine();
+    if !e.load_bytes(page, "file:///disk/forms_basic.html", 480, 800) {
+        return 0;
+    }
+    let mut bits = 1u64;
+    let mut rep = [0u8; 768];
+    let mut rn = 0usize;
+
+    // (1) Text input: typing, caret insertion in the middle, backspace.
+    let tf = ui_find(e, Tag::Input, super::CTL_TEXT as u8, 0);
+    if tf != NIL && e.activate_field(tf, 480, 800) == 1 {
+        e.type_text("hello");
+        let mut typed = ui_value_is(e, tf, b"hello");
+        e.caret_left();
+        e.caret_left();
+        e.type_text("X");
+        if typed {
+            bits |= 2;
+        }
+        if ui_value_is(e, tf, b"helXlo") && e.caret == 4 {
+            bits |= 4;
+        }
+        e.backspace();
+        if ui_value_is(e, tf, b"hello") {
+            bits |= 16;
+        }
+        typed = ui_value_is(e, tf, b"hello");
+        let _ = typed;
+        ui_put(&mut rep, &mut rn, b"text=");
+        ui_put(&mut rep, &mut rn, e.dom.text.bytes(e.dom.node(tf).value));
+        ui_put(&mut rep, &mut rn, b"\n");
+        // (2) Placeholder captured from the raw markup.
+        ui_put(&mut rep, &mut rn, b"ph=");
+        let mut k = 0usize;
+        let mut found = false;
+        while k < e.ph_count as usize {
+            if e.ph[k].0 == tf {
+                let p = e.dom.str(e.ph[k].1);
+                ui_put(&mut rep, &mut rn, p.as_bytes());
+                if p.as_bytes() == b"Search the web" {
+                    found = true;
+                }
+                break;
+            }
+            k += 1;
+        }
+        if found {
+            bits |= 8;
+        }
+        ui_put(&mut rep, &mut rn, b"\n");
+    }
+
+    // (3) Textarea: Enter inserts a newline and must not navigate.
+    let ta = ui_find(e, Tag::Textarea, super::CTL_TEXTAREA as u8, 0);
+    if ta != NIL {
+        e.reset_form(ta);
+        if e.activate_field(ta, 480, 800) == 1 {
+            e.type_text("a");
+            let nl = e.newline();
+            e.type_text("b");
+            let mut ok = nl && ui_value_is(e, ta, b"a\nb");
+            let url_before = e.url_len;
+            let handled = e.submit_form(ta, 480, 800);
+            if !(handled && e.url_len == url_before && ui_value_is(e, ta, b"a\nb\n")) {
+                ok = false;
+            }
+            if ok {
+                bits |= 32;
+            }
+            ui_put(&mut rep, &mut rn, b"ta=");
+            let raw = e.dom.text.bytes(e.dom.node(ta).value);
+            let mut j = 0usize;
+            while j < raw.len() {
+                let c = raw[j];
+                ui_put(&mut rep, &mut rn, if c == b'\n' { b"|" } else { &raw[j..j + 1] });
+                j += 1;
+            }
+            ui_put(&mut rep, &mut rn, b"\n");
+        }
+    }
+
+    // (4) Select: open, hit-test a row, commit it.
+    let se = ui_find(e, Tag::Select, super::CTL_SELECT as u8, 0);
+    if se != NIL {
+        e.clear_focus();
+        let mut ok = e.activate_field(se, 480, 800) == 3 && e.select == se && e.sel_n >= 4;
+        let menu_x = e.sel_rect.x;
+        let menu_y = e.sel_rect.y;
+        let menu_w = e.sel_rect.w;
+        let menu_h = e.sel_rect.h;
+        let row_y = e.sel_rect.y + 3 + 2 * e.sel_row() + 4;
+        let hit = e.field_at(e.sel_rect.x + 4, row_y);
+        if hit != e.sel_opts[2] {
+            ok = false;
+        }
+        // The menu paints `Node.text`, which the loader backfills for options.
+        if e.dom.text.bytes(e.dom.node(e.sel_opts[2]).text) != b"Kenya" {
+            ok = false;
+        }
+        if ok {
+            bits |= 64;
+        }
+        let picked = e.activate_field(hit, 480, 800) == 3
+            && ui_value_is(e, se, b"ke")
+            && e.dom.text.bytes(e.dom.node(se).text) == b"Kenya"
+            && e.select == NIL;
+        if picked {
+            bits |= 128;
+        }
+        ui_put(&mut rep, &mut rn, b"sel=");
+        ui_put(&mut rep, &mut rn, e.dom.text.bytes(e.dom.node(se).value));
+        ui_put(&mut rep, &mut rn, b"/");
+        ui_put(&mut rep, &mut rn, e.dom.text.bytes(e.dom.node(se).text));
+        // Geometry of the menu, for the screenshot harness' sanity check.
+        ui_put(&mut rep, &mut rn, b" menu=");
+        ui_put_int(&mut rep, &mut rn, menu_x);
+        ui_put(&mut rep, &mut rn, b",");
+        ui_put_int(&mut rep, &mut rn, menu_y);
+        ui_put(&mut rep, &mut rn, b",");
+        ui_put_int(&mut rep, &mut rn, menu_w);
+        ui_put(&mut rep, &mut rn, b",");
+        ui_put_int(&mut rep, &mut rn, menu_h);
+        ui_put(&mut rep, &mut rn, b"\n");
+    }
+
+    // (5) Checkbox and radio group.
+    let cb = ui_find(e, Tag::Input, super::CTL_CHECKBOX as u8, 0);
+    if cb != NIL {
+        let was = e.dom.node(cb).checked;
+        if e.activate_field(cb, 480, 800) == 3 && e.dom.node(cb).checked != was {
+            bits |= 256;
+        }
+    }
+    let r0 = ui_find(e, Tag::Input, super::CTL_RADIO as u8, 0);
+    let r2 = ui_find(e, Tag::Input, super::CTL_RADIO as u8, 2);
+    if r0 != NIL && r2 != NIL {
+        if e.activate_field(r2, 480, 800) == 3
+            && e.dom.node(r2).checked
+            && !e.dom.node(r0).checked
+        {
+            bits |= 512;
+        }
+    }
+
+    // (6) Tab order: focus advances to a different control and wraps.
+    e.clear_focus();
+    let a = e.focus_next(false);
+    let f1 = e.focus;
+    let b = e.focus_next(false);
+    if a && b && f1 != NIL && e.focus != f1 {
+        bits |= 1024;
+    }
+
+    let n = rn.min(cap - 1);
+    unsafe {
+        core::ptr::copy_nonoverlapping(rep.as_ptr(), out, n);
+        *out.add(n) = 0;
+    }
+    bits
+}
+
+/// Render the form fixture after driving it, for host screenshots.
+///
+/// stage 0: as loaded; stage 1: search field focused with "kimios" typed;
+/// stage 2: same plus the country `<select>` menu open. Paints page content
+/// only (no browser chrome) into a 480x800 ARGB framebuffer.
+#[no_mangle]
+pub extern "C" fn kimi_test_forms_render(
+    html: *const u8,
+    len: usize,
+    out: *mut u32,
+    cap: usize,
+    stage: u32,
+) -> u64 {
+    const W: i32 = 480;
+    const H: i32 = 800;
+    if html.is_null() || out.is_null() || cap < (W as usize) * (H as usize) * 4 {
+        return 0;
+    }
+    let page = unsafe { core::slice::from_raw_parts(html, len) };
+    let e = engine();
+    if !e.load_bytes(page, "file:///disk/forms_basic.html", W, H) {
+        return 0;
+    }
+    if stage >= 1 {
+        let tf = ui_find(e, Tag::Input, super::CTL_TEXT as u8, 0);
+        if tf != NIL {
+            e.activate_field(tf, W, H);
+            e.type_text("kimios");
+        }
+    }
+    if stage == 2 {
+        let se = ui_find(e, Tag::Select, super::CTL_SELECT as u8, 0);
+        if se != NIL {
+            e.activate_field(se, W, H);
+        }
+    }
+    if stage == 3 {
+        // Overlong single-line value: exercises the horizontal window scroll.
+        let tf = ui_find(e, Tag::Input, super::CTL_TEXT as u8, 0);
+        if tf != NIL {
+            e.activate_field(tf, W, H);
+            e.type_text("https://example.com/a/very/long/search/query/that/will/not/fit");
+        }
+    }
+    if stage == 4 {
+        // Overlong textarea: exercises the vertical scroll keeping the caret visible.
+        let ta = ui_find(e, Tag::Textarea, super::CTL_TEXTAREA as u8, 0);
+        if ta != NIL {
+            e.activate_field(ta, W, H);
+            e.type_text("one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\n");
+        }
+    }
+    if stage >= 1 {
+        // A re-layout (what an OSK show/hide does) must not lose the caret.
+        e.refresh_layout();
+    }
+    let screen = crate::draw::Screen::new(out as u64, W as u64, H as u64, (W as u64) * 4);
+    e.draw(
+        &screen,
+        Rect {
+            x: 0,
+            y: 0,
+            w: W,
+            h: H,
+        },
+    );
+    (W as u64) * (H as u64) * 4
 }

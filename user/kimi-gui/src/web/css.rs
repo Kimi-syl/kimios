@@ -1446,6 +1446,9 @@ pub fn default_style(tag: Tag, parent: Style) -> Style {
         }
         Tag::Body => {
             s.color = 0x0000_0000;
+            // Real browsers give the body an 8 px margin; without it pages
+            // touch the window edge and the first line hugs the chrome.
+            s.margin = Edges::all(8);
         }
         Tag::H1 => {
             s.font_size = 24;
@@ -1538,7 +1541,8 @@ pub fn default_style(tag: Tag, parent: Style) -> Style {
                 b: 8,
                 l: 0,
             };
-            s.padding.l = 24;
+            // Browser-standard indent: 40 px per nesting level, not 24.
+            s.padding.l = 40;
             s.list = if tag == Tag::Ol { 2 } else { 1 };
         }
         Tag::Li => {
@@ -1605,25 +1609,27 @@ pub fn default_style(tag: Tag, parent: Style) -> Style {
         }
         Tag::Center => s.align = Align::Center,
         Tag::Table | Tag::Thead | Tag::Tbody | Tag::Tfoot => {
-            // Block container: layout groups a table's children by tag.
+            // Block-level table container: layout recognises the tag and runs
+            // the real table path over the row/cell children.
             s.display = Display::Block;
-            // Border collapsing is the user agent default here (see
-            // `BORDER_COLLAPSE_BIT`); `border-collapse: separate` clears it.
-            s.inset_pct |= BORDER_COLLAPSE_BIT;
+            // Browsers default tables to `border-collapse: separate` with a
+            // 2 px spacing; `border-collapse: collapse` sets the bit.
+            s.inset_pct &= !BORDER_COLLAPSE_BIT;
+            s.border_spacing = 2;
         }
         Tag::Tr => {
-            // A row is its own block container; cells sit side by side inside
-            // it because layout keys off `Tag::Tr` / `Tag::Td` / `Tag::Th`.
-            s.display = Display::Block;
+            // `display: table-row` so layout's anonymous-row / real-row paths
+            // both see a row instead of a plain block.
+            s.display = Display::TableRow;
         }
         Tag::Td => {
-            s.display = Display::Block;
+            s.display = Display::TableCell;
             // UA default cell padding so neighbours do not touch; real
             // browsers use 1px, 2px reads better at our small font sizes.
             s.padding = Edges::all(2);
         }
         Tag::Th => {
-            s.display = Display::Block;
+            s.display = Display::TableCell;
             s.bold = true;
             s.align = Align::Center;
             // Transparent like real browsers; the old dark UA background
@@ -2230,6 +2236,48 @@ pub fn compute_ctx(dom: &Dom, sheet: &Sheet, styles: &mut Styles, vw: i32, vh: i
     }
     pick_default_canvas(dom, styles);
     adaptive_text(dom, styles);
+    resolve_colour_alpha(dom, styles);
+}
+
+/// Composite translucent text and border colours (`#rrggbbaa`, `rgba()`,
+/// `hsla()`) over the effective background. Paint only knows opaque RGB, so
+/// the blend runs once per node after the cascade, the canvas choice and the
+/// adaptive text pass.
+fn resolve_colour_alpha(dom: &Dom, styles: &mut Styles) {
+    let mut i = 0usize;
+    while i < dom.count {
+        let node = *dom.node(i as u16);
+        let mut s = styles.get(i as u16);
+        let text_a = (s.color >> 24) as u32;
+        let border_a = (s.border_color >> 24) as u32;
+        if text_a != 0 || border_a != 0 {
+            // Nearest opaque background above this node (its own counts).
+            let mut bg = PAGE_BG;
+            if s.bg_alpha == 255 {
+                bg = s.bg;
+            } else {
+                let mut p = node.parent;
+                let mut guard = 0;
+                while p != NIL && guard < 64 {
+                    let ps = styles.get(p);
+                    if ps.bg_alpha == 255 {
+                        bg = ps.bg;
+                        break;
+                    }
+                    p = dom.node(p).parent;
+                    guard += 1;
+                }
+            }
+            if text_a != 0 {
+                s.color = blend_over(bg, s.color & 0x00ff_ffff, text_a);
+            }
+            if border_a != 0 {
+                s.border_color = blend_over(bg, s.border_color & 0x00ff_ffff, border_a);
+            }
+            styles.set(i as u16, s);
+        }
+        i += 1;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2309,6 +2357,9 @@ pub extern "C" fn kimi_test_style_word(idx: u32, field: u32) -> i32 {
         10 => s.color as i32,
         11 => s.font_size as i32,
         12 => i32::from(e.dom.node(idx as u16).open),
+        13 => s.line_height as i32,
+        14 => i32::from(s.bold),
+        15 => s.font_size as i32,
         _ => 0x7fff_ffff,
     }
 }
@@ -3057,8 +3108,19 @@ fn apply_val(dom: Option<&Dom>, s: &mut Style, prop: Prop, val: Val, base_fs: i1
         }
         Prop::BgColor => match val {
             Val::Color(c) => {
-                s.bg = c;
-                s.bg_alpha = 255;
+                // The high byte carries the alpha the author wrote (#rgba,
+                // rgb(0 0 0 / 50%), ...). A zero byte means "opaque", the
+                // convention every colour produced by `parse_color_bytes`
+                // uses, so plain #rrggbb keeps a solid fill.
+                let a = color_alpha(c);
+                if a <= 1 {
+                    // `rgba(..., 0)`: fully transparent, the same result as
+                    // the `transparent` keyword.
+                    s.bg_alpha = 0;
+                } else {
+                    s.bg = color_rgb(c);
+                    s.bg_alpha = a;
+                }
             }
             Val::Kw(k) => {
                 if k == KW_TRANSPARENT || k == KW_NONE || k == KW_INITIAL {
@@ -6213,17 +6275,26 @@ fn parse_declaration(
     // fallback can be resolved; a `var()` without one invalidates the
     // declaration exactly like a browser without a registered value.
     let orig = value;
+    let has_var = contains_var(orig);
     let mut expanded = [0u8; 256];
-    let n = match expand_vars(value, &mut expanded, 0) {
-        Some(n) => n,
-        None => return,
+    // Only rewrite values that actually contain `var()`. The scratch buffer is
+    // 256 bytes, so copying every value through it would silently drop long
+    // ones -- most visibly `url(data:image/...;base64,....)` sources, which are
+    // several hundred bytes and need no substitution at all.
+    let n = if has_var {
+        match expand_vars(orig, &mut expanded, 0) {
+            Some(n) => n,
+            None => return,
+        }
+    } else {
+        orig.len()
     };
     // `var()` rewrites the value into the local buffer, so any URL bytes in it
     // no longer live in the text arena. Image URLs are stored as arena `Str`s:
     // when the value was rewritten, disable them instead of storing an offset
     // that points at unrelated text.
-    let vbase = if contains_var(orig) { NO_BASE } else { base };
-    let value: &[u8] = &expanded[..n];
+    let vbase = if has_var { NO_BASE } else { base };
+    let value: &[u8] = if has_var { &expanded[..n] } else { orig };
     // `inset` shorthand: same 1-4 value expansion as margin/padding, but the
     // sides are `top/right/bottom/left`.
     if name.eq_ignore_ascii_case(b"inset")
@@ -6345,6 +6416,22 @@ fn parse_declaration(
         parse_font_shorthand(value, spec, order, c);
         return;
     }
+    // Axis-only background positions (`background-position-x: center` is
+    // common in real sheets) share the packed position slot paint reads.
+    if name.eq_ignore_ascii_case(b"background-position-x")
+        || name.eq_ignore_ascii_case(b"mask-position-x")
+        || name.eq_ignore_ascii_case(b"-webkit-mask-position-x")
+    {
+        bg_axis_value(value, c, spec, order, true);
+        return;
+    }
+    if name.eq_ignore_ascii_case(b"background-position-y")
+        || name.eq_ignore_ascii_case(b"mask-position-y")
+        || name.eq_ignore_ascii_case(b"-webkit-mask-position-y")
+    {
+        bg_axis_value(value, c, spec, order, false);
+        return;
+    }
     let prop = prop_for_name(name);
     match prop {
         Prop::Unknown => {}
@@ -6370,16 +6457,35 @@ fn parse_declaration(
             }
         }
         Prop::BgColor => {
-            // `background` shorthand: full grammar (colour, image, position,
-            // `/<size>`, repeat, attachment ignored, comma-separated layers).
-            parse_background(value, vbase, c, spec, order);
+            // `background` is the shorthand: full grammar (colour, image,
+            // position, `/<size>`, repeat, attachment ignored, comma
+            // separated layers) and it resets the sub-values it covers.
+            // `background-color` is a longhand and must leave the image,
+            // position, size and repeat values alone.
+            if name.eq_ignore_ascii_case(b"background") {
+                parse_background(value, vbase, c, spec, order);
+            } else {
+                let t = trim_bytes(value);
+                if t.eq_ignore_ascii_case(b"inherit") || t.eq_ignore_ascii_case(b"initial") {
+                    return;
+                }
+                if t.eq_ignore_ascii_case(b"transparent") || t.eq_ignore_ascii_case(b"none") {
+                    c.offer(Prop::BgColor, Val::Kw(KW_TRANSPARENT), spec, order);
+                } else if let Some(col) = parse_color_alpha(t) {
+                    c.offer(Prop::BgColor, Val::Color(col), spec, order);
+                }
+            }
         }
         Prop::Color => {
             let t = trim_bytes(value);
             if t.eq_ignore_ascii_case(b"inherit") || t.eq_ignore_ascii_case(b"initial") {
                 return;
             }
-            if let Some(col) = parse_color_bytes(t) {
+            if t.eq_ignore_ascii_case(b"transparent") {
+                // Transparent text: the alpha pass blends it into the
+                // background, which is what `color: transparent` means.
+                c.offer(Prop::Color, Val::Color(pack_color(0, 1)), spec, order);
+            } else if let Some(col) = parse_color_alpha(t) {
                 c.offer(Prop::Color, Val::Color(col), spec, order);
             }
         }
@@ -7142,6 +7248,43 @@ fn is_gradient_token(tok: &[u8]) -> bool {
 /// comma-separated layers. Only one image and one geometry tuple are stored,
 /// so the first (top-most) layer supplies them and the last layer supplies the
 /// colour, matching what the painter can represent.
+/// `background-position-x` / `background-position-y` (and the mask
+/// equivalents). Paint parses a packed `<x> <y>` pair, so an axis-only value
+/// is completed with `center` for the other axis.
+fn bg_axis_value(value: &[u8], c: &mut Cascade, spec: u16, order: u16, x: bool) {
+    let t = trim_bytes(value);
+    if t.is_empty() {
+        return;
+    }
+    if t.eq_ignore_ascii_case(b"inherit")
+        || t.eq_ignore_ascii_case(b"initial")
+        || t.eq_ignore_ascii_case(b"unset")
+        || t.eq_ignore_ascii_case(b"revert")
+    {
+        return;
+    }
+    let mut buf = [0u8; 64];
+    let mut n = 0usize;
+    if !x {
+        let word = b"center ";
+        let mut k = 0usize;
+        while k < word.len() {
+            buf[n] = word[k];
+            n += 1;
+            k += 1;
+        }
+    }
+    let mut k = 0usize;
+    while k < t.len() && n + 1 < buf.len() {
+        buf[n] = t[k];
+        n += 1;
+        k += 1;
+    }
+    if let Some(v) = raw_text_val(&buf[..n], NO_BASE, 0, n) {
+        c.offer(Prop::BgPos, neg_handle(v), spec, order);
+    }
+}
+
 fn parse_background(value: &[u8], base: u32, c: &mut Cascade, spec: u16, order: u16) {
     // A shorthand resets every longhand it covers.
     c.offer(Prop::BgImage, Val::None, spec, order);
@@ -7199,6 +7342,12 @@ fn parse_background(value: &[u8], base: u32, c: &mut Cascade, spec: u16, order: 
                     continue;
                 }
                 let tok = &value[ts..te];
+                if tok == b"/" {
+                    // `center / cover`: with spaces around the slash it
+                    // arrives as its own token.
+                    after_slash = true;
+                    continue;
+                }
                 if starts_ci(tok, b"url(") {
                     if !have_image {
                         if let Some((a, b, _)) = url_inner(value, ts) {
@@ -7244,7 +7393,7 @@ fn parse_background(value: &[u8], base: u32, c: &mut Cascade, spec: u16, order: 
                     c.offer(Prop::BgColor, Val::Kw(KW_TRANSPARENT), spec, order);
                     continue;
                 }
-                if let Some(col) = parse_color_bytes(tok) {
+                if let Some(col) = parse_color_alpha(tok) {
                     c.offer(Prop::BgColor, Val::Color(col), spec, order);
                     continue;
                 }
@@ -7425,7 +7574,7 @@ fn parse_border(value: &[u8], spec: u16, order: u16, c: &mut Cascade) {
             width = Some(v);
             continue;
         }
-        if let Some(col) = parse_color_bytes(tok) {
+        if let Some(col) = parse_color_alpha(tok) {
             color = Some(col);
         }
     }
@@ -7484,7 +7633,7 @@ fn parse_side_border(value: &[u8], side: Prop, spec: u16, order: u16, c: &mut Ca
             width = Some(v);
             continue;
         }
-        if let Some(col) = parse_color_bytes(tok) {
+        if let Some(col) = parse_color_alpha(tok) {
             color = Some(col);
         }
     }
@@ -7499,6 +7648,12 @@ fn parse_side_border(value: &[u8], side: Prop, spec: u16, order: u16, c: &mut Ca
 }
 
 fn parse_font_shorthand(value: &[u8], spec: u16, order: u16, c: &mut Cascade) {
+    // A shorthand resets every longhand it covers: weight and style go back
+    // to normal and `line-height` to normal unless the value spells them out.
+    // The resets are offered first so explicit values below win.
+    c.offer(Prop::FontWeight, Val::Kw(KW_NORMAL), spec, order);
+    c.offer(Prop::FontStyle, Val::Kw(KW_NORMAL), spec, order);
+    c.offer(Prop::LineHeight, Val::None, spec, order);
     let mut i = 0usize;
     let mut size_seen = false;
     while let Some((s, e, next)) = next_token(value, i) {
@@ -8906,6 +9061,300 @@ fn parse_color_bytes(b: &[u8]) -> Option<u32> {
     parse_color(s)
 }
 
+/// Alpha byte of a packed colour: a zero high byte keeps the legacy "opaque"
+/// meaning so every value produced by [`parse_color_bytes`] stays solid.
+fn color_alpha(c: u32) -> u8 {
+    let a = (c >> 24) as u8;
+    if a == 0 {
+        255
+    } else {
+        a
+    }
+}
+
+/// RGB part of a packed colour.
+fn color_rgb(c: u32) -> u32 {
+    c & 0x00ff_ffff
+}
+
+/// Pack an sRGB colour with its alpha byte. An explicit alpha of zero is
+/// stored as 1: fully transparent and nearly invisible, while 0 in the high
+/// byte still means opaque.
+fn pack_color(rgb: u32, alpha: u8) -> u32 {
+    let a = if alpha == 0 { 1 } else { alpha } as u32;
+    (a << 24) | (rgb & 0x00ff_ffff)
+}
+
+fn color_hex_digit(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Split the arguments of a colour function into up to four components,
+/// separated by commas, slashes or whitespace (the modern space syntax).
+/// Returns the number of components; spans index into `t`.
+fn color_args(t: &[u8], open: usize, spans: &mut [(usize, usize); 4]) -> usize {
+    let mut n = 0usize;
+    let mut i = open + 1;
+    let mut end = t.len();
+    if end > i && t[end - 1] == b')' {
+        end -= 1;
+    }
+    let mut cur = usize::MAX;
+    while i < end {
+        let b = t[i];
+        if b == b',' || b == b'/' || b.is_ascii_whitespace() {
+            if cur != usize::MAX {
+                if n < 4 {
+                    spans[n] = (cur, i);
+                }
+                n += 1;
+                cur = usize::MAX;
+            }
+        } else if cur == usize::MAX {
+            cur = i;
+        }
+        i += 1;
+    }
+    if cur != usize::MAX {
+        if n < 4 {
+            spans[n] = (cur, end);
+        }
+        n += 1;
+    }
+    if n > 4 {
+        4
+    } else {
+        n
+    }
+}
+
+/// Parse one colour component: a number with an optional `%` suffix (or the
+/// `deg` hue unit). Returns thousandths of the written value plus whether it
+/// was a percentage.
+fn color_number(s: &[u8]) -> Option<(i32, bool)> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut i = 0usize;
+    let mut neg = false;
+    if s[0] == b'-' || s[0] == b'+' {
+        neg = s[0] == b'-';
+        i = 1;
+    }
+    let mut int = 0i32;
+    let mut any = false;
+    while i < s.len() && s[i].is_ascii_digit() {
+        int = int.saturating_mul(10).saturating_add((s[i] - b'0') as i32);
+        i += 1;
+        any = true;
+    }
+    let mut frac = 0i32;
+    let mut fk = 0usize;
+    if i < s.len() && s[i] == b'.' {
+        i += 1;
+        while i < s.len() && s[i].is_ascii_digit() && fk < 3 {
+            frac = frac * 10 + (s[i] - b'0') as i32;
+            fk += 1;
+            i += 1;
+        }
+        any = true;
+    }
+    if !any {
+        return None;
+    }
+    const POW10: [i32; 4] = [1, 10, 100, 1000];
+    let mut v = int
+        .saturating_mul(1000)
+        .saturating_add(frac.saturating_mul(POW10[3 - fk]));
+    if neg {
+        v = -v;
+    }
+    let mut percent = false;
+    if i < s.len() && s[i] == b'%' {
+        percent = true;
+        i += 1;
+    }
+    if i < s.len() && !s[i..].eq_ignore_ascii_case(b"deg") {
+        return None;
+    }
+    Some((v, percent))
+}
+
+/// RGB channel from a parsed component (percentages scale over 255).
+fn color_channel(v: i32, percent: bool) -> i32 {
+    let x = if percent {
+        v.saturating_mul(255) / 100_000
+    } else {
+        v / 1000
+    };
+    if x < 0 {
+        0
+    } else if x > 255 {
+        255
+    } else {
+        x
+    }
+}
+
+/// Alpha channel from a parsed component (0..255).
+fn color_alpha_component(v: i32, percent: bool) -> u8 {
+    let x = if percent {
+        v.saturating_mul(255) / 100_000
+    } else {
+        v.saturating_mul(255) / 1000
+    };
+    if x < 0 {
+        0
+    } else if x > 255 {
+        255
+    } else {
+        x as u8
+    }
+}
+
+fn abs_f32(x: f32) -> f32 {
+    if x < 0.0 {
+        -x
+    } else {
+        x
+    }
+}
+
+/// HSL to packed RGB. Hue is in thousandths of a degree, saturation and
+/// lightness in thousandths (0..1000).
+fn hsl_to_rgb(h: i32, s: i32, l: i32) -> u32 {
+    let mut hf = (h % 360_000) as f32 / 1000.0;
+    if hf < 0.0 {
+        hf += 360.0;
+    }
+    let sf = s.clamp(0, 1000) as f32 / 1000.0;
+    let lf = l.clamp(0, 1000) as f32 / 1000.0;
+    let c = (1.0 - abs_f32(2.0 * lf - 1.0)) * sf;
+    let x = c * (1.0 - abs_f32((hf / 60.0) % 2.0 - 1.0));
+    let m = lf - c / 2.0;
+    let (r, g, b) = if hf < 60.0 {
+        (c, x, 0.0)
+    } else if hf < 120.0 {
+        (x, c, 0.0)
+    } else if hf < 180.0 {
+        (0.0, c, x)
+    } else if hf < 240.0 {
+        (0.0, x, c)
+    } else if hf < 300.0 {
+        (x, 0.0, c)
+    } else {
+        (c, 0.0, x)
+    };
+    let chan = |v: f32| -> u32 {
+        let y = (v + m) * 255.0 + 0.5;
+        if y <= 0.0 {
+            0
+        } else if y >= 255.0 {
+            255
+        } else {
+            y as u32
+        }
+    };
+    (chan(r) << 16) | (chan(g) << 8) | chan(b)
+}
+
+/// Parse a colour into a packed `Val::Color`: `#rgb`, `#rgba`, `#rrggbb`,
+/// `#rrggbbaa`, `rgb()`/`rgba()` with integer or percentage channels and the
+/// modern space/slash syntax, `hsl()`/`hsla()`, and every named colour.
+fn parse_color_alpha(b: &[u8]) -> Option<u32> {
+    let t = trim_bytes(b);
+    if t.is_empty() {
+        return None;
+    }
+    if t[0] == b'#' {
+        let hex = &t[1..];
+        let n = hex.len();
+        if n != 3 && n != 4 && n != 6 && n != 8 {
+            return None;
+        }
+        let mut v = [0u8; 8];
+        let mut k = 0usize;
+        while k < n {
+            v[k] = color_hex_digit(hex[k])?;
+            k += 1;
+        }
+        let (r, g, bl, a) = if n <= 4 {
+            (v[0] * 17, v[1] * 17, v[2] * 17, if n == 4 { v[3] * 17 } else { 255 })
+        } else {
+            (
+                v[0] * 16 + v[1],
+                v[2] * 16 + v[3],
+                v[4] * 16 + v[5],
+                if n == 8 { v[6] * 16 + v[7] } else { 255 },
+            )
+        };
+        let rgb = ((r as u32) << 16) | ((g as u32) << 8) | bl as u32;
+        return Some(pack_color(rgb, a));
+    }
+    if starts_ci(t, b"rgba(") || starts_ci(t, b"rgb(") {
+        let open = if starts_ci(t, b"rgba(") { 4 } else { 3 };
+        let mut spans = [(0usize, 0usize); 4];
+        let n = color_args(t, open, &mut spans);
+        if n < 3 {
+            return None;
+        }
+        let mut ch = [0u32; 3];
+        for k in 0..3 {
+            let (v, p) = color_number(&t[spans[k].0..spans[k].1])?;
+            ch[k] = color_channel(v, p) as u32;
+        }
+        let a = if n > 3 {
+            let (v, p) = color_number(&t[spans[3].0..spans[3].1])?;
+            color_alpha_component(v, p)
+        } else {
+            255
+        };
+        return Some(pack_color((ch[0] << 16) | (ch[1] << 8) | ch[2], a));
+    }
+    if starts_ci(t, b"hsla(") || starts_ci(t, b"hsl(") {
+        let open = if starts_ci(t, b"hsla(") { 4 } else { 3 };
+        let mut spans = [(0usize, 0usize); 4];
+        let n = color_args(t, open, &mut spans);
+        if n < 3 {
+            return None;
+        }
+        let (h, _) = color_number(&t[spans[0].0..spans[0].1])?;
+        let (sv, _) = color_number(&t[spans[1].0..spans[1].1])?;
+        let (lv, _) = color_number(&t[spans[2].0..spans[2].1])?;
+        // Percentages are stored as thousandths scaled by 100; plain numbers
+        // are treated as the same 0..100 range.
+        let s = (sv / 100).clamp(0, 1000);
+        let l = (lv / 100).clamp(0, 1000);
+        let a = if n > 3 {
+            let (v, p) = color_number(&t[spans[3].0..spans[3].1])?;
+            color_alpha_component(v, p)
+        } else {
+            255
+        };
+        return Some(pack_color(hsl_to_rgb(h, s, l), a));
+    }
+    parse_color_bytes(t).map(|c| pack_color(c, 255))
+}
+
+/// Blend `fg` over `bg` with `alpha` (0..255).
+fn blend_over(bg: u32, fg: u32, alpha: u32) -> u32 {
+    let a = alpha.min(255);
+    if a >= 255 {
+        return fg & 0x00ff_ffff;
+    }
+    let mix = |shift: u32| -> u32 {
+        let fb = (fg >> shift) & 0xff;
+        let bb = (bg >> shift) & 0xff;
+        ((fb * a + bb * (255 - a)) / 255) & 0xff
+    };
+    (mix(16) << 16) | (mix(8) << 8) | mix(0)
+}
+
 fn parse_color_value(v: &[u8]) -> Option<u32> {
     let t = trim_bytes(v);
     if t.is_empty() {
@@ -8917,7 +9366,7 @@ fn parse_color_value(v: &[u8]) -> Option<u32> {
     {
         return None;
     }
-    parse_color_bytes(t)
+    parse_color_alpha(t)
 }
 
 fn clamp_len(v: i32) -> i16 {
