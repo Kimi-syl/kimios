@@ -4154,14 +4154,16 @@ fn draw_lock(screen: &Screen, clock: [u64; 7], y_offset: i64) {
 
     let mut time = [0u8; 5];
     format_time(clock[4], clock[5], &mut time);
-    let cells = 9;
+    // The dot face is a 128 em atlas: drawing it at exactly one em keeps every
+    // source dot one screen pixel, which is the only size that reads as a dot
+    // matrix rather than as aliasing.
+    let cells = 16;
     let clock_width = Screen::dots_text_width(str_of(&time), cells);
-    screen.text_dots(
+    screen.text_dots_hard(
         center - clock_width / 2,
         screen.sy(120) + y_offset,
         str_of(&time),
-        cells,
-        3,
+        cells * 8,
         TEXT(),
     );
 
@@ -4905,10 +4907,11 @@ fn draw_clock_app(screen: &Screen, clock: [u64; 7], x_offset: i64) {
 
     let mut time = [0u8; 8];
     let length = format_hms(clock[4], clock[5], clock[6], &mut time);
-    let cell = 6;
+    // One em of the 128 px dot face, so the dots stay square.
+    let cell = 16;
     let text = str_of(&time[..length]);
     let width = Screen::dots_text_width(text, cell);
-    screen.text_dots(cx - width / 2, 570, text, cell, 2, TEXT());
+    screen.text_dots_hard(cx - width / 2, 570, text, cell * 8, TEXT());
 
     let mut date = [0u8; 16];
     format_date(clock, &mut date);

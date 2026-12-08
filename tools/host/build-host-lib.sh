@@ -22,9 +22,19 @@ fi
 
 mkdir -p "$DST"
 if command -v rsync >/dev/null 2>&1; then
-    rsync -a --delete \
+    # --checksum matters: rsync's default quick check compares size and mtime
+    # only, and a Windows-side edit can keep both while changing the bytes, so
+    # a stale copy silently survived and produced "Finished in 0.01s" builds of
+    # the previous source.
+    rsync -a --checksum --delete \
         --exclude 'target' --exclude '.git' --exclude 'node_modules' \
         "$REPO/user/" "$DST/user/"
+    # rsync keeps the source mtime, and cargo decides freshness from mtime. A
+    # Windows-side edit that lands within the same second therefore produced a
+    # "Finished in 0.01s" build of the *previous* source (twice, and the
+    # harnesses then linked against a lib that lacked the new symbols). Touch
+    # every source after the sync so cargo always recompiles what it was given.
+    find "$DST/user" -name '*.rs' -exec touch {} +
 else
     cp -a "$REPO/user/." "$DST/user/"
 fi

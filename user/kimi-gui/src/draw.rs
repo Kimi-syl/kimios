@@ -898,6 +898,66 @@ impl Screen {
     }
 
     /// Nothing OS dot-matrix type (Ndot-55) for clocks.
+
+    /// Nearest-neighbour version of `draw_font_glyph`, with a coverage
+    /// threshold. The dot matrix face is a 128 em atlas whose dots are a few
+    /// pixels wide, so scaling it down bilinearly (which is what `text_dots`
+    /// did) smears the dots into a ragged smudge. Sampling nearest turns each
+    /// source pixel into a crisp square, which is the LED look the clock wants.
+    fn draw_font_glyph_hard(
+        &self,
+        font: &Font,
+        glyph: &font_data::Glyph,
+        pen_x: i64,
+        pen_y: i64,
+        size: i64,
+        color: u32,
+    ) {
+        let em = font.em as i64;
+        let gx = pen_x + glyph.x0 as i64 * size / em;
+        let gy = pen_y + glyph.y0 as i64 * size / em;
+        let gw = ((glyph.w as i64 * size + em - 1) / em).max(1);
+        let gh = ((glyph.h as i64 * size + em - 1) / em).max(1);
+        let ox = self.map_x(gx);
+        let oy = self.map_y(gy);
+        let pw = (self.map_x(gx + gw) - ox).max(1);
+        let ph = (self.map_y(gy + gh) - oy).max(1);
+        self.mark_dirty(ox, oy, ox + pw, oy + ph);
+
+        let w = glyph.w as i64;
+        let h = glyph.h as i64;
+        let base = glyph.offset as usize;
+        for py in 0..ph {
+            let sv = (py * h / ph).min(h - 1);
+            let row = base + (sv * w) as usize;
+            for px in 0..pw {
+                let su = (px * w / pw).min(w - 1);
+                if font.alpha[row + su as usize] > 96 {
+                    self.phys_blend(ox + px, oy + py, color, 255);
+                }
+            }
+        }
+    }
+
+    /// Draw `text` with the dot matrix face at `size` px, nearest-neighbour.
+    /// Advances match `text_dots`, so widths stay interchangeable.
+    pub fn text_dots_hard(&self, x: i64, y: i64, text: &str, size: i64, color: u32) -> i64 {
+        let font = &font_data::DOT;
+        let em = font.em as i64;
+        let mut pen_fp = x * em;
+        for ch in text.chars() {
+            let Some(glyph) = font.glyph_for(ch as u32) else {
+                pen_fp += em / 2 * size;
+                continue;
+            };
+            if glyph.w > 0 && glyph.h > 0 {
+                self.draw_font_glyph_hard(font, glyph, pen_fp / em, y, size, color);
+            }
+            pen_fp += scale_advance(font, font, ch, glyph) * size;
+        }
+        pen_fp / em
+    }
+
     pub fn text_dots(&self, x: i64, y: i64, text: &str, cell: i64, _radius: i64, color: u32) -> i64 {
         self.font_text(x, y, text, cell * 8, color, &font_data::DOT)
     }
