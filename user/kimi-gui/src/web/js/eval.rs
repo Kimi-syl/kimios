@@ -1657,7 +1657,16 @@ impl<'a> Interp<'a> {
                     b"removeItem" => N_STORE_REMOVE,
                     b"clear" => N_STORE_CLEAR,
                     b"key" => N_STORE_KEY,
-                    _ => return Value::Undefined,
+                    // A stored key is readable as a property too:
+                    // `localStorage.p = 'v'; localStorage.p` gives 'v'.
+                    // A missing property reads as `undefined` (while getItem
+                    // returns `null`), as the storage spec says.
+                    _ => {
+                        return match super::platform::storage_get(value::obj_aux(o) as u8, name) {
+                            Value::Str(v) => Value::Str(v),
+                            _ => Value::Undefined,
+                        };
+                    }
                 };
                 native_value(id)
             }
