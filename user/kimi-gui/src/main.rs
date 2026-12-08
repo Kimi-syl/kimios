@@ -2010,6 +2010,108 @@ pub extern "C" fn kimi_test_browser_field(
     flags
 }
 
+/// Address-bar focus: after a page control has the keyboard, tapping the
+/// address pill must take the keyboard back so typing edits the URL.
+/// Returns a bitfield: 1 = address is editing, 2 = a page control still holds
+/// focus, 4 = the URL ends with the typed characters, 8 = the engine dropped
+/// its focus, 16 = a page control was focused before the address tap (setup
+/// check), 32 = the keyboard is up.
+#[no_mangle]
+pub extern "C" fn kimi_test_browser_addr(
+    html: u64,
+    len: u64,
+    base: u64,
+    baselen: u64,
+) -> u64 {
+    static mut ADDR_FB: [u32; 1080 * 1920] = [0; 1080 * 1920];
+    let bytes = unsafe { core::slice::from_raw_parts(html as *const u8, len as usize) };
+    let base = unsafe { core::slice::from_raw_parts(base as *const u8, baselen as usize) };
+    let Ok(base) = core::str::from_utf8(base) else {
+        return u64::MAX;
+    };
+    let screen = Screen::new(core::ptr::addr_of_mut!(ADDR_FB) as u64, 1080, 1920, 1080 * 4);
+    let mut ui = Ui::new(screen.width(), screen.height());
+    ui.scene = Scene::App(AppKind::Browser);
+    apps::test_seed(&mut ui.apps, AppKind::Browser);
+    ui.apps.browser.preview(bytes, base);
+    let clock = [0, 2026, 1, 1, 0, 0, 0];
+    let mut flags = 0u64;
+    // Tap the first text control so the page, not the address bar, owns the
+    // keyboard; this is the state the reader is in when they go back up.
+    {
+        let eng = crate::web::engine::engine();
+        let mut hit = None;
+        let mut i = 0usize;
+        while i < eng.frags.count {
+            let f = &eng.frags.items[i];
+            if f.kind == crate::web::FragKind::Field {
+                let kind = eng.control_kind(f.node) & 0xff;
+                if kind == crate::web::CTL_TEXT || kind == crate::web::CTL_PASSWORD {
+                    hit = Some((
+                        20 + (f.rect.x + f.rect.w / 2) as i64,
+                        196 + (f.rect.y + f.rect.h / 2) as i64,
+                    ));
+                    break;
+                }
+            }
+            i += 1;
+        }
+        let Some((px, py)) = hit else { return u64::MAX - 1 };
+        tap_at(&screen, &mut ui, px, py, clock);
+    }
+    if ui.apps.browser.field_active() {
+        flags |= 16;
+    }
+    // Now tap the address pill.
+    tap_at(&screen, &mut ui, 120, 126, clock);
+    // Type "hi": keycodes 35 and 23 are the ASCII 'h' and 'i' scan codes the
+    // shell translates for the on-screen keyboard.
+    for code in [35u16, 23u16] {
+        handle(
+            &screen,
+            &mut ui,
+            k::InputEvent {
+                kind: k::EV_KEY,
+                code,
+                value: 1,
+            },
+            clock,
+        );
+    }
+    if ui.apps.browser.editing_active() {
+        flags |= 1;
+    }
+    if ui.apps.browser.field_active() {
+        flags |= 2;
+    }
+    if ui.apps.browser.url_str().ends_with("hi") {
+        flags |= 4;
+    }
+    let eng = crate::web::engine::engine();
+    if eng.focus == crate::web::NIL {
+        flags |= 8;
+    }
+    if ui.osk {
+        flags |= 32;
+    }
+    flags
+}
+
+fn tap_at(screen: &Screen, ui: &mut Ui, x: i64, y: i64, clock: [u64; 7]) {
+    // The shell maps an absolute axis value onto app space, so undo that.
+    let raw_x = (x * 32767 / 479) as u32;
+    let raw_y = ((y * 853 / 800) * 32767 / 852) as u32;
+    let events = [
+        k::InputEvent { kind: k::EV_ABS, code: k::ABS_X, value: raw_x },
+        k::InputEvent { kind: k::EV_ABS, code: k::ABS_Y, value: raw_y },
+        k::InputEvent { kind: k::EV_KEY, code: k::BTN_TOUCH, value: 1 },
+        k::InputEvent { kind: k::EV_KEY, code: k::BTN_TOUCH, value: 0 },
+    ];
+    for event in events {
+        handle(screen, ui, event, clock);
+    }
+}
+
 /// Scroll offset of the element named by an in-page fragment, after rendering
 /// `html`. Returns `(scroll_y + 1)` so 0 can mean "no such anchor", with the
 /// fragment-check bitfield in the high half of the low 32 bits: bit 32 = the

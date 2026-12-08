@@ -28,7 +28,7 @@
 //!
 //! `font_text` coordinates are CSS (logical) px; the Screen maps them itself.
 
-use super::{Dom, Frag, FragKind, FragList, Image, ImageStore, Rect, Styles};
+use super::{Dom, Frag, FragKind, FragList, Image, ImageStore, Rect, Str, Styles};
 
 /// Fragments whose paint order is classified into the bitmask (2 bits each).
 /// A longer document falls back to the direct ancestor walk per fragment.
@@ -194,6 +194,10 @@ fn sticky_delta_for(
     0
 }
 
+/// `focus` is the control node that owns the keyboard (`super::NIL` when none),
+/// `caret` the caret's byte offset inside that control's value, and `ph` the
+/// node -> placeholder pairs the engine paired out of the raw HTML (a stopgap
+/// until the DOM stores `placeholder`; see `Engine::capture_placeholders`).
 pub fn draw(
     screen: &crate::draw::Screen,
     dom: &Dom,
@@ -202,6 +206,9 @@ pub fn draw(
     images: &ImageStore,
     content: Rect,
     scroll_y: i32,
+    focus: u16,
+    caret: u16,
+    ph: &[(u16, Str)],
 ) {
     if content.w <= 0 || content.h <= 0 {
         return;
@@ -644,8 +651,14 @@ pub fn draw(
                         text = label;
                     }
                 }
+                let focused = frag.node == focus && frag.node != super::NIL;
+                let caret_at = if focused { caret } else { 0 };
+                let ph_str = placeholder_of(ph, frag.node);
+                let ph_text = dom.str(ph_str);
                 let (x0, y0, x1, y1) = bounds(&frag, ox, oy);
-                draw_field(screen, text, frag.img, x0, y0, x1, y1, clip);
+                draw_field(
+                    screen, text, frag.img, x0, y0, x1, y1, clip, focused, caret_at, ph_text,
+                );
             }
         }
         }
@@ -1329,7 +1342,10 @@ fn text_px(text: &str, size: i64) -> i64 {
 // Control look (fixed theme colours: form controls have no author hooks).
 const FIELD_BG: u32 = 0x00f7_f7f4;
 const FIELD_BORDER: u32 = 0x0080_838a;
+const FIELD_FOCUS: u32 = 0x0033_6f_d6;
 const FIELD_TEXT: u32 = 0x0016_181c;
+const FIELD_PH: u32 = 0x0077_7a82;
+const FIELD_SEL_BG: u32 = 0x00e2_ec_fb;
 const BTN_BG: u32 = 0x00d8_d9dd;
 const BTN_BORDER: u32 = 0x0088_8b92;
 const FIELD_MARK: u32 = 0x0014_3b_8f;
@@ -1353,6 +1369,9 @@ fn draw_field(
     x1: i64,
     y1: i64,
     clip: [i64; 4],
+    focused: bool,
+    caret: u16,
+    placeholder: &str,
 ) {
     let kind = key & 0xff;
     let checked = key & super::CTL_CHECKED != 0;
@@ -1435,52 +1454,88 @@ fn draw_field(
                 return;
             }
             fill_rect(screen, x0, y0, w, h, clip, FIELD_BG, 255);
-            field_border(screen, x0, y0, x1, y1, clip, FIELD_BORDER);
+            let border = if focused { FIELD_FOCUS } else { FIELD_BORDER };
+            field_border(screen, x0, y0, x1, y1, clip, border);
             // Inset the value like a browser does: a few px from the border,
             // optically centred vertically (the em box sits a little below the
             // middle so ascenders and descenders have the same room).
             let ty = y0 + ((h - FIELD_PX + 1) / 2).max(0);
             let tx = x0 + 5;
             let max_x = (x1 - 5).min(clip[2]);
+            let max_w = (x1 - 5 - tx).max(1);
             if tx >= max_x || ty < clip[1] || ty + FIELD_PX > clip[3] {
                 return;
             }
             if kind == super::CTL_TEXTAREA {
-                let room = (h - 6).max(0);
-                let lines = (room / FIELD_LINE_H).max(1) as usize;
-                draw_wrapped(
-                    screen,
-                    text,
-                    tx,
-                    y0 + 3,
-                    (x1 - 5 - tx).max(1),
-                    lines.min(3),
-                    FIELD_LINE_H,
-                    FIELD_TEXT,
-                    clip,
-                );
+                draw_textarea(screen, text, tx, y0 + 3, max_w, h, clip, focused, caret);
+                if text.is_empty() && !placeholder.is_empty() {
+                    draw_wrapped(
+                        screen,
+                        placeholder,
+                        tx,
+                        y0 + 3,
+                        max_w,
+                        ((h - 6) / FIELD_LINE_H).max(1) as usize,
+                        FIELD_LINE_H,
+                        FIELD_PH,
+                        clip,
+                    );
+                }
                 return;
             }
-            if kind == super::CTL_PASSWORD {
-                // One asterisk per character: never show the value itself.
-                let buf = [b'*'; 64];
+            // The characters the box shows: a password masks its value, so the
+            // caret has to be measured against the masked text.
+            let mut mask = [b'*'; 64];
+            let shown: &str = if kind == super::CTL_PASSWORD {
                 let mut n = 0usize;
                 for _ in text.chars() {
-                    if n >= buf.len() {
+                    if n >= mask.len() {
                         break;
                     }
                     n += 1;
                 }
-                if let Ok(s) = core::str::from_utf8(&buf[..n]) {
-                    let run = clip_text(s, tx, FIELD_PX, max_x);
+                for slot in mask[..n].iter_mut() {
+                    *slot = b'*';
+                }
+                core::str::from_utf8(&mask[..n]).unwrap_or("")
+            } else {
+                text
+            };
+            // Caret offset in `shown` (clamped onto a character boundary).
+            let mut caret_at = (caret as usize).min(text.len());
+            while caret_at > 0 && !text.is_char_boundary(caret_at) {
+                caret_at -= 1;
+            }
+            let caret_at = if kind == super::CTL_PASSWORD {
+                text[..caret_at].chars().count().min(shown.len())
+            } else {
+                caret_at.min(shown.len())
+            };
+            // Horizontal scroll: drop characters off the left until the caret
+            // has room, so typing at the end of a long value stays visible.
+            let (start, caret_x) = if focused {
+                window_start(shown, caret_at, max_w)
+            } else {
+                (0, 0)
+            };
+            if shown.is_empty() {
+                if !placeholder.is_empty() {
+                    let run = clip_text(placeholder, tx, FIELD_PX, max_x);
                     if !run.is_empty() {
-                        screen.text(tx, ty, run, FIELD_SCALE, FIELD_TEXT);
+                        screen.text(tx, ty, run, FIELD_SCALE, FIELD_PH);
                     }
                 }
             } else {
-                let run = clip_text(text, tx, FIELD_PX, max_x);
+                let from = start.min(shown.len());
+                let run = clip_text(&shown[from..], tx, FIELD_PX, max_x);
                 if !run.is_empty() {
                     screen.text(tx, ty, run, FIELD_SCALE, FIELD_TEXT);
+                }
+            }
+            if focused && kind != super::CTL_SELECT {
+                let cx = tx + caret_x;
+                if cx >= tx && cx < max_x {
+                    fill_rect(screen, cx, ty, 1, FIELD_PX, clip, FIELD_TEXT, 255);
                 }
             }
             if kind == super::CTL_SELECT {
@@ -1534,6 +1589,46 @@ fn trim_to_width<'t>(text: &'t str, max_w: i64, size: i64) -> &'t str {
     text
 }
 
+/// One wrapped line: byte range `start..end` (the line break itself excluded),
+/// where the next line starts, and whether the break was a hard `\n`.
+fn wrap_next(text: &str, start: usize, max_w: i64) -> (usize, usize, bool) {
+    let bytes = text.as_bytes();
+    let mut pen = 0i64;
+    let mut end = text.len();
+    let mut last_break = usize::MAX;
+    // A newline in the value is a hard break (a `<textarea>` keeps them).
+    let mut hard = false;
+    for (idx, ch) in text[start..].char_indices() {
+        if ch == '\n' {
+            end = start + idx;
+            hard = true;
+            break;
+        }
+        let adv = super::layout::char_px(ch, FIELD_PX as i32) as i64;
+        if pen + adv > max_w {
+            end = start + idx;
+            break;
+        }
+        pen += adv;
+        if ch == ' ' {
+            last_break = start + idx + 1;
+        }
+    }
+    if !hard && end < text.len() && last_break != usize::MAX && last_break > start {
+        end = last_break;
+    }
+    let mut next = if hard && end < text.len() { end + 1 } else { end };
+    if next <= start {
+        // One character wider than the box: consume it so callers progress.
+        next = start + text[start..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        end = next.min(text.len());
+    }
+    while next < bytes.len() && bytes[next] == b' ' {
+        next += 1;
+    }
+    (end.min(text.len()), next.min(text.len()), hard)
+}
+
 /// Draw at most `max_lines` wrapped lines of `text`, breaking on spaces.
 fn draw_wrapped(
     screen: &crate::draw::Screen,
@@ -1549,53 +1644,190 @@ fn draw_wrapped(
     if max_w <= 0 || max_lines == 0 {
         return;
     }
-    let bytes = text.as_bytes();
     let mut start = 0usize;
     let mut line = 0usize;
     while start < text.len() && line < max_lines {
-        let mut pen = 0i64;
-        let mut end = text.len();
-        let mut last_break = usize::MAX;
-        // A newline in the value is a hard break (a `<textarea>` keeps them).
-        let mut hard = false;
-        for (idx, ch) in text[start..].char_indices() {
-            if ch == '\n' {
-                end = start + idx;
-                hard = true;
-                break;
-            }
-            let adv = super::layout::char_px(ch, FIELD_PX as i32) as i64;
-            if pen + adv > max_w {
-                end = start + idx;
-                break;
-            }
-            pen += adv;
-            if ch == ' ' {
-                last_break = start + idx + 1;
-            }
-        }
-        if !hard && end < text.len() && last_break != usize::MAX && last_break > start {
-            end = last_break;
-        }
-        if end <= start && !hard {
-            break;
-        }
+        let (end, next, _hard) = wrap_next(text, start, max_w);
         let ly = y + (line as i64) * line_h;
         if ly >= clip[1] && ly + FIELD_PX <= clip[3] && end > start {
-            let piece = &text[start..end];
-            let run = clip_text(piece, x, FIELD_PX, clip[2]);
+            let run = clip_text(&text[start..end], x, FIELD_PX, clip[2]);
             if !run.is_empty() {
                 screen.text(x, ly, run, FIELD_SCALE, color);
             }
         }
         line += 1;
-        start = end;
-        if hard && start < text.len() {
-            start += 1;
+        if next >= text.len() {
+            break;
         }
-        while start < bytes.len() && bytes[start] == b' ' {
-            start += 1;
+        start = next;
+    }
+}
+
+/// `(start, caret_x)`: byte where the visible window of a one-line value
+/// begins, and the caret's distance from the box's left inset.
+fn window_start(text: &str, caret: usize, max_w: i64) -> (usize, i64) {
+    let at = caret.min(text.len());
+    let mut start = 0usize;
+    let mut w = text_px(&text[..at], FIELD_PX);
+    while start < at && w + 1 > max_w {
+        let ch = text[start..].chars().next().unwrap_or(' ');
+        w -= super::layout::char_px(ch, FIELD_PX as i32) as i64;
+        start += ch.len_utf8();
+    }
+    (start, text_px(&text[start..at], FIELD_PX))
+}
+
+/// Which wrapped line the caret sits on, and its x offset inside the field.
+fn caret_line_of(text: &str, caret: usize, max_w: i64) -> (usize, i64) {
+    let at = caret.min(text.len());
+    if text.is_empty() {
+        return (0, 0);
+    }
+    let mut start = 0usize;
+    let mut line = 0usize;
+    let mut last = (0usize, 0i64);
+    while start < text.len() {
+        let (end, next, _hard) = wrap_next(text, start, max_w);
+        if at >= start && at <= end {
+            return (line, text_px(&text[start..at], FIELD_PX));
         }
+        last = (line, text_px(&text[start..end], FIELD_PX));
+        if next >= text.len() {
+            break;
+        }
+        start = next;
+        line += 1;
+    }
+    last
+}
+
+/// A `<textarea>`: wrapped lines, scrolled so the caret's line is visible.
+fn draw_textarea(
+    screen: &crate::draw::Screen,
+    text: &str,
+    x: i64,
+    y: i64,
+    max_w: i64,
+    h: i64,
+    clip: [i64; 4],
+    focused: bool,
+    caret: u16,
+) {
+    let lines = (((h - 6) / FIELD_LINE_H).max(1)) as usize;
+    let (caret_line, caret_x) = if focused {
+        caret_line_of(text, caret as usize, max_w)
+    } else {
+        (0, 0)
+    };
+    // Vertical scroll: keep the caret's line as the last visible one.
+    let scroll = caret_line.saturating_sub(lines.saturating_sub(1));
+    let mut start = 0usize;
+    let mut line = 0usize;
+    while start < text.len() {
+        let (end, next, _hard) = wrap_next(text, start, max_w);
+        let vis = line.saturating_sub(scroll);
+        if line >= scroll && vis < lines {
+            let ly = y + (vis as i64) * FIELD_LINE_H;
+            if ly + FIELD_PX <= clip[3] {
+                let run = clip_text(&text[start..end], x, FIELD_PX, clip[2]);
+                if !run.is_empty() {
+                    screen.text(x, ly, run, FIELD_SCALE, FIELD_TEXT);
+                }
+                if focused && line == caret_line {
+                    let cx = x + caret_x;
+                    if cx < clip[2] {
+                        fill_rect(screen, cx, ly, 1, FIELD_PX, clip, FIELD_TEXT, 255);
+                    }
+                }
+            }
+        }
+        line += 1;
+        if next >= text.len() {
+            break;
+        }
+        start = next;
+    }
+    // An empty textarea still shows a caret.
+    if focused && text.is_empty() && y + FIELD_PX <= clip[3] {
+        fill_rect(screen, x, y, 1, FIELD_PX, clip, FIELD_TEXT, 255);
+    }
+}
+
+/// Placeholder text paired with `node` (see `Engine::capture_placeholders`).
+fn placeholder_of(ph: &[(u16, Str)], node: u16) -> Str {
+    let mut i = 0usize;
+    while i < ph.len() {
+        if ph[i].0 == node {
+            return ph[i].1;
+        }
+        i += 1;
+    }
+    Str::EMPTY
+}
+
+/// Draw the open `<select>` menu. `rect` is in document coordinates; `opts`
+/// holds the option node ids in display order and `selected` the highlighted
+/// row.
+pub fn draw_select_menu(
+    screen: &crate::draw::Screen,
+    dom: &Dom,
+    content: Rect,
+    scroll_y: i32,
+    rect: Rect,
+    row_h: i32,
+    opts: &[u16],
+    selected: u8,
+) {
+    if opts.is_empty() || rect.w <= 0 || rect.h <= 0 || row_h <= 0 {
+        return;
+    }
+    let clip = [
+        content.x as i64,
+        content.y as i64,
+        content.right() as i64,
+        content.bottom() as i64,
+    ];
+    let x0 = content.x as i64 + rect.x as i64;
+    let y0 = content.y as i64 + rect.y as i64 - scroll_y as i64;
+    let x1 = x0 + rect.w as i64;
+    let y1 = y0 + rect.h as i64;
+    if x0 >= clip[2] || y0 >= clip[3] || x1 <= clip[0] || y1 <= clip[1] {
+        return;
+    }
+    fill_rect(screen, x0, y0, x1 - x0, y1 - y0, clip, FIELD_BG, 255);
+    field_border(screen, x0, y0, x1, y1, clip, FIELD_BORDER);
+    let mut i = 0usize;
+    while i < opts.len() {
+        let ly = y0 + 3 + (i as i64) * row_h as i64;
+        if ly + FIELD_PX > clip[3] {
+            break;
+        }
+        if i as u8 == selected {
+            fill_rect(
+                screen,
+                x0 + 1,
+                ly - 1,
+                x1 - x0 - 2,
+                row_h as i64,
+                clip,
+                FIELD_SEL_BG,
+                255,
+            );
+        }
+        let label = dom.str(dom.node(opts[i]).text);
+        if label.is_empty() {
+            let v = dom.str(dom.node(opts[i]).value);
+            let run = clip_text(v, x0 + 6, FIELD_PX, x1 - 4);
+            if !run.is_empty() {
+                screen.text(x0 + 6, ly, run, FIELD_SCALE, FIELD_TEXT);
+            }
+        } else {
+            let run = clip_text(label, x0 + 6, FIELD_PX, x1 - 4);
+            if !run.is_empty() {
+                screen.text(x0 + 6, ly, run, FIELD_SCALE, FIELD_TEXT);
+            }
+        }
+        i += 1;
     }
 }
 

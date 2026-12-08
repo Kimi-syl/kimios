@@ -697,6 +697,11 @@ impl Browser {
         self.field_focus
     }
 
+    /// Test hook: is the address bar taking keystrokes?
+    pub fn editing_active(&self) -> bool {
+        self.editing
+    }
+
     /// Test hook: the address currently shown, as text.
     pub fn url_str(&self) -> &str {
         core::str::from_utf8(&self.url[..self.url_len]).unwrap_or("")
@@ -3907,7 +3912,18 @@ pub fn key(apps: &mut Apps, app: AppKind, code: u16, shift: bool) -> bool {
                         }
                         true
                     }
-                    None => false,
+                    None => match code {
+                        15 => crate::web::engine::engine().focus_next(shift),
+                        103 => crate::web::engine::engine().caret_up(),
+                        108 => crate::web::engine::engine().caret_down(),
+                        105 => crate::web::engine::engine().caret_left(),
+                        106 => crate::web::engine::engine().caret_right(),
+                        14 => {
+                            crate::web::engine::engine().backspace();
+                            true
+                        }
+                        _ => false,
+                    },
                 }
             } else if !apps.browser.editing {
                 match code {
@@ -5289,6 +5305,13 @@ fn browser_tap(apps: &mut Apps, point: (i64, i64), osk: bool) {
     }
     let browser = &mut apps.browser;
     if point.0 >= 20 && point.0 < width - 90 && point.1 >= 104 && point.1 <= 148 {
+        // Touching the address bar takes the keyboard away from any page
+        // control: otherwise every keystroke keeps going into the form field
+        // the reader last touched and the URL never changes.
+        if browser.field_focus {
+            browser.field_focus = false;
+            crate::web::engine::engine().clear_focus();
+        }
         browser.editing = true;
         return;
     }
