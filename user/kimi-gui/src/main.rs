@@ -2312,6 +2312,7 @@ pub extern "C" fn kimi_test_browser_field(
     apps::test_seed(&mut ui.apps, AppKind::Browser);
     ui.apps.browser.preview(bytes, base);
     let eng = crate::web::engine::engine();
+    let (x0, y0, _x1, _y1) = crate::apps::test_content_rect();
     let mut px = 0i64;
     let mut py = 0i64;
     let mut found = false;
@@ -2321,8 +2322,8 @@ pub extern "C" fn kimi_test_browser_field(
         if f.kind == crate::web::FragKind::Field {
             let kind = eng.control_kind(f.node) & 0xff;
             if kind == crate::web::CTL_TEXT || kind == crate::web::CTL_PASSWORD {
-                px = 20 + (f.rect.x + f.rect.w / 2) as i64;
-                py = 196 + (f.rect.y + f.rect.h / 2) as i64;
+                px = x0 + (f.rect.x + f.rect.w / 2) as i64;
+                py = y0 + (f.rect.y + f.rect.h / 2) as i64;
                 found = true;
                 break;
             }
@@ -2402,6 +2403,7 @@ pub extern "C" fn kimi_test_browser_addr(
     // keyboard; this is the state the reader is in when they go back up.
     {
         let eng = crate::web::engine::engine();
+        let (x0, y0, _x1, _y1) = crate::apps::test_content_rect();
         let mut hit = None;
         let mut i = 0usize;
         while i < eng.frags.count {
@@ -2410,8 +2412,8 @@ pub extern "C" fn kimi_test_browser_addr(
                 let kind = eng.control_kind(f.node) & 0xff;
                 if kind == crate::web::CTL_TEXT || kind == crate::web::CTL_PASSWORD {
                     hit = Some((
-                        20 + (f.rect.x + f.rect.w / 2) as i64,
-                        196 + (f.rect.y + f.rect.h / 2) as i64,
+                        x0 + (f.rect.x + f.rect.w / 2) as i64,
+                        y0 + (f.rect.y + f.rect.h / 2) as i64,
                     ));
                     break;
                 }
@@ -2553,6 +2555,26 @@ pub extern "C" fn kimi_test_page_dbg() -> u64 {
         i += 1;
     }
     v
+}
+
+/// The Browser page viewport in logical coordinates as four u64 words
+/// `(left, top, right, bottom)`. Host harnesses call this instead of
+/// hardcoding the chrome geometry that `apps.rs` owns.
+#[no_mangle]
+pub extern "C" fn kimi_test_content_rect(out: u64, cap: u64) -> u64 {
+    if out == 0 || cap < 32 {
+        return 0;
+    }
+    let (x0, y0, x1, y1) = crate::apps::test_content_rect();
+    // SAFETY: `out` has at least 32 writable bytes (checked above).
+    unsafe {
+        let w = out as *mut u64;
+        *w = x0 as u64;
+        *w.add(1) = y0 as u64;
+        *w.add(2) = x1 as u64;
+        *w.add(3) = y1 as u64;
+    }
+    32
 }
 
 /// Address-bar classification: 0 = open as an address, 1 = a search whose URL
@@ -3416,10 +3438,11 @@ fn tapped(screen: &Screen, ui: &mut Ui, point: (i64, i64), clock: [u64; 7]) {
                 return;
             }
             if let Some(dir) = recents_scroll_hit(screen, point) {
+                let last = ui.recent_count.saturating_sub(RC_PER_PAGE);
                 if dir < 0 {
-                    ui.recents_scroll = ui.recents_scroll.saturating_sub(1);
-                } else if ui.recents_scroll + 4 < ui.recent_count {
-                    ui.recents_scroll += 1;
+                    ui.recents_scroll = ui.recents_scroll.saturating_sub(RC_PER_PAGE);
+                } else {
+                    ui.recents_scroll = (ui.recents_scroll + RC_PER_PAGE).min(last);
                 }
                 ui.paint_bg = true;
                 render(screen, ui, clock);
@@ -4668,55 +4691,59 @@ fn button_home(screen: &Screen, x: i64, y: i64, w: i64, h: i64, label: &str, bg:
     screen.text_centered(x + w / 2, y + h / 2 - 8, label, 2, fg);
 }
 
+/// Recents cards are portrait windows, two to a row, because that is the shape
+/// of the captured snapshot (120x180) and a stretched one reads as a bug.
+const RC_CARD_W: i64 = 200;
+const RC_CARD_H: i64 = 300;
+const RC_GAP_X: i64 = 16;
+const RC_GAP_Y: i64 = 14;
+const RC_TOP: i64 = 136;
+const RC_PER_PAGE: usize = 4;
+
+/// Top-left corner of recents `slot` (0..RC_PER_PAGE) in app space.
+fn rc_rect(screen: &Screen, slot: usize) -> (i64, i64) {
+    let total = 2 * RC_CARD_W + RC_GAP_X;
+    let left = (screen.width() - total) / 2;
+    let col = (slot % 2) as i64;
+    let row = (slot / 2) as i64;
+    (
+        left + col * (RC_CARD_W + RC_GAP_X),
+        RC_TOP + row * (RC_CARD_H + RC_GAP_Y),
+    )
+}
+
 fn draw_recents(screen: &Screen, ui: &Ui, y_offset: i64) {
-    screen.set_app_space(false);
+    screen.set_app_space(true);
     let width = screen.width();
-    let height = screen.height();
     draw_wallpaper(screen, 0, ui.settings.dark);
-    screen.text(24, screen.sy(50) + y_offset, "Recents", 3, TEXT());
-    screen.round_rect(width - 134, screen.sy(50) + y_offset, 110, 40, 20, SURFACE_HI());
-    screen.text_centered(width - 79, screen.sy(62) + y_offset, "Clear all", 2, TEXT());
+    screen.text(24, 50 + y_offset, "Recents", 3, TEXT());
+    screen.round_rect(width - 134, 50 + y_offset, 110, 40, 20, SURFACE_HI());
+    screen.text_centered(width - 79, 62 + y_offset, "Clear all", 2, TEXT());
     if ui.recent_count == 0 {
-        screen.text_centered(width / 2, screen.sy(380) + y_offset, "No recent apps", 2, MUTED());
-        screen.text_centered(width / 2, screen.sy(420) + y_offset, "Open apps from the home screen", 1, MUTED());
+        screen.text_centered(width / 2, 380 + y_offset, "No recent apps", 2, MUTED());
+        screen.text_centered(width / 2, 420 + y_offset, "Open apps from the home screen", 1, MUTED());
     }
-    for row in 0..4usize {
-        let index = ui.recents_scroll + row;
+    for slot in 0..RC_PER_PAGE {
+        let index = ui.recents_scroll + slot;
         if index >= ui.recent_count {
             break;
         }
         let app = ui.recents[index];
-        let y = screen.sy(120) + y_offset + row as i64 * (screen.sy(150) + 12);
-        let card_h = screen.sy(150);
-        let card_x = 40;
-        let card_w = width - 80;
-        screen.round_rect(card_x, y, card_w, card_h, 24, SURFACE());
-        // The snapshot takes the left half of the card; the title column gets the
-        // rest, so the row reads as a small window instead of a text list entry.
-        let thumb_w = card_w * 42 / 100;
-        let thumb = (card_x + 10, y + 10, thumb_w, card_h - 20);
-        if !recents_thumb::draw_card(screen, app, thumb.0, thumb.1, thumb.2, thumb.3) {
-            screen.round_rect(thumb.0, thumb.1, thumb.2, thumb.3, 16, SURFACE_HI());
-            draw_app_icon(
-                screen,
-                app,
-                thumb.0 + thumb.2 / 2,
-                thumb.1 + thumb.3 / 2,
-                48,
-                false,
-            );
+        let (x, y) = rc_rect(screen, slot);
+        let y = y + y_offset;
+        // The label sits above the window, the way a task switcher titles a
+        // card, so the snapshot keeps the whole card face for itself.
+        draw_app_icon(screen, app, x + 12, y - 20, 24, false);
+        screen.text(x + 30, y - 30, app.label(), 2, TEXT());
+        screen.round_rect(x, y, RC_CARD_W, RC_CARD_H, 22, SURFACE());
+        if !recents_thumb::draw_card(screen, app, x, y, RC_CARD_W, RC_CARD_H) {
+            draw_app_icon(screen, app, x + RC_CARD_W / 2, y + RC_CARD_H / 2, 64, false);
         }
-        let tx = thumb.0 + thumb.2 + 16;
-        draw_app_icon(screen, app, tx + 17, y + 34, 34, false);
-        screen.text(tx + 44, y + 26, app.label(), 2, TEXT());
-        screen.text(tx + 44, y + 54, "Tap to open", 1, MUTED());
-        draw_glyph(screen, app, card_x + card_w - 30, y + card_h / 2, 26, OUTLINE());
     }
-    if ui.recent_count > 4 {
-        button_home(screen, 40, height - 170 + y_offset, 90, 36, "up", SURFACE_HI(), MUTED());
-        button_home(screen, width - 130, height - 170 + y_offset, 90, 36, "dn", SURFACE_HI(), MUTED());
+    if ui.recent_count > RC_PER_PAGE {
+        button_home(screen, 16, 748 + y_offset, 60, 30, "up", SURFACE_HI(), MUTED());
+        button_home(screen, width - 76, 748 + y_offset, 60, 30, "dn", SURFACE_HI(), MUTED());
     }
-    screen.text_centered(width / 2, height - 60 + y_offset, "Swipe up for home", 1, MUTED());
     draw_home_indicator(screen);
 }
 
@@ -5735,14 +5762,17 @@ fn edit_done_hit(screen: &Screen, point: (i64, i64)) -> bool {
 }
 
 fn recents_card_at(screen: &Screen, ui: &Ui, point: (i64, i64)) -> Option<usize> {
-    let width = screen.width();
-    for row in 0..4usize {
-        let index = ui.recents_scroll + row;
+    for slot in 0..RC_PER_PAGE {
+        let index = ui.recents_scroll + slot;
         if index >= ui.recent_count {
             break;
         }
-        let y = screen.sy(120) + row as i64 * (screen.sy(150) + 12);
-        if point.0 >= 40 && point.0 <= width - 40 && point.1 >= y && point.1 <= y + screen.sy(150) {
+        let (x, y) = rc_rect(screen, slot);
+        if point.0 >= x
+            && point.0 <= x + RC_CARD_W
+            && point.1 >= y - 34
+            && point.1 <= y + RC_CARD_H
+        {
             return Some(index);
         }
     }
@@ -5759,14 +5789,13 @@ fn recents_clear_hit(screen: &Screen, point: (i64, i64)) -> bool {
 
 fn recents_scroll_hit(screen: &Screen, point: (i64, i64)) -> Option<i64> {
     let width = screen.width();
-    let y = screen.logical_height() - 170;
-    if point.1 < y || point.1 > y + 36 {
+    if point.1 < 744 || point.1 > 782 {
         return None;
     }
-    if point.0 >= 40 && point.0 <= 130 {
+    if point.0 >= 8 && point.0 <= 84 {
         return Some(-1);
     }
-    if point.0 >= width - 130 && point.0 <= width - 40 {
+    if point.0 >= width - 84 && point.0 <= width - 8 {
         return Some(1);
     }
     None
