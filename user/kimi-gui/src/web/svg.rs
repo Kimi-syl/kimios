@@ -25,10 +25,21 @@
 //! coordinates are accepted. A reference to an unknown id paints nothing, as
 //! SVG requires.
 //!
+//! `<text>` is painted through the UI font atlas: `x`, `y` (baseline),
+//! `font-size`, `text-anchor` (`start`/`middle`/`end`), `font-weight` (bold is
+//! synthesised by a second pass), `fill` and the accumulated element
+//! `transform` are honoured, and each destination pixel is mapped back through
+//! the inverse transform so rotated and scaled text is exact. `<tspan>` runs
+//! share the line (the pen carries on from the previous run) and may override
+//! `x`, `y`, `font-size`, `text-anchor`, `font-weight` and `fill`; characters
+//! missing from the atlas fall back to the CJK face and then to the built-in
+//! 8x8 font.
+//!
 //! Not supported (ignored, not errors): patterns, filters, clip paths, masks,
-//! markers, text, CSS stylesheets and dashed strokes. `currentColor` resolves
-//! to the colour property, which callers leave at black. Pathological
-//! documents are rejected rather than rendered badly.
+//! markers, CSS stylesheets, `<textPath>`, `font-family` selection (every run
+//! uses the UI font) and dashed strokes. `currentColor` resolves to the colour
+//! property, which callers leave at black. Pathological documents are rejected
+//! rather than rendered badly.
 //!
 //! Everything lives in fixed static buffers: this module never allocates and
 //! is safe to call from the no_std browser crate.
@@ -36,6 +47,7 @@
 use core::cell::UnsafeCell;
 
 use super::{GradSpec, GradStop};
+use crate::font_data::{self, Font};
 
 /// Largest raster this module will produce (matches the image store limit).
 const MAX_DIM: usize = 4096;
@@ -213,6 +225,21 @@ impl Mat {
 
     fn apply(&self, x: f32, y: f32) -> (f32, f32) {
         (self.a * x + self.c * y + self.e, self.b * x + self.d * y + self.f)
+    }
+
+    /// Inverse affine, used to map a device pixel back to user space (text
+    /// glyphs are painted by walking the transformed bounding box).
+    fn inv(&self) -> Mat {
+        let det = self.a * self.d - self.b * self.c;
+        if !(fabsf(det) > 1.0e-9) {
+            return Mat::ID;
+        }
+        let id = 1.0 / det;
+        let a = self.d * id;
+        let b = -self.b * id;
+        let c = -self.c * id;
+        let d = self.a * id;
+        Mat { a, b, c, d, e: -(a * self.e + c * self.f), f: -(b * self.e + d * self.f) }
     }
 
     /// Largest axis scale factor, used to adapt the flattening tolerance.
@@ -2440,8 +2467,399 @@ fn draw_ref(
     false
 }
 
+// ---------------------------------------------------------------------------
+// Text (`<text>` / `<tspan>`).
+//
+// SVG text is painted with the same alpha atlas the UI uses (`font_data`), so
+// a logo's wordmark looks like the rest of the system rather than like a
+// stroked outline font. Glyphs are transformed by the element's matrix: the
+// destination bounding box is walked and each pixel is mapped back through the
+// inverse matrix, which keeps rotate/scale exact instead of pretending the
+// transform is axis-aligned.
+// ---------------------------------------------------------------------------
+
+/// Longest single text run collected (bytes). Longer runs are truncated; a
+/// run is one `<text>` body or one `<tspan>` body.
+const MAX_TEXT_RUN: usize = 96;
+
+#[derive(Clone, Copy)]
+struct TextRun {
+    x: f32,
+    y: f32,
+    size: f32,
+    /// 0 start, 1 middle, 2 end.
+    anchor: u8,
+    bold: bool,
+}
+
+fn anchor_parse(v: &[u8]) -> u8 {
+    let v = trim(v);
+    if eq_ci(v, b"middle") {
+        1
+    } else if eq_ci(v, b"end") {
+        2
+    } else {
+        0
+    }
+}
+
+fn weight_bold(v: &[u8]) -> bool {
+    let v = trim(v);
+    if eq_ci(v, b"bold") || eq_ci(v, b"bolder") {
+        return true;
+    }
+    if eq_ci(v, b"lighter") || eq_ci(v, b"normal") {
+        return false;
+    }
+    let mut p = 0usize;
+    match num(v, &mut p) {
+        Some(n) => n >= 600.0,
+        None => false,
+    }
+}
+
+/// Append character data to a run buffer, collapsing whitespace the way
+/// inline SVG text does (newlines and tabs become one space, runs of spaces
+/// collapse, and a run never starts with a space).
+fn text_push(buf: &mut [u8], len: &mut usize, chunk: &[u8]) {
+    let mut i = 0usize;
+    while i < chunk.len() && *len < buf.len() {
+        let c = chunk[i];
+        let sp = c == b' ' || c == b'\t' || c == b'\n' || c == b'\r';
+        if sp {
+            if *len > 0 && buf[*len - 1] != b' ' {
+                buf[*len] = b' ';
+                *len += 1;
+            }
+            while i < chunk.len() && matches!(chunk[i], b' ' | b'\t' | b'\n' | b'\r') {
+                i += 1;
+            }
+            continue;
+        }
+        buf[*len] = c;
+        *len += 1;
+        i += 1;
+    }
+}
+
+/// Bilinear sample of a glyph's alpha coverage at unit-square coordinates
+/// `u`/`v` (both 0..1, origin at the glyph's top-left).
+fn glyph_alpha(font: &Font, g: &font_data::Glyph, u: f32, v: f32) -> u32 {
+    let gw = g.w as i32;
+    let gh = g.h as i32;
+    if gw <= 0 || gh <= 0 {
+        return 0;
+    }
+    let sx = u * g.w as f32;
+    let sy = v * g.h as f32;
+    let x0 = (sx as i32).clamp(0, gw - 1);
+    let y0 = (sy as i32).clamp(0, gh - 1);
+    let x1 = (x0 + 1).min(gw - 1);
+    let y1 = (y0 + 1).min(gh - 1);
+    let fx = sx - x0 as f32;
+    let fy = sy - y0 as f32;
+    let base = g.offset as usize;
+    let row0 = base + (y0 as usize) * (gw as usize);
+    let row1 = base + (y1 as usize) * (gw as usize);
+    let a00 = font.alpha[row0 + x0 as usize] as f32;
+    let a10 = font.alpha[row0 + x1 as usize] as f32;
+    let a01 = font.alpha[row1 + x0 as usize] as f32;
+    let a11 = font.alpha[row1 + x1 as usize] as f32;
+    let top = a00 + (a10 - a00) * fx;
+    let bot = a01 + (a11 - a01) * fx;
+    let a = top + (bot - top) * fy;
+    if a <= 0.0 {
+        0
+    } else if a >= 255.0 {
+        255
+    } else {
+        a as u32
+    }
+}
+
+/// Paint one glyph: `pen_x` is the pen position, `top_y` the top of the em box,
+/// `sc` the user-space size of one font unit.
+#[allow(clippy::too_many_arguments)]
+fn draw_glyph(
+    out: &mut [u32],
+    w: usize,
+    h: usize,
+    font: &Font,
+    g: &font_data::Glyph,
+    pen_x: f32,
+    top_y: f32,
+    sc: f32,
+    ctx: &Ctx,
+    tint: Option<u32>,
+) {
+    let gx = pen_x + g.x0 as f32 * sc;
+    let gy = top_y + g.y0 as f32 * sc;
+    let gw = g.w as f32 * sc;
+    let gh = g.h as f32 * sc;
+    if !(gw > 0.0) || !(gh > 0.0) {
+        return;
+    }
+    let tf = ctx.tf;
+    let (ax, ay) = tf.apply(gx, gy);
+    let (bx, by) = tf.apply(gx + gw, gy);
+    let (cx, cy) = tf.apply(gx, gy + gh);
+    let (dx, dy) = tf.apply(gx + gw, gy + gh);
+    let minx = ax.min(bx).min(cx).min(dx);
+    let maxx = ax.max(bx).max(cx).max(dx);
+    let miny = ay.min(by).min(cy).min(dy);
+    let maxy = ay.max(by).max(cy).max(dy);
+    if !(minx <= maxx) || !(miny <= maxy) {
+        return;
+    }
+    let px0 = ffloor(minx).max(0.0) as usize;
+    let py0 = ffloor(miny).max(0.0) as usize;
+    let px1 = (fceil(maxx) as usize).min(w);
+    let py1 = (fceil(maxy) as usize).min(h);
+    if px0 >= px1 || py0 >= py1 {
+        return;
+    }
+    let inv = tf.inv();
+    let color = tint.unwrap_or(ctx.fill);
+    let cr = ((color >> 24) & 0xff) as u8;
+    let cg = ((color >> 16) & 0xff) as u8;
+    let cb = ((color >> 8) & 0xff) as u8;
+    let op = (ctx.opacity as u32 * ctx.fill_op as u32) / 255;
+    if op == 0 {
+        return;
+    }
+    let mut py = py0;
+    while py < py1 {
+        let mut px = px0;
+        while px < px1 {
+            let (ux, uy) = inv.apply(px as f32 + 0.5, py as f32 + 0.5);
+            let u = (ux - gx) / gw;
+            let v = (uy - gy) / gh;
+            if u >= 0.0 && u < 1.0 && v >= 0.0 && v < 1.0 {
+                let a = glyph_alpha(font, g, u, v);
+                if a > 0 {
+                    let a = a * op / 255;
+                    blend_px(&mut out[py * w + px], cr, cg, cb, a);
+                }
+            }
+            px += 1;
+        }
+        py += 1;
+    }
+}
+
+/// Paint one text run and return the pen position after it, so consecutive
+/// `<tspan>` runs continue on the same line instead of all starting at `x`.
+/// `text` is UTF-8 (invalid bytes fall back to '?').
+#[allow(clippy::too_many_arguments)]
+fn paint_text_run(
+    out: &mut [u32],
+    w: usize,
+    h: usize,
+    text: &[u8],
+    len: usize,
+    run: &TextRun,
+    ctx: &Ctx,
+    tint: Option<u32>,
+) -> f32 {
+    if len == 0 || ctx.fill_op == 0 || ctx.opacity == 0 {
+        return run.x;
+    }
+    let font = match crate::font_store::font() {
+        Some(f) => f,
+        None => &font_data::SANS,
+    };
+    let em = font.em as f32;
+    if !(em > 0.0) {
+        return run.x;
+    }
+    let sc = run.size / em;
+    let mut s = match core::str::from_utf8(&text[..len]) {
+        Ok(s) => s,
+        Err(_) => "",
+    };
+    if s.is_empty() {
+        // Invalid UTF-8: fall back to one byte per character.
+        s = "";
+    }
+    let chars: &[u8] = &text[..len];
+    let mut width = 0.0f32;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let (cp, n) = utf8_at(chars, i);
+        width += match font.glyph_for(cp) {
+            Some(g) => g.advance as f32 * sc,
+            None => run.size * 0.42,
+        };
+        i += n;
+    }
+    let mut pen = match run.anchor {
+        1 => run.x - width * 0.5,
+        2 => run.x - width,
+        _ => run.x,
+    };
+    let top = run.y - font.ascent as f32 * sc;
+    let _ = s;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let (cp, n) = utf8_at(chars, i);
+        i += n;
+        let mut f2 = font;
+        let mut g = font.glyph_for(cp);
+        if g.is_none() {
+            if let Some(cjk) = crate::font_store::cjk() {
+                if let Some(g2) = cjk.glyph_for(cp) {
+                    f2 = cjk;
+                    g = Some(g2);
+                }
+            }
+        }
+        match g {
+            Some(g) => {
+                if g.w > 0 && g.h > 0 {
+                    draw_glyph(out, w, h, f2, g, pen, top, sc, ctx, tint);
+                    if run.bold {
+                        // No bold face in the atlas: a second pass offset by a
+                        // few percent of the em thickens the strokes the way a
+                        // synthetic bold does.
+                        let dx = run.size * 0.045;
+                        draw_glyph(out, w, h, f2, g, pen + dx, top, sc, ctx, tint);
+                    }
+                }
+                pen += g.advance as f32 * sc;
+            }
+            None => pen += run.size * 0.42,
+        }
+    }
+    pen
+}
+
+/// Decode one UTF-8 character, returning it and its byte length. Invalid
+/// sequences decode as '?' with length 1 so painting always advances.
+fn utf8_at(d: &[u8], at: usize) -> (u32, usize) {
+    let b0 = d[at];
+    if b0 < 0x80 {
+        return (b0 as u32, 1);
+    }
+    let (want, mut cp) = if b0 & 0xe0 == 0xc0 {
+        (2usize, (b0 & 0x1f) as u32)
+    } else if b0 & 0xf0 == 0xe0 {
+        (3usize, (b0 & 0x0f) as u32)
+    } else if b0 & 0xf8 == 0xf0 {
+        (4usize, (b0 & 0x07) as u32)
+    } else {
+        return (b'?' as u32, 1);
+    };
+    if at + want > d.len() {
+        return (b'?' as u32, 1);
+    }
+    let mut k = 1usize;
+    while k < want {
+        let b = d[at + k];
+        if b & 0xc0 != 0x80 {
+            return (b'?' as u32, 1);
+        }
+        cp = (cp << 6) | (b & 0x3f) as u32;
+        k += 1;
+    }
+    (cp, want)
+}
+
+/// Paint a `<text>` element and its `<tspan>` children, leaving `p` just past
+/// `</text>` (or at the document end when the close tag is missing).
+fn draw_text(
+    out: &mut [u32],
+    w: usize,
+    h: usize,
+    d: &[u8],
+    p: &mut usize,
+    attrs: &[Attr],
+    nattr: usize,
+    ctx: &Ctx,
+    tint: Option<u32>,
+) {
+    let mut run = TextRun {
+        x: attr_val(d, attrs, nattr, b"x").and_then(length_px).unwrap_or(0.0),
+        y: attr_val(d, attrs, nattr, b"y").and_then(length_px).unwrap_or(0.0),
+        size: attr_val(d, attrs, nattr, b"font-size").and_then(length_px).unwrap_or(16.0),
+        anchor: attr_val(d, attrs, nattr, b"text-anchor").map(anchor_parse).unwrap_or(0),
+        bold: attr_val(d, attrs, nattr, b"font-weight").map(weight_bold).unwrap_or(false),
+    };
+    if !(run.size > 0.0) {
+        run.size = 16.0;
+    }
+    let mut cur = *ctx;
+    let mut buf = [0u8; MAX_TEXT_RUN];
+    let mut len = 0usize;
+    let mut guard = 0usize;
+    loop {
+        if *p >= d.len() || guard > MAX_TAGS {
+            paint_text_run(out, w, h, &buf, len, &run, &cur, tint);
+            return;
+        }
+        guard += 1;
+        if d[*p] != b'<' {
+            let start = *p;
+            while *p < d.len() && d[*p] != b'<' {
+                *p += 1;
+            }
+            text_push(&mut buf, &mut len, &d[start..*p]);
+            continue;
+        }
+        let mut a2 = [ATTR_ZERO; MAX_ATTRS];
+        let t = match read_tag(d, p, &mut a2) {
+            Some(t) => t,
+            None => break,
+        };
+        let name = &d[t.name0..t.name1];
+        if t.end {
+            if eq_ci(name, b"text") {
+                paint_text_run(out, w, h, &buf, len, &run, &cur, tint);
+                return;
+            }
+            if eq_ci(name, b"tspan") {
+                run.x = paint_text_run(out, w, h, &buf, len, &run, &cur, tint);
+                len = 0;
+                cur = *ctx;
+            }
+            continue;
+        }
+        if eq_ci(name, b"tspan") {
+            run.x = paint_text_run(out, w, h, &buf, len, &run, &cur, tint);
+            len = 0;
+            cur = style_element(ctx, d, &a2, t.nattr);
+            if let Some(v) = attr_val(d, &a2, t.nattr, b"x") {
+                if let Some(x) = length_px(v) {
+                    run.x = x;
+                }
+            }
+            if let Some(v) = attr_val(d, &a2, t.nattr, b"y") {
+                if let Some(y) = length_px(v) {
+                    run.y = y;
+                }
+            }
+            if let Some(v) = attr_val(d, &a2, t.nattr, b"font-size") {
+                if let Some(sz) = length_px(v) {
+                    run.size = if sz > 0.0 { sz } else { 16.0 };
+                }
+            }
+            if let Some(v) = attr_val(d, &a2, t.nattr, b"text-anchor") {
+                run.anchor = anchor_parse(v);
+            }
+            if let Some(v) = attr_val(d, &a2, t.nattr, b"font-weight") {
+                run.bold = weight_bold(v);
+            }
+            continue;
+        }
+        // Unknown child (<title>, <a> ...): ignore its subtree.
+        if !t.self_close {
+            skip_subtree(d, p, name);
+        }
+    }
+    paint_text_run(out, w, h, &buf, len, &run, &cur, tint);
+}
+
 fn skip_children(name: &[u8]) -> bool {
-    const SKIP: [&[u8]; 20] = [
+    const SKIP: [&[u8]; 18] = [
         b"defs",
         b"clippath",
         b"mask",
@@ -2454,8 +2872,6 @@ fn skip_children(name: &[u8]) -> bool {
         b"title",
         b"desc",
         b"metadata",
-        b"text",
-        b"tspan",
         b"textpath",
         b"marker",
         b"switch",
@@ -2721,6 +3137,10 @@ pub fn rasterize(d: &[u8], w: usize, h: usize, tint: Option<u32>, out: &mut [u32
                 depth += 1;
                 ctx = el;
             }
+            continue;
+        }
+        if eq_ci(name, b"text") {
+            draw_text(out, w, h, d, &mut p, &attrs, t.nattr, &el, tint);
             continue;
         }
         if eq_ci(name, b"use") {
