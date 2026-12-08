@@ -87,7 +87,7 @@ if (Test-Path "$t\libkimios.so") { Remove-Item "$t\libkimios.so" -Force }
 # the link itself the gate.
 & "$ndk\bin\x86_64-linux-android26-clang.cmd" -shared -fPIC -O2 '-Wl,--no-undefined' -o "$t\libkimios.so" `
   "$AD\jni\kimios_jni.c" "$AD\jni\kimi_elf.c" "$AD\jni\kimi_win32.c" @win32 $lib `
-  -L "$ndk\sysroot\usr\lib\x86_64-linux-android\26" -landroid -llog 2>&1 | Select-String 'error' | Select-Object -First 8
+  -L "$ndk\sysroot\usr\lib\x86_64-linux-android\26" -landroid -llog -lm 2>&1 | Select-String 'error' | Select-Object -First 8
 $linkRc = $LASTEXITCODE
 if ($linkRc -ne 0 -or -not (Test-Path "$t\libkimios.so")) { Write-Host "NATIVE LINK FAILED (clang exit $linkRc)"; exit 1 }
 # The linked library carries the Rust staticlib's debug info (the APK was 34 MB,
