@@ -31,7 +31,16 @@ extern uint64_t kimi_test_map_bugs_info(uint64_t *out, uint64_t cap);
 uint32_t kimi_host_cntpct(void) { return 0; }
 uint64_t kimi_host_syscall(uint64_t n, uint64_t a, uint64_t b, uint64_t c,
                            uint64_t d, uint64_t e, uint64_t f) {
-    (void)n; (void)a; (void)b; (void)c; (void)d; (void)e; (void)f;
+    (void)d; (void)e; (void)f;
+    if (n == 1) { // SYS_WRITE: forward guest tracing to the host stderr.
+        size_t len = (size_t)c;
+        if (len > 0 && b != 0) {
+            fwrite((const void *)(uintptr_t)b, 1, len, stderr);
+            fflush(stderr);
+        }
+        return c;
+    }
+    (void)a;
     return (uint64_t)-1;
 }
 uint32_t kimi_fs_root(const char *p) { (void)p; return 1; }
@@ -46,8 +55,8 @@ int main(void) {
            (unsigned long long)info[0], (unsigned long long)info[1],
            (unsigned long long)info[2], (long long)info[3], (long long)info[4],
            (long long)info[5]);
-    printf("[map_bugs] bits=0x%llx (want 0x1fff)\n", (unsigned long long)bits);
-    int ok = info[0] == 13 && info[1] == 13 && (bits & 0x1fff) == 0x1fff;
+    printf("[map_bugs] bits=0x%llx (want 0x3fff)\n", (unsigned long long)bits);
+    int ok = info[0] == 14 && info[1] == 14 && (bits & 0x3fff) == 0x3fff;
     printf("HARNESS_EXIT=%d\n", ok ? 0 : 1);
     return ok ? 0 : 1;
 }

@@ -61,6 +61,8 @@ const TILE_BYTES: usize = 48 * 1024;
 const RING: usize = 16;
 const TILE_PX: usize = (TILE as usize) * (TILE as usize);
 /// Fetch slots 0..=3 exist; 0..=2 are the browser's, so this module prefers 3.
+/// A slot becomes reusable as soon as its transfer is no longer running (the
+/// host never clears the done/error state, so it must not be read as "owned").
 const SLOTS: usize = 4;
 const SLOT_ORDER: [usize; SLOTS] = [3, 2, 1, 0];
 const DL_PATIENCE: u16 = 300;
@@ -116,6 +118,13 @@ struct Dl {
 const IDLE_DL: Dl = Dl { key: 0, slot: 0, waited: 0, active: false };
 
 static mut DL: [Dl; SLOTS] = [IDLE_DL; SLOTS];
+
+/// Is download slot state `state` (the third word of the progress triple) still
+/// in flight? The host leaves a finished transfer at 2 (done) or 3 (error); 0 is
+/// idle. Only 1 means a request is running right now and the slot is taken.
+fn slot_running(state: u64) -> bool {
+    state == 1
+}
 
 /// Decode scratch. 16 MiB of BSS, exactly like `hub::thumbs` — pages are only
 /// touched while a tile decode runs and the store is cleared afterwards.
@@ -950,10 +959,17 @@ impl MapApp {
                 }
                 let mut out = [0u64; 3];
                 let valid = k::fetch_progress_slot(SLOT_ORDER[s] as u64, &mut out);
-                if valid && out[2] != 0 {
-                    continue; // someone else owns this slot right now
-                }
                 if !valid {
+                    continue;
+                }
+                // Only a slot whose transfer is *running* is owned by someone
+                // else. The host never resets the per-slot state after a
+                // transfer (it goes 1 -> 2 done / 3 error and stays there), so
+                // treating "not idle" as "owned" left every slot unusable
+                // after its first use: four tiles arrived at launch and the
+                // map never requested another one. The browser's image pump
+                // likewise only starts on slots it tracks as free.
+                if slot_running(out[2]) {
                     continue;
                 }
                 let (key, _) = wanted[0];
@@ -1423,6 +1439,68 @@ mod probe {
         at
     }
 
+    /// Build a small 16x16 RGBA PNG (stored deflate) for the "fetched tile
+    /// reaches the ring" check. `decode_downsampled` scales it up to 256x256,
+    /// and at ~1 KiB it fits the encoded-tile cache slot that a real 256x256
+    /// stored-deflate PNG (256 KiB) cannot — the cache only accepts 48 KiB.
+    fn build_png_small() -> usize {
+        const S: usize = 16;
+        let buf = unsafe { &mut *core::ptr::addr_of_mut!(PNG) };
+        buf[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        let mut at = 8;
+        let mut ihdr = [0u8; 13];
+        be32(&mut ihdr, 0, S as u32);
+        be32(&mut ihdr, 4, S as u32);
+        ihdr[8] = 8;
+        ihdr[9] = 6;
+        chunk(buf, &mut at, b"IHDR", &ihdr);
+        let raw_len = S * (S * 4 + 1);
+        let mut adler_data = [0u8; S * (S * 4 + 1)];
+        let mut raw_at = 0usize;
+        for y in 0..S {
+            adler_data[raw_at] = 0;
+            raw_at += 1;
+            for x in 0..S {
+                adler_data[raw_at] = ((x * 5) & 0xff) as u8;
+                adler_data[raw_at + 1] = ((y * 7) & 0xff) as u8;
+                adler_data[raw_at + 2] = ((x + y) & 0xff) as u8;
+                adler_data[raw_at + 3] = 255;
+                raw_at += 4;
+            }
+        }
+        let idat_start = at;
+        at += 8; // length + type written later
+        buf[at] = 0x78;
+        buf[at + 1] = 0x01;
+        at += 2;
+        let mut off = 0usize;
+        while off < raw_len {
+            let n = (raw_len - off).min(65_535);
+            let last = off + n >= raw_len;
+            buf[at] = if last { 1 } else { 0 };
+            at += 1;
+            buf[at] = (n & 0xff) as u8;
+            buf[at + 1] = (n >> 8) as u8;
+            buf[at + 2] = !(n & 0xff) as u8;
+            buf[at + 3] = !(n >> 8) as u8;
+            at += 4;
+            buf[at..at + n].copy_from_slice(&adler_data[off..off + n]);
+            at += n;
+            off += n;
+        }
+        let ad = adler32(&adler_data[..raw_len]);
+        be32(buf, at, ad);
+        at += 4;
+        let idat_len = at - (idat_start + 8);
+        be32(buf, idat_start, idat_len as u32);
+        buf[idat_start + 4..idat_start + 8].copy_from_slice(b"IDAT");
+        let crc = crc32(&buf[idat_start + 4..at]);
+        be32(buf, at, crc);
+        at += 4;
+        chunk(buf, &mut at, b"IEND", &[]);
+        at
+    }
+
     fn close(a: f64, b: f64, tol: f64) -> bool {
         f_abs(a - b) <= tol
     }
@@ -1572,7 +1650,7 @@ mod probe {
     /// the right place, and `busy` reporting work that is still owed.
     #[no_mangle]
     pub extern "C" fn kimi_test_map_bugs() -> u64 {
-        let mut ok = [false; 13];
+        let mut ok = [false; 14];
         let area = (0i64, 96i64, 480i64, 704i64);
         let mut app = MapApp::new();
         app.set_location(515_074_000, -1_278_000);
@@ -1699,7 +1777,8 @@ mod probe {
             ok[11] = seen > 0 && !cached.busy();
         }
 
-        // 13. End to end: seed every visible tile with a real 256x256 PNG and
+        // 13. End to end: seed every visible tile with a real PNG (16x16;
+        //     `decode_downsampled` upscales it into the 256x256 ring slot) and
         //     let the draw loop run for RING frames. Every tile must end up in
         //     the ring and `busy` must go quiet. This is the loop the host
         //     drives: one decode per frame, and it must terminate with a full
@@ -1707,7 +1786,7 @@ mod probe {
         let mut filling = MapApp::new();
         filling.set_location(515_074_000, -1_278_000);
         filling.draw(&screen, area);
-        let png_len = build_png();
+        let png_len = build_png_small();
         let mut planted = 0usize;
         unsafe {
             DEC_KEY = [0; RING];
@@ -1744,6 +1823,14 @@ mod probe {
             ok[12] = planted > 0 && undecoded == 0 && !filling.busy();
         }
 
+        // 14. A finished transfer must hand its slot back. The host leaves the
+        //     per-slot state at 2 (done) or 3 (error) forever, so treating
+        //     anything but 0 as "owned" stranded every slot after its first
+        //     use: on the device exactly four `fetchAsyncEx` lines appeared at
+        //     launch and the map never requested another tile, leaving most of
+        //     the view blank at every zoom level. Only 1 (running) may block.
+        ok[13] = !slot_running(0) && !slot_running(2) && !slot_running(3) && slot_running(1);
+
         let mut passed = 0u64;
         let mut bits = 0u64;
         for (i, good) in ok.iter().enumerate() {
@@ -1753,7 +1840,7 @@ mod probe {
             }
         }
         unsafe {
-            INFO[0] = 13;
+            INFO[0] = 14;
             INFO[1] = passed;
             INFO[2] = app.zoom() as u64;
             INFO[3] = app.center().0 as u64;

@@ -4,7 +4,7 @@
 # (double tap, tap arming/cancel, recentre following the OS fix, edge taps,
 # and `busy` reporting owed work).
 #
-# Expected: `[map_bugs] checks=10 passed=10`, `HARNESS_EXIT=0`.
+# Expected: `[map_bugs] checks=14 passed=14`, `HARNESS_EXIT=0`. The runner is
 set -e
 REPO=/mnt/c/Users/Siu/Documents/kimios
 SCRATCH=$HOME/kimios-m/use
@@ -25,4 +25,4 @@ aarch64-linux-gnu-gcc --sysroot=/usr/aarch64-redhat-linux/sys-root/fc44 \
     -fno-link-libatomic -O2 -o "$HOME/harness-out/map_bugs" \
     tools/host/map_bugs.c tools/host/rust_eh_stub.c "$HOME/lib_map_bugs.a" \
     -lpthread -lm -static
-qemu-aarch64-static "$HOME/harness-out/map_bugs"
+timeout 120 qemu-aarch64-static "$HOME/harness-out/map_bugs"
