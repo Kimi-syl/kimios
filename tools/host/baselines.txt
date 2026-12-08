@@ -32,7 +32,7 @@ wiki_vr.htm frags=5847 images=1 with_px=0
 wiki_vroid.htm frags=155 images=1 with_px=0
 zindex.htm frags=13 images=1 with_px=0
 adjcheck.html frags=15 images=1 with_px=0
-anchor.html frags=25 images=1 with_px=0
+anchor.html frags=41 images=1 with_px=0
 aspect_box.html frags=6 images=1 with_px=0
 banner2.html frags=31 images=1 with_px=0
 bbc_nav.html frags=40 images=1 with_px=0
@@ -156,6 +156,7 @@ svg_grad.html frags=6 images=1 with_px=1
 svg.html frags=17 images=1 with_px=6
 svg_icons.html frags=22 images=1 with_px=9
 svg_nested.html frags=10 images=1 with_px=3
+svg_pct.html frags=7 images=1 with_px=1
 svg_rule.html frags=6 images=1 with_px=1
 svg_strokes.html frags=7 images=1 with_px=2
 svg_text.html frags=8 images=1 with_px=2
@@ -167,6 +168,8 @@ tableinli.html frags=13 images=1 with_px=0
 tables2.html frags=70 images=1 with_px=0
 td3.html frags=1 images=1 with_px=0
 text.html frags=5 images=1 with_px=0
+underline.html frags=17 images=1 with_px=0
+valign2.html frags=26 images=1 with_px=0
 valign.html frags=9 images=1 with_px=0
 varfix.html frags=16 images=1 with_px=0
 viewport_device.html frags=5 images=1 with_px=0
