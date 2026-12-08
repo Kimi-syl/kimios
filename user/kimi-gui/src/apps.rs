@@ -4159,7 +4159,9 @@ fn button(screen: &Screen, x: i64, y: i64, width: i64, height: i64, label: &str,
     while scale > 1 && Screen::text_width(label, scale) > room {
         scale -= 1;
     }
-    let baseline = y + height / 2 - if scale == 2 { 8 } else { 4 };
+    // Centre the em box, not the baseline: subtracting a constant from the
+    // middle cut the descender of "Sign in"/"Sign out" off at the pill edge.
+    let baseline = y + (height - 11 * scale) / 2;
     screen.text_centered(x + width / 2, baseline, label, scale, text_color);
 }
 

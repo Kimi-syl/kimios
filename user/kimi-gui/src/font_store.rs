@@ -392,6 +392,56 @@ pub fn init_families() -> bool {
     }
 }
 
+// --- 24 px title atlas ----------------------------------------------------
+//
+// Every built-in atlas is rasterised at a 12 px em and the renderer upscales it,
+// so a scale-3 title is a blown-up bitmap with uneven stems. `tools/make_ui_font.py`
+// bakes the Latin/punctuation/arrow set at 24 px; `draw::font_text` picks it
+// when the requested em is 20 px or larger and draws it near 1:1.
+
+/// Byte size of `assets/ui24.kfont`; the compile fails if it changes size (re-run
+/// `python tools/make_ui_font.py`, then update this constant).
+const UI24_BLOB_LEN: usize = 87972;
+
+static UI24_BLOB: FamilyBlob<UI24_BLOB_LEN> = FamilyBlob(*include_bytes!("../assets/ui24.kfont"));
+
+static mut UI24_FONT: Font = Font {
+    em: 24,
+    ascent: 26,
+    descent: 7,
+    glyphs: &[],
+    cmap: &[],
+    alpha: &[],
+};
+static mut UI24_VALID: bool = false;
+
+/// The 24 px title atlas, if it initialised.
+pub fn ui24() -> Option<&'static Font> {
+    if unsafe { !UI24_VALID } {
+        let _ = init_ui24();
+    }
+    unsafe {
+        if UI24_VALID {
+            Some(&*core::ptr::addr_of!(UI24_FONT))
+        } else {
+            None
+        }
+    }
+}
+
+/// Point the 24 px slot at the bundled atlas. Safe to call more than once.
+pub fn init_ui24() -> bool {
+    if unsafe { UI24_VALID } {
+        return true;
+    }
+    let b: &'static [u8] = unsafe { &(*core::ptr::addr_of!(UI24_BLOB)).0 };
+    let ok = attach(b, core::ptr::addr_of_mut!(UI24_FONT));
+    unsafe {
+        UI24_VALID = ok;
+    }
+    ok
+}
+
 /// Append `v` in decimal to `buf` at `at`, returning the new offset.
 fn diag_u32(buf: &mut [u8], at: usize, v: u32) -> usize {
     let mut tmp = [0u8; 10];

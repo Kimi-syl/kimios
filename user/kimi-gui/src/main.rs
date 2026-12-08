@@ -849,6 +849,7 @@ fn gui_run() -> ! {
     // Japanese Hub names need the bundled CJK fallback atlas.
     let _ = font_store::init_cjk();
     let _ = font_store::init_families();
+    let _ = font_store::init_ui24();
     // One-shot atlas report: tells a bad bundled atlas (missing/box glyphs) apart
     // from a bad draw path on a device, where there is no debugger.
     font_store::diag(
@@ -4622,7 +4623,9 @@ fn draw_app(
     let width = screen.width();
     let height = screen.height();
     if paint_bg {
-        screen.fill(x, 0, width - x, height, BLACK());
+        // Full-screen app surface: a hint lighter than the wallpaper so the page
+        // reads as its own place instead of cards floating on black.
+        screen.fill(x, 0, width - x, height, crate::theme::PANEL());
     }
 
     // Compact floating header: a round back chip and a large title, with no
@@ -4631,7 +4634,7 @@ fn draw_app(
     // with a menu rather than a phone app.
     screen.round_rect(x + 16, 46, 40, 38, 19, SURFACE_HI());
     draw_back(screen, x + 36, 65);
-    screen.text(x + 68, 55, app.label(), 2, TEXT());
+    screen.text(x + 68, 52, app.label(), 3, TEXT());
 
     let osk = x_offset == 0 && ui.osk && apps::text_focused(&ui.apps, app);
     if app == AppKind::Monitor {
