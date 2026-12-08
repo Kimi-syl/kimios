@@ -1754,6 +1754,84 @@ static long install_seccomp_compat(void) {
 // cwd, so relative paths never get here.
 #if !defined(__aarch64__)
 static char g_virt_path[1024];
+// Host directory behind the guest's /disk mount (the app's files/disk). Derived
+// from the sysroot (<disk>/alpine/root) when the guest is loaded, because a
+// program that writes to a redirection target must land on the user's disk and
+// not on a path Android does not have. Empty when the layout does not match,
+// and then /disk simply falls through to the normal fallback.
+static char g_disk_root[512];
+
+static void k_disk_from_sysroot(void) {
+    g_disk_root[0] = 0;
+    static const char tail[] = "/alpine/root";
+    size_t sl = strlen(g_sysroot), tl = sizeof tail - 1;
+    while (sl > 0 && g_sysroot[sl - 1] == '/') sl--; // tolerate a trailing slash
+    if (sl <= tl || strcmp(g_sysroot + sl - tl, tail) != 0) return;
+    size_t n = sl - tl;
+    if (n + 1 > sizeof g_disk_root) return;
+    __builtin_memcpy(g_disk_root, g_sysroot, n);
+    g_disk_root[n] = 0;
+}
+
+// Map a guest "/disk..." path onto the host disk. Returns 0 when the path is not
+// under /disk (or the mount point is unknown), so callers can keep their normal
+// fallback. The result lives in a static buffer of its own: k_virt_resolve owns
+// g_virt_path and the two must be able to coexist.
+static const char *k_disk_resolve(const char *path) {
+    static char out[1024];
+    // Derive lazily: an exec'd applet may reach this before the loader ran in
+    // the process that serves the trap, and the derive is only a strcmp.
+    if (!g_disk_root[0] && g_sysroot[0]) k_disk_from_sysroot();
+    const char *mapped = 0;
+    if (g_disk_root[0] && path && path[0] == '/') {
+        if (strncmp(path, "/disk", 5) == 0 &&
+            (path[5] == 0 || path[5] == '/')) {
+            const char *rest = path + 5;
+            while (*rest == '/') rest++;
+            // k_join concatenates its pieces verbatim, so the separator has to
+            // be spelled out here: "/disk/pet" must become <disk>/pet and not
+            // <disket>... (the first version produced files/diskpet).
+            size_t ro = strlen(g_disk_root), rl = strlen(rest);
+            if (ro + 1 + rl + 1 <= sizeof out) {
+                __builtin_memcpy(out, g_disk_root, ro);
+                out[ro] = '/';
+                __builtin_memcpy(out + ro + 1, rest, rl + 1);
+                mapped = out;
+            }
+        }
+    }
+    if (path && path[0] == '/' && strncmp(path, "/disk", 5) == 0) {
+        static int nlogged;
+        if (g_elf_trace && nlogged < 8) {
+            nlogged++;
+            char b[384];
+            char *q = b;
+            const char *m = "disk-resolve root=[";
+            while (*m) *q++ = *m++;
+            for (const char *r = g_disk_root; *r && q < b + 150; ) *q++ = *r++;
+            m = "] in=";
+            while (*m) *q++ = *m++;
+            for (const char *r = path; *r && q < b + 220; ) *q++ = *r++;
+            m = " out=";
+            while (*m) *q++ = *m++;
+            for (const char *r = mapped ? mapped : "(none)"; *r && q < b + 360; )
+                *q++ = *r++;
+            *q++ = '\n';
+            k_write_n(2, b, (long)(q - b));
+            char lp[1200];
+            if (g_sysroot[0] &&
+                k_join(lp, sizeof lp, g_sysroot, "/tmp/", "disk_probe.log") == 0) {
+                long fd = k_open_untrapped(lp, 0x241 /* O_WRONLY|O_CREAT|O_APPEND */,
+                                           0644);
+                if (fd >= 0) {
+                    k_write_n(fd, b, (long)(q - b));
+                    k_sys(K_SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+                }
+            }
+        }
+    }
+    return mapped;
+}
 
 // Map a guest path into the sysroot for the retry. Returns 0 when the path
 // cannot be mapped (no sysroot or too long). Relative paths are made absolute
@@ -1819,6 +1897,8 @@ static void k_path_escape_log(const char *p) {
 static long k_guest_open(const char *path, long flags, long mode) {
     long rc;
     if (!path) return k_open_untrapped(path, flags, mode);
+    const char *d = k_disk_resolve(path);
+    if (d) return k_open_untrapped(d, flags, mode);
     if (k_path_abs_outside_sysroot(path)) {
         const char *g = k_virt_resolve(path);
         if (g) {
@@ -1840,6 +1920,10 @@ static long k_guest_open(const char *path, long flags, long mode) {
 static long k_guest_stat(long dirfd, const char *path, long buf, int nofollow) {
     long rc;
     if (!path) return -14;
+    if (dirfd == AT_FDCWD) {
+        const char *d = k_disk_resolve(path);
+        if (d) return k_stat_via_open(AT_FDCWD, d, buf, nofollow);
+    }
     if (dirfd == AT_FDCWD && k_path_abs_outside_sysroot(path)) {
         const char *g = k_virt_resolve(path);
         if (g) {
@@ -1861,6 +1945,10 @@ static long k_guest_stat(long dirfd, const char *path, long buf, int nofollow) {
 static long k_guest_access(long dirfd, const char *path, long mode, long flags) {
     long rc;
     if (!path) return -14;
+    if (dirfd == AT_FDCWD) {
+        const char *d = k_disk_resolve(path);
+        if (d) return k_access_via_stat(AT_FDCWD, d, mode, flags);
+    }
     if (dirfd == AT_FDCWD && k_path_abs_outside_sysroot(path)) {
         const char *g = k_virt_resolve(path);
         if (g) {
@@ -2250,7 +2338,7 @@ static uint8_t g_exec_head[K_EXEC_PATH];                // header probe
 // SIGSEGV inside the SIGSYS handler and kill the whole guest (the handler runs
 // with SIGSYS blocked, so it must never fault). Readable ranges come from
 // /proc/self/maps via untrapped syscalls, reloaded per exec attempt.
-#define K_EXEC_MAPS_MAX 32768
+#define K_EXEC_MAPS_MAX 262144
 static char g_exec_maps[K_EXEC_MAPS_MAX];
 static int g_exec_maps_ok;
 
@@ -2258,15 +2346,25 @@ static int k_exec_maps_load(void) {
     long fd = k_open_untrapped("/proc/self/maps", O_RDONLY, 0);
     if (fd < 0) return -1;
     size_t off = 0;
-    while (off + 1 < sizeof g_exec_maps) {
+    int complete = 0;
+    for (;;) {
+        if (off + 1 >= sizeof g_exec_maps) break; // full: truncated below
         long n = k_sys(K_SYS_READ, fd, (long)(uintptr_t)(g_exec_maps + off),
                        (long)(sizeof g_exec_maps - 1 - off), 0, 0, 0);
-        if (n <= 0) break;
+        if (n < 0) break;
+        if (n == 0) { complete = 1; break; }
         off += (size_t)n;
     }
     k_sys(K_SYS_CLOSE, fd, 0, 0, 0, 0, 0);
     g_exec_maps[off] = 0;
-    g_exec_maps_ok = off > 0;
+    // Only a COMPLETE read is authoritative. /proc/self/maps is ordered by
+    // address, so a truncated read loses the highest mappings - and the guest
+    // stack (where argv and envp always live) is the last thing in the file.
+    // Validating against a truncated map rejects every valid argument pointer,
+    // which surfaces as execve returning EFAULT and the shell exiting 126.
+    // When the map is incomplete, fall back to best effort (no validation),
+    // which is what this code did before the check existed.
+    g_exec_maps_ok = complete && off > 0;
     return g_exec_maps_ok ? 0 : -1;
 }
 
@@ -2741,6 +2839,7 @@ static int kimi_elf_load(const char *exe, const char *sysroot,
     // absolute path arguments of execve/execveat under this prefix.
     if (k_join(g_sysroot, sizeof g_sysroot, sysroot, NULL, NULL) != 0)
         g_sysroot[0] = 0;
+    k_disk_from_sysroot();
 
     static kimi_elf_info exe_i;
     static kimi_elf_info itp_i;
