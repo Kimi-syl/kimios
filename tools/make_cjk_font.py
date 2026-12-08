@@ -17,7 +17,7 @@ import sys
 from PIL import ImageFont
 
 MAX_GLYPHS = 9216
-ALPHA_CAP = 2 * 1024 * 1024
+ALPHA_CAP = 4 * 1024 * 1024
 
 
 def jis_level1():

@@ -182,7 +182,7 @@ pub fn export_pixel(path: &str) -> bool {
 
 /// Byte size of `assets/cjk.kfont`; the compile fails if it is regenerated at a
 /// different size (re-run the tool, then update this constant).
-const CJK_BLOB_LEN: usize = 1608709;
+const CJK_BLOB_LEN: usize = 3205767;
 
 #[repr(align(16))]
 struct Blob([u8; CJK_BLOB_LEN]);
