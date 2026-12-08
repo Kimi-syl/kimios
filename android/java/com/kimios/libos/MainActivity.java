@@ -96,9 +96,20 @@ public class MainActivity extends Activity
         maybeRunGuest(intent);
     }
 
-    private void maybeRunGuest(android.content.Intent intent) {
+    private void maybeRunGuest(final android.content.Intent intent) {
         if (intent == null) return;
-        awaitNativeReady();
+        // This is called from onCreate() on the UI thread, and the latch is
+        // counted down from surfaceCreated() - waiting here would block the UI
+        // thread that has to create the surface, so the wait could never end.
+        new Thread(new Runnable() {
+            @Override public void run() {
+                awaitNativeReady();
+                dispatchGuest(intent);
+            }
+        }, "kimi-intent").start();
+    }
+
+    private void dispatchGuest(android.content.Intent intent) {
         if (intent.getStringExtra("openapp") != null) {
             final int kind = Integer.parseInt(intent.getStringExtra("openapp"));
             new Thread(new Runnable() {
