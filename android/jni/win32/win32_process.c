@@ -639,14 +639,27 @@ void kimi_process_teardown(kimi_w32_ctx *c)
 
 static int g_sig_installed;
 static struct sigaction g_old_segv, g_old_bus, g_old_ill, g_old_fpe, g_old_abrt;
+
+/* The context that owns the sigsetjmp in kimi_process_enter.  Shims reach the
+ * layer through kimi_ctx(), which is a *copy* of that context living in
+ * win32_util.c, so its sigjmp_buf is stale; longjmping through it lands in
+ * whatever code happened to reuse the copy's registers (seen with jq: the
+ * handler returned "into" kimi_process_enter with a NULL context).  Every
+ * unwind path therefore targets the live context. */
+static kimi_w32_ctx *g_live_ctx;
+
+static kimi_w32_ctx *kimi_live_ctx(void)
+{
+    return g_live_ctx ? g_live_ctx : kimi_ctx();
+}
 static void *g_altstack;
 static size_t g_altstack_len;
 
 static void crash_handler(int sig, siginfo_t *si, void *uc)
 {
-    kimi_w32_ctx *c = kimi_ctx();
+    kimi_w32_ctx *c = kimi_live_ctx();
 
-    if (!c->in_guest) {
+    if (!g_live_ctx || !c->in_guest) {
         /* A fault outside guest execution is a host bug: let it kill us rather
          * than hiding it, so the host harness reports a real stack trace. */
         signal(sig, SIG_DFL);
@@ -792,6 +805,7 @@ long kimi_process_enter(kimi_w32_ctx *c)
 
     install_handlers();
     altstack_push();
+    g_live_ctx = c;
 
     c->jump_reason = 0;
     c->exit_code = 0;
@@ -801,6 +815,7 @@ long kimi_process_enter(kimi_w32_ctx *c)
 #if defined(__x86_64__)
         if (kimi_gs_install(c) != 0) {
             altstack_pop();
+            g_live_ctx = NULL;
             return kimi_err(c, KIMI_W32_ERR_SETUP,
                             "cannot install the guest TEB at %%gs:0 (arch_prctl failed)\n");
         }
@@ -826,6 +841,7 @@ long kimi_process_enter(kimi_w32_ctx *c)
             c->in_guest = 0;
             kimi_gs_restore(c);
             altstack_pop();
+            g_live_ctx = NULL;
             return kimi_err(c, KIMI_W32_ERR_SETUP,
                             "a companion DLL refused DLL_PROCESS_ATTACH\n");
         }
@@ -834,6 +850,7 @@ long kimi_process_enter(kimi_w32_ctx *c)
         kimi_gs_restore(c);
 #else
         altstack_pop();
+        g_live_ctx = NULL;
         return kimi_err(c, KIMI_W32_ERR_UNSUP,
                         "running Windows x86_64 images requires an x86_64 host; "
                         "this build is %s\n",
@@ -845,6 +862,11 @@ long kimi_process_enter(kimi_w32_ctx *c)
         );
 #endif
     } else {
+        /* A longjmp restores callee-saved registers to their values at
+         * sigsetjmp(), so a local kept only in a register is not reliable
+         * here (seen with jq: p the parameter came back NULL).  Reload the
+         * context from the global the enter path pinned. */
+        c = g_live_ctx;
         c->in_guest = 0;
         kimi_gs_restore(c);
         if (c->jump_reason == 2) {
@@ -855,6 +877,7 @@ long kimi_process_enter(kimi_w32_ctx *c)
     }
 
     altstack_pop();
+    g_live_ctx = NULL;
     return ret;
 }
 
@@ -865,6 +888,14 @@ void kimi_exit_guest(kimi_w32_ctx *c, uint32_t code)
 {
     if (!kimi_thread_is_main())
         kimi_exit_worker_thread(c, code);
+    if (!g_live_ctx) {
+        /* The guest called exit() after the run already unwound (CRT
+         * teardown/atexit running guest code): there is no live frame to
+         * longjmp to, and using the stale copy's sigjmp_buf crashes.  End
+         * the process the way exit() would. */
+        _exit((int)(code & 0xFFu));
+    }
+    c = g_live_ctx;
     c->exit_code = code;
     c->jump_reason = 1;
     c->in_guest = 0;

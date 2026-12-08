@@ -1,4 +1,4 @@
-/* KimiOS Windows compatibility layer - internal shared definitions.
+﻿/* KimiOS Windows compatibility layer - internal shared definitions.
  *
  * Only the portable C11 core includes this file.  Nothing here depends on JNI,
  * Android or any libc extension beyond POSIX.
@@ -544,6 +544,10 @@ w32_handle kimi_process_object_create(int32_t pid, w32_dword exit_code);
 int kimi_process_object_query(w32_handle h, int32_t *pid, w32_dword *exit_code,
                               int *done);
 w32_handle kimi_thread_object_done(w32_dword exit_code);
+int kimi_thread_object_priority(w32_handle h, w32_dword *out);
+int kimi_thread_object_finish(w32_handle h, w32_dword exit_code);
+int kimi_thread_object_set_priority(w32_handle h, w32_dword value);
+int kimi_thread_object_suspend(w32_handle h, w32_dword *previous);
 int kimi_handle_is_object(w32_handle h);
 
 /* win32_run.c: run a child image in the current (already forked) process.

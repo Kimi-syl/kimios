@@ -1,4 +1,4 @@
-/* KimiOS Windows compatibility layer - shim registry.
+﻿/* KimiOS Windows compatibility layer - shim registry.
  *
  * KIMI_W32_SHIMS(X) is the single source of truth: the table in
  * win32_imports.c is generated from it, so a shim is either registered here or
@@ -13,9 +13,7 @@
  */
 #ifndef KIMI_WIN32_SHIMS_H
 #define KIMI_WIN32_SHIMS_H
-
 #include "win32_internal.h"
-
 /* ---- data exports (win32_compat_data.c) ----
  *
  * A PE import table can name a VARIABLE, not just a function: msvcrt exports
@@ -27,7 +25,6 @@
 extern char **kimi_data___argv;
 extern char **kimi_data__environ;
 extern int32_t kimi_data__timezone;
-
 #define KIMI_W32_DATA(D)                 \
     D(msvcrt, __argv, kimi_data___argv)  \
     D(msvcrt, _environ, kimi_data__environ) \
@@ -35,18 +32,15 @@ extern int32_t kimi_data__timezone;
     D(ucrt, __timezone, kimi_data__timezone) \
     D(ucrt, __daylight, kimi_data__daylight) \
     D(ucrt, __tzname, kimi_data__tzname)
-
 /* _timezone/__daylight/__tzname are plain variables in ucrt, and tools import
  * them as DATA: the IAT slot must point at the variable, not at a function. */
 extern int32_t kimi_data__timezone;
 extern int32_t kimi_data__daylight;
 extern char **kimi_data__tzname;
-
 void *kimi_w32_data_find(const char *module, const char *name);
 void kimi_compat_data_init(kimi_w32_ctx *c);
 /* Rebuild the guest `_environ` array after the environment changes. */
 void kimi_env_refresh(kimi_w32_ctx *c);
-
 #define KIMI_W32_SHIMS(X)                            \
     /* ---- kernel32: console / process ---- */      \
     X(kernel32, GetStdHandle, shim_GetStdHandle)     \
@@ -1147,8 +1141,69 @@ void kimi_env_refresh(kimi_w32_ctx *c);
     X(cryptoapi, CryptHashData, shim_CryptHashData)            \
     X(cryptoapi, CryptReleaseContext, shim_CryptReleaseContext) \
     X(cryptoapi, CryptGetHashParam, shim_CryptGetHashParam)    \
-    X(iphlpapi, if_nametoindex, shim_if_nametoindex)
-
+    X(iphlpapi, if_nametoindex, shim_if_nametoindex)             \
+    X(kernel32, GetHandleInformation, shim_GetHandleInformation)  \
+    X(kernel32, TerminateThread, shim_TerminateThread)            \
+    X(ucrt, _lseek, shim__lseek)                                  \
+    X(ucrt, _kbhit, shim__kbhit)                                  \
+    X(kernel32, GetThreadContext, shim_GetThreadContext)          \
+    X(kernel32, GetThreadPriority, shim_GetThreadPriority)        \
+    X(kernel32, SetProcessAffinityMask, shim_SetProcessAffinityMask) \
+    X(kernel32, SetThreadContext, shim_SetThreadContext)          \
+    X(kernel32, SetThreadPriority, shim_SetThreadPriority)        \
+    X(kernel32, SuspendThread, shim_SuspendThread)                \
+    X(kernel32, ConvertThreadToFiberEx, shim_ConvertThreadToFiberEx) \
+    X(kernel32, CreateFiberEx, shim_CreateFiberEx)                \
+    X(kernel32, SwitchToFiber, shim_SwitchToFiber)                \
+    X(kernel32, ConvertFiberToThread, shim_ConvertFiberToThread)  \
+    X(kernel32, DeleteFiber, shim_DeleteFiber)                    \
+    X(ucrt, _stat64, shim__stat64)                                \
+    X(ucrt, acos, shim_math_acos)                                 \
+    X(ucrt, acosh, shim_math_acosh)                               \
+    X(ucrt, asin, shim_math_asin)                                 \
+    X(ucrt, asinh, shim_math_asinh)                               \
+    X(ucrt, atan, shim_math_atan)                                 \
+    X(ucrt, atan2, shim_math_atan2)                               \
+    X(ucrt, atanh, shim_math_atanh)                               \
+    X(ucrt, cbrt, shim_math_cbrt)                                 \
+    X(ucrt, cos, shim_math_cos)                                   \
+    X(ucrt, cosh, shim_math_cosh)                                 \
+    X(ucrt, erf, shim_math_erf)                                   \
+    X(ucrt, erfc, shim_math_erfc)                                 \
+    X(ucrt, exp, shim_math_exp)                                   \
+    X(ucrt, exp2, shim_math_exp2)                                 \
+    X(ucrt, expm1, shim_math_expm1)                               \
+    X(ucrt, fdim, shim_math_fdim)                                 \
+    X(ucrt, floor, shim_math_floor)                               \
+    X(ucrt, fma, shim_math_fma)                                   \
+    X(ucrt, fmax, shim_math_fmax)                                 \
+    X(ucrt, fmin, shim_math_fmin)                                 \
+    X(ucrt, fmod, shim_math_fmod)                                 \
+    X(ucrt, frexp, shim_math_frexp)                               \
+    X(ucrt, hypot, shim_math_hypot)                               \
+    X(ucrt, log, shim_math_log)                                   \
+    X(ucrt, log10, shim_math_log10)                               \
+    X(ucrt, log1p, shim_math_log1p)                               \
+    X(ucrt, log2, shim_math_log2)                                 \
+    X(ucrt, logb, shim_math_logb)                                 \
+    X(ucrt, modf, shim_math_modf)                                 \
+    X(ucrt, nearbyint, shim_math_nearbyint)                       \
+    X(ucrt, nextafter, shim_math_nextafter)                       \
+    X(ucrt, pow, shim_math_pow)                                   \
+    X(ucrt, remainder, shim_math_remainder)                       \
+    X(ucrt, round, shim_math_round)                               \
+    X(ucrt, sin, shim_math_sin)                                   \
+    X(ucrt, sinh, shim_math_sinh)                                 \
+    X(ucrt, sqrt, shim_math_sqrt)                                 \
+    X(ucrt, tan, shim_math_tan)                                   \
+    X(ucrt, tanh, shim_math_tanh)                                 \
+    X(ucrt, tgamma, shim_math_tgamma)                             \
+    X(ucrt, _j0, shim_math__j0)                                   \
+    X(ucrt, _j1, shim_math__j1)                                   \
+    X(ucrt, _jn, shim_math__jn)                                   \
+    X(ucrt, _y0, shim_math__y0)                                   \
+    X(ucrt, _y1, shim_math__y1)                                   \
+    X(ucrt, _yn, shim_math__yn)
 /* Ordinal exports.  These entries are also consulted by name lookup, so a
  * binary that imports an ordinal and one that imports the same function by
  * name both resolve.  ws2_32's ordinals 1..23 are the classic BSD socket set;
@@ -1179,6 +1234,10 @@ void kimi_env_refresh(kimi_w32_ctx *c);
     O(ws2, 22, shutdown, shim_ws2_shutdown)                        \
     O(ws2, 23, socket, shim_ws2_socket)                            \
     O(ws2, 57, gethostname, shim_ws2_gethostname)                  \
+    O(ws2, 51, gethostbyaddr, shim_ws2_gethostbyaddr)              \
+    O(ws2, 52, gethostbyname, shim_ws2_gethostbyname)              \
+    O(ws2, 55, getservbyname, shim_ws2_getservbyname)              \
+    O(ws2, 56, getservbyport, shim_ws2_getservbyport)              \
     O(ws2, 111, WSAGetLastError, shim_ws2_WSAGetLastError)         \
     O(ws2, 112, WSASetLastError, shim_ws2_WSASetLastError)         \
     O(ws2, 115, WSAStartup, shim_ws2_WSAStartup)                   \
@@ -1194,9 +1253,7 @@ void kimi_env_refresh(kimi_w32_ctx *c);
     O(ws2, 0, WSACloseEvent, shim_ws2_WSACloseEvent)               \
     O(ws2, 0, getaddrinfo, shim_ws2_getaddrinfo)                   \
     O(ws2, 0, freeaddrinfo, shim_ws2_freeaddrinfo)
-
 /* --------------------------------------------------------- prototypes */
-
 /* kernel32 - console and process. */
 KIMI_WINAPI w32_handle shim_GetStdHandle(w32_dword n);
 KIMI_WINAPI w32_bool shim_WriteFile(w32_handle h, const void *buf, w32_dword len,
@@ -1225,7 +1282,6 @@ KIMI_WINAPI uint16_t *shim_GetCommandLineW(void);
 KIMI_WINAPI void shim_GetStartupInfoA(void *si);
 KIMI_WINAPI void shim_GetStartupInfoW(void *si);
 KIMI_WINAPI w32_bool shim_IsDebuggerPresent(void);
-
 /* kernel32 - files. */
 KIMI_WINAPI w32_bool shim_CloseHandle(w32_handle h);
 KIMI_WINAPI w32_handle shim_CreateFileA(const char *path, w32_dword access,
@@ -1276,7 +1332,6 @@ KIMI_WINAPI w32_bool shim_GetConsoleMode(w32_handle h, w32_dword *mode);
 KIMI_WINAPI w32_bool shim_SetConsoleMode(w32_handle h, w32_dword mode);
 KIMI_WINAPI w32_dword shim_GetConsoleOutputCP(void);
 KIMI_WINAPI w32_bool shim_SetConsoleOutputCP(w32_dword cp);
-
 /* kernel32 - modules and memory. */
 KIMI_WINAPI w32_handle shim_GetModuleHandleA(const char *name);
 KIMI_WINAPI w32_handle shim_GetModuleHandleW(const uint16_t *name);
@@ -1293,7 +1348,6 @@ KIMI_WINAPI w32_bool shim_HeapFree(w32_handle heap, w32_dword flags, void *ptr);
 KIMI_WINAPI void *shim_HeapReAlloc(w32_handle heap, w32_dword flags, void *ptr, w32_size size);
 KIMI_WINAPI w32_size shim_HeapSize(w32_handle heap, w32_dword flags, const void *ptr);
 KIMI_WINAPI w32_handle shim_GetProcessHeap(void);
-
 /* kernel32 - time. */
 KIMI_WINAPI void shim_GetSystemTimeAsFileTime(void *ft);
 KIMI_WINAPI void shim_GetSystemTime(void *st);
@@ -1303,7 +1357,6 @@ KIMI_WINAPI uint64_t shim_GetTickCount64(void);
 KIMI_WINAPI w32_bool shim_QueryPerformanceCounter(int64_t *out);
 KIMI_WINAPI w32_bool shim_QueryPerformanceFrequency(int64_t *out);
 KIMI_WINAPI void shim_Sleep(w32_dword ms);
-
 /* kernel32 - environment and system information. */
 KIMI_WINAPI w32_dword shim_GetEnvironmentVariableA(const char *name, char *buf, w32_dword cap);
 KIMI_WINAPI char *shim_GetEnvironmentStrings(void);
@@ -1343,7 +1396,6 @@ KIMI_WINAPI w32_bool shim_TlsSetValue(w32_dword idx, void *val);
 KIMI_WINAPI void *shim_SetUnhandledExceptionFilter(void *fn);
 KIMI_WINAPI w32_long shim_UnhandledExceptionFilter(void *info);
 KIMI_WINAPI void shim_RaiseException(w32_dword code, w32_dword flags, w32_dword nargs, const void *args);
-
 /* msvcrt - formatted output (fixed arity part). */
 KIMI_WINAPI int32_t shim_vprintf(const char *fmt, char *va);
 KIMI_WINAPI int32_t shim_vfprintf(w32_ptr stream, const char *fmt, char *va);
@@ -1356,7 +1408,6 @@ KIMI_WINAPI int32_t shim___stdio_common_vsprintf(uint64_t options, char *buf, w3
                                                  const char *fmt, void *locale, char *va);
 KIMI_WINAPI w32_ptr shim___acrt_iob_func(w32_dword idx);
 KIMI_WINAPI w32_ptr shim___iob_func(void);
-
 /* Variadic entry points: assembly stubs (kimi_stub_*) forwarding to these.
  * The stubs are defined in win32_printf.c as naked ms_abi trampolines that
  * spill rcx..r9 and tail-jump into the kimi_do_* implementations. */
@@ -1365,13 +1416,11 @@ int32_t kimi_do_fprintf(char *args);
 int32_t kimi_do_sprintf(char *args);
 int32_t kimi_do_snprintf(char *args);
 int32_t kimi_do__snprintf(char *args);
-
 void kimi_stub_printf(void);
 void kimi_stub_fprintf(void);
 void kimi_stub_sprintf(void);
 void kimi_stub_snprintf(void);
 void kimi_stub__snprintf(void);
-
 /* msvcrt - streams and files. */
 KIMI_WINAPI int32_t shim_puts(const char *s);
 KIMI_WINAPI int32_t shim_fputs(const char *s, w32_ptr stream);
@@ -1404,7 +1453,6 @@ KIMI_WINAPI int32_t shim_remove(const char *path);
 KIMI_WINAPI int32_t shim_rename(const char *from, const char *to);
 KIMI_WINAPI char *shim_tmpnam(char *buf);
 KIMI_WINAPI void shim_perror(const char *s);
-
 /* msvcrt - CRT startup and runtime. */
 KIMI_WINAPI int32_t shim___getmainargs(int32_t *argc, char ***argv, char ***envp,
                                        int32_t wildcard, void *startinfo);
@@ -1442,7 +1490,6 @@ KIMI_WINAPI int32_t shim__initialize_narrow_environment(void);
 KIMI_WINAPI int32_t shim__register_onexit_function(void *table, void *fn);
 KIMI_WINAPI int32_t shim__crt_atexit(void *fn);
 KIMI_WINAPI int32_t shim__crt_at_quick_exit(void *fn);
-
 /* msvcrt - heap, strings, time, misc. */
 KIMI_WINAPI void *shim_malloc(w32_size size);
 KIMI_WINAPI void *shim_calloc(w32_size count, w32_size size);
@@ -1463,7 +1510,6 @@ KIMI_WINAPI w32_intptr shim__beginthreadex(void *sa, w32_dword stack, void *star
 KIMI_WINAPI void shim__endthreadex(w32_dword code);
 KIMI_WINAPI w32_intptr shim__beginthread(void *start, w32_dword stack, void *arg);
 KIMI_WINAPI void shim__endthread(void);
-
 /* msvcrt - locale, locks, data symbols, string helpers. */
 extern int32_t kimi_w32_fmode;
 extern int32_t kimi_w32_commode;
@@ -1499,7 +1545,6 @@ KIMI_WINAPI int64_t shim__atoi64(const char *s);
 KIMI_WINAPI double shim_atof(const char *s);
 KIMI_WINAPI int32_t shim_toupper(int32_t ch);
 KIMI_WINAPI int32_t shim_tolower(int32_t ch);
-
 /* ws2 - Winsock 2 on top of the host's BSD sockets. */
 KIMI_WINAPI int32_t shim_ws2_WSAStartup(w32_word requested, void *data);
 KIMI_WINAPI int32_t shim_ws2_WSACleanup(void);
@@ -1551,7 +1596,6 @@ KIMI_WINAPI int32_t shim_ws2_WSAIoctl(w32_handle s, w32_dword code, void *inbuf,
                                       w32_dword inlen, void *outbuf, w32_dword outlen,
                                       w32_dword *bytes, void *ov, void *cb);
 KIMI_WINAPI w32_bool shim_ws2___WSAFDIsSet(w32_handle s, void *set);
-
 /* ---- waits, threads, locks (win32_sync.c) ---- */
 KIMI_WINAPI w32_dword shim_WaitForSingleObject(w32_handle h, w32_dword ms);
 KIMI_WINAPI w32_dword shim_WaitForSingleObjectEx(w32_handle h, w32_dword ms, w32_bool alertable);
@@ -1596,7 +1640,6 @@ KIMI_WINAPI w32_bool shim_Module32FirstW(w32_handle snap, void *entry);
 KIMI_WINAPI w32_bool shim_Module32NextW(w32_handle snap, void *entry);
 KIMI_WINAPI w32_bool shim_Process32FirstW(w32_handle snap, void *entry);
 KIMI_WINAPI w32_bool shim_Process32NextW(w32_handle snap, void *entry);
-
 /* ---- extended kernel32 (win32_kernel32_ext.c) ---- */
 KIMI_WINAPI void *shim_LocalAlloc(w32_dword flags, w32_size size);
 KIMI_WINAPI w32_bool shim_LocalFree(void *p);
@@ -1632,7 +1675,6 @@ KIMI_WINAPI void *shim_RtlVirtualUnwind(w32_dword handler_type, uint64_t image_b
                                         uint64_t *establisher_frame, void *context_pointers);
 KIMI_WINAPI void shim_RtlUnwindEx(void *target_frame, void *target_ip, void *exception_record,
                                   void *return_value, void *context_record, void *history_table);
-
 /* ---- UCRT breadth (win32_ucrt.c) ---- */
 KIMI_WINAPI w32_size shim_strspn(const char *s, const char *accept);
 KIMI_WINAPI w32_size shim_strcspn(const char *s, const char *reject);
@@ -1685,12 +1727,9 @@ KIMI_WINAPI void shim_qsort(void *base, w32_size n, w32_size width,
                             int (KIMI_WINAPI *cmp)(const void *, const void *));
 KIMI_WINAPI void *shim_bsearch(const void *key, const void *base, w32_size n, w32_size width,
                                int (KIMI_WINAPI *cmp)(const void *, const void *));
-
 /* ---- bcrypt ---- */
 KIMI_WINAPI int32_t shim_BCryptGenRandom(void *algorithm, uint8_t *buffer, uint32_t length,
                                          uint32_t flags);
-
-
 /* ---- CRT breadth (win32_crt_string.c / win32_crt_format.c) ---- */
 KIMI_WINAPI uint16_t *shim_wcschr(const uint16_t *s, int32_t ch);
 KIMI_WINAPI uint16_t *shim_wcsrchr(const uint16_t *s, int32_t ch);
@@ -1978,7 +2017,6 @@ KIMI_WINAPI w32_dword shim_LsaFreeMemory(void);
 KIMI_WINAPI w32_dword shim_LsaEnumerateAccountRights(void);
 KIMI_WINAPI w32_dword shim_LsaAddAccountRights(void);
 KIMI_WINAPI w32_dword shim_LsaRemoveAccountRights(void);
-
 /* ---- variadic CRT stubs (asm spill+custom formatter, see win32_printf.c) ---- */
 void kimi_stub_printf(void);
 void kimi_stub_fprintf(void);
@@ -1988,15 +2026,12 @@ void kimi_stub_sprintf_s(void);
 void kimi_stub_swprintf_s(void);
 void kimi_stub_fwprintf(void);
 void kimi_stub_wprintf(void);
-
 /* Implemented in win32_kernel32.c but never declared before. */
 KIMI_WINAPI w32_dword shim_GetModuleFileNameW(w32_handle mod, uint16_t *buf, w32_dword cap);
-
 /* ---- variadic wide printf stubs ---- */
 void kimi_stub_swprintf(void);
 void kimi_cxx_terminate(void);
 extern uint16_t *kimi_w32_wcmdln;
-
 /* ---- advapi32 / user32 / kernel32 ext4 (win32_advapi.c, win32_user32.c, win32_kernel_ext4.c) ---- */
 KIMI_WINAPI w32_dword shim_RegOpenKeyExW(w32_handle hkey, const uint16_t *sub, w32_dword options, w32_dword desired, w32_dword *result);
 KIMI_WINAPI w32_dword shim_RegOpenKeyExA(w32_handle hkey, const char *sub, w32_dword options, w32_dword desired, w32_dword *result);
@@ -2141,7 +2176,6 @@ KIMI_UNSUP_PROTOS(CryptGetHashParam, w32_bool)
 KIMI_UNSUP_PROTOS(if_nametoindex, w32_dword)
 KIMI_UNSUP_PROTOS(InitSecurityInterfaceW, void *)
 #undef KIMI_UNSUP_PROTOS
-
 /* ---- busybox-w32 compatibility surface (win32_compat_*.c) ---- */
 KIMI_WINAPI w32_handle shim_CreateConsoleScreenBuffer(w32_dword access, w32_dword share, const void *sa, w32_dword flags, const void *reserved);
 KIMI_WINAPI w32_handle shim_CreateNamedPipeA(const char *name, w32_dword openmode, w32_dword pipemode, w32_dword instances, w32_dword outbuf, w32_dword inbuf, w32_dword timeout, const void *sa);
@@ -2224,10 +2258,7 @@ KIMI_WINAPI int32_t shim_getnameinfo(const void *sa, int32_t salen, char *host, 
 KIMI_WINAPI int32_t shim_WSAAddressToStringA(const void *sa, w32_dword salen, const void *info, char *text, w32_dword *textlen);
 int32_t kimi_do_sscanf(char *args);
 void kimi_stub_sscanf(void);
-
-
 /* --------------------------------------------- kernel32 wave 2 (ext5) */
-
 KIMI_WINAPI w32_bool shim_SetCurrentDirectoryW(const uint16_t *path);
 KIMI_WINAPI w32_bool shim_SetEnvironmentVariableW(const uint16_t *name,
                                                   const uint16_t *value);
@@ -2302,7 +2333,6 @@ KIMI_WINAPI w32_bool shim_CreateProcessW(const uint16_t *app, uint16_t *cmdline,
 KIMI_WINAPI w32_bool shim_ProcessPrng(void *data, size_t len);
 KIMI_WINAPI w32_bool shim_GetUserProfileDirectoryW(w32_handle token,
                                                    uint16_t *buf, w32_dword *len);
-
 KIMI_WINAPI int32_t shim__lock_file(void *stream);
 KIMI_WINAPI int32_t shim__unlock_file(void *stream);
 KIMI_WINAPI int32_t shim_rand_s(w32_dword *out);
@@ -2325,12 +2355,78 @@ KIMI_WINAPI int32_t shim___stdio_common_vsprintf_s(uint64_t options, char *buf,
                                                    void *locale, char *va);
 KIMI_WINAPI int shim__stat64i32(const char *path, void *out);
 KIMI_WINAPI int shim__fstat64i32(int32_t fd, void *out);
-
 KIMI_WINAPI w32_handle shim_CreateSemaphoreA(void *attrs,
                                              w32_dword initial,
                                              w32_dword max,
                                              const char *name);
 KIMI_WINAPI w32_bool shim_VirtualLock(void *addr, size_t len);
 KIMI_WINAPI w32_bool shim_VirtualUnlock(void *addr, size_t len);
-
+/* corpus round: thread inspection, fibres, legacy lookups, _stat64, libm */
+KIMI_WINAPI w32_bool shim_GetHandleInformation(w32_handle h, w32_dword *flags);
+KIMI_WINAPI w32_bool shim_GetThreadContext(w32_handle h, void *context);
+KIMI_WINAPI w32_bool shim_SetThreadContext(w32_handle h, const void *context);
+KIMI_WINAPI w32_dword shim_GetThreadPriority(w32_handle h);
+KIMI_WINAPI w32_bool shim_SetThreadPriority(w32_handle h, w32_dword priority);
+KIMI_WINAPI w32_dword shim_SuspendThread(w32_handle h);
+KIMI_WINAPI w32_bool shim_SetProcessAffinityMask(w32_handle process, w32_ptr mask);
+KIMI_WINAPI void *shim_ConvertThreadToFiberEx(void *param, w32_dword flags);
+KIMI_WINAPI void *shim_CreateFiberEx(w32_ptr commit, w32_ptr reserve,
+                                     w32_dword flags, void *start, void *param);
+KIMI_WINAPI void shim_SwitchToFiber(void *fiber);
+KIMI_WINAPI w32_bool shim_ConvertFiberToThread(void);
+KIMI_WINAPI void shim_DeleteFiber(void *fiber);
+KIMI_WINAPI int shim__stat64(const char *path, void *buf);
+KIMI_WINAPI void *shim_ws2_gethostbyname(const char *name);
+KIMI_WINAPI void *shim_ws2_gethostbyaddr(const void *addr, int len, int type);
+KIMI_WINAPI void *shim_ws2_getservbyname(const char *name, const char *proto);
+KIMI_WINAPI void *shim_ws2_getservbyport(int port, const char *proto);
+KIMI_WINAPI double shim_math_acos(double x);
+KIMI_WINAPI double shim_math_acosh(double x);
+KIMI_WINAPI double shim_math_asin(double x);
+KIMI_WINAPI double shim_math_asinh(double x);
+KIMI_WINAPI double shim_math_atan(double x);
+KIMI_WINAPI double shim_math_atan2(double y, double x);
+KIMI_WINAPI double shim_math_atanh(double x);
+KIMI_WINAPI double shim_math_cbrt(double x);
+KIMI_WINAPI double shim_math_cos(double x);
+KIMI_WINAPI double shim_math_cosh(double x);
+KIMI_WINAPI double shim_math_erf(double x);
+KIMI_WINAPI double shim_math_erfc(double x);
+KIMI_WINAPI double shim_math_exp(double x);
+KIMI_WINAPI double shim_math_exp2(double x);
+KIMI_WINAPI double shim_math_expm1(double x);
+KIMI_WINAPI double shim_math_fdim(double x, double y);
+KIMI_WINAPI double shim_math_floor(double x);
+KIMI_WINAPI double shim_math_fma(double x, double y, double z);
+KIMI_WINAPI double shim_math_fmax(double x, double y);
+KIMI_WINAPI double shim_math_fmin(double x, double y);
+KIMI_WINAPI double shim_math_fmod(double x, double y);
+KIMI_WINAPI double shim_math_frexp(double x, int *e);
+KIMI_WINAPI double shim_math_hypot(double x, double y);
+KIMI_WINAPI double shim_math_log(double x);
+KIMI_WINAPI double shim_math_log10(double x);
+KIMI_WINAPI double shim_math_log1p(double x);
+KIMI_WINAPI double shim_math_log2(double x);
+KIMI_WINAPI double shim_math_logb(double x);
+KIMI_WINAPI double shim_math_modf(double x, double *ip);
+KIMI_WINAPI double shim_math_nearbyint(double x);
+KIMI_WINAPI double shim_math_nextafter(double x, double y);
+KIMI_WINAPI double shim_math_pow(double x, double y);
+KIMI_WINAPI double shim_math_remainder(double x, double y);
+KIMI_WINAPI double shim_math_round(double x);
+KIMI_WINAPI double shim_math_sin(double x);
+KIMI_WINAPI double shim_math_sinh(double x);
+KIMI_WINAPI double shim_math_sqrt(double x);
+KIMI_WINAPI double shim_math_tan(double x);
+KIMI_WINAPI double shim_math_tanh(double x);
+KIMI_WINAPI double shim_math_tgamma(double x);
+KIMI_WINAPI double shim_math__j0(double x);
+KIMI_WINAPI double shim_math__j1(double x);
+KIMI_WINAPI double shim_math__jn(int n, double x);
+KIMI_WINAPI double shim_math__y0(double x);
+KIMI_WINAPI double shim_math__y1(double x);
+KIMI_WINAPI double shim_math__yn(int n, double x);
+KIMI_WINAPI w32_bool shim_TerminateThread(w32_handle thread, w32_dword exit_code);
+KIMI_WINAPI int32_t shim__lseek(int32_t fd, int32_t off, int32_t whence);
+KIMI_WINAPI int32_t shim__kbhit(void);
 #endif /* KIMI_WIN32_SHIMS_H */

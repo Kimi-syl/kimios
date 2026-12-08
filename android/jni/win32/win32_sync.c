@@ -156,6 +156,8 @@ typedef struct kimi_object {
     uint32_t exit_code;
     void *start;
     void *param;
+    uint32_t priority;      /* SetThreadPriority bookkeeping */
+    uint32_t suspend_count; /* SuspendThread bookkeeping */
     uint8_t *teb;
 
     /* OBJ_EVENT */
@@ -338,6 +340,49 @@ int kimi_process_object_query(w32_handle h, int32_t *pid, w32_dword *exit_code,
     return found;
 }
 
+int kimi_thread_object_finish(w32_handle h, w32_dword exit_code)
+{
+    kimi_object *o = object_get(h);
+
+    if (!o || o->kind != OBJ_THREAD)
+        return 0;
+    o->exit_code = exit_code;
+    o->done = 1;
+    o->detached = 1; /* nobody owns the host thread's lifetime */
+    return 1;
+}
+int kimi_thread_object_priority(w32_handle h, w32_dword *out)
+{
+    kimi_object *o = object_get(h);
+
+    if (!o || o->kind != OBJ_THREAD)
+        return 0;
+    if (out)
+        *out = o->priority;
+    return 1;
+}
+
+int kimi_thread_object_set_priority(w32_handle h, w32_dword value)
+{
+    kimi_object *o = object_get(h);
+
+    if (!o || o->kind != OBJ_THREAD)
+        return 0;
+    o->priority = value;
+    return 1;
+}
+
+int kimi_thread_object_suspend(w32_handle h, w32_dword *previous)
+{
+    kimi_object *o = object_get(h);
+
+    if (!o || o->kind != OBJ_THREAD)
+        return 0;
+    if (previous)
+        *previous = o->suspend_count;
+    o->suspend_count++;
+    return 1;
+}
 w32_handle kimi_thread_object_done(w32_dword exit_code)
 {
     kimi_object *o;
@@ -1376,7 +1421,11 @@ KIMI_WINAPI w32_bool shim_DuplicateHandle(w32_handle src_process, w32_handle src
     if (!out || !kimi_ptr_ok(out, sizeof(w32_handle)))
         return fail(c, ERROR_INVALID_PARAMETER);
 
-    if ((w32_intptr)src == -10 || (w32_intptr)src == -11 || (w32_intptr)src == -12) {
+    if ((w32_intptr)src == -1 || (w32_intptr)src == -2 || (w32_intptr)src == -10 ||
+        (w32_intptr)src == -11 || (w32_intptr)src == -12) {
+        /* Current process/thread/std handles: the CRT duplicates the process
+         * handle during startup and treats failure as fatal.  Any of the
+         * pseudo-handle values are legal sources here. */
         dup = src;
     } else if (kimi_ptr_ok(f, sizeof(*f)) && f->magic == KIMI_FILE_MAGIC) {
         is_file = 1;
@@ -1405,7 +1454,9 @@ KIMI_WINAPI w32_bool shim_DuplicateHandle(w32_handle src_process, w32_handle src
         if (is_file) {
             if (--f->refs <= 0)
                 kimi_stream_close(c, f);
-        } else if ((w32_intptr)src != -10 && (w32_intptr)src != -11 && (w32_intptr)src != -12) {
+        } else if ((w32_intptr)src != -1 && (w32_intptr)src != -2 &&
+                   (w32_intptr)src != -10 && (w32_intptr)src != -11 &&
+                   (w32_intptr)src != -12) {
             kimi_handle_close(src);
         }
     }

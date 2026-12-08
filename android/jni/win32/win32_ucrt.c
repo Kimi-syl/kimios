@@ -1,4 +1,4 @@
-/* KimiOS Windows compatibility layer - UCRT breadth module.
+﻿/* KimiOS Windows compatibility layer - UCRT breadth module.
  *
  * The universal CRT ships a wider surface than the msvcrt shim: the secure
  * string family, the onexit-table startup protocol, low-level POSIX-style file
@@ -604,6 +604,22 @@ KIMI_WINAPI int32_t shim__close(int32_t fd)
     return 0;
 }
 
+KIMI_WINAPI int32_t shim__lseek(int32_t fd, int32_t off, int32_t whence)
+{
+    kimi_w32_ctx *c = kimi_ctx();
+    FILE *fp = fd_stream(c, fd);
+
+    if (!fp)
+        return -1;
+    if (fseeko(fp, (off_t)off, whence) != 0)
+        return -1;
+    return (int32_t)ftello(fp);
+}
+
+KIMI_WINAPI int32_t shim__kbhit(void)
+{
+    return 0; /* no console input queue in the shim; pollers just idle */
+}
 KIMI_WINAPI int64_t shim__lseeki64(int32_t fd, int64_t off, int32_t whence)
 {
     kimi_w32_ctx *c = kimi_ctx();
