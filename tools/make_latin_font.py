@@ -23,6 +23,12 @@ from PIL import ImageFont
 ALPHA_CAP = 1024 * 1024
 
 
+# Characters that have an advance but no ink. They must still get a glyph
+# record: the painter treats "no glyph" as "fall back to the CJK atlas" and then
+# to a visible `?`, so a dropped space renders every word as "a?word?like?this".
+BLANK = {0x20, 0xA0, 0x2002, 0x2003, 0x2009, 0x200A}
+
+
 def codepoints():
     cps = set()
     cps.update(range(0x20, 0x7F))        # ASCII
@@ -64,7 +70,9 @@ def main():
     cmap = []
     for cp in codepoints():
         adv, x0, y0, w, h, mask_bytes = render(chr(cp))
-        if w * h == 0 or (x0, y0, w, h, mask_bytes) == notdef:
+        if cp in BLANK:
+            w, h, x0, y0, mask_bytes = 0, 0, 0, 0, b""
+        elif w * h == 0 or (x0, y0, w, h, mask_bytes) == notdef:
             continue
         off = len(atlas)
         atlas.extend(mask_bytes)

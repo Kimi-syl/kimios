@@ -262,8 +262,8 @@ pub fn init_cjk() -> bool {
 // `tools/make_latin_font.py` from Arial and Consolas at the same 12 px em as the
 // CJK fallback, which lets the painter switch per style with no scaling maths.
 
-const SANS_BLOB_LEN: usize = 32062;
-const MONO_BLOB_LEN: usize = 29685;
+const SANS_BLOB_LEN: usize = 32110;
+const MONO_BLOB_LEN: usize = 29733;
 
 #[repr(align(16))]
 struct FamilyBlob<const N: usize>([u8; N]);

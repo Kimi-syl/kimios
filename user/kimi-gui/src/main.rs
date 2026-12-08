@@ -1182,6 +1182,27 @@ pub extern "C" fn kimi_test_font() -> u64 {
             }
         }
     }
+    // A space has no ink, so the generator has to emit it as an empty glyph on
+    // purpose. If it is absent every word gap paints the `?` placeholder, which
+    // is exactly what a missing glyph looks like in every web page on screen.
+    for font in [crate::font_store::page_font(), crate::theme::ui_font()] {
+        match font.glyph_for(0x20) {
+            None => fail |= 16384,
+            Some(g) => {
+                if g.w != 0 || g.h != 0 { fail |= 32768; }
+                // The advance must still be positive, or words would collide.
+                if g.advance == 0 { fail |= 65536; }
+            }
+        }
+    }
+    match crate::font_store::mono() {
+        None => fail |= 131072,
+        Some(m) => match m.glyph_for(0x20) {
+            None => fail |= 262144,
+            Some(g) if g.w != 0 || g.h != 0 => fail |= 524288,
+            Some(_) => {}
+        },
+    }
     fail
 }
 

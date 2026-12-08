@@ -721,6 +721,18 @@ impl Screen {
         // together ("KimiOS 0.1 is up to date" rendered as "KimiOS0lisuptodate").
         let mut pen_fp = x * em;
         for ch in text.chars() {
+            // A space never needs ink, and it must never pick up the `?` that
+            // marks a missing glyph: a font whose atlas happens to have no
+            // space record would then put `?` in every word gap. Keep the same
+            // floor `layout::char_px` uses so wrapping and painting agree.
+            if ch == ' ' {
+                let adv = match font.glyph_for(0x20) {
+                    Some(g) => (g.advance as i64).max(em / 4),
+                    None => em / 3,
+                };
+                pen_fp += adv * size;
+                continue;
+            }
             // Fall back to the bundled CJK atlas for codepoints the UI font has
             // no glyph for (Japanese Hub model names).
             let mut use_font = font;
