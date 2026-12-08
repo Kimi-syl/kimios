@@ -800,6 +800,37 @@ def main():
         write_rgba(name, exp)
         exact.append((name, size[0], size[1], exp))
 
+    # Palette and colour-cache coverage: few distinct colours make libwebp emit
+    # the palette transform; the same colours repeated in blocks make it use the
+    # colour cache. Both are exercised by decoding them back to back below.
+    def mk_pal(size, mode):
+        w, h = size
+        cols = [(230, 25, 75, 255), (60, 180, 75, 255), (255, 225, 25, 255),
+                (0, 130, 200, 255), (245, 130, 48, 255), (145, 30, 180, 255),
+                (70, 240, 240, 255), (240, 50, 230, 255)]
+        out = []
+        for y in range(h):
+            for x in range(w):
+                out.append(cols[((x // 3) * 3 + (y // 5)) % len(cols)])
+        im = Image.new("RGBA", size)
+        im.putdata(out)
+        return im
+
+    for (name, size) in (("lossless_pal.webp", (40, 32)),):
+        data = webp_case(name, size, "RGBA", mk_pal)
+        im2 = Image.open(io.BytesIO(data)).convert("RGBA")
+        exp = im2.tobytes()
+        write_rgba(name, exp)
+        exact.append((name, size[0], size[1], exp))
+
+    # RGBA noise makes libwebp enable the colour cache (cache_bits > 0), so this
+    # fixture exercises the cache reset between images.
+    data = webp_case("lossless_cache.webp", (64, 40), "RGBA", mk_webp)
+    im2 = Image.open(io.BytesIO(data)).convert("RGBA")
+    exp = im2.tobytes()
+    write_rgba("lossless_cache.webp", exp)
+    exact.append(("lossless_cache.webp", 64, 40, exp))
+
     webp_case("lossy.webp", (64, 48), "RGB", mk_webp, lossless=False,
               quality=75)
 

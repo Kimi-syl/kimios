@@ -315,6 +315,17 @@ fn expect_none(st: &mut Stats, store: &mut ImageStore, data: &[u8], what: &str) 
     st.ok(what);
 }
 
+/// Decode a file into its own pixel vector. Used to verify that the decoder's
+/// static tables (palette, colour cache) do not leak between images.
+fn decode_pixels(data: &[u8]) -> Option<(usize, usize, Vec<u32>)> {
+    let mut store = Box::new(ImageStore::new());
+    let key = decode(data, &mut store);
+    let img = store.get(key?)?;
+    let off = img.off as usize;
+    let n = img.px as usize;
+    Some((img.w as usize, img.h as usize, store.px[off..off + n].to_vec()))
+}
+
 fn run() -> bool {
     let mut st = Stats {
         pass: 0,
@@ -351,6 +362,25 @@ fn run() -> bool {
     println!("== real files ==");
     for c in expected::REAL {
         check_pixels(&mut st, c, &format!("{}", c.name));
+    }
+
+    println!("== webp state reuse ==");
+    let fdir = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/");
+    let pal = fs::read(format!("{}lossless_pal.webp", fdir)).unwrap_or_default();
+    let cache = fs::read(format!("{}lossless_cache.webp", fdir)).unwrap_or_default();
+    let first = decode_pixels(&pal);
+    let middle = decode_pixels(&cache);
+    let again = decode_pixels(&pal);
+    match (first, middle, again) {
+        (Some(a), Some(_), Some(b)) => st.expect(
+            a.0 == b.0 && a.1 == b.1 && a.2 == b.2,
+            "webp palette decode stable across another image",
+            "same file decoded differently after another lossless image",
+        ),
+        _ => st.bad(
+            "webp palette decode stable across another image",
+            "one of the three decodes failed",
+        ),
     }
 
     println!("== error handling ==");

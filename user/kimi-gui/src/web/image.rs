@@ -2713,16 +2713,6 @@ const VL_SYM_MAX: usize = 2400;
 /// Color cache entries.
 const VP8L_CACHE_MAX: usize = 2048;
 
-/// Debug tracing for the WebP decoder: only compiled into host builds, so the
-/// shipped no_std image never carries a print path.
-macro_rules! wtrace {
-    ($($arg:tt)*) => {
-        #[cfg(all(target_os = "windows", feature = "wtrace"))]
-        {
-            eprintln!($($arg)*);
-        }
-    };
-}
 
 /// LSB-first bit reader used by the VP8L bitstream.
 struct VBit<'a> {
@@ -2982,8 +2972,7 @@ fn vl_cache_put(cache: &mut [u32], bits: u32, color: u32) {
 
 /// Read one prefix code (simple or normal code length code).
 fn vl_read_code(b: &mut VBit, alphabet: usize, h: &mut VHuff) -> bool {
-    wtrace!("[webp]   code alphabet={} pos={}", alphabet, b.pos);
-    let simple = match b.bit() {
+        let simple = match b.bit() {
         Some(v) => v == 1,
         None => return false,
     };
@@ -3035,8 +3024,7 @@ fn vl_read_code(b: &mut VBit, alphabet: usize, h: &mut VHuff) -> bool {
         cl[CL_ORDER[i]] = v;
         i += 1;
     }
-    wtrace!("[webp]   cl ncl={} lens={:?} pos={}", ncl, &cl[..], b.pos);
-    let mut clh = VHUFF_NEW;
+        let mut clh = VHUFF_NEW;
     vh_build(&cl, &mut clh);
     if !clh.ok {
         return false;
@@ -3056,8 +3044,7 @@ fn vl_read_code(b: &mut VBit, alphabet: usize, h: &mut VHuff) -> bool {
     if max_symbol > alphabet || max_symbol > VL_SYM_MAX {
         return false;
     }
-    wtrace!("[webp]   max_symbol={} alphabet={} pos={}", max_symbol, alphabet, b.pos);
-    // `max_symbol` limits the number of code-length *symbols read* from the
+        // `max_symbol` limits the number of code-length *symbols read* from the
     // code-length code, not the number of lengths written into the table: a
     // repeat code (16/17/18) counts as one symbol even though it emits
     // several lengths. The reference decoder keeps reading until that budget
@@ -3076,27 +3063,23 @@ fn vl_read_code(b: &mut VBit, alphabet: usize, h: &mut VHuff) -> bool {
             None => return false,
         };
         let rep = if sym < 16 {
-            wtrace!("[webp] cl i={} sym={} pos={}", i, sym, b.pos);
-            if sym != 0 {
+                        if sym != 0 {
                 prev = sym as u8;
             }
             counts[i] = sym as u8;
             1usize
         } else if sym == 16 {
-            wtrace!("[webp] cl i={} sym=16 pos={}", i, b.pos);
-            match b.bits(2) {
+                        match b.bits(2) {
                 Some(v) => 3 + v as usize,
                 None => return false,
             }
         } else if sym == 17 {
-            wtrace!("[webp] cl i={} sym=17 pos={}", i, b.pos);
-            match b.bits(3) {
+                        match b.bits(3) {
                 Some(v) => 3 + v as usize,
                 None => return false,
             }
         } else {
-            wtrace!("[webp] cl i={} sym=18 pos={}", i, b.pos);
-            match b.bits(7) {
+                        match b.bits(7) {
                 Some(v) => 11 + v as usize,
                 None => return false,
             }
@@ -3109,8 +3092,7 @@ fn vl_read_code(b: &mut VBit, alphabet: usize, h: &mut VHuff) -> bool {
         // error in the reference decoder. A repeat of 16 before any explicit
         // length repeats the initial code length 8.
         if i + rep > total {
-            wtrace!("[webp] bad repeat i={} rep={} total={}", i, rep, total);
-            return false;
+                        return false;
         }
         let val = if sym == 16 { prev } else { 0 };
         let mut k = 0usize;
@@ -3121,14 +3103,12 @@ fn vl_read_code(b: &mut VBit, alphabet: usize, h: &mut VHuff) -> bool {
         i += rep;
     }
     vh_build(&counts[..alphabet.min(VL_SYM_MAX)], h);
-    wtrace!("[webp]   built ok={} pos={}", h.ok, b.pos);
-    h.ok
+        h.ok
 }
 
 /// Read the five prefix codes of one group.
 fn vl_read_group(b: &mut VBit, cache_bits: u32, g: &mut VGroup) -> bool {
-    wtrace!("[webp]   group start pos={} cache={}", b.pos, cache_bits);
-    let mut alph = 256 + 24;
+        let mut alph = 256 + 24;
     if cache_bits > 0 {
         alph += 1 << cache_bits;
     }
@@ -3171,9 +3151,7 @@ fn vl_data(
         0
     };
     let mut i = 0usize;
-    wtrace!("[webp] data n={} x={} cache={} groups={}", n, w, cache_bits, groups.len());
-    while i < n {
-        if i % 256 == 0 { wtrace!("[webp]   at {} pos={}", i, b.pos); }
+        while i < n {
         let mut gi = 0usize;
         if let Some((em, mw, pb)) = ent {
             let x = i % w;
@@ -3190,9 +3168,8 @@ fn vl_data(
         let g = &groups[gi];
         let sym = match vh_read(&g.g, b) {
             Some(v) => v as usize,
-            None => { wtrace!("[webp] data fail sym at i={} pos={}", i, b.pos); return false; }
+            None => { return false; }
         };
-        if i < 12 { wtrace!("[webp] p{} sym={} pos={}", i, sym, b.pos); }
         if sym < 256 {
             let r = match vh_read(&g.r, b) {
                 Some(v) => v as u32,
@@ -3213,22 +3190,19 @@ fn vl_data(
         } else if sym < 256 + 24 {
             let len = match vl_prefix(b, sym - 256) {
                 Some(v) => v,
-                None => { wtrace!("[webp] data fail prefix at i={} sym={} pos={}", i, sym, b.pos); return false; }
+                None => { return false; }
             };
             let dsym = match vh_read(&g.d, b) {
                 Some(v) => v as usize,
                 None => return false,
             };
-            let mut dist = match vl_distance(b, w, dsym) {
+            let dist = match vl_distance(b, w, dsym) {
                 Some(v) => v,
-                None => { wtrace!("[webp] data fail distance dsym={} pos={}", dsym, b.pos); return false; }
+                None => return false,
             };
-            if dist > i {
-                dist = i;
-            }
-            if i < 600 { wtrace!("[webp] len i={} len={} dsym={} dist={} pos={}", i, len, dsym, dist, b.pos); }
-            if dist == 0 || i + len > n {
-                wtrace!("[webp] data fail copy at i={} len={} dist={} n={}", i, len, dist, n);
+            // A backward reference may not reach further back than the pixels
+            // produced so far: libwebp treats that as a corrupt stream.
+            if dist == 0 || dist > i || i + len > n {
                 return false;
             }
             let mut k = 0usize;
@@ -3250,8 +3224,7 @@ fn vl_data(
             i += 1;
         }
     }
-    wtrace!("[webp] data done n={} pos={}", n, b.pos);
-    true
+        true
 }
 
 /// Decode a self-contained entropy-coded image (colour cache info, then data).
@@ -3266,11 +3239,9 @@ fn vl_decode_plain(b: &mut VBit, w: usize, h: usize, out: &mut [u32]) -> bool {
     };
     let mut g = VGROUP_NEW;
     if !vl_read_group(b, cache_bits, &mut g) {
-        wtrace!("[webp] main group failed pos={}", b.pos);
-        return false;
+                return false;
     }
-    wtrace!("[webp]   plain {}x{} group ok pos={}", w, h, b.pos);
-    let ok = vl_data(b, w, h, out, &[g], cache_bits, None);
+        let ok = vl_data(b, w, h, out, &[g], cache_bits, None);
     ok
 }
 
@@ -3542,6 +3513,16 @@ fn webp_decode(d: &[u8], store: &mut ImageStore) -> Option<u16> {
     if !dims_ok(w, h) {
         return None;
     }
+    // The colour cache is a cross-pixel table for this image only; a previous
+    // lossless decode must not leave entries behind for this one.
+    {
+        let cache = vl_cache();
+        let mut k = 0usize;
+        while k < cache.len() {
+            cache[k] = 0;
+            k += 1;
+        }
+    }
     let mut trs = [VTR_NEW; 8];
     let mut ntr = 0usize;
     let mut cw = w;
@@ -3555,8 +3536,7 @@ fn webp_decode(d: &[u8], store: &mut ImageStore) -> Option<u16> {
             return None;
         }
         let kind = b.bits(2)? as u8;
-        wtrace!("[webp] tr kind={} pos={} cw={} ch={}", kind, b.pos, cw, ch);
-        let mut tr = VTR_NEW;
+                let mut tr = VTR_NEW;
         tr.kind = kind;
         tr.cw = cw;
         tr.ch = ch;
@@ -3573,8 +3553,7 @@ fn webp_decode(d: &[u8], store: &mut ImageStore) -> Option<u16> {
                     return None;
                 }
                 if kind == 0 {
-                wtrace!("[webp] tr{} map decoded mw={} mh={} pos={}", kind, mw, mh, b.pos);
-                    let pred = vl_pred();
+                                    let pred = vl_pred();
                     let mut k = 0usize;
                     while k < mw * mh {
                         pred[k] = ((scr[k] >> 8) & 0xff) as u8;
@@ -3610,8 +3589,13 @@ fn webp_decode(d: &[u8], store: &mut ImageStore) -> Option<u16> {
                     pal[k] = prev;
                     k += 1;
                 }
-                let wbits = if n <= 2 {                wtrace!("[webp] palette n={} pos={}", n, b.pos);
-
+                // Entries past the palette count are not part of this stream.
+                // Clear them so a later image cannot pick up stale colours.
+                while k < pal.len() {
+                    pal[k] = 0;
+                    k += 1;
+                }
+                let wbits = if n <= 2 {
                     3
                 } else if n <= 4 {
                     2
@@ -3628,15 +3612,13 @@ fn webp_decode(d: &[u8], store: &mut ImageStore) -> Option<u16> {
         trs[ntr] = tr;
         ntr += 1;
     }
-    wtrace!("[webp] transforms done ntr={} pos={}", ntr, b.pos);
-    let cache_bits = match b.bit()? {
+        let cache_bits = match b.bit()? {
         0 => 0u32,
         _ => match b.bits(4)? {
             v if v >= 1 && v <= 11 => v,
             _ => return None,
         },
     };
-    wtrace!("[webp] hdr cache={} pos={}", cache_bits, b.pos);
     let mut ngroups = 1usize;
     let mut pb = 0u32;
     let mut mw = 0usize;
@@ -3648,8 +3630,7 @@ fn webp_decode(d: &[u8], store: &mut ImageStore) -> Option<u16> {
         if mw == 0 || mh == 0 || mw * mh > VP8L_MAP_MAX {
             return None;
         }
-        wtrace!("[webp] ent pb={} mw={} mh={} pos={}", pb, mw, mh, b.pos);
-        let scr = vl_scratch();
+                let scr = vl_scratch();
         if !vl_decode_plain(&mut b, mw, mh, &mut scr[..mw * mh]) {
             return None;
         }
@@ -3663,8 +3644,7 @@ fn webp_decode(d: &[u8], store: &mut ImageStore) -> Option<u16> {
             k += 1;
         }
         ngroups = maxg + 1;
-        wtrace!("[webp] entropy groups={} mw={} mh={} pos={}", ngroups, mw, mh, b.pos);
-        if ngroups > VP8L_GROUP_MAX {
+                if ngroups > VP8L_GROUP_MAX {
             return None;
         }
         let ent = vl_ent();
@@ -3675,8 +3655,7 @@ fn webp_decode(d: &[u8], store: &mut ImageStore) -> Option<u16> {
         }
         use_ent = true;
     }
-    wtrace!("[webp] after entropy pos={} ngroups={}", b.pos, ngroups);
-    let groups = vl_groups();
+        let groups = vl_groups();
     let mut gi = 0usize;
     while gi < ngroups {
         if !vl_read_group(&mut b, cache_bits, &mut groups[gi]) {
