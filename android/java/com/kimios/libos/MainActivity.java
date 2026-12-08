@@ -13,6 +13,9 @@ import android.view.Window;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
 
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+
 /**
  * Thin host for the native KimiOS library-OS. The whole GUI runs in Rust on a
  * native thread; this Activity just provides a Surface (ANativeWindow framebuffer),
@@ -22,6 +25,15 @@ public class MainActivity extends Activity
         implements SurfaceHolder.Callback, View.OnTouchListener {
 
     private KimiView view;
+
+    /**
+     * Counted down once the native library is initialised AND the GUI thread has
+     * been started.  Intent-driven work (win32/linux/guest runs) is dispatched from
+     * its own thread and must not talk to the guest layer before that point: a cold
+     * start (first launch after install) otherwise fails inside the guest process
+     * with CURLE_FAILED_INIT because the host-syscall bridge is not up yet.
+     */
+    private static final CountDownLatch KIMI_READY = new CountDownLatch(1);
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -86,6 +98,7 @@ public class MainActivity extends Activity
 
     private void maybeRunGuest(android.content.Intent intent) {
         if (intent == null) return;
+        awaitNativeReady();
         if (intent.getStringExtra("openapp") != null) {
             final int kind = Integer.parseInt(intent.getStringExtra("openapp"));
             new Thread(new Runnable() {
@@ -266,6 +279,7 @@ public class MainActivity extends Activity
     @Override public void surfaceCreated(SurfaceHolder holder) {
         KimiBridge.nativeSetSurface(holder.getSurface());
         KimiBridge.nativeStart();
+        KIMI_READY.countDown();
     }
     @Override public void surfaceChanged(SurfaceHolder holder, int format, int w, int h) {}
     @Override public void surfaceDestroyed(SurfaceHolder holder) {
@@ -289,6 +303,16 @@ public class MainActivity extends Activity
                 KimiBridge.nativeTouch(x, y, 0); break;
         }
         return true;
+    }
+
+    /** Wait for the native side to be ready before any guest process is started. */
+    private static void awaitNativeReady() {
+        try {
+            if (!KIMI_READY.await(15, TimeUnit.SECONDS))
+                android.util.Log.w("KimiOS-guest", "native ready wait timed out");
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     private static int clamp(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
