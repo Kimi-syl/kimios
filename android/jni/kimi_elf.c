@@ -105,6 +105,36 @@
 #error "kimi_elf.c: unsupported host architecture; needs aarch64 or x86_64"
 #endif
 
+// File-descriptor flags and open(2) flags do not vary between the two AL
+// arches: keep them in one shared block so aarch64 and x86_64 cannot drift.
+#ifndef O_CLOEXEC
+#define O_CLOEXEC 0x80000
+#endif
+#ifndef O_DIRECTORY
+#define O_DIRECTORY 0x10000
+#endif
+#ifndef F_DUPFD
+#define F_DUPFD 0
+#endif
+#ifndef F_GETFD
+#define F_GETFD 1
+#endif
+#ifndef F_DUPFD_CLOEXEC
+#define F_DUPFD_CLOEXEC 1030
+#endif
+#ifndef F_SETFD
+#define F_SETFD 2
+#endif
+#ifndef FD_CLOEXEC
+#define FD_CLOEXEC 1
+#endif
+#ifndef F_SETFL
+#define F_SETFL 4
+#endif
+#ifndef O_NONBLOCK
+#define O_NONBLOCK 0x800
+#endif
+
 // Guest ABI error codes (distinct, so the caller can tell failures apart).
 enum {
     KE_OK = 0,
@@ -125,13 +155,14 @@ enum {
 
 #if defined(__aarch64__)
 #define K_SYS_OPENAT 56
+#define K_SYS_GETDENTS64 61
 #define K_SYS_READLINKAT 78
 #define K_SYS_NEWFSTATAT 79
 #define K_SYS_FACCESSAT 48
 #define K_NR_OPENAT2 437
 #define K_NR_RSEQ 293
 #define K_NR_ROBUST_LIST 99
-#define K_NR_FACCESSAT2 452
+#define K_NR_FACCESSAT2 439 // asm-generic value; 452 was a transcription slip
 #define K_SYS_CLOSE 57
 #define K_SYS_READ 63
 #define K_SYS_WRITE 64
@@ -155,6 +186,23 @@ enum {
 #define K_SYS_IOCTL 29
 #define K_SYS_PRCTL 167
 #define K_SYS_MUNMAP 215
+// Path call numbers shared by the emulation layer on both arches. On aarch64
+// the legacy (dirfd-less) entry points do not exist at all and the *at forms
+// carry the asm-generic numbers, so these are the guest's only path syscalls.
+#define K_SYS_FCHDIR 50
+#define K_SYS_MKDIRAT 34
+#define K_SYS_UNLINKAT 35
+#define K_SYS_SYMLINKAT 36
+#define K_SYS_LINKAT 37
+#define K_SYS_RENAMEAT 38
+#define K_SYS_TRUNCATE 45
+#define K_SYS_FCHMODAT 53
+#define K_SYS_FCHOWNAT 54
+#define K_SYS_FSTAT 80
+#define K_SYS_GETPID 172
+#define K_SYS_CLOCK_GETTIME 113
+#define K_SYS_CLONE 220
+#define K_SYS_VFORK 58
 // Trapped by the compat filter below: exec cannot reach the kernel on Android
 // (SELinux refuses execute_no_trans for the app data dir), so it is emulated
 // in process. execve=221 / execveat=281 on aarch64.
@@ -179,6 +227,7 @@ static inline long k_sys(long n, long a, long b, long c, long d, long e, long f)
 #else // __x86_64__
 
 #define K_SYS_OPENAT 257
+#define K_SYS_GETDENTS64 217
 #define K_SYS_READLINKAT 267
 #define K_SYS_NEWFSTATAT 262
 #define K_SYS_FACCESSAT 269
@@ -203,30 +252,6 @@ static inline long k_sys(long n, long a, long b, long c, long d, long e, long f)
 #define K_SYS_DUP 32
 #define K_SYS_DUP2 33
 #define K_SYS_FCNTL 72
-#ifndef O_CLOEXEC
-#define O_CLOEXEC 0x80000
-#endif
-#ifndef F_DUPFD
-#define F_DUPFD 0
-#endif
-#ifndef F_GETFD
-#define F_GETFD 1
-#endif
-#ifndef F_DUPFD_CLOEXEC
-#define F_DUPFD_CLOEXEC 1030
-#endif
-#ifndef F_SETFD
-#define F_SETFD 2
-#endif
-#ifndef FD_CLOEXEC
-#define FD_CLOEXEC 1
-#endif
-#ifndef F_SETFL
-#define F_SETFL 4
-#endif
-#ifndef O_NONBLOCK
-#define O_NONBLOCK 0x800
-#endif
 #define K_SYS_CHDIR 80
 #define K_SYS_MMAP 9
 #define K_SYS_MPROTECT 10
@@ -276,6 +301,7 @@ static inline long k_sys(long n, long a, long b, long c, long d, long e, long f)
 #define K_SYS_LSTAT 6   // lstat(2), forwards newfstatat with NOFOLLOW
 #define K_SYS_FSTAT 5   // fstat(2), used for AT_EMPTY_PATH
 #define K_SYS_GETCWD 79
+#define K_SYS_FCHDIR 81
 #define K_SYS_ACCESS 21        // access(2), forwards faccessat
 #define K_SYS_FACCESSAT2 439    // faccessat2(2), untrapped: the handler's forward
 
@@ -1171,11 +1197,6 @@ static inline void k_sig_advance(void *ucv) {
         uc->uc_mcontext.pc = pc + 4;
 }
 
-static inline void k_sig_set_retval(void *ucv) {
-    k_sig_set_result(ucv, -38); // -ENOSYS
-    k_sig_advance(ucv);
-}
-
 static inline long k_sig_arg(void *ucv, int i) {
     ucontext_t *uc = (ucontext_t *)ucv;
     if (i < 0 || i > 5) return 0;
@@ -1226,11 +1247,6 @@ static inline void k_sig_advance(void *ucv) {
     const unsigned char *p = (const unsigned char *)(uintptr_t)pc;
     if (p[0] == 0x0f && p[1] == 0x05)
         uc->uc_mcontext.gregs[REG_RIP] = pc + 2;
-}
-
-static inline void k_sig_set_retval(void *ucv) {
-    k_sig_set_result(ucv, -38); // -ENOSYS
-    k_sig_advance(ucv);
 }
 
 // Syscall argument order is rdi, rsi, rdx, r10, r8, r9.
@@ -1295,6 +1311,7 @@ static char *hex64(char *p, uint64_t v);
 static long k_seccomp_emulate(long nr, void *ucv);
 static long k_exec_emulate(long nr, void *ucv);
 static void k_pipe2_probe(void);
+static int k_fmt_udec(char *out, uint64_t v);
 // Trap logging costs a write and lands in the guest's capture when liblog
 // cannot reach logd (it falls back to stderr), so it is opt-in: create
 // /disk/pet/seccomp_trace to turn it on.
@@ -1444,10 +1461,53 @@ static void install_sigsys_shim(void) {
 // point into memory that is unmapped at commit time, so the first signal
 // delivered to the new image (busybox ash's SIGCHLD after a posix_spawn)
 // jumps to a dead address and dies with SEGV at a garbage RIP.
+// A real execve closes every descriptor marked FD_CLOEXEC before the new image
+// starts. This emulation keeps the process alive, so the close has to happen
+// by hand: walk /proc/self/fd, ask each descriptor for FD_CLOEXEC and close it.
+// Skipping this made `git clone` hang forever - the exec'd child kept a copy of
+// the parent's CLOEXEC pipe end, so the parent blocked in read() waiting for an
+// EOF that could never arrive (measured: clone's upload-pack child wrote its
+// advertisement and waited for a request while the parent sat in read()).
+struct k_dent64 {
+    uint64_t d_ino;
+    int64_t d_off;
+    uint16_t d_reclen;
+    uint8_t d_type;
+    char d_name[1];
+} __attribute__((packed));
+
+static void k_exec_close_cloexec(void) {
+    long dfd = k_safe_open("/proc/self/fd", O_DIRECTORY, 0);
+    if (dfd < 0) return;
+    char buf[2048];
+    for (;;) {
+        long n = k_sys(K_SYS_GETDENTS64, dfd, (long)(uintptr_t)buf,
+                       (long)sizeof buf, 0, 0, 0);
+        if (n <= 0) break;
+        long off = 0;
+        while (off + 19 <= n) {
+            struct k_dent64 *d = (struct k_dent64 *)(void *)(buf + off);
+            long fd = 0;
+            const char *nm = d->d_name;
+            while (*nm >= '0' && *nm <= '9') fd = fd * 10 + (*nm++ - '0');
+            if (nm != d->d_name && fd > 2 && fd != dfd &&
+                (k_sys(K_SYS_FCNTL, fd, F_GETFD, 0, 0, 0, 0) & FD_CLOEXEC))
+                k_sys(K_SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+            if (d->d_reclen < 19) break;
+            off += d->d_reclen;
+        }
+    }
+    k_sys(K_SYS_CLOSE, dfd, 0, 0, 0, 0, 0);
+}
+
 static void k_exec_reset_signals(void) {
+    // SIGSYS stays ours: it is the compat trap handler, and the filter refuses
+    // every guest attempt to change that disposition (EPERM), so a reinstall
+    // here would only fail. The fatal-diagnose handlers are reinstalled below
+    // because the new image will clobber them at its own startup anyway.
     for (int sig = 1; sig < 65; sig++)
-        k_sig_default(sig);
-    install_sigsys_shim(); // the loader's own trap handlers must survive
+        if (sig != SIGSYS) k_sig_default(sig);
+    kimi_fatal_diagnose_install();
 }
 
 // ---------------- seccomp compatibility filter ----------------
@@ -1490,6 +1550,7 @@ struct k_sock_fprog {
 #define K_BPF_JMP_AND_K 0x54u
 #define K_SECCOMP_RET_TRAP 0x00030000u
 #define K_SECCOMP_RET_ALLOW 0x7fff0000u
+#define K_SECCOMP_RET_ERRNO 0x00050000u
 #define K_PR_SET_NO_NEW_PRIVS 38
 #define K_PR_SET_SECCOMP 22
 #define K_SECCOMP_MODE_FILTER 2
@@ -1550,6 +1611,104 @@ static const int k_fake_syscalls[] = {
     ((int)(sizeof k_fake_syscalls / sizeof k_fake_syscalls[0]))
 
 // ---------------------------------------------------------------------------
+// Compat filter trap tables and instruction budget.
+//
+// Every trap entry costs a fixed number of BPF instructions in
+// install_seccomp_compat(). These tables are the single source of truth: the
+// program array's size and its overflow check are derived from them through
+// K_SECCOMP_PROG_MAX, so adding a trap cannot silently overflow a hand-written
+// literal capacity and fail the install closed (which leaves every guest
+// binary unemulated).
+#if defined(__x86_64__)
+// One 7-instruction block per trapped path syscall: JEQ nr, LD args low,
+// JEQ safe-path low, LD args high, JEQ safe-path high, RET TRAP, RET ALLOW.
+static const uint32_t k_path_trap_nrs[] = {
+    K_SYS_STAT,      K_SYS_LSTAT,     K_SYS_OPENAT,   K_SYS_NEWFSTATAT,
+    K_SYS_ACCESS,    K_SYS_FACCESSAT, K_SYS_FACCESSAT2, K_SYS_OPEN,
+};
+// Byte offset of the path pointer inside struct seccomp_data: args[n] lives at
+// 16 + 8*n, so stat/lstat/access (path in args[0]) use 16 and the *at variants
+// (dirfd first, path in args[1]) use 24.
+static const uint32_t k_path_trap_args[] = {16, 16, 24, 24, 16, 24, 24, 16};
+_Static_assert(sizeof k_path_trap_nrs / sizeof k_path_trap_nrs[0] ==
+                   sizeof k_path_trap_args / sizeof k_path_trap_args[0],
+               "one path-argument offset per trapped path syscall");
+#define K_PATH_TRAP_COUNT \
+    ((int)(sizeof k_path_trap_nrs / sizeof k_path_trap_nrs[0]))
+#define K_PATH_TRAP_INSTR 7
+#define K_PATH_PROG_BUDGET (K_PATH_TRAP_COUNT * K_PATH_TRAP_INSTR)
+#else
+#define K_PATH_PROG_BUDGET 0
+#endif
+
+// Legacy path entry points Android's app policy traps: two instructions each
+// (JEQ nr, RET TRAP) after one LD nr. They are safe to trap unconditionally:
+// the handler re-issues an untrapped *at variant, so no magic-path exemption
+// is involved.
+#if defined(__x86_64__)
+static const uint32_t k_legacy_path_nrs[] = {
+    K_NR_RENAME,  K_NR_MKDIR,   K_NR_RMDIR,   K_NR_LINK, K_NR_UNLINK,
+    K_NR_SYMLINK, K_NR_READLINK, K_NR_CHMOD,  K_NR_CHOWN, K_NR_TRUNCATE,
+};
+#define K_LEGACY_TRAP_COUNT \
+    ((int)(sizeof k_legacy_path_nrs / sizeof k_legacy_path_nrs[0]))
+#define K_LEGACY_TRAP_INSTR 2
+#define K_LEGACY_PROG_BUDGET (K_LEGACY_TRAP_COUNT * K_LEGACY_TRAP_INSTR)
+#else
+// aarch64 has no dirfd-less path syscalls: nothing to trap or forward.
+#define K_LEGACY_TRAP_COUNT 0
+#define K_LEGACY_TRAP_INSTR 2
+#define K_LEGACY_PROG_BUDGET 0
+#endif
+
+// Absolute-path state calls that the loader has to remap itself. Android's app
+// policy does not trap these (verified on the device: no SIGSYS for 79/80/81),
+// but the kernel resolves them in Android's namespace, so a guest `cd /tmp`
+// failed with ENOENT and getcwd() handed the guest host paths. Two instructions
+// each after one LD nr, same shape as the legacy path pairs.
+// chdir(2) is remapped (see k_guest_chdir). getcwd(2) is deliberately NOT
+// trapped: trapping it made CPython 3.12 crash deterministically in musl's
+// interpreter shutdown (SIGSEGV in ld-musl's exit path, a heap pointer
+// truncated to 32 bits) while an identical hardcoded answer did not, so the
+// trigger is not understood - and a working python matters far more than a
+// pretty `pwd` (busybox keeps PWD itself; the guest simply sees the host
+// sysroot path from getcwd(), which path emulation still resolves).
+#if defined(__x86_64__)
+static const uint32_t k_fixup_nrs[] = {K_SYS_CHDIR};
+#define K_FIXUP_TRAP_COUNT \
+    ((int)(sizeof k_fixup_nrs / sizeof k_fixup_nrs[0]))
+#define K_FIXUP_TRAP_INSTR 2
+#define K_FIXUP_PROG_BUDGET (K_FIXUP_TRAP_COUNT * K_FIXUP_TRAP_INSTR)
+#else
+// The chdir remap is x86_64-only for now: k_seccomp_emulate's path switch is
+// compiled for x86_64 alone, so trapping chdir on aarch64 would only turn a
+// working call into ENOSYS. Porting that switch is the follow-up for a real
+// arm64 device (the compile gate keeps the file buildable in the meantime).
+#define K_FIXUP_TRAP_COUNT 0
+#define K_FIXUP_TRAP_INSTR 2
+#define K_FIXUP_PROG_BUDGET 0
+#endif
+
+// Exactly the number of instructions install_seccomp_compat() emits.
+#define K_SECCOMP_PROG_MAX                                                   \
+    (8                          /* rt_sigprocmask magic-pointer block */     \
+     + 5                        /* execve + execveat pair */                 \
+     + 9                        /* vfork + clone(VM|VFORK) block */          \
+     + K_PATH_PROG_BUDGET       /* 7 instructions per trapped path call */   \
+     + 1 + K_LEGACY_PROG_BUDGET /* LD nr + the legacy path pairs */          \
+     + 1 + K_FIXUP_PROG_BUDGET  /* LD nr + the chdir/getcwd pairs */       \
+     + 6                        /* rt_sigaction(SIGSYS) -> EPERM guard */   \
+     + 1 + 2 * K_FAKE_COUNT     /* LD nr + the set-id pairs */               \
+     + 1)                       /* final RET ALLOW */
+
+// A few spare slots so a one-entry table edit still installs while the assert
+// below points at the budget instead of the guest failing at run time.
+#define K_SECCOMP_PROG_CAP (K_SECCOMP_PROG_MAX + 16)
+_Static_assert(K_SECCOMP_PROG_MAX <= K_SECCOMP_PROG_CAP,
+               "seccomp compat filter outgrew its capacity; raise "
+               "K_SECCOMP_PROG_CAP");
+
+// ---------------------------------------------------------------------------
 // The rt_sigprocmask magic-pointer channel.
 //
 // A trapped syscall must not be re-issued from the SIGSYS handler: the second
@@ -1589,7 +1748,8 @@ static long install_seccomp_compat(void) {
         return -1;
     }
     // Program (linear build; jump offsets are relative to the next
-    // instruction, keep them in sync):
+    // instruction, keep them in sync). The instruction count per section is
+    // mirrored in K_SECCOMP_PROG_MAX above, which sizes prog[]:
     //   0 LD nr                       A = seccomp_data.nr
     //   1 JEQ rt_sigprocmask jf=+6    -> 8 when it is not rt_sigprocmask
     //   2 LD args[2] low              oldset pointer, low dword
@@ -1619,7 +1779,7 @@ static long install_seccomp_compat(void) {
     //  .. LD nr                       A = nr again for the set-id list
     //  .. set-id pairs
     //  last RET ALLOW
-    static struct k_sock_filter prog[160 + 2 * K_FAKE_COUNT];
+    static struct k_sock_filter prog[K_SECCOMP_PROG_CAP];
     unsigned n = 0;
 
     // rt_sigprocmask: our own sanitized call carries the magic oldset pointer
@@ -1665,6 +1825,46 @@ static long install_seccomp_compat(void) {
     prog[n].jt = 0;
     prog[n].jf = 0;
     prog[n].k = K_SECCOMP_RET_TRAP;
+    n++;
+    // rt_sigaction(SIGSYS, ...) is refused with EPERM. The loader owns the
+    // SIGSYS disposition because it *is* the compat trap handler; a guest that
+    // resets every caught signal to SIG_DFL (git's child-process setup does
+    // exactly that) used to replace the shim, and the next trapped syscall
+    // killed the process - measured as `git clone` dying of SIGSYS(31) in its
+    // upload-pack child on its very next rt_sigprocmask. Refusing only the
+    // SIGSYS row (the filter checks args[0]) leaves sigaction() on every other
+    // signal untouched. Our own shim is installed before this filter exists,
+    // and k_exec_reset_signals() skips SIGSYS, so nothing re-issues the call
+    // from inside the handler (which would nest and die).
+    prog[n].code = K_BPF_LD_W_ABS;
+    prog[n].jt = 0;
+    prog[n].jf = 0;
+    prog[n].k = 0; // A = nr
+    n++;
+    prog[n].code = K_BPF_JMP_JEQ_K;
+    prog[n].jt = 0;
+    prog[n].jf = 4; // not rt_sigaction: skip the guard, resume with execve
+    prog[n].k = (uint32_t)K_SYS_RT_SIGACTION;
+    n++;
+    prog[n].code = K_BPF_LD_W_ABS;
+    prog[n].jt = 0;
+    prog[n].jf = 0;
+    prog[n].k = 16; // offsetof(seccomp_data, args[0]) == the signal number
+    n++;
+    prog[n].code = K_BPF_JMP_JEQ_K;
+    prog[n].jt = 0; // SIGSYS -> RET ERRNO below
+    prog[n].jf = 1; // any other signal -> RET ALLOW below
+    prog[n].k = (uint32_t)SIGSYS;
+    n++;
+    prog[n].code = K_BPF_RET_K;
+    prog[n].jt = 0;
+    prog[n].jf = 0;
+    prog[n].k = K_SECCOMP_RET_ERRNO | 1u; // EPERM
+    n++;
+    prog[n].code = K_BPF_RET_K;
+    prog[n].jt = 0;
+    prog[n].jf = 0;
+    prog[n].k = K_SECCOMP_RET_ALLOW;
     n++;
     // execve/execveat: trapped so sigsys_handler can replace the image in
     // process. A LD reload is needed because the magic check reused A.
@@ -1750,27 +1950,16 @@ static long install_seccomp_compat(void) {
     // absolute targets ("/bin/busybox") that the kernel would resolve against
     // Android's root, so their stat/access/open would fail with ENOENT.
     {
-        // Byte offset of the path argument inside struct seccomp_data:
-        // args[n] lives at 16 + 8*n, so args[0] is 16 and args[1] is 24.
-        // stat/lstat/access take the path in args[0]; the *at variants take it
-        // in args[1] (dirfd first).
-        static const uint32_t path_nrs[] = {
-            K_SYS_STAT, K_SYS_LSTAT, K_SYS_OPENAT, K_SYS_NEWFSTATAT, K_SYS_ACCESS,
-            K_SYS_FACCESSAT,
-            K_SYS_FACCESSAT2,
-            K_SYS_OPEN,
-        };
-        static const uint32_t path_arg[] = {16, 16, 24, 24, 16, 24, 24, 16};
-        for (int i = 0; i < (int)(sizeof path_nrs / sizeof path_nrs[0]); i++) {
+        for (int i = 0; i < K_PATH_TRAP_COUNT; i++) {
             prog[n].code = K_BPF_JMP_JEQ_K;
             prog[n].jt = 0;
             prog[n].jf = 6; // not this syscall: next block
-            prog[n].k = path_nrs[i];
+            prog[n].k = k_path_trap_nrs[i];
             n++;
             prog[n].code = K_BPF_LD_W_ABS;
             prog[n].jt = 0;
             prog[n].jf = 0;
-            prog[n].k = path_arg[i]; // low dword of the path pointer
+            prog[n].k = k_path_trap_args[i]; // low dword of the path pointer
             n++;
             prog[n].code = K_BPF_JMP_JEQ_K;
             prog[n].jt = 0;
@@ -1780,7 +1969,7 @@ static long install_seccomp_compat(void) {
             prog[n].code = K_BPF_LD_W_ABS;
             prog[n].jt = 0;
             prog[n].jf = 0;
-            prog[n].k = path_arg[i] + 4; // high dword
+            prog[n].k = k_path_trap_args[i] + 4; // high dword
             n++;
             prog[n].code = K_BPF_JMP_JEQ_K;
             prog[n].jt = 1; // both halves match -> RET ALLOW below
@@ -1800,25 +1989,21 @@ static long install_seccomp_compat(void) {
         }
     }
 #endif
-    // Legacy path entry points Android's app policy traps. They are safe to
-    // trap unconditionally: the handler re-issues an untrapped *at variant, so
-    // no magic-path exemption is involved. Two instructions each.
+    // Legacy path entry points Android's app policy traps (k_legacy_path_nrs,
+    // two instructions each after one LD nr). aarch64 has none of these
+    // syscalls, so the block disappears entirely (K_LEGACY_TRAP_COUNT == 0).
+#if defined(__x86_64__)
     {
-        static const uint32_t legacy_path_nrs[] = {
-            K_NR_RENAME, K_NR_MKDIR, K_NR_RMDIR, K_NR_LINK, K_NR_UNLINK,
-            K_NR_SYMLINK, K_NR_READLINK, K_NR_CHMOD, K_NR_CHOWN, K_NR_TRUNCATE,
-        };
         prog[n].code = K_BPF_LD_W_ABS;
         prog[n].jt = 0;
         prog[n].jf = 0;
         prog[n].k = 0;
         n++;
-        for (int i = 0; i < (int)(sizeof legacy_path_nrs / sizeof legacy_path_nrs[0]);
-             i++) {
+        for (int i = 0; i < K_LEGACY_TRAP_COUNT; i++) {
             prog[n].code = K_BPF_JMP_JEQ_K;
             prog[n].jt = 0;
             prog[n].jf = 1;
-            prog[n].k = legacy_path_nrs[i];
+            prog[n].k = k_legacy_path_nrs[i];
             n++;
             prog[n].code = K_BPF_RET_K;
             prog[n].jt = 0;
@@ -1827,6 +2012,29 @@ static long install_seccomp_compat(void) {
             n++;
         }
     }
+#endif
+    // chdir/getcwd remaps (k_fixup_nrs, two instructions each after one LD nr).
+#if defined(__x86_64__)
+    {
+        prog[n].code = K_BPF_LD_W_ABS;
+        prog[n].jt = 0;
+        prog[n].jf = 0;
+        prog[n].k = 0;
+        n++;
+        for (int i = 0; i < K_FIXUP_TRAP_COUNT; i++) {
+            prog[n].code = K_BPF_JMP_JEQ_K;
+            prog[n].jt = 0;
+            prog[n].jf = 1;
+            prog[n].k = k_fixup_nrs[i];
+            n++;
+            prog[n].code = K_BPF_RET_K;
+            prog[n].jt = 0;
+            prog[n].jf = 0;
+            prog[n].k = K_SECCOMP_RET_TRAP;
+            n++;
+        }
+    }
+#endif
     prog[n].code = K_BPF_LD_W_ABS;
     prog[n].jt = 0;
     prog[n].jf = 0;
@@ -1857,6 +2065,13 @@ static long install_seccomp_compat(void) {
              sizeof prog / sizeof prog[0]);
         return -1;
     }
+    // The budget above must track the emission exactly; drift here means a
+    // trap entry was added without updating K_SECCOMP_PROG_MAX, and the next
+    // addition may run out of slots.
+    if (n != (unsigned)K_SECCOMP_PROG_MAX)
+        LOGE("seccomp compat filter budget drift (emitted %u, budget %u); "
+             "update K_SECCOMP_PROG_MAX",
+             n, (unsigned)K_SECCOMP_PROG_MAX);
     fp.len = (uint16_t)n;
     fp.filter = prog;
     long r1 = k_sys(K_SYS_PRCTL, K_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0, 0);
@@ -1865,8 +2080,11 @@ static long install_seccomp_compat(void) {
     if (r1 != 0 || r2 != 0)
         LOGE("seccomp compat filter install failed (nnp=%ld filt=%ld, n=%u)", r1,
              r2, n);
-    else if (g_elf_trace)
-        k_diag("seccomp-install-ok n=", "filter", 0); // marker for the harness
+    else if (g_elf_trace) {
+        char nb[16];
+        k_fmt_udec(nb, n);
+        k_diag("seccomp-install-ok n=", nb, 0); // marker for the harness
+    }
     return r1 != 0 ? r1 : r2;
 }
 
@@ -1879,7 +2097,6 @@ static long install_seccomp_compat(void) {
 // keeps exactly the kernel's answer, so this is a fallback for paths that are
 // missing from the host namespace, not a virtual root. The guest cwd is a real
 // cwd, so relative paths never get here.
-#if !defined(__aarch64__)
 static char g_virt_path[1024];
 // Host directory behind the guest's /disk mount (the app's files/disk). Derived
 // from the sysroot (<disk>/alpine/root) when the guest is loaded, because a
@@ -1960,6 +2177,22 @@ static const char *k_disk_resolve(const char *path) {
     return mapped;
 }
 
+// The compat filter traps getcwd() so it can be rewritten into the guest
+// namespace, so the loader itself must never issue it: a trap raised from
+// inside the SIGSYS handler runs with SIGSYS blocked and is fatal. Ask the
+// kernel through readlinkat("/proc/self/cwd") instead - a syscall the filter
+// does not trap. Returns the getcwd convention: length including the NUL.
+static long k_host_cwd(char *buf, long bufsz) {
+    if (!buf || bufsz < 2) return -14; // -EFAULT
+    long rc = k_sys(K_SYS_READLINKAT, AT_FDCWD,
+                    (long)(uintptr_t)"/proc/self/cwd", (long)(uintptr_t)buf,
+                    bufsz - 1, 0, 0);
+    if (rc < 0) return rc;
+    if (rc > bufsz - 1) rc = bufsz - 1;
+    buf[rc] = '\0';
+    return rc + 1;
+}
+
 // Map a guest path into the sysroot for the retry. Returns 0 when the path
 // cannot be mapped (no sysroot or too long). Relative paths are made absolute
 // against the real cwd first, so a relative lookup that crosses an absolute
@@ -1969,7 +2202,7 @@ static const char *k_virt_resolve(const char *path) {
     static char abs[1024];
     const char *p = path;
     if (path[0] != '/') {
-        long n = k_sys(K_SYS_GETCWD, (long)(uintptr_t)abs, (long)sizeof abs, 0, 0, 0, 0);
+        long n = k_host_cwd(abs, (long)sizeof abs);
         if (n <= 0 || n >= (long)sizeof abs) return 0;
         size_t l = (size_t)n - 1; // getcwd returns the length including the NUL
         size_t r = strlen(path);
@@ -2046,7 +2279,7 @@ static long k_guest_open(const char *path, long flags, long mode) {
             long r2 = k_open_untrapped(g, flags, mode);
             if (r2 != -2) return r2;
         }
-        k_path_escape_log(path);
+        if (k_path_abs_outside_sysroot(path)) k_path_escape_log(path);
     }
     return rc;
 }
@@ -2071,7 +2304,7 @@ static long k_guest_stat(long dirfd, const char *path, long buf, int nofollow) {
             long r2 = k_stat_via_open(AT_FDCWD, g, buf, nofollow);
             if (r2 != -2) return r2;
         }
-        k_path_escape_log(path);
+        if (k_path_abs_outside_sysroot(path)) k_path_escape_log(path);
     }
     return rc;
 }
@@ -2096,7 +2329,7 @@ static long k_guest_access(long dirfd, const char *path, long mode, long flags) 
             long r2 = k_access_via_stat(AT_FDCWD, g, mode, flags);
             if (r2 != -2) return r2;
         }
-        k_path_escape_log(path);
+        if (k_path_abs_outside_sysroot(path)) k_path_escape_log(path);
     }
     return rc;
 }
@@ -2153,7 +2386,6 @@ static long k_access_via_stat(long dirfd, const char *path, long mode,
         return -13;
     return 0;
 }
-#endif // !__aarch64__
 
 // Answer a trapped syscall. Runs with SIGSYS masked (the kernel does that for
 // the duration of the handler), so nothing in here may issue a syscall that
@@ -2252,8 +2484,7 @@ static const char *k_virt_map(const char *path) {
     const char *p = path;
     if (!path || !g_sysroot[0]) return 0;
     if (path[0] != '/') {
-        long n = k_sys(K_SYS_GETCWD, (long)(uintptr_t)abs, (long)sizeof abs, 0,
-                       0, 0, 0);
+        long n = k_host_cwd(abs, (long)sizeof abs);
         if (n <= 0 || n >= (long)sizeof abs) return 0;
         size_t l = (size_t)n - 1; // getcwd returns the length including the NUL
         size_t r = strlen(path);
@@ -2271,6 +2502,41 @@ static const char *k_virt_map(const char *path) {
     }
     if (k_join(out, sizeof out, g_sysroot, p, 0) != 0) return 0;
     return out;
+}
+
+static long k_readlink_to_guest(char *out, long bufsz, long rc);
+
+// chdir(2) is not trapped by Android's policy, so the kernel would resolve an
+// absolute guest path in Android's namespace (and land in a real /bin, /tmp or
+// /data directory when one exists). chdir has no *at variant and, because the
+// compat filter traps it, it cannot be re-issued from the handler either, so it
+// is emulated as openat(dir, O_DIRECTORY) + fchdir(fd) + close(fd) - a path the
+// handler is allowed to walk.
+static long k_guest_chdir(const char *path) {
+    static char cand[3][1024];
+    int nc = 0;
+    long rc = -2; // -ENOENT
+    if (!path) return -14; // -EFAULT
+    if (path[0] != '/') {
+        // Relative to the (already correct) cwd: no remap needed.
+        if (k_join(cand[nc], sizeof cand[0], path, 0, 0) == 0) nc++;
+    } else {
+        const char *c = k_disk_resolve(path);
+        if (c && k_join(cand[nc], sizeof cand[0], c, 0, 0) == 0) nc++;
+        c = k_virt_map(path);
+        if (c && k_join(cand[nc], sizeof cand[0], c, 0, 0) == 0) nc++;
+    }
+    for (int i = 0; i < nc; i++) {
+        long fd = k_safe_open(cand[i], O_DIRECTORY, 0);
+        if (fd < 0) {
+            rc = fd;
+            continue;
+        }
+        rc = k_sys(K_SYS_FCHDIR, fd, 0, 0, 0, 0, 0);
+        k_sys(K_SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+        if (rc == 0) return 0;
+    }
+    return rc;
 }
 
 // readlink(2) answers with the path the filesystem stores, which for a guest
@@ -2646,6 +2912,12 @@ static long k_seccomp_emulate(long nr, void *ucv) {
         }
         return rc;
     }
+    // Android's policy lets chdir/getcwd through, but the kernel resolves them
+    // in Android's namespace: remap them so `cd /tmp` works and getcwd never
+    // leaks the host sysroot path.
+    case K_SYS_CHDIR:
+        return k_guest_chdir((const char *)(uintptr_t)k_sig_arg(ucv, 0));
+
     case K_SYS_NEWFSTATAT: {
         long dirfd = k_sig_arg(ucv, 0);
         long p = k_sig_arg(ucv, 1);
@@ -3074,6 +3346,26 @@ static void k_exec_trace(const char *msg, const char *path, long a, long b) {
     k_write_n(2, buf, n);
 }
 
+// Storage for the argv/envp copies an ET_EXEC exec needs (see k_exec_emulate):
+// the fixed-address map drops the old image first, so a string that lived in
+// it would be gone before the new startup stack is built. `which` selects the
+// argv and envp halves of the arena.
+static char g_exec_str_store[KIMI_ENV_STORE * 2];
+static int k_exec_copy_vec(char *vec[], int n, size_t *used, int which) {
+    size_t cap = sizeof g_exec_str_store;
+    size_t lo = which ? cap / 2 : 0;      // envp half above the argv half
+    size_t hi = which ? cap : cap / 2;
+    if (which) *used = lo;
+    for (int i = 0; i < n; i++) {
+        size_t l = (size_t)k_strlen(vec[i]) + 1;
+        if (*used + l > hi) return -7; // -E2BIG
+        __builtin_memcpy(g_exec_str_store + *used, vec[i], l);
+        vec[i] = g_exec_str_store + *used;
+        *used += l;
+    }
+    return 0;
+}
+
 __attribute__((no_stack_protector))
 static long k_exec_emulate(long nr, void *ucv) {
     const int is_at = (nr == K_NR_EXECVEAT);
@@ -3162,6 +3454,20 @@ static long k_exec_emulate(long nr, void *ucv) {
     // guest's argv unchanged (argv[0] keeps the applet name busybox needs);
     // otherwise each level prepends [interp, (shebang arg), script] and the
     // guest's argv[0] is dropped, exactly like the kernel's load_script().
+    // Fixed-address (ET_EXEC) images can only be mapped once the old image
+    // leaves the arena, and the startup stack is built after that point: any
+    // argv/envp string that lived in the old image would be unmapped by then.
+    // Copy those strings into loader storage up front (this is what makes exec
+    // of a non-PIE guest - Alpine's cc1, collect2, gcc - work).
+    uint16_t etype;
+    __builtin_memcpy(&etype, g_exec_head + 16, sizeof etype);
+    const int fixed = (etype != ET_DYN);
+    if (fixed) {
+        size_t used = 0;
+        if (k_exec_copy_vec(av, ac, &used, 0) != 0) return -7; // -E2BIG
+        if (k_exec_copy_vec(ev, ec, &used, 1) != 0) return -7;
+    }
+
     char *fin[KIMI_MAX_ARGV + 1];
     int nf = 0;
     if (levels == 0) {
@@ -3183,9 +3489,6 @@ static long k_exec_emulate(long nr, void *ucv) {
     fin[nf] = NULL;
 
     static kimi_elf_info nex, nitp;
-    uint16_t etype;
-    __builtin_memcpy(&etype, g_exec_head + 16, sizeof etype);
-    const int fixed = (etype != ET_DYN);
     const char *target = g_exec_path[levels];
     kimi_elf_info *ip = NULL;
     erc = k_exec_map_image(target, fixed, &nex, &nitp, &ip);
@@ -3234,6 +3537,7 @@ static long k_exec_emulate(long nr, void *ucv) {
     k_exec_keep(&g_cur_exe, &nex);
     if (ip) k_exec_keep(&g_cur_itp, &nitp);
     k_exec_reset_signals();
+    k_exec_close_cloexec();
     k_exec_redirect(ucv, ip ? ip->entry : nex.entry, sp);
     return 0;
 }

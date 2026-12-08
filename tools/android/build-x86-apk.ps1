@@ -56,6 +56,14 @@ for ($i = 0; $i -lt 60; $i++) {
     }
 }
 
+# The guest ELF loader is the only way Alpine binaries run at all, and it must
+# keep building for BOTH arches: an x86_64-only loader makes the whole
+# compatibility layer emulator-only. Cheap fail-fast gate before the slow rust
+# build (two -c compiles, no link).
+Write-Host "[0/6] native arch gate (aarch64 + x86_64)"
+& (Join-Path $PSScriptRoot "check-native-arches.ps1") -Ndk "$sdk\ndk\26.1.10909125"
+if ($LASTEXITCODE -ne 0) { Write-Host "  native arch gate failed"; exit 1 }
+
 Write-Host "[1/6] rust staticlib (x86_64-linux-android)"
 $env:CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER = "$ndk\bin\x86_64-linux-android26-clang.cmd"
 Push-Location "$repo\user"
