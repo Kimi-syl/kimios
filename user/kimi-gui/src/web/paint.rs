@@ -370,7 +370,17 @@ pub fn draw(
             if phase == 1 && level_n > 1 && frag_z(dom, styles, frag.node) != zlevel {
                 continue;
             }
-            let st = styles.get(frag.node);
+            let st = if frag.kind == FragKind::Bg && frag.text.len > 0 && frag.text.off == 0 {
+                // Empty generated box (an icon square): paint the pseudo
+                // element's background, not the element's own style. layout.rs
+                // encodes 1 = `::before` / 2 = `::after` in `text.len`.
+                match super::css::gen_box(dom, styles, frag.node, frag.text.len.min(2) as u8) {
+                    Some(s) => s,
+                    None => continue,
+                }
+            } else {
+                styles.get(frag.node)
+            };
             // `fixed` boxes are laid out in viewport coordinates, so they must
             // ignore the scroll offset - and so must everything inside them,
             // because the whole subtree moves with the box. `sticky` boxes
@@ -532,7 +542,9 @@ pub fn draw(
                 }
             }
             FragKind::Text => {
-                let text = dom.text.str(frag.text);
+                // Generated content (`::before`/`::after`) may carry a
+                // pool-backed `Str`; `str_str` reads both kinds.
+                let text = super::css::str_str(dom, frag.text);
                 if text.is_empty() || frag.rect.w <= 0 {
                     continue;
                 }
@@ -573,7 +585,18 @@ pub fn draw(
                 let over = x + frag.rect.w as i64 > clip[2];
                 let mut ell = "";
                 let run = if over {
-                    if st.text_overflow != 0 && st.white == super::WhiteSpace::NoWrap {
+                    // `text-overflow: ellipsis` applies to a line that overflows
+                    // its container. `nowrap` and `pre` never wrap, so they
+                    // always qualify; a line clipped by an ancestor with
+                    // `overflow: hidden` does too, which covers a long
+                    // unbreakable word in a narrow block (item 2). A line that
+                    // merely reaches the page edge keeps the plain clip.
+                    let container_clip = clip[2] < content.right() as i64;
+                    if st.text_overflow != 0
+                        && (st.white == super::WhiteSpace::NoWrap
+                            || st.white == super::WhiteSpace::Pre
+                            || container_clip)
+                    {
                         // `text-overflow: ellipsis` - reserve the width of "..."
                         // and end the visible text with it (item 2). A run that
                         // is clipped vertically is handled by the cull above,

@@ -4606,7 +4606,9 @@ pub extern "C" fn kimi_test_frag_text(idx: u64, out: *mut u8, cap: usize) -> u64
     if i >= e.frags.count {
         return 0;
     }
-    let s = e.dom.bytes(e.frags.items[i].text);
+    // Generated-content fragments carry a pool-backed `Str`, so read the
+    // bytes the same way the painter does.
+    let s = css::grid_text(&e.dom, e.frags.items[i].text);
     let n = s.len().min(cap);
     // SAFETY: `out` has `cap` writable bytes and `n <= cap`.
     unsafe {

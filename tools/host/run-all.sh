@@ -145,6 +145,16 @@ if [ -f "$HERE/harness_browser_addr.c" ] && [ -f "$HERE/pages/forms_basic.html" 
     qemu-aarch64-static "$HOME/harness-out/browser_addr" "$HERE/pages/forms_basic.html" || fail=1
 fi
 
+# Fixed, sticky and clipped boxes: position:fixed leaves the flow, sticky
+# changes its offset with the scroll inside its containing block, and
+# overflow:auto/hidden scissor their children at the border box.
+if [ -f "$HERE/harness_fixed_sticky.c" ] && [ -f "$HERE/pages/fixed_sticky.html" ]; then
+    $CC -o "$HOME/harness-out/fixed_sticky" "$HERE/harness_fixed_sticky.c" "$STUB" "$LIB" \
+        -lpthread -lm -static || { echo "LINK FAILED: fixed_sticky"; fail=1; }
+    echo "--- fixed_sticky"
+    qemu-aarch64-static "$HOME/harness-out/fixed_sticky" "$HERE/pages/fixed_sticky.html" || fail=1
+fi
+
 # Virtual layout viewport: no meta lays out at 980 CSS px scaled to the
 # screen, width=device-width stays 1:1, an explicit width scales, and
 # initial-scale pins the zoom.

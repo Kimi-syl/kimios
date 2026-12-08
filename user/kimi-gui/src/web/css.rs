@@ -1793,6 +1793,41 @@ pub fn pseudo_style(
     pseudo_box(dom, sheet, parent, node, which, styles.window_w, styles.window_h)
 }
 
+/// Stylesheet the last cascade ran on.
+///
+/// Layout does not receive the sheet, so the cascade publishes it here and
+/// [`gen_box`] reads it back while placing `::before`/`::after` text. The
+/// engine owns the sheet for the whole page, and a new page publishes its own
+/// sheet before any layout runs, so the pointer never outlives its target.
+static mut GEN_SHEET: *const Sheet = core::ptr::null();
+
+/// The `::before` (`which == 1`) or `::after` (`which == 2`) box of `node`,
+/// for callers that do not hold the stylesheet (layout).
+///
+/// Returns `None` when the element generates no such box, when the box has no
+/// `content`, or when the cascade has not published a sheet yet.
+pub fn gen_box(dom: &Dom, styles: &Styles, node: u16, which: u8) -> Option<Style> {
+    if generated(node) == 0 {
+        return None;
+    }
+    let sheet = unsafe { GEN_SHEET };
+    if sheet.is_null() {
+        return None;
+    }
+    // SAFETY: published by `compute_ctx` from the sheet the engine owns; the
+    // GUI is single-threaded, so no other code changes it while layout runs.
+    pseudo_style(dom, unsafe { &*sheet }, styles, node, which)
+}
+
+/// UTF-8 view of a `Str` that may point into the DOM arena or into the
+/// compute-time text pool (generated content, `content: attr(...)`).
+///
+/// Fragments of generated content carry a pool-backed `Str`, which
+/// `Dom::bytes` cannot read; painters and probes go through this instead.
+pub fn str_str<'a>(dom: &'a Dom, s: Str) -> &'a str {
+    core::str::from_utf8(grid_text(dom, s)).unwrap_or("")
+}
+
 /// Same as [`pseudo_style`], but layered on an explicitly supplied element
 /// style. The cascade uses this while computing a node (before its own entry
 /// exists in `Styles`) for diagnostics.
@@ -1871,6 +1906,11 @@ fn pseudo_box(
     // means no box (the element simply has no generated child).
     let cidx = Prop::Content as usize;
     if !casc.has(cidx) {
+        return None;
+    }
+    // `content: none` means "no box". `content: ""` is declared too but creates
+    // an empty box, which layout paints as a background-only square (icons).
+    if matches!(casc.vals[cidx], Val::None) {
         return None;
     }
     casc.apply(Some(dom), &mut s, parent.font_size.max(1), vw, vh);
@@ -2141,6 +2181,12 @@ fn locator_cells(loc: &[u8]) -> (u8, u8) {
 pub fn compute_ctx(dom: &Dom, sheet: &Sheet, styles: &mut Styles, vw: i32, vh: i32) {
     let vw = vw.max(1);
     let vh = vh.max(1);
+    // Publish the sheet for `gen_box`, which layout uses to place the
+    // `::before`/`::after` text this pass decides about.
+    // SAFETY: single-threaded GUI; the sheet outlives the pass.
+    unsafe {
+        GEN_SHEET = sheet;
+    }
     // Publish the real content window: layout, paint and hit testing read it,
     // and every viewport-relative unit below resolves against it.
     styles.window_w = vw;

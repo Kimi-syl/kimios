@@ -20,6 +20,7 @@
 
 extern uint64_t kimi_test_render_page(uint64_t html, uint64_t len, uint64_t base,
                                       uint64_t out, uint64_t cap);
+extern uint64_t kimi_test_content_rect(uint64_t *out, uint64_t cap);
 extern uint64_t kimi_test_frag_boxes(uint64_t *out, unsigned long cap);
 extern int32_t kimi_test_node_by_id(const char *id, unsigned long idlen);
 extern unsigned long kimi_test_shadow_text(const char *id, unsigned long idlen,
@@ -39,9 +40,11 @@ void kimi_fs_root(const char *root) { (void)root; }
 
 #define W 480
 #define H 800
-/* Browser page content origin in the 480x800 logical framebuffer. */
-#define CX 20
-#define CY 196
+/* Browser page viewport origin in the 480x800 logical framebuffer. Resolved at
+ * run time from the app's own constants through kimi_test_content_rect, so a
+ * chrome edit cannot leave these checks sampling the old geometry. */
+static int CX = 20;
+static int CY = 156;
 
 static uint32_t fb[W * H];
 static uint64_t frags[4096];
@@ -207,6 +210,18 @@ int main(int argc, char **argv)
     }
     fclose(f);
     page[size] = 0;
+
+    {
+        uint64_t rect[4] = {0, 0, 0, 0};
+        if (kimi_test_content_rect(rect, sizeof rect) == 32) {
+            CX = (int)rect[0];
+            CY = (int)rect[1];
+            printf("[paint] viewport origin %d,%d\n", CX, CY);
+        } else {
+            printf("FAIL viewport probe returned no rect\n");
+            fails++;
+        }
+    }
 
     static const char base[] = "file:///disk/preview.html";
     memset(fb, 0, sizeof fb);

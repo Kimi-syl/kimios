@@ -162,7 +162,7 @@
 //!   falls back to block flow.
 
 use super::{
-    Align, Display, Dom, Frag, FragKind, FragList, ImageStore, Rect, Str, Style, Styles, Tag,
+    css, Align, Display, Dom, Frag, FragKind, FragList, ImageStore, Rect, Str, Style, Styles, Tag,
     WhiteSpace, CTL_BUTTON, CTL_CHECKBOX, CTL_CHECKED, CTL_HIDDEN, CTL_RADIO, CTL_RESET,
     CTL_SUBMIT, CTL_TEXTAREA, MAX_FRAGS, MAX_NODES, NIL,
 };
@@ -567,6 +567,31 @@ fn text_width_px(dom: &Dom, node: u16, start: u32, end: u32, size: i32) -> i32 {
     ((sum + 32) / 64) as i32
 }
 
+/// Width of a UTF-8 byte slice in CSS px, measured with the same per-glyph
+/// rounding as [`text_width_px`] but without going through the DOM arena.
+fn bytes_width_px(bytes: &[u8], size: i32) -> i32 {
+    let mut i = 0usize;
+    let mut sum: i64 = 0;
+    let mut guard = 0usize;
+    while i < bytes.len() && guard <= bytes.len() {
+        guard += 1;
+        let (ch, n) = decode_utf8(bytes, i);
+        sum = sum.saturating_add(adv_64(ch, size));
+        i += n.max(1);
+    }
+    ((sum + 32) / 64) as i32
+}
+
+/// Width of `start..end` inside a generated-content [`Str`].
+fn gen_width_px(dom: &Dom, base: Str, start: u32, end: u32, size: i32) -> i32 {
+    let len = end.saturating_sub(start).min(base.len);
+    let s = Str {
+        off: base.off.saturating_add(start),
+        len,
+    };
+    bytes_width_px(css::grid_text(dom, s), size)
+}
+
 /// Line box height for `st`: the default (no author `line-height`) is 1.33 em,
 /// which matches the ~1.3 em a browser's `line-height: normal` resolves to for
 /// a Latin font, and the box is never tighter than 1.3 em so ascenders,
@@ -918,6 +943,13 @@ struct Chunk {
     w: i32,
     lh: i32,
     img: bool,
+    /// Generated text (`::before`/`::after` content) this chunk belongs to;
+    /// `Str::EMPTY` for ordinary text taken from `node`.
+    text: Str,
+    /// Generated content box: 0 = ordinary chunk, 1 = `::before`, 2 = `::after`.
+    /// Such a chunk is an empty `content:""` box (an icon square) that paints
+    /// only its background and still advances the inline flow.
+    gen: u8,
 }
 
 impl Chunk {
@@ -929,6 +961,8 @@ impl Chunk {
         w: 0,
         lh: 0,
         img: false,
+        text: Str::EMPTY,
+        gen: 0,
     };
 }
 
@@ -943,8 +977,13 @@ struct Run {
     w: i32,
     lh: i32,
     img: bool,
+    /// Generated text this run belongs to; `Str::EMPTY` for node text.
+    text: Str,
     /// Only whitespace; trimmed when it ends up last on the line.
     space: bool,
+    /// Generated content box (icon square): 0 = ordinary, 1 = `::before`,
+    /// 2 = `::after`. `text.len` of the emitted `Bg` fragment repeats it.
+    gen: u8,
 }
 
 impl Run {
@@ -957,7 +996,9 @@ impl Run {
         w: 0,
         lh: 0,
         img: false,
+        text: Str::EMPTY,
         space: false,
+        gen: 0,
     };
 }
 
@@ -1454,6 +1495,13 @@ impl<'a> Flow<'a> {
             let c = self.word.chunks[i];
             if c.img {
                 w = w.saturating_add(c.w);
+            } else if c.gen != 0 {
+                // Empty generated box: its border box is the whole advance.
+                w = w.saturating_add(c.w);
+            } else if c.text.len > 0 {
+                // Generated text is measured against its pseudo box when the
+                // chunk is built; the element's own font size does not apply.
+                w = w.saturating_add(c.w);
             } else {
                 let st = self.styles.get(c.node);
                 let size = if st.font_size > 0 {
@@ -1482,8 +1530,12 @@ impl<'a> Flow<'a> {
             let c = self.word.chunks[i];
             if self.line.n < MAX_RUNS {
                 // Re-measure the run exactly (see `text_width_px`) so adjacent
-                // runs line up with the painter's fractional advances.
-                let w = if c.img {
+                // runs line up with the painter's fractional advances. A
+                // generated run is measured once against its pseudo box (the
+                // element's own style may size it differently) and kept.
+                let w = if c.img || c.gen != 0 {
+                    c.w
+                } else if c.text.len > 0 {
                     c.w
                 } else {
                     let st = self.styles.get(c.node);
@@ -1504,7 +1556,9 @@ impl<'a> Flow<'a> {
                     w,
                     lh: c.lh,
                     img: c.img,
+                    text: c.text,
                     space: false,
+                    gen: c.gen,
                 };
                 self.line.n += 1;
                 self.line.pen = self.line.pen.saturating_add(w);
@@ -1538,7 +1592,9 @@ impl<'a> Flow<'a> {
                 w,
                 lh,
                 img: false,
+                text: Str::EMPTY,
                 space: true,
+                gen: 0,
             };
             self.line.n += 1;
             self.line.pen = self.line.pen.saturating_add(w);
@@ -1584,6 +1640,74 @@ impl<'a> Flow<'a> {
         let mut first = true;
         while i < n && !self.full() {
             let r = self.line.runs[i];
+            if r.gen != 0 {
+                // Empty generated box (`content:""` + width/height): a
+                // background-only square centred on the line box. The painter
+                // recovers the pseudo style from the marker in `text.len`.
+                //
+                // `r.w` is the margin box (margins advance the flow); the
+                // painted fragment must be the border box, so strip the
+                // horizontal/vertical margins back out using the same
+                // proportions the CSS px had before scaling.
+                let mut bx = r.x.saturating_add(off);
+                let mut bw = r.w.max(0);
+                let mut box_h = r.lh.max(1);
+                let mut by = 0i32;
+                if let Some(g) = super::css::gen_box(self.dom, self.styles, r.node, r.gen) {
+                    let ml = g.margin.l.max(0) as i32;
+                    let mr = g.margin.r.max(0) as i32;
+                    let mt = g.margin.t.max(0) as i32;
+                    let mb = g.margin.b.max(0) as i32;
+                    let bl = g.border.l.max(0) as i32 + g.border.r.max(0) as i32;
+                    let bp = g.padding.l.max(0) as i32 + g.padding.r.max(0) as i32;
+                    let bt = g.border.t.max(0) as i32 + g.border.b.max(0) as i32;
+                    let bpt = g.padding.t.max(0) as i32 + g.padding.b.max(0) as i32;
+                    let css_w = (g.width as i32)
+                        .saturating_add(bl)
+                        .saturating_add(bp)
+                        .max(0);
+                    let css_h = (g.height as i32)
+                        .saturating_add(bt)
+                        .saturating_add(bpt)
+                        .max(0);
+                    let full_w = css_w.saturating_add(ml).saturating_add(mr).max(1);
+                    let full_h = css_h.saturating_add(mt).saturating_add(mb).max(1);
+                    bx = bx.saturating_add(
+                        (ml as i64).saturating_mul(bw as i64).saturating_div(full_w as i64)
+                            as i32,
+                    );
+                    let scaled_w = (css_w as i64)
+                        .saturating_mul(bw as i64)
+                        .saturating_div(full_w as i64) as i32;
+                    bw = scaled_w.max(0);
+                    if box_h > 0 {
+                        box_h = ((css_h as i64).saturating_mul(box_h as i64)
+                            .saturating_div(full_h as i64)) as i32;
+                        box_h = box_h.max(1);
+                    }
+                    by = (mt as i64).saturating_mul(r.lh as i64).saturating_div(full_h as i64)
+                        as i32;
+                }
+                self.push(Frag {
+                    rect: Rect {
+                        x: bx,
+                        y: y.saturating_add((h - box_h).max(0) / 2).saturating_add(by),
+                        w: bw,
+                        h: box_h,
+                    },
+                    kind: FragKind::Bg,
+                    node: r.node,
+                    text: Str {
+                        off: 0,
+                        len: r.gen as u32,
+                    },
+                    img: 0,
+                    line_start: first,
+                });
+                first = false;
+                i += 1;
+                continue;
+            }
             if r.img {
                 if self.dom.node(r.node).ctl != 0 {
                     // Form control: one Field frag, box width without the gap.
@@ -1640,7 +1764,14 @@ impl<'a> Flow<'a> {
             let mut j = i + 1;
             while j < n {
                 let q = self.line.runs[j];
-                if q.img || q.node != r.node || q.bg != r.bg || q.start != end_off {
+                if q.img
+                    || q.gen != 0
+                    || q.node != r.node
+                    || q.bg != r.bg
+                    || q.text.off != r.text.off
+                    || q.text.len != r.text.len
+                    || q.start != end_off
+                {
                     break;
                 }
                 end_off = q.end;
@@ -1682,7 +1813,13 @@ impl<'a> Flow<'a> {
                     line_start: false,
                 });
             }
-            let base = self.dom.node(r.node).text;
+            // Generated content (`::before`/`::after`) keeps its own text; ordinary
+            // runs slice the node's text at the recorded offsets.
+            let base = if r.text.len > 0 {
+                r.text
+            } else {
+                self.dom.node(r.node).text
+            };
             let text = Str {
                 off: base.off.saturating_add(r.start),
                 len: end_off.saturating_sub(r.start),
@@ -1930,7 +2067,12 @@ impl<'a> Flow<'a> {
         if self.word.n > 0 {
             let i = self.word.n - 1;
             let c = &mut self.word.chunks[i];
-            if !c.img && c.node == node && c.bg == bg && c.end == start {
+            if !c.img
+                && c.text.len == 0
+                && c.node == node
+                && c.bg == bg
+                && c.end == start
+            {
                 c.end = end;
                 c.w = c.w.saturating_add(adv);
                 if lh > c.lh {
@@ -1952,6 +2094,8 @@ impl<'a> Flow<'a> {
                 w: adv,
                 lh,
                 img: false,
+                text: Str::EMPTY,
+                gen: 0,
             };
             self.word.n += 1;
         }
@@ -1988,6 +2132,8 @@ impl<'a> Flow<'a> {
             w: iw,
             lh: ih.max(1),
             img: true,
+            text: Str::EMPTY,
+            gen: 0,
         };
         self.word.n = 1;
         self.commit_word();
@@ -2019,6 +2165,8 @@ impl<'a> Flow<'a> {
             w: run_w,
             lh: h,
             img: true,
+            text: Str::EMPTY,
+            gen: 0,
         };
         self.word.n = 1;
         self.commit_word();
@@ -2274,6 +2422,8 @@ fn feed_inline(flow: &mut Flow, node: u16, depth: u8, icb_w: i32, cb_h: i32) {
     if cap > 0 && (outer_cap <= 0 || cap < outer_cap) {
         flow.cap = cap;
     }
+    // Generated content opens the element's inline content.
+    feed_gen(flow, node, 1);
     let mut c = n.first;
     let mut guard = 0usize;
     while c != NIL && guard < MAX_ITER && !flow.full() {
@@ -2286,6 +2436,149 @@ fn feed_inline(flow: &mut Flow, node: u16, depth: u8, icb_w: i32, cb_h: i32) {
         c = next;
     }
     flow.cap = outer_cap;
+    // The element's `::after` box closes its inline content.
+    feed_gen(flow, node, 2);
+}
+
+/// Feed the generated content of `node`'s `::before` (`which == 1`) or
+/// `::after` (`which == 2`) box into the inline flow.
+///
+/// The content is laid out as inline text of the element: each whitespace-free
+/// token is one unbreakable word and the gaps between tokens advance like a
+/// collapsed space, which is what the painter's line frags expect. Block-level
+/// pseudo boxes (`display: block`, icon boxes with an empty `content`) are not
+/// modelled yet; see the module notes.
+fn feed_gen(flow: &mut Flow, node: u16, which: u8) {
+    if flow.full() || node == NIL || (node as usize) >= flow.dom.count {
+        return;
+    }
+    let gs = match css::gen_box(flow.dom, flow.styles, node, which) {
+        Some(s) => s,
+        None => return,
+    };
+    if gs.content.len == 0 {
+        // `content:""` still creates a box. When it has a size the box advances
+        // the inline flow and paints its background (icon squares, decorative
+        // bullets drawn as boxes); with no size it collapses to nothing.
+        let (bw, bh) = gen_box_size(&gs);
+        if bw > 0 && bh > 0 {
+            let here = inline_box(flow.dom, flow.styles, node);
+            if flow.word.n < MAX_CHUNKS {
+                flow.word.chunks[flow.word.n] = Chunk {
+                    node,
+                    bg: NIL,
+                    start: 0,
+                    end: 0,
+                    w: bw,
+                    lh: bh,
+                    img: false,
+                    text: Str::EMPTY,
+                    gen: which,
+                };
+                flow.word.n += 1;
+            }
+            flow.word.w = flow.word.w.saturating_add(bw);
+            if bh > flow.word.lh {
+                flow.word.lh = bh;
+            }
+            // One box is one word: it never breaks internally.
+            flow.commit_word();
+            flow.last_box = here;
+            flow.word_box = here;
+        }
+        return;
+    }
+    let content = gs.content;
+    let size = if gs.font_size > 0 {
+        gs.font_size as i32
+    } else {
+        16
+    };
+    let lh = line_h(&gs);
+    let st = flow.styles.get(node);
+    let bytes = css::grid_text(flow.dom, content);
+    let here = inline_box(flow.dom, flow.styles, node);
+    let mut i = 0usize;
+    let mut guard = 0usize;
+    while i < bytes.len() && guard < MAX_ITER && !flow.full() {
+        guard += 1;
+        if is_gen_space(bytes[i]) {
+            // Collapse a run of generated spaces to one advance; leading
+            // space stays invisible.
+            i += 1;
+            while i < bytes.len() && is_gen_space(bytes[i]) {
+                i += 1;
+            }
+            if flow.line.any || flow.word.n > 0 {
+                flow.commit_word();
+                if !flow.line.last_space {
+                    flow.push_space(node, 0, 0, char_px(' ', size), lh);
+                    flow.line.last_space = true;
+                    flow.last_ch = ' ';
+                }
+            }
+            continue;
+        }
+        let s = i;
+        while i < bytes.len() && !is_gen_space(bytes[i]) {
+            i += 1;
+        }
+        let w = gen_width_px(flow.dom, content, s as u32, i as u32, size);
+        if flow.word.n == 0 {
+            flow.word.wrap = st.white != WhiteSpace::NoWrap;
+            flow.word.w = 0;
+            flow.word.lh = 0;
+        }
+        if flow.word.n < MAX_CHUNKS {
+            flow.word.chunks[flow.word.n] = Chunk {
+                node,
+                bg: NIL,
+                start: s as u32,
+                end: i as u32,
+                w,
+                lh,
+                img: false,
+                text: content,
+                gen: 0,
+            };
+            flow.word.n += 1;
+        }
+        flow.word.w = flow.word.w.saturating_add(w);
+        if lh > flow.word.lh {
+            flow.word.lh = lh;
+        }
+        // One generated token never breaks internally: commit it as a word.
+        flow.commit_word();
+        let (last, _) = decode_utf8(&bytes[s..i], 0);
+        flow.last_ch = last;
+        flow.last_box = here;
+        flow.word_box = here;
+    }
+}
+
+/// Whitespace inside generated content: ASCII space, tab, newline and CR.
+fn is_gen_space(b: u8) -> bool {
+    b == b' ' || b == b'\t' || b == b'\n' || b == b'\r'
+}
+
+/// Margin box of an empty-content generated box: the declared width/height plus
+/// padding, border and margin. Percentages are ignored (v1), like block widths.
+fn gen_box_size(gs: &Style) -> (i32, i32) {
+    let bw = (gs.width as i32)
+        .saturating_add(gs.padding.l as i32)
+        .saturating_add(gs.padding.r as i32)
+        .saturating_add(gs.border.l as i32)
+        .saturating_add(gs.border.r as i32)
+        .saturating_add(gs.margin.l as i32)
+        .saturating_add(gs.margin.r as i32);
+    let bh = (gs.height as i32)
+        .saturating_add(gs.padding.t as i32)
+        .saturating_add(gs.padding.b as i32)
+        .saturating_add(gs.border.t as i32)
+        .saturating_add(gs.border.b as i32)
+        .saturating_add(gs.margin.t as i32)
+        .saturating_add(gs.margin.b as i32);
+    (bw.max(0), bh.max(0))
 }
 
 impl<'a> Flow<'a> {
@@ -2515,6 +2808,8 @@ fn layout_children(
     flow.float_w = flt.w;
     flow.float_bottom = flt.bottom;
     flow.begin_line();
+    // Generated content opens the box, before any child box is placed.
+    feed_gen(&mut flow, parent, 1);
     // A flex row (`display: flex` with the row direction) packs its direct
     // children as inline-level boxes on one line. When they all fit,
     // `justify-content` shifts the packed row: 1 centres it, 2 pushes it to the
@@ -3083,6 +3378,8 @@ fn layout_children(
             pst.align_items,
         );
     }
+    // Generated content closes the box, after the last child fragment.
+    feed_gen(&mut flow, parent, 2);
     flow.finish(line_h(&pst), parent);
     let flow_y = flow.y;
     drop(flow);
