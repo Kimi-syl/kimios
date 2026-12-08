@@ -174,6 +174,15 @@ if [ -f "$HERE/harness_xform.c" ]; then
     qemu-aarch64-static "$HOME/harness-out/xform" || fail=1
 fi
 
+# UI atlas ladder: the 24 px title face plus the 48 px display face, and the
+# picker must resolve 48 px digits to the display face instead of upscaling.
+if [ -f "$HERE/harness_ui48.c" ]; then
+    $CC -o "$HOME/harness-out/ui48" "$HERE/harness_ui48.c" "$FS" "$STUB" "$LIB" \
+        -lpthread -lm -static || { echo "LINK FAILED: ui48"; fail=1; }
+    echo "--- ui48"
+    qemu-aarch64-static "$HOME/harness-out/ui48" || fail=1
+fi
+
 # JS DOM and events: scripts query, create and mutate elements, and an onclick
 # handler runs through Engine::dispatch_click. Needs the FS bridge because the
 # page is loaded through the real engine.

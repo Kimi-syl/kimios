@@ -29,16 +29,31 @@ fn advance_units(font: &Font, ch: char, glyph: &font_data::Glyph) -> i64 {
 /// text stays on the 12 px atlas it was tuned for.
 const BIG_EM: i64 = 20;
 
-/// Resolve one character to the face and glyph that draw (or measure) it. At
-/// `BIG_EM` and above the 24 px atlas wins when it has the glyph, so a title is
-/// rasterised at (nearly) its drawn size instead of being upscaled from 12 px;
-/// below that, and for uncovered codepoints, the caller's face is used, then the
-/// bundled CJK fallback.
+/// Em size at which text switches to the 48 px display atlas (lock-screen and
+/// Home-header clocks at scale 4-5). Below this the 24 px atlas is still the
+/// closer fit: upscaling it to a 44 px clock would only put the uneven stems
+/// back, which is why the boundary sits at 4x the 11 px scale.
+const DISPLAY_EM: i64 = 44;
+
+/// Resolve one character to the face and glyph that draw (or measure) it.
+///
+/// Pick the face closest to the requested size, in this order: the 48 px
+/// display atlas at `DISPLAY_EM` and above, the 24 px title atlas at `BIG_EM`
+/// and above, the caller's face, and finally the bundled CJK fallback. A face
+/// narrower than the request still wins when it has the glyph: it is the least
+/// upscaled one, and every caller rescales advances by the em ratio.
 pub(crate) fn resolve_glyph<'a>(
     ch: char,
     size: i64,
     base: &'a Font,
 ) -> Option<(&'a Font, &'a font_data::Glyph)> {
+    if size >= DISPLAY_EM {
+        if let Some(display) = crate::font_store::ui48() {
+            if let Some(g) = display.glyph_for(ch as u32) {
+                return Some((display, g));
+            }
+        }
+    }
     if size >= BIG_EM {
         if let Some(big) = crate::font_store::ui24() {
             if let Some(g) = big.glyph_for(ch as u32) {
@@ -989,11 +1004,13 @@ fn lerp_color(top: u32, bottom: u32, t: u32) -> u32 {
     (mix(16) << 16) | (mix(8) << 8) | mix(0)
 }
 
-/// Harness check for the 24 px title atlas. One bit per check:
-/// 0 the atlas loaded, 1 'A' present, 2 'g' present, 3 '%' present,
-/// 4 U+2014 em dash present, 5 `Glyph` is 16 bytes, 6 "Market" measures wider
-/// at 24 px than at 12 px, 7 the 24 px 'M' has ink in its first atlas row.
-/// Returns 0 when the atlas did not attach, so a missing blob fails loudly.
+/// Harness check for the 24 px title atlas and the 48 px display atlas. One bit
+/// per check: 0 the title atlas loaded, 1 'A' present, 2 'g' present, 3 '%'
+/// present, 4 U+2014 em dash present, 5 `Glyph` is 16 bytes, 6 "Market" measures
+/// wider at 24 px than at 12 px, 7 the 24 px 'M' has ink in its first atlas row,
+/// 16 the 48 px atlas fails to load, 32 digit '8' at 48 px does not resolve to a
+/// 48 px glyph (either bit means a broken display atlas).
+/// Returns 0 when the title atlas did not attach, so a missing blob fails loudly.
 #[no_mangle]
 pub extern "C" fn kimi_test_font_big() -> u64 {
     let Some(big) = crate::font_store::ui24() else {
@@ -1034,6 +1051,19 @@ pub extern "C" fn kimi_test_font_big() -> u64 {
                 bits |= 1 << 7;
             }
         }
+    }
+    // The display atlas is part of the same picker ladder, so the probe checks
+    // both ends of it: the blob must load and 48 px digits must come from it
+    // (not from an upscaled 24 px glyph).
+    if crate::font_store::ui48().is_none() {
+        bits |= 1 << 16;
+    }
+    if let Some(g) = resolve_glyph('8', 48, crate::theme::ui_font()) {
+        if g.0.em != 48 {
+            bits |= 1 << 32;
+        }
+    } else {
+        bits |= 1 << 32;
     }
     bits
 }

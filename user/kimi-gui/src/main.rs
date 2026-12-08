@@ -873,6 +873,8 @@ fn gui_run() -> ! {
     let _ = font_store::init_cjk();
     let _ = font_store::init_families();
     let _ = font_store::init_ui24();
+    // The lock-screen and header clocks draw at 44-55 px from the 48 px atlas.
+    let _ = font_store::init_ui48();
     // One-shot atlas report: tells a bad bundled atlas (missing/box glyphs) apart
     // from a bad draw path on a device, where there is no debugger.
     font_store::diag(

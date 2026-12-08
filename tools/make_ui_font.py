@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""Generate a 24 px UI title atlas (.kfont v3) for KimiOS.
+"""Generate a UI title atlas (.kfont v3) for KimiOS.
 
 The main UI atlas is rasterised at 12 px and the renderer scales it up, so every
 title at scale 2-5 is a blown-up bitmap with uneven stems. This atlas rasterises
 the same Latin/punctuation set at 24 px so titles can be drawn at (nearly) 1:1.
+A `--size 48` run writes the display atlas (`ui48.kfont`) for the lock-screen
+and header clocks, with a narrower coverage: the clock needs digits, `:` and the
+usual ASCII letters, not the whole Latin-1 range.
 
 Format is identical to `tools/make_cjk_font.py` (KFONT003): the writer below is
 kept in sync with it on purpose, because the Rust side borrows the records
@@ -36,10 +39,18 @@ FALLBACK_CANDIDATES = [
 ]
 
 
-def codepoints():
-    """Coverage the UI prints: Latin, punctuation, arrows, common symbols."""
+def codepoints(size):
+    """Coverage the UI prints: Latin, punctuation, arrows, common symbols.
+
+    The display atlas (`--size 48`) only feeds clocks and big numbers, so it
+    keeps printable ASCII plus the dash/quote block: every extra glyph costs
+    atlas bytes that a 48 px raster can spare least.
+    """
     cps = set()
     cps.update(range(0x20, 0x7F))            # ASCII
+    if size >= 48:
+        cps.update(range(0x2010, 0x2031))    # dashes, quotes, ellipsis, dagger
+        return sorted(cps)
     cps.update(range(0xA0, 0x100))           # Latin-1
     cps.update(range(0x2010, 0x2031))        # dashes, quotes, ellipsis, dagger
     cps.update(range(0x2190, 0x2200))        # arrows
@@ -89,9 +100,12 @@ def main():
     ap.add_argument("--gamma", type=float, default=1.0,
                     help="alpha curve; 1.0 keeps the native coverage (the atlas "
                          "is drawn near 1:1, nothing to thicken)")
-    ap.add_argument("--out", default=os.path.join(
-        here, "user", "kimi-gui", "assets", "ui24.kfont"))
+    ap.add_argument("--out", default="",
+                    help="output path; default assets/ui<size>.kfont")
     args = ap.parse_args()
+    if not args.out:
+        args.out = os.path.join(here, "user", "kimi-gui", "assets",
+                                f"ui{args.size}.kfont")
 
     path = pick_font(args.font)
     fonts = [ImageFont.truetype(path, args.size, index=0,
@@ -110,7 +124,7 @@ def main():
     # Move every glyph up by (ascent - em) so both conventions agree and the
     # 24 px face keeps the same baseline as the old 11 px atlas.
     anchor_shift = ascent - args.size
-    cps = codepoints()
+    cps = codepoints(args.size)
     if len(cps) > MAX_GLYPHS:
         sys.exit(f"too many codepoints ({len(cps)} > {MAX_GLYPHS})")
 

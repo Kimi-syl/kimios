@@ -444,6 +444,62 @@ pub fn init_ui24() -> bool {
     ok
 }
 
+// ---------------------------------------------------------------------------
+// 48 px display atlas
+// ---------------------------------------------------------------------------
+//
+// The lock-screen and Home-header clocks draw at scale 4-5, i.e. 44-55 px, and
+// upscaling the 24 px atlas to twice its size puts the same uneven stems back
+// that the title atlas removed. `tools/make_ui_font.py --size 48` bakes the
+// display coverage (printable ASCII plus the dash/quote block) so the clock is
+// rasterised near 1:1; `draw::resolve_glyph` picks it from 44 px up.
+
+/// Byte size of `assets/ui48.kfont`; the compile fails if it changes size
+/// (re-run `python tools/make_ui_font.py --size 48`, then update this
+/// constant).
+const UI48_BLOB_LEN: usize = 114485;
+
+static UI48_BLOB: FamilyBlob<UI48_BLOB_LEN> = FamilyBlob(*include_bytes!("../assets/ui48.kfont"));
+
+static mut UI48_FONT: Font = Font {
+    em: 48,
+    // The generator reports the glyphs already shifted so the baseline sits
+    // one em below the draw top, matching the smaller UI atlases.
+    ascent: 48,
+    descent: 12,
+    glyphs: &[],
+    cmap: &[],
+    alpha: &[],
+};
+static mut UI48_VALID: bool = false;
+
+/// The 48 px display atlas, if it initialised.
+pub fn ui48() -> Option<&'static Font> {
+    if unsafe { !UI48_VALID } {
+        let _ = init_ui48();
+    }
+    unsafe {
+        if UI48_VALID {
+            Some(&*core::ptr::addr_of!(UI48_FONT))
+        } else {
+            None
+        }
+    }
+}
+
+/// Point the 48 px slot at the bundled atlas. Safe to call more than once.
+pub fn init_ui48() -> bool {
+    if unsafe { UI48_VALID } {
+        return true;
+    }
+    let b: &'static [u8] = unsafe { &(*core::ptr::addr_of!(UI48_BLOB)).0 };
+    let ok = attach(b, core::ptr::addr_of_mut!(UI48_FONT));
+    unsafe {
+        UI48_VALID = ok;
+    }
+    ok
+}
+
 /// Append `v` in decimal to `buf` at `at`, returning the new offset.
 fn diag_u32(buf: &mut [u8], at: usize, v: u32) -> usize {
     let mut tmp = [0u8; 10];
