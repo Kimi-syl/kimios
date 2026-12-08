@@ -145,13 +145,16 @@ impl Engine {
         styles: Styles::EMPTY,
         frags: FragList::EMPTY,
         images: ImageStore::EMPTY,
+        // All zero on purpose: a non-zero initializer anywhere in this struct
+        // moves the whole image arena into .data, so the APK grows by its
+        // compressed size. engine() fills these four in on first use.
         vp: Viewport {
-            width: 480,
-            height: 620,
+            width: 0,
+            height: 0,
             scroll_y: 0,
         },
-        layout_w: 480,
-        zoom: 1000,
+        layout_w: 0,
+        zoom: 0,
         vp_kind: 0,
         vp_w: 0,
         vp_scale: 0,
@@ -2109,6 +2112,37 @@ impl Engine {
                 let st = self.styles.get(node);
                 let tint = style_tint(&st, kind);
                 if let Some(key) = image::decode_tinted(&buf[..got], &mut self.images, tint) {
+                    if let Some(img) = self.images.get(key) {
+                        let mut line = [0u8; 360];
+                        let mut used = 0usize;
+                        img_put_bytes(&mut line, &mut used, b"web img: ok ");
+                        img_put_int(&mut line, &mut used, img.w as u64);
+                        img_put_bytes(&mut line, &mut used, b"x");
+                        img_put_int(&mut line, &mut used, img.h as u64);
+                        img_put_bytes(&mut line, &mut used, b" src ");
+                        img_put_int(&mut line, &mut used, img.src_w as u64);
+                        img_put_bytes(&mut line, &mut used, b"x");
+                        img_put_int(&mut line, &mut used, img.src_h as u64);
+                        img_put_bytes(&mut line, &mut used, b" px=");
+                        img_put_int(&mut line, &mut used, img.px as u64);
+                        let mut path = [0u8; 512];
+                        let src = match kind {
+                            1 => st.bg_img,
+                            2 => st.mask_img,
+                            _ => self.dom.node(node).src,
+                        };
+                        let plen = if src.is_empty() { 0 } else { self.resolve(src, &mut path) };
+                        if plen > 1 {
+                            if let Ok(p) = core::str::from_utf8(&path[..plen]) {
+                                img_put_bytes(&mut line, &mut used, b" url=");
+                                img_put_bytes(&mut line, &mut used, p.as_bytes());
+                            }
+                        }
+                        if let Ok(text) = core::str::from_utf8(&line[..used]) {
+                            k::print(text);
+                        }
+                        k::print("\n");
+                    }
                     if kind == 0 {
                         attach_key(&mut self.frags, node, key);
                         imap_add(node, key);
@@ -4094,7 +4128,18 @@ pub static mut ENGINE: Engine = Engine::EMPTY;
 
 /// The one page the browser owns.
 pub fn engine() -> &'static mut Engine {
-    unsafe { &mut *core::ptr::addr_of_mut!(ENGINE) }
+    unsafe {
+        let e = &mut *core::ptr::addr_of_mut!(ENGINE);
+        // Engine::EMPTY is deliberately all-zero so the image arena lives in
+        // .bss; the initial viewport is filled in here, once.
+        if e.vp.width == 0 {
+            e.vp.width = 480;
+            e.vp.height = 620;
+            e.layout_w = 480;
+            e.zoom = 1000;
+        }
+        e
+    }
 }
 
 // --- Host test hook --------------------------------------------------------
