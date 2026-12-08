@@ -741,6 +741,8 @@ void kimi_env_refresh(kimi_w32_ctx *c);
     X(kernel32, GetDiskFreeSpaceExW, shim_GetDiskFreeSpaceExW) \
     X(kernel32, CreateFileMappingA, shim_CreateFileMappingA)   \
     X(kernel32, CreateFileMappingW, shim_CreateFileMappingW)   \
+    X(kernel32, OpenFileMappingA, shim_OpenFileMappingA)       \
+    X(kernel32, OpenFileMappingW, shim_OpenFileMappingW)       \
     X(kernel32, MapViewOfFile, shim_MapViewOfFile)             \
     X(kernel32, MapViewOfFileEx, shim_MapViewOfFileEx)         \
     X(kernel32, UnmapViewOfFile, shim_UnmapViewOfFile)         \
@@ -1805,6 +1807,8 @@ KIMI_WINAPI w32_bool shim_GetDiskFreeSpaceA(const char *root, w32_dword *spc, w3
 KIMI_WINAPI w32_bool shim_GetDiskFreeSpaceExW(const uint16_t *root, void *free_to_caller, void *total, void *total_free);
 KIMI_WINAPI w32_handle shim_CreateFileMappingA(w32_handle file, void *attrs, w32_dword protect, w32_dword size_hi, w32_dword size_lo, const char *name);
 KIMI_WINAPI w32_handle shim_CreateFileMappingW(w32_handle file, void *attrs, w32_dword protect, w32_dword size_hi, w32_dword size_lo, const uint16_t *name);
+KIMI_WINAPI w32_handle shim_OpenFileMappingA(w32_dword access, w32_bool inherit, const char *name);
+KIMI_WINAPI w32_handle shim_OpenFileMappingW(w32_dword access, w32_bool inherit, const uint16_t *name);
 KIMI_WINAPI void *shim_MapViewOfFile(w32_handle h, w32_dword access, w32_dword off_hi, w32_dword off_lo, w32_size len);
 KIMI_WINAPI void *shim_MapViewOfFileEx(w32_handle h, w32_dword access, w32_dword off_hi, w32_dword off_lo, w32_size len, void *addr);
 KIMI_WINAPI w32_bool shim_UnmapViewOfFile(const void *addr);

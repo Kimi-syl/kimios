@@ -173,8 +173,14 @@ static kimi_file *stream_lookup(kimi_w32_ctx *c, w32_ptr stream)
         if (!c->std_files)
             return NULL;
         f = &c->std_files[idx];
-        f->cnt = 0;
-        f->ptr = f->base;
+        if (idx > 0) {
+            /* stdout/stderr: the guest's inlined putc must not believe there
+             * is buffered room, or it would write past this record.  Stdin is
+             * left alone: its read buffer state is how _filbuf continues a
+             * redirected stream past the first byte. */
+            f->cnt = 0;
+            f->ptr = f->base;
+        }
         return f;
     }
     if (!kimi_ptr_ok((const void *)(uintptr_t)stream, sizeof(kimi_file)))

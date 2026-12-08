@@ -1,4 +1,4 @@
-﻿/* Probe which Linux syscalls Android's seccomp filter kills, on x86_64.
+/* Probe which Linux syscalls Android's seccomp filter kills, on x86_64.
  * Freestanding: no libc. Prints the test name, runs the syscall, prints the
  * raw return value; the last name printed before SIGSYS names the culprit.
  *
@@ -116,6 +116,17 @@ void _start(void)
     t("ioprio_set", 251, 1, 0, 0, 0, 0, 0);
     t("rt_sigprocmask0", 14, 0, 0, 0, 8, 0, 0);
     t("rt_sigprocmask1", 14, 1, (long)winsz, 0, 8, 0, 0);
+    /* Child-process surface a real shell needs. execve on a non-executable file
+     * distinguishes "allowed" (returns ENOEXEC -8) from "trapped" (-38). clone3
+     * is probed with a NULL argument block so it cannot create anything (allowed
+     * gives EFAULT -14). wait4 with WNOHANG is harmless. */
+    t("execve-nonexec", 59, (long)"etc/hostname", 0, 0, 0, 0, 0);
+    {
+        int st = 0;
+        t("wait4-nowait", 61, -1, (long)&st, 1, 0, 0, 0);
+    }
+    t("clone3-null", 435, 0, 0, 0, 0, 0, 0);
+    t("gettid", 186, 0, 0, 0, 0, 0, 0);
     /* musl's startup blocks every signal (~[RTMIN RT_1 RT_2]) before busybox's
      * applet dispatch runs; seccomp traps fired under that mask are the
      * suspected difference between the probe and busybox. */

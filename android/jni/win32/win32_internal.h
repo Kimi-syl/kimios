@@ -347,6 +347,23 @@ char **kimi_env_table(int *count);
  * code with a diagnostic in c->err. */
 int kimi_pe_load(kimi_w32_ctx *c, const char *path, kimi_pe_image *img);
 
+/* Same, but a DLL image is allowed (`allow_dll`): companion DLLs are mapped by
+ * the import resolver and must pass the DLL/subsystem checks instead of the
+ * "console executable" ones. */
+int kimi_pe_load_module(kimi_w32_ctx *c, const char *path, kimi_pe_image *img,
+                        int allow_dll);
+
+/* Companion DLL loading (win32_dll.c).  `kimi_dll_lookup` returns 0 when the
+ * import was bound, 1 when no such DLL/export exists, and a negative loader
+ * error when the DLL exists but cannot be loaded (the caller must report that
+ * message instead of an "unresolved import" summary). */
+void kimi_dll_set_exe(const char *exe);
+void kimi_dll_reset(void);
+int kimi_dll_lookup(kimi_w32_ctx *c, const char *dll_name, const char *symbol,
+                    unsigned ordinal, void **addr);
+int kimi_dll_init_all(kimi_w32_ctx *c);
+int kimi_dll_count(void);
+
 /* Unmap everything kimi_pe_load mapped. */
 void kimi_pe_unload(kimi_pe_image *img);
 

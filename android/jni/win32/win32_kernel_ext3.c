@@ -5,6 +5,12 @@
  * and every console tool calls GetVersionEx.  The guest runs in the host
  * address space at the PE's preferred image base, so a mapped view can be an
  * ordinary host allocation: the guest's pointers are host pointers.
+ *
+ * Named mappings are different: a name is process-global state (busybox-w32's
+ * fork protocol hands state to a child through one), so a named section is a
+ * real POSIX shared-memory object (`shm_open` + `ftruncate` + `mmap(MAP_SHARED)`)
+ * rather than a private heap copy.  Two handles for one name share the same
+ * bytes, which is what makes the handshake work.
  */
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -16,6 +22,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/types.h>
@@ -473,10 +480,178 @@ typedef struct {
     uint8_t *base;
     uint64_t size;
     FILE *file;   /* non-NULL when the map is backed by a guest file */
+    int shared;   /* base is a shm_open object shared by name */
+    char key[72]; /* shm key when shared, "" otherwise */
 } kmap;
 
+/* One entry per live named section in this process: two CreateFileMappingA
+ * calls for the same name must hand out views of the same bytes. */
+typedef struct {
+    int used;
+    char key[72];
+    uint8_t *base;
+    uint64_t size;
+    int refs;
+} kshm;
+
+#define KSHM_SLOTS 16
+
 static kmap g_maps[KMAP_SLOTS];
+static kshm g_shm[KSHM_SLOTS];
 static w32_handle g_next_map = KMAP_BASE + 1;
+
+/* "Local\foo" -> "/kimi_Local_foo": keep it readable for debugging, replace
+ * every character POSIX shm does not allow.  A name is process-global here as
+ * it is on Windows, and the object outlives the process (shm_unlink is not
+ * called) until the host reboots or /dev/shm is cleaned. */
+static void shm_key_for(const char *name, char *out, size_t cap)
+{
+    size_t i, o = 0;
+
+    if (cap < 8)
+        return;
+    memcpy(out, "/kimi_", 6);
+    o = 6;
+    for (i = 0; name && name[i] && o + 1 < cap; i++) {
+        char ch = name[i];
+
+        out[o++] = ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                    (ch >= '0' && ch <= '9'))
+                       ? ch
+                       : '_';
+    }
+    out[o] = '\0';
+}
+
+/* Pick a directory that can hold the backing file of a named section.  Both
+ * glibc and bionic are inconsistent about declaring shm_open, and Android does
+ * not always mount /dev/shm, so the object is an ordinary file opened from a
+ * candidate list.  A name is process-global exactly like a POSIX shm name.
+ */
+static int shm_open_obj(const char *key, uint64_t size)
+{
+    char path[512];
+    char name[128];
+    int i, fd = -1;
+    size_t k, n = 0;
+
+    /* The key is a POSIX-looking "/kimi_Local_foo"; turn it into a plain file
+     * name so it can live in any writable directory. */
+    for (k = 0; key[k] && n < sizeof(name) - 1; k++)
+        name[n++] = key[k] == '/' ? '_' : key[k];
+    name[n] = '\0';
+
+    for (i = 0; i < 6 && fd < 0; i++) {
+        const char *cand;
+
+        if (i == 0)
+            cand = getenv("KIMI_SHM_DIR");
+        else if (i == 1)
+            cand = getenv("TMPDIR");
+        else if (i == 2)
+            cand = getenv("HOME");
+        else if (i == 3)
+            cand = "/dev/shm";
+        else if (i == 4)
+            cand = "/tmp";
+        else
+            cand = ".";
+        if (!cand || !cand[0])
+            continue;
+        snprintf(path, sizeof(path), "%s/%s", cand, name);
+        fd = open(path, O_CREAT | O_RDWR, 0600);
+    }
+    if (fd < 0)
+        return -1;
+    if (size > 0) {
+        struct stat st;
+
+        if (fstat(fd, &st) != 0 || ((uint64_t)st.st_size < size &&
+                                    ftruncate(fd, (off_t)size) != 0) ||
+            fstat(fd, &st) != 0 || (uint64_t)st.st_size < size) {
+            close(fd);
+            return -1;
+        }
+    }
+    return fd;
+}
+
+static kshm *shm_find(const char *key)
+{
+    int i;
+
+    for (i = 0; i < KSHM_SLOTS; i++)
+        if (g_shm[i].used && strcmp(g_shm[i].key, key) == 0)
+            return &g_shm[i];
+    return NULL;
+}
+
+/* Attach to (or create) the shared object for `key` at `size` bytes. */
+static kshm *shm_attach(kimi_w32_ctx *c, const char *key, uint64_t size)
+{
+    kshm *s = shm_find(key);
+    int fd;
+    void *base;
+    int i;
+
+    if (s) {
+        if (size != 0 && size > s->size) {
+            kfail(c, KERROR_INVALID_PARAMETER);
+            return NULL;
+        }
+        s->refs++;
+        return s;
+    }
+    if (size == 0) {
+        kfail(c, KERROR_INVALID_PARAMETER);
+        return NULL;
+    }
+    for (i = 0; i < KSHM_SLOTS; i++)
+        if (!g_shm[i].used)
+            break;
+    if (i == KSHM_SLOTS) {
+        kfail(c, KERROR_NOT_ENOUGH_MEMORY);
+        return NULL;
+    }
+    fd = shm_open_obj(key, size);
+    if (fd < 0) {
+        kfail(c, KERROR_ACCESS_DENIED);
+        return NULL;
+    }
+    if (ftruncate(fd, (off_t)size) != 0) {
+        close(fd);
+        kfail(c, KERROR_ACCESS_DENIED);
+        return NULL;
+    }
+    base = mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (base == MAP_FAILED) {
+        kfail(c, KERROR_NOT_ENOUGH_MEMORY);
+        return NULL;
+    }
+    memset(&g_shm[i], 0, sizeof(g_shm[i]));
+    g_shm[i].used = 1;
+    snprintf(g_shm[i].key, sizeof(g_shm[i].key), "%s", key);
+    g_shm[i].base = (uint8_t *)base;
+    g_shm[i].size = size;
+    g_shm[i].refs = 1;
+    return &g_shm[i];
+}
+
+static kmap *map_alloc(kimi_w32_ctx *c)
+{
+    int i;
+
+    for (i = 0; i < KMAP_SLOTS; i++)
+        if (!g_maps[i].used) {
+            memset(&g_maps[i], 0, sizeof(g_maps[i]));
+            g_maps[i].used = 1;
+            g_maps[i].handle = g_next_map++;
+            return &g_maps[i];
+        }
+    kfail(c, KERROR_NOT_ENOUGH_MEMORY);
+    return NULL;
+}
 
 KIMI_WINAPI w32_handle shim_CreateFileMappingA(w32_handle file, void *attrs, w32_dword protect,
                                                w32_dword size_hi, w32_dword size_lo,
@@ -484,12 +659,12 @@ KIMI_WINAPI w32_handle shim_CreateFileMappingA(w32_handle file, void *attrs, w32
 {
     kimi_w32_ctx *c = CX();
     uint64_t size = ((uint64_t)size_hi << 32) | size_lo;
+    kmap *m;
     uint8_t *mem;
     int i;
 
     (void)attrs;
     (void)protect;
-    (void)name;
     if (size == 0) {
         FILE *fp = NULL;
 
@@ -509,24 +684,35 @@ KIMI_WINAPI w32_handle shim_CreateFileMappingA(w32_handle file, void *attrs, w32
             return 0;
         }
     }
-    for (i = 0; i < KMAP_SLOTS; i++)
-        if (!g_maps[i].used)
-            break;
-    if (i == KMAP_SLOTS) {
-        kfail(c, KERROR_NOT_ENOUGH_MEMORY);
+    m = map_alloc(c);
+    if (!m)
         return 0;
+    if (name && *name) {
+        char key[72];
+        kshm *s;
+
+        shm_key_for(name, key, sizeof(key));
+        s = shm_attach(c, key, size);
+        if (!s) {
+            m->used = 0;
+            return 0;
+        }
+        m->base = s->base;
+        m->size = s->size;
+        m->shared = 1;
+        snprintf(m->key, sizeof(m->key), "%s", key);
+        return m->handle;
     }
     mem = (uint8_t *)kimi_heap_alloc((size_t)size, 16);
     if (!mem) {
+        m->used = 0;
         kfail(c, KERROR_NOT_ENOUGH_MEMORY);
         return 0;
     }
     memset(mem, 0, (size_t)size);
-    g_maps[i].used = 1;
-    g_maps[i].handle = g_next_map++;
-    g_maps[i].base = mem;
-    g_maps[i].size = size;
-    g_maps[i].file = NULL;
+    m->base = mem;
+    m->size = size;
+    m->file = NULL;
     if (file && file != KINVALID_HANDLE_VALUE) {
         FILE *fp = kimi_stream_fp(c, (w32_ptr)file);
 
@@ -536,23 +722,68 @@ KIMI_WINAPI w32_handle shim_CreateFileMappingA(w32_handle file, void *attrs, w32
             fseek(fp, 0, SEEK_SET);
             if (fread(mem, 1, (size_t)size, fp) == 0 && ferror(fp)) {
                 kimi_heap_free(mem);
-                g_maps[i].used = 0;
+                m->used = 0;
                 kfail(c, KERROR_ACCESS_DENIED);
                 return 0;
             }
             fseek(fp, cur < 0 ? 0 : cur, SEEK_SET);
-            g_maps[i].file = fp;
+            m->file = fp;
         }
     }
-    return g_maps[i].handle;
+    (void)i;
+    return m->handle;
 }
 
 KIMI_WINAPI w32_handle shim_CreateFileMappingW(w32_handle file, void *attrs, w32_dword protect,
                                                w32_dword size_hi, w32_dword size_lo,
                                                const uint16_t *name)
 {
-    (void)name;
-    return shim_CreateFileMappingA(file, attrs, protect, size_hi, size_lo, NULL);
+    char utf8[256];
+
+    if (name)
+        kimi_utf16_to_utf8(name, (size_t)-1, utf8, sizeof(utf8));
+    return shim_CreateFileMappingA(file, attrs, protect, size_hi, size_lo,
+                                   name ? utf8 : NULL);
+}
+
+KIMI_WINAPI w32_handle shim_OpenFileMappingA(w32_dword access, w32_bool inherit, const char *name)
+{
+    kimi_w32_ctx *c = CX();
+    char key[72];
+    kshm *s;
+    kmap *m;
+
+    (void)access;
+    (void)inherit;
+    if (!name || !*name) {
+        kfail(c, KERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    shm_key_for(name, key, sizeof(key));
+    s = shm_attach(c, key, 0);
+    if (!s)
+        return 0;
+    m = map_alloc(c);
+    if (!m) {
+        if (s->refs > 0)
+            s->refs--;
+        return 0;
+    }
+    m->base = s->base;
+    m->size = s->size;
+    m->shared = 1;
+    snprintf(m->key, sizeof(m->key), "%s", key);
+    return m->handle;
+}
+
+KIMI_WINAPI w32_handle shim_OpenFileMappingW(w32_dword access, w32_bool inherit, const uint16_t *name)
+{
+    char utf8[256];
+
+    if (!name)
+        return shim_OpenFileMappingA(access, inherit, NULL);
+    kimi_utf16_to_utf8(name, (size_t)-1, utf8, sizeof(utf8));
+    return shim_OpenFileMappingA(access, inherit, utf8);
 }
 
 static kmap *map_find(w32_handle h)
@@ -599,7 +830,17 @@ KIMI_WINAPI w32_bool shim_UnmapViewOfFile(const void *addr)
 
     for (i = 0; i < KMAP_SLOTS; i++) {
         if (g_maps[i].used && g_maps[i].base == (const uint8_t *)addr) {
-            kimi_heap_free(g_maps[i].base);
+            if (g_maps[i].shared) {
+                /* Other handles (and other processes) still see the object;
+                 * the mapping and the shm object stay alive for the process
+                 * lifetime so no view can dangle. */
+                kshm *s = shm_find(g_maps[i].key);
+
+                if (s && s->refs > 0)
+                    s->refs--;
+            } else {
+                kimi_heap_free(g_maps[i].base);
+            }
             memset(&g_maps[i], 0, sizeof(g_maps[i]));
             return 1;
         }
@@ -614,19 +855,25 @@ KIMI_WINAPI w32_bool shim_FlushViewOfFile(const void *addr, w32_size len)
 
     (void)len;
     for (i = 0; i < KMAP_SLOTS; i++) {
-        if (g_maps[i].used && g_maps[i].base == (const uint8_t *)addr && g_maps[i].file) {
-            FILE *fp = g_maps[i].file;
-            long cur = ftell(fp);
-
-            fseek(fp, 0, SEEK_SET);
-            if (fwrite(g_maps[i].base, 1, (size_t)g_maps[i].size, fp) !=
-                (size_t)g_maps[i].size) {
-                fseek(fp, cur < 0 ? 0 : cur, SEEK_SET);
-                return kfail(CX(), KERROR_ACCESS_DENIED);
+        if (g_maps[i].used && g_maps[i].base == (const uint8_t *)addr) {
+            if (g_maps[i].shared) {
+                msync(g_maps[i].base, (size_t)g_maps[i].size, MS_SYNC);
+                return 1;
             }
-            fflush(fp);
-            fseek(fp, cur < 0 ? 0 : cur, SEEK_SET);
-            return 1;
+            if (g_maps[i].file) {
+                FILE *fp = g_maps[i].file;
+                long cur = ftell(fp);
+
+                fseek(fp, 0, SEEK_SET);
+                if (fwrite(g_maps[i].base, 1, (size_t)g_maps[i].size, fp) !=
+                    (size_t)g_maps[i].size) {
+                    fseek(fp, cur < 0 ? 0 : cur, SEEK_SET);
+                    return kfail(CX(), KERROR_ACCESS_DENIED);
+                }
+                fflush(fp);
+                fseek(fp, cur < 0 ? 0 : cur, SEEK_SET);
+                return 1;
+            }
         }
     }
     return 1;

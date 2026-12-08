@@ -63,5 +63,32 @@ else
     echo "FAIL sort -u (rc=$rc): $out"; fail=$((fail+1))
 fi
 
+# The shell's own redirections: `>` `>>` `2>` and `<` (no guest process is
+# involved - busybox's nofork path, which is what the Win32 layer must support).
+redir_ok=1
+"$host" "$bb" sh -c "echo hi > $G/r.txt" >/dev/null 2>&1
+"$host" "$bb" sh -c "echo again >> $G/r.txt" >/dev/null 2>&1
+body=$(tr '\n' ' ' < "$work/r.txt" 2>/dev/null)
+[ "$body" = "hi again " ] || { echo "FAIL shell > and >> (got: $body)"; redir_ok=0; }
+out=$("$host" "$bb" sh -c "ls $G/absent 2> $G/err.txt" 2>&1); rc=$?
+[ "$rc" = 1 ] || { echo "FAIL shell 2> exit code ($rc)"; redir_ok=0; }
+grep -qF "No such file" "$work/err.txt" 2>/dev/null || { echo "FAIL shell 2> wrote nothing"; redir_ok=0; }
+for c in "wc -l < $G/f.txt:4" "wc -c < $G/f.txt:26" "sort < $G/f.txt:apple"; do
+    cmd="${c%:*}"
+    want="${c##*:}"
+    out=$("$host" "$bb" sh -c "$cmd" 2>&1); rc=$?
+    first=$(printf '%s\n' "$out" | head -1)
+    if [ "$rc" != 0 ] || { [ "$want" = "apple" ] && [ "$first" != "apple" ]; } ||
+        { [ "$want" != "apple" ] && [ "$(printf '%s' "$out" | tr -d ' \n')" != "$want" ]; }; then
+        echo "FAIL shell < ($cmd): rc=$rc out=$out"
+        redir_ok=0
+    fi
+done
+if [ "$redir_ok" = 1 ]; then
+    echo "ok   shell redirects (> >> 2> <)"; pass=$((pass+1))
+else
+    fail=$((fail+1))
+fi
+
 echo "pass=$pass fail=$fail"
 [ "$fail" -eq 0 ]

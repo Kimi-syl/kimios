@@ -113,6 +113,15 @@ static int read_whole_file(kimi_w32_ctx *c, const char *path, uint8_t **data,
 
 int kimi_pe_load(kimi_w32_ctx *c, const char *path, kimi_pe_image *img)
 {
+    return kimi_pe_load_module(c, path, img, 0);
+}
+
+/* Load an image, optionally a DLL.  Companion DLLs are mapped at their
+ * preferred base like the main image, so their imports can be patched with
+ * plain host addresses. */
+int kimi_pe_load_module(kimi_w32_ctx *c, const char *path, kimi_pe_image *img,
+                        int allow_dll)
+{
     uint8_t *file = NULL;
     size_t file_len = 0, hdr_off, opt_off, sec_off, i;
     uint32_t lfanew, nsec, opt_size, machine;
@@ -238,11 +247,13 @@ int kimi_pe_load(kimi_w32_ctx *c, const char *path, kimi_pe_image *img)
     }
 
     if (img->dll_chars & IMAGE_FILE_DLL) {
-        kimi_err(c, KIMI_W32_ERR_UNSUP,
-                 "'%s' is a DLL; only console executables can be started\n", path);
-        goto fail;
-    }
-    if (img->subsystem != IMAGE_SUBSYSTEM_WINDOWS_CUI) {
+        if (!allow_dll) {
+            kimi_err(c, KIMI_W32_ERR_UNSUP,
+                     "'%s' is a DLL; only console executables can be started\n", path);
+            goto fail;
+        }
+    } else if (img->subsystem != IMAGE_SUBSYSTEM_WINDOWS_CUI &&
+               (!allow_dll || (img->subsystem != 2 && img->subsystem != 3))) {
         kimi_err(c, KIMI_W32_ERR_UNSUP,
                  "'%s' uses subsystem %u; only console (CUI) images are supported\n",
                  path, img->subsystem);

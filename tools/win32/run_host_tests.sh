@@ -517,7 +517,16 @@ out=$(run "$bin/env_clear.exe")
 check_rc "env_clear exit code" 0 $?
 check_contains "env_clear ran its checks" "env_clear ok" "$out"
 
-# 53. busybox `sh -c` can run a builtin with a redirection, and an applet,
+# 54. a named file mapping must be a real shared object: bytes written through
+#     one CreateFileMappingA handle are visible through another thread's own
+#     handle, and through OpenFileMappingA by name.  (busybox's fork protocol
+#     passes its image to the child this way.)
+out=$(run "$bin/shared_map.exe")
+check_rc "shared_map exit code" 0 $?
+check_contains "shared_map cross-thread view" "reader_ok=1" "$out"
+check_contains "shared_map thread write back" "shared_map ok" "$out"
+
+# 55. busybox `sh -c` can run a builtin with a redirection, and an applet,
 #     without a guest process (its nofork path) — guarded like #51.
 if [ -x "$bin/busybox.exe" ]; then
     out=$(run "$bin/busybox.exe" sh -c "echo plain")
@@ -534,6 +543,22 @@ if [ -x "$bin/busybox.exe" ]; then
     check_contains "busybox sh -c cat output" "hi" "$out"
 else
     echo "SKIP  busybox shell checks (tools/win32/bin/busybox.exe not present)"
+fi
+
+# 56. `< file` redirection: after _dup2(fd, 0) the replaced stdin record must
+#     keep reading the host file.  It used to return the first byte and then
+#     EOF, because the layer reset the stream's buffer counters on every
+#     lookup, so `wc -l < f` printed 0 and `sort < f` printed one line.
+if [ -x "$bin/busybox.exe" ]; then
+    printf 'hi\nsecond\n' >"$work/stdin-in.txt"
+    out=$(run "$bin/busybox.exe" sh -c "wc -l < Z:$work/stdin-in.txt")
+    check "busybox stdin redirection line count" "2" "$out"
+    out=$(run "$bin/busybox.exe" sh -c "wc -c < Z:$work/stdin-in.txt")
+    check "busybox stdin redirection byte count" "10" "$out"
+    out=$(run "$bin/busybox.exe" sh -c "sort < Z:$work/stdin-in.txt")
+    check "busybox stdin redirection sort" "hi" "$(printf '%s' "$out" | head -1)"
+else
+    echo "SKIP  busybox stdin redirection checks (busybox.exe not present)"
 fi
 
 echo

@@ -87,6 +87,7 @@ exit with status 1.
 | `redir.c` | CRT redirection primitives busybox's prelude uses: `_fcntl(F_DUPFD,10)`, `_dup`, `_dup2`, `freopen`-style append (`>>`), `2>`, `2>&1`, and restoring stdout/stderr afterwards. |
 | `tty.c` | `_isatty()` answers 0 for capture files, sockets and pipes, and 1 only for a real console — captured `ls` must not carry ANSI escapes. |
 | `env_clear.c` | `_putenv("NAME=")` deletes the variable and the `_environ` data export follows the change (the shell's unsetenv loop). |
+| `shared_map.c` | A named `CreateFileMappingA` object is genuinely shared: the main thread writes, a second thread reads through its own handle, and `OpenFileMappingA` by name attaches to the same bytes. |
 
 ## Round-3 notes (shell redirection, tty, processes)
 
@@ -107,13 +108,51 @@ exit with status 1.
   busybox's shell removes variables by walking `_environ`: with a stale array
   it kept finding the name it had just removed and spun forever in
   `putenv/malloc/free` — that was the `sh -c "cmd"` hang.
-* `wc -l < file` still reads nothing: the guest's stdio stdin path
-  (`_filbuf` on the retargeted `std_files[0]`) does not see the redirected
-  buffer yet. `cat file` (an applet argument, not `<`) is fine.
+* `wc -l < file` now works (round 5): the replaced `std_files[0]` record keeps
+  its buffer across calls, so `_filbuf` continues past the first byte.
+  Previously `stream_lookup()` reset `cnt`/`ptr` on every lookup, which made a
+  redirected stdin return one byte and then EOF (`wc -l < f` printed 0).
+  Verified for `cat`, `od`, `wc -c`, `wc -l`, `sort`, `grep`, `head`, `tr`.
+* Named file mappings (`CreateFileMappingA` / `OpenFileMappingA` /
+  `MapViewOfFile` / `UnmapViewOfFile` / `FlushViewOfFile`) are real shared
+  objects (round 5): the name is turned into a POSIX-style key
+  (`Local\foo` -> `/kimi_Local_foo`, every non-alphanumeric byte becomes `_`)
+  and backed by an `mmap(MAP_SHARED)` file in `$KIMI_SHM_DIR`, `$TMPDIR`,
+  `$HOME`, `/dev/shm`, `/tmp` or the current directory, whichever is writable
+  first.  A name is **process-global** state: two handles (in one process or
+  after a future `fork()`) see the same bytes, which a private heap copy cannot
+  provide.  The fixture `shared_map.exe` proves it by writing in the main
+  thread and reading through a second thread's own handle.
 * `cmd1 | cmd2` still crashes: busybox forks even for two applets, and before
   any `CreateProcessA` call it reads its own image
   (`GetModuleFileNameA`/`CreateFileA`/`GetCompressedFileSizeA`) to hand to the
-  child, then dies at address 0 — guest process creation is still missing.
+  child, then dies at address 0 — guest process creation is still missing
+  (step 2 below is designed but not started).
+
+## Plan: guest process creation (not started)
+
+`cmd1 | cmd2` needs a real guest process, not just the mapping layer.  The
+design, in the order it has to be built:
+
+1. Make the context per-thread instead of global: `kimi_ctx()` currently
+   returns one `kimi_w32_ctx`, so a child must run with a thread-local pointer
+   and its own guest arena/stack/image base.
+2. Replace the single `g_run_lock` with a per-context lock, and install
+   `pthread_atfork` handlers (child path re-initialises the lock) so a fork
+   that happens while the parent holds it cannot deadlock.
+3. `CreateProcessA(file, cmdline, ..., si)` forks: the child (a) `dup2`s the
+   inherited standard handles into 0/1/2, (b) calls `kimi_win32_run()` on the
+   loaded image rather than `_exit`, (c) `_exit(rc)` with the guest exit code.
+   The parent returns a handle wrapping the pid; `WaitForSingleObject`,
+   `GetExitCodeProcess` and `CloseHandle` understand that kind (a `kimi_object`
+   with a new "process" kind, or a plain `waitpid` in the wait path).
+4. `_spawnve` and busybox's `CreateFileMapping` handshake ride on the same
+   path, which is why the shared mapping had to come first.
+
+Acceptance: `busybox sh -c "busybox echo hi"` produces captured output and
+`busybox sh -c "echo hi | wc -c"` prints `3`.  Until this exists the only
+supported pipeline shape is host `<`/`>` redirection and
+`host_stdout | busybox wc -c` (guest stdin from the parent host process).
 
 ## Relationship to the Android build
 
