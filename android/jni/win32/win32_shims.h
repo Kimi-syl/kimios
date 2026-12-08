@@ -984,6 +984,8 @@ void kimi_compat_data_init(kimi_w32_ctx *c);
     X(msvcrt, _ctime64, shim__ctime64) \
     X(msvcrt, _dup, shim__dup) \
     X(msvcrt, _dup2, shim__dup2) \
+    X(msvcrt, fcntl, shim_fcntl) \
+    X(msvcrt, _fcntl, shim_fcntl) \
     X(msvcrt, _filbuf, shim__filbuf) \
     X(msvcrt, _getche, shim__getche) \
     X(msvcrt, _getcwd, shim__getcwd) \
@@ -2078,6 +2080,7 @@ KIMI_WINAPI int32_t shim__creat(const char *path, int32_t pmode);
 KIMI_WINAPI char *shim__ctime64(const int64_t *when);
 KIMI_WINAPI int32_t shim__dup(int32_t fd);
 KIMI_WINAPI int32_t shim__dup2(int32_t oldfd, int32_t newfd);
+KIMI_WINAPI int32_t shim_fcntl(int32_t fd, int32_t cmd, int32_t arg);
 KIMI_WINAPI int32_t shim__filbuf(w32_ptr stream);
 KIMI_WINAPI int32_t shim__getche(void);
 KIMI_WINAPI char *shim__getcwd(char *buf, int32_t cap);

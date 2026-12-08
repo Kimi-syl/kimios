@@ -76,7 +76,33 @@ exit with status 1.
 | `mem.exe` | `VirtualAlloc`/`VirtualFree`, heap API, directories, clock/`QueryPerformanceCounter`. |
 | `crash.exe` | A guest `SIGSEGV` is contained: the diagnostic reaches stderr and the host survives. |
 | `missing_module.c` | An import from an unsupported DLL (`user32`) fails with a clear diagnostic. |
-| `missing_name.c` | An unknown kernel32 export (`CreateProcessA`) fails with a clear diagnostic. |
+| `missing_name.c` | An unknown kernel32 export (`WaitForDebugEvent`) fails with a clear diagnostic. |
+| `heap_reuse.c` | Free/malloc/realloc at the same address keeps the payload (the freed-block registry used to leave a stale entry behind, which emptied every second `sort` line). |
+| `stdio_paths.c` | Captured stdout for mingw: the 48-byte guest `_iobuf` stride, `"%s%c"` vararg slots, `fputs`/`fwrite`, temp-file round trip. |
+| `ctime64.c` | `_ctime64()` returns the 26-byte "Www Mmm dd hh:mm:ss yyyy\n" form (the shim used to take a second argument and return NULL). |
+| `dir_enum.c` | `FindFirstFileA`/`FindNextFileA`/`GetFileAttributesExA` with forward-slash paths (`ls` used to fail with ERROR_INVALID_PARAMETER on `Z:/...`). |
+| `sock_fd.c` | Sockets as CRT descriptors: `_open_osfhandle`/`write`/`read`/`fdopen` on a connected socket. |
+| `pipe_fd.c` | `CreatePipe` + `WriteFile`/`ReadFile`/`PeekNamedPipe` and the same pipe through `_open_osfhandle`. |
+| `sortqsort.c` | `qsort` over `char*`, 16-byte structs and ints, printed with `%s%c`/`%.*s` (busybox `sort`). |
+| `redir.c` | CRT redirection primitives busybox's prelude uses: `_fcntl(F_DUPFD,10)`, `_dup`, `_dup2`, `freopen`-style append (`>>`), `2>`, `2>&1`, and restoring stdout/stderr afterwards. |
+| `tty.c` | `_isatty()` answers 0 for capture files, sockets and pipes, and 1 only for a real console — captured `ls` must not carry ANSI escapes. |
+
+## Round-3 notes (shell redirection, tty, processes)
+
+* `_fcntl` is registered for both `fcntl` and `_fcntl` and understands
+  `F_DUPFD`, `F_DUPFD_CLOEXEC`, `F_GETFD`, `F_SETFD`, `F_GETFL`, `F_SETFL`.
+  busybox imports only `_dup`/`_dup2`, so those had to learn the standard
+  descriptors instead: `_dup(1)` derives its fdopen mode from `F_GETFL`
+  (a write-only capture file made the old fixed `"r+b"` fail with EINVAL),
+  and `_dup2(fd,0..2)` retargets the guest std stream and `_write(1,...)`
+  follows it.
+* `_isatty` resolves the descriptor through the same tables as `_write`, so a
+  redirected stdout, a pipe or a socket is "not a tty".
+* Shell redirection in busybox (`sh -c "echo hi > file"`, `>>`) works on the
+  host. `sh -c "cat file"` still needs guest process creation: busybox `sh`
+  forks even for applets, and before reaching any spawn API it spins in
+  `_putenv`/`malloc`/`free` in its PATH/applet lookup. That loop plus the
+  missing `cmd1 | cmd2` path are the next round.
 
 ## Relationship to the Android build
 

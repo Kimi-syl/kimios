@@ -527,9 +527,12 @@ static FILE *fd_stream(kimi_w32_ctx *c, int fd)
     kimi_file *f = fd_file(c, fd);
 
     /* A redirect (dup2 onto 0/1/2) replaces the std stream's host FILE behind
-     * the guest's _iobuf, so the record wins over the built-in fallback. */
+     * the guest's _iobuf, so the std record wins over the built-in fallback. */
     if (f && f->fp)
         return f->fp;
+    if (fd >= 0 && fd <= 2 && c->std_files &&
+        kimi_ptr_ok(c->std_files, 3 * sizeof(kimi_file)) && c->std_files[fd].fp)
+        return c->std_files[fd].fp;
     if (fd == 0)
         return stdin;
     if (fd == 1 || fd == 2)

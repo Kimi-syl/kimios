@@ -483,6 +483,32 @@ descriptor=12345
 peek=3
 drain=abc" "$out"
 
+# 49. redirection primitives: fcntl(F_DUPFD), _dup/_dup2 onto a standard
+#     descriptor, append mode, 2>&1 and reading the file back.  This is the
+#     sequence busybox's shell performs before it starts a command, and it
+#     used to fail because the descriptor table had no std entries.
+out=$(run "$bin/redir.exe" "Z:$work/redir-out.txt")
+check_rc "redir exit code" 0 $?
+check_contains "redir ran its checks" "redir all ok" "$out"
+check_contains "redir wrote the file" "redirected-line" \
+    "$(cat "$work/redir-out.txt" 2>/dev/null)"
+
+# 50. _isatty must report the truth: captured output is not a terminal (that
+#     is what stops `ls` from emitting ANSI colour), but a tty must stay a tty.
+out=$(run "$bin/tty.exe" "Z:$work/tty-probe.txt")
+check_rc "tty exit code" 0 $?
+check_contains "tty ran its checks" "tty all ok" "$out"
+
+# 51. captured busybox output must not contain escape bytes now that _isatty
+#     is honest; guarded because the real binary is optional in the tree.
+if [ -x "$bin/busybox.exe" ]; then
+    out=$(run "$bin/busybox.exe" ls "Z:$work")
+    check "busybox ls has no ANSI escapes" "0" \
+        "$(printf '%s' "$out" | tr -cd '\033' | wc -c | tr -d ' ')"
+else
+    echo "SKIP  busybox ANSI check (tools/win32/bin/busybox.exe not present)"
+fi
+
 echo
 echo "== $pass passed, $fail failed"
 rm -rf "$work"

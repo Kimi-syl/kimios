@@ -842,7 +842,36 @@ KIMI_WINAPI int32_t shim__setmode(int32_t fd, int32_t mode)
 
 KIMI_WINAPI int32_t shim__isatty(int32_t fd)
 {
-    return (fd >= 0 && fd <= 2) ? 1 : 0;
+    kimi_w32_ctx *c = CX();
+    kimi_file *f = NULL;
+    FILE *fp = NULL;
+
+    if (!c || fd < 0)
+        return 0;
+    if (fd <= 2) {
+        /* A capture file is not a terminal, but a real host tty is: report
+         * honestly instead of always claiming a console (which made every
+         * captured `ls` emit ANSI colour escapes). */
+        if (c->std_files && kimi_ptr_ok(c->std_files, 3 * sizeof(kimi_file))) {
+            f = &c->std_files[fd];
+            if (f->kind == KIMI_FILE_DISK)
+                fp = f->fp;
+        }
+        if (!fp)
+            fp = fd == 0 ? stdin : c->out;
+    } else {
+        for (f = c->files; f; f = f->next) {
+            if (f->magic == KIMI_FILE_MAGIC && f->fd == fd) {
+                fp = f->fp;
+                break;
+            }
+        }
+    }
+    if (!fp)
+        return 0;
+    if (f && f->magic == KIMI_FILE_MAGIC && f->kind == KIMI_FILE_SOCKET)
+        return 0; /* sockets are never terminals */
+    return isatty(fileno(fp)) ? 1 : 0;
 }
 
 KIMI_WINAPI w32_intptr shim__get_osfhandle(int32_t fd)

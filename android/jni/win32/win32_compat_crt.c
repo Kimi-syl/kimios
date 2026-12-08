@@ -97,6 +97,13 @@ static FILE *crt_stream(kimi_w32_ctx *c, int fd)
 {
     kimi_file *f;
 
+    if (!c)
+        return NULL;
+    /* A redirect (dup2 onto 0/1/2) replaces the std stream behind the guest's
+     * _iobuf array, so an explicit record wins over the built-in fallback. */
+    if (fd >= 0 && fd <= 2 && c->std_files &&
+        kimi_ptr_ok(c->std_files, 3 * sizeof(kimi_file)) && c->std_files[fd].fp)
+        return c->std_files[fd].fp;
     if (fd == 0)
         return stdin;
     if (fd == 1 || fd == 2)
@@ -314,17 +321,26 @@ KIMI_WINAPI int32_t shim__dup(int32_t fd)
     int newfd;
     FILE *dfp;
 
-    if (!c || !fp)
+    if (!c || !fp) {
+        io_dbg("[dup] fd=%d no stream (c=%p)\n", fd, (void *)c);
         return -1;
+    }
     hostfd = fileno(fp);
     flags = fcntl(hostfd, F_GETFL);
-    if (flags < 0)
+    if (flags < 0) {
+        io_dbg("[dup] fd=%d fileno=%d F_GETFL failed errno=%d\n", fd, hostfd, errno);
         return -1;
+    }
     newfd = dup(hostfd);
-    if (newfd < 0)
+    if (newfd < 0) {
+        io_dbg("[dup] fd=%d dup(%d) failed errno=%d\n", fd, hostfd, errno);
         return -1;
-    dfp = fdopen(newfd, (flags & O_ACCMODE) == O_RDONLY ? "rb" : "r+b");
+    }
+    dfp = fdopen(newfd, (flags & O_ACCMODE) == O_RDONLY  ? "rb"
+                          : (flags & O_ACCMODE) == O_WRONLY ? "wb"
+                                                            : "r+b");
     if (!dfp) {
+        io_dbg("[dup] fd=%d fdopen(%d) failed errno=%d\n", fd, newfd, errno);
         close(newfd);
         return -1;
     }
@@ -333,6 +349,7 @@ KIMI_WINAPI int32_t shim__dup(int32_t fd)
         kimi_file *f = kimi_stream_new(c, dfp, KIMI_FILE_DISK);
 
         if (!f) {
+            io_dbg("[dup] fd=%d kimi_stream_new failed errno=%d\n", fd, errno);
             fclose(dfp);
             return -1;
         }
@@ -360,18 +377,27 @@ KIMI_WINAPI int32_t shim__dup2(int32_t oldfd, int32_t newfd)
         int hostfd, dupfd;
         FILE *dfp;
 
-        if (!c->std_files || !kimi_ptr_ok(c->std_files, 3 * sizeof(kimi_file)))
+        if (!c->std_files)
             return -1;
-        srcfp = src ? src->fp : (oldfd == 0 ? stdin : c->out);
+        srcfp = src ? src->fp
+                    : (oldfd == 0 ? stdin
+                                  : (oldfd == 1 || oldfd == 2) ? c->out : NULL);
         if (!srcfp)
             return -1;
         hostfd = fileno(srcfp);
         if (hostfd < 0)
             return -1;
-        dupfd = dup(hostfd);
-        if (dupfd < 0)
-            return -1;
-        dfp = fdopen(dupfd, "r+b");
+        {
+            int fl = fcntl(hostfd, F_GETFL);
+            const char *mode = (fl < 0 || (fl & O_ACCMODE) == O_RDWR) ? "r+b"
+                               : ((fl & O_ACCMODE) == O_WRONLY)        ? "wb"
+                                                                       : "rb";
+
+            dupfd = dup(hostfd);
+            if (dupfd < 0)
+                return -1;
+            dfp = fdopen(dupfd, mode);
+        }
         if (!dfp) {
             close(dupfd);
             return -1;
@@ -401,6 +427,54 @@ KIMI_WINAPI int32_t shim__dup2(int32_t oldfd, int32_t newfd)
         return -1;
     nf->fd = newfd; /* renumber the freshly duplicated descriptor */
     return newfd;
+}
+
+/* fcntl: busybox's shell redirection wants F_DUPFD (a descriptor at or above
+ * a requested number) and probes F_GETFD/F_SETFD/F_GETFL. mingw's <fcntl.h>
+ * numbers them 0..4 with F_DUPFD_CLOEXEC as 1030. */
+#define KIMI_F_DUPFD 0
+#define KIMI_F_GETFD 1
+#define KIMI_F_SETFD 2
+#define KIMI_F_GETFL 3
+#define KIMI_F_SETFL 4
+#define KIMI_F_DUPFD_CLOEXEC 1030
+
+KIMI_WINAPI int32_t shim_fcntl(int32_t fd, int32_t cmd, int32_t arg)
+{
+    kimi_w32_ctx *c = CX();
+    FILE *fp = crt_stream(c, fd);
+
+    if (!c || !fp)
+        return -1;
+    switch (cmd) {
+    case KIMI_F_DUPFD:
+    case KIMI_F_DUPFD_CLOEXEC: {
+        int nfd;
+
+        for (nfd = (arg < 3 ? 3 : arg); nfd < 1024; nfd++) {
+            if (nfd <= 2 || crt_file(c, nfd))
+                continue;
+            if (shim__dup2(fd, nfd) == nfd)
+                return nfd;
+        }
+        return -1;
+    }
+    case KIMI_F_GETFD:
+        return 0;
+    case KIMI_F_SETFD:
+        return 0; /* close-on-exec has no meaning without process creation */
+    case KIMI_F_GETFL: {
+        int flags = fcntl(fileno(fp), F_GETFL);
+
+        if (flags < 0)
+            return -1;
+        return flags & O_ACCMODE; /* mingw: O_RDONLY 0, O_WRONLY 1, O_RDWR 2 */
+    }
+    case KIMI_F_SETFL:
+        return 0;
+    default:
+        return -1;
+    }
 }
 
 KIMI_WINAPI w32_intptr shim__open_osfhandle(w32_intptr osf, int32_t flags)
