@@ -29,6 +29,29 @@
 #include <sys/prctl.h>
 #endif
 
+#if defined(__ANDROID__)
+#include <android/log.h>
+#endif
+
+/* One line per termination-order event: sequence number, event, guest return
+ * address and thread id.  Host builds print to stderr, device builds to logcat
+ * (tag KimiOSW32Exit).  Compiled out when KIMI_W32_EXIT_TRACE is 0. */
+static unsigned long g_exit_seq;
+
+void kimi_exit_log(const char *event, unsigned long arg)
+{
+    unsigned long seq = ++g_exit_seq;
+    unsigned long ra = (unsigned long)(uintptr_t)__builtin_return_address(0);
+    unsigned long tid = (unsigned long)kimi_tls_tid;
+
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_INFO, "KimiOSW32Exit", "%lu %s ra=%lx tid=%lu arg=%lu",
+                        seq, event, ra, tid, arg);
+#else
+    fprintf(stderr, "[exit] %lu %s ra=%lx tid=%lu arg=%lu\n", seq, event, ra, tid, arg);
+#endif
+}
+
 #ifndef MAP_ANONYMOUS
 #define MAP_ANONYMOUS MAP_ANON
 #endif
@@ -606,7 +629,10 @@ int kimi_process_setup(kimi_w32_ctx *c, int argc, char **argv)
 
 void kimi_process_teardown(kimi_w32_ctx *c)
 {
+    KIMI_EXIT_LOG("teardown");
+    KIMI_EXIT_LOG("sync-term");
     kimi_sync_term(c);
+    KIMI_EXIT_LOG("crt-term-enter");
     kimi_crt_term(c);
     if (c->stack_map) {
         kimi_region_del(c->stack_limit);
@@ -846,6 +872,13 @@ long kimi_process_enter(kimi_w32_ctx *c)
                             "a companion DLL refused DLL_PROCESS_ATTACH\n");
         }
         ret = call_guest((uint64_t)(uintptr_t)(c->img.base + c->img.entry_rva), sp);
+        /* The guest's own exit path may have returned through the entry point
+         * (CRT startup epilogue).  Guest atexit handlers and DllMain detaches
+         * are guest code and must run before the guest GS/TEB are dropped. */
+        KIMI_EXIT_LOG("entry-returned");
+        kimi_crt_run_atexit_guest(c);
+        KIMI_EXIT_LOG("dll-detach-all");
+        kimi_dll_detach_all(c);
         c->in_guest = 0;
         kimi_gs_restore(c);
 #else
@@ -867,6 +900,14 @@ long kimi_process_enter(kimi_w32_ctx *c)
          * here (seen with jq: p the parameter came back NULL).  Reload the
          * context from the global the enter path pinned. */
         c = g_live_ctx;
+        /* Normal exit through ExitProcess()/_exit(): the guest unwound out of
+         * main, so its atexit handlers and the DLL detaches still have to run,
+         * and they must run with the guest GS/TEB installed (guest code). */
+        if (c->jump_reason != 2) {
+            KIMI_EXIT_LOG1("unwound", c->exit_code);
+            kimi_crt_run_atexit_guest(c);
+            kimi_dll_detach_all(c);
+        }
         c->in_guest = 0;
         kimi_gs_restore(c);
         if (c->jump_reason == 2) {
@@ -886,6 +927,7 @@ long kimi_process_enter(kimi_w32_ctx *c)
  * status.  Never returns. */
 void kimi_exit_guest(kimi_w32_ctx *c, uint32_t code)
 {
+    KIMI_EXIT_LOG1("exit-guest", code);
     if (!kimi_thread_is_main())
         kimi_exit_worker_thread(c, code);
     if (!g_live_ctx) {

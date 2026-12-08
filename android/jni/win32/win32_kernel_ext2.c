@@ -1556,12 +1556,19 @@ KIMI_WINAPI w32_bool shim_ReleaseMutex(w32_handle h)
 KIMI_WINAPI w32_handle shim_CreateSemaphoreW(void *attrs, w32_dword initial, w32_dword max,
                                              const uint16_t *name)
 {
-    (void)max;
-    if (initial == 0) {
-        kfail(CX(), KERROR_INVALID_PARAMETER);
+    w32_handle h;
+
+    (void)attrs;
+    /* A named semaphore would need a name table shared with an existing
+     * kernel object; guest software uses the unnamed form. */
+    if (name && kimi_ptr_ok(name, 2) && name[0]) {
+        kfail(CX(), KERROR_CALL_NOT_IMPLEMENTED);
         return 0;
     }
-    return shim_CreateEventW(attrs, 1, 1, name);
+    h = kimi_semaphore_create(initial, max);
+    if (!h)
+        kfail(CX(), KERROR_INVALID_PARAMETER);
+    return h;
 }
 
 KIMI_WINAPI w32_handle shim_CreateSemaphoreExW(void *attrs, w32_dword initial, w32_dword max,
@@ -1575,10 +1582,15 @@ KIMI_WINAPI w32_handle shim_CreateSemaphoreExW(void *attrs, w32_dword initial, w
 
 KIMI_WINAPI w32_bool shim_ReleaseSemaphore(w32_handle h, w32_dword count, w32_dword *prev)
 {
-    if (!h)
-        return kfail(CX(), KERROR_INVALID_HANDLE);
+    w32_dword previous = 0;
+
+    if (!kimi_semaphore_release(h, count, &previous)) {
+        /* 298 = ERROR_TOO_MANY_POSTS: the release would exceed the maximum. */
+        kfail(CX(), count == 0 ? KERROR_INVALID_PARAMETER : 298u);
+        return 0;
+    }
     if (prev && kimi_ptr_ok(prev, 4))
-        *prev = 0;
+        *prev = previous;
     return 1;
 }
 

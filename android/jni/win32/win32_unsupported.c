@@ -63,11 +63,9 @@ UNSUP_BOOL(shim_CryptStringToBinaryW)
 UNSUP_PTR(shim_PFXImportCertStore)
 
 /* ---- api-ms-win-security-cryptoapi: no CSP provider or hash objects ---- */
-UNSUP_BOOL(shim_CryptAcquireContextW)
 UNSUP_BOOL(shim_CryptDestroyHash)
 UNSUP_BOOL(shim_CryptCreateHash)
 UNSUP_BOOL(shim_CryptHashData)
-UNSUP_BOOL(shim_CryptReleaseContext)
 UNSUP_BOOL(shim_CryptGetHashParam)
 
 /* ---- iphlpapi: the guest has no host adapter table ---- */

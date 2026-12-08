@@ -21,7 +21,7 @@
 #define STATUS_INVALID_HANDLE       ((int32_t)0xC0000008)
 #define STATUS_INVALID_PARAMETER    ((int32_t)0xC000000D)
 
-static int fill_random(uint8_t *buf, size_t len)
+int kimi_fill_random(uint8_t *buf, size_t len)
 {
     size_t done = 0;
 
@@ -77,9 +77,68 @@ KIMI_WINAPI int32_t shim_BCryptGenRandom(void *algorithm, uint8_t *buffer, uint3
         return STATUS_SUCCESS;
     if (!kimi_ptr_ok(buffer, length))
         return STATUS_INVALID_PARAMETER;
-    if (fill_random(buffer, length) != 0) {
+    if (kimi_fill_random(buffer, length) != 0) {
         kimi_dbg("bcrypt: no kernel entropy source available");
         return STATUS_INVALID_PARAMETER;
     }
     return STATUS_SUCCESS;
+}
+
+/* Legacy CryptoAPI RNG, imported by OpenSSL on Windows (libcrypto imports
+ * CryptGenRandom/CryptAcquireContextW/CryptReleaseContext from ADVAPI32 and
+ * seeds its DRBG from it).  The provider handle is an opaque non-NULL token:
+ * the bytes come from the kernel CSPRNG, never from a deterministic PRNG. */
+#define CRYPT_VERIFYCONTEXT 0xF0000000u
+#define CRYPT_DELETEKEYSET  0x00000010u
+
+KIMI_WINAPI w32_bool shim_CryptAcquireContextW(void **prov, const uint16_t *container,
+                                               const uint16_t *provider, w32_dword type,
+                                               w32_dword flags)
+{
+    (void)container;
+    (void)provider;
+    (void)type;
+    if (!prov || !kimi_ptr_ok(prov, sizeof(void *))) {
+        kimi_set_last_error(kimi_ctx(), 87 /* ERROR_INVALID_PARAMETER */);
+        return 0;
+    }
+    if (flags & CRYPT_DELETEKEYSET) {
+        *prov = NULL;
+        return 1;
+    }
+    *prov = (void *)(uintptr_t)1;
+    return 1;
+}
+
+KIMI_WINAPI w32_bool shim_CryptAcquireContextA(void **prov, const char *container,
+                                               const char *provider, w32_dword type,
+                                               w32_dword flags)
+{
+    (void)container;
+    (void)provider;
+    return shim_CryptAcquireContextW(prov, NULL, NULL, type, flags);
+}
+
+KIMI_WINAPI w32_bool shim_CryptReleaseContext(void *prov, w32_dword flags)
+{
+    (void)prov;
+    (void)flags;
+    return 1;
+}
+
+KIMI_WINAPI w32_bool shim_CryptGenRandom(void *prov, w32_dword length, uint8_t *buffer)
+{
+    (void)prov;
+    if (length != 0) {
+        if (!buffer || !kimi_ptr_ok(buffer, length)) {
+            kimi_set_last_error(kimi_ctx(), 87 /* ERROR_INVALID_PARAMETER */);
+            return 0;
+        }
+        if (kimi_fill_random(buffer, (size_t)length) != 0) {
+            kimi_dbg("cryptoapi: no kernel entropy source available\n");
+            kimi_set_last_error(kimi_ctx(), 87 /* ERROR_INVALID_PARAMETER */);
+            return 0;
+        }
+    }
+    return 1;
 }

@@ -13,7 +13,7 @@
 # reads the captured stdout back with run-as, plus the exit code from logcat
 # tag KimiOS-guest (`win32_run <exe> exit=N`).
 #
-# Rows: sqlite3, rg, jq, jq_eval, openssl, vim, busybox, curl, 7zr.
+# Rows: sqlite3, rg, jq, jq_eval, openssl, openssl_rand, openssl_dgst, vim, busybox, curl, 7zr.
 # Exit code: 0 when every staged row PASSes and nothing LOADFAILs/FAILs.
 param(
     [switch]$Device,
@@ -38,6 +38,8 @@ $rows = @(
     @{ name = "jq";      bin = "corpus/jq/jq.exe";         args = "-n 1+1";               ok = "2" },
     @{ name = "jq_eval"; bin = "corpus/jq/jq.exe";         args = "-n .[0]";              ok = "null" },
     @{ name = "openssl"; bin = "corpus/openssl/openssl.exe"; args = "version";            ok = "OpenSSL" },
+    @{ name = "openssl_rand"; bin = "corpus/openssl/openssl.exe"; args = "rand -hex 8"; ok = "" },
+    @{ name = "openssl_dgst"; bin = "corpus/openssl/openssl.exe"; args = "dgst -sha256"; ok = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" },
     @{ name = "vim";     bin = "corpus/vim/vim.exe";       args = "--version";            ok = "VIM" },
     @{ name = "busybox"; bin = "busybox.exe";              args = "echo hi";              ok = "hi" },
     @{ name = "curl";    bin = "curl.exe";                 args = "--version";            ok = "curl" },
@@ -123,7 +125,8 @@ foreach ($row in $rows) {
     if ($Device) {
         $src = Join-Path $repo "tools\win32\bin\$($row.bin)"
         if (Test-Path $src) {
-            $devRows[$name] = Invoke-DeviceRow $row $name $name $row.args
+            $exeName = Split-Path $row.bin -Leaf
+            $devRows[$name] = Invoke-DeviceRow $row $name $exeName $row.args
             $dk = $devRows[$name].kind; $dd = $devRows[$name].detail
             $must++
             if ($dk -ne "PASS") { $bad++ }

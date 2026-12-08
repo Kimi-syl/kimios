@@ -108,6 +108,7 @@ uint32_t kimi_get_last_error(kimi_w32_ctx *c)
 #define OBJ_EVENT    2
 #define OBJ_SNAPSHOT 3
 #define OBJ_PROCESS  4
+#define OBJ_SEMAPHORE 5
 
 #define CREATE_SUSPENDED            0x00000004u
 #define STACK_SIZE_PARAM_IS_RESERVATION 0x00010000u
@@ -163,6 +164,12 @@ typedef struct kimi_object {
     /* OBJ_EVENT */
     int manual;
     int signaled;
+
+    /* OBJ_SEMAPHORE: a counting semaphore, as OpenSSL's Windows condition
+     * variable needs (CreateSemaphore(NULL, 0, LONG_MAX, NULL) is legal and
+     * is created with an initial count of zero). */
+    int sem_count;
+    int sem_max;
 
     /* OBJ_SNAPSHOT */
     uint32_t snap_flags;
@@ -663,12 +670,24 @@ int kimi_tls_set(int index, void *value)
 
 /* ------------------------------------------------------- waits / events */
 
+/* A satisfied wait consumes the object's signal: an auto-reset event
+ * reverts, a semaphore loses one count. */
+static void object_consume(kimi_object *o)
+{
+    if (o->kind == OBJ_EVENT && !o->manual)
+        o->signaled = 0;
+    else if (o->kind == OBJ_SEMAPHORE && o->sem_count > 0)
+        o->sem_count--;
+}
+
 static int object_ready(kimi_object *o)
 {
     if (o->kind == OBJ_THREAD)
         return o->done;
     if (o->kind == OBJ_EVENT)
         return o->signaled;
+    if (o->kind == OBJ_SEMAPHORE)
+        return o->sem_count > 0;
     if (o->kind == OBJ_PROCESS) {
         /* CreateProcess is asynchronous: reap here so a waiter sees the exit
          * code without a dedicated poller thread. */
@@ -755,8 +774,7 @@ static w32_dword wait_objects(kimi_w32_ctx *c, const w32_handle *handles, w32_dw
                 for (i = 0; i < count; i++) {
                     kimi_object *o = object_get(handles[i]);
 
-                    if (o->kind == OBJ_EVENT && !o->manual)
-                        o->signaled = 0;
+                    object_consume(o);
                 }
                 pthread_mutex_unlock(&g_mu);
                 return WAIT_OBJECT_0;
@@ -764,8 +782,7 @@ static w32_dword wait_objects(kimi_w32_ctx *c, const w32_handle *handles, w32_dw
         } else if (first >= 0) {
             kimi_object *o = object_get(handles[first]);
 
-            if (o->kind == OBJ_EVENT && !o->manual)
-                o->signaled = 0;
+            object_consume(o);
             pthread_mutex_unlock(&g_mu);
             return WAIT_OBJECT_0 + (w32_dword)first;
         }
@@ -831,6 +848,54 @@ KIMI_WINAPI w32_dword shim_SleepEx(w32_dword ms, w32_bool alertable)
     while (nanosleep(&req, &req) != 0 && errno == EINTR)
         ;
     return 0;
+}
+
+/* Public semaphore helpers used by the kernel32 shims: a counting semaphore
+ * with an arbitrary initial count (zero is legal and is what OpenSSL's Windows
+ * condition variables use).  Broadcast wakes every waiter, so a release must
+ * wake all of them, exactly like ReleaseSemaphore on a broadcast. */
+w32_handle kimi_semaphore_create(w32_dword initial, w32_dword max)
+{
+    kimi_object *o;
+    w32_handle h;
+
+    if (max == 0 || initial > max)
+        return 0;
+    pthread_mutex_lock(&g_mu);
+    h = object_alloc(OBJ_SEMAPHORE, CX());
+    if (h) {
+        o = object_get(h);
+        o->sem_count = (int)initial;
+        o->sem_max = (int)max;
+    }
+    pthread_mutex_unlock(&g_mu);
+    return h;
+}
+
+int kimi_semaphore_release(w32_handle h, w32_dword count, w32_dword *previous)
+{
+    kimi_object *o;
+    int prev;
+
+    if (count == 0)
+        return 0;
+    pthread_mutex_lock(&g_mu);
+    o = object_get(h);
+    if (!o || o->kind != OBJ_SEMAPHORE) {
+        pthread_mutex_unlock(&g_mu);
+        return 0;
+    }
+    if ((uint64_t)o->sem_count + count > (uint64_t)o->sem_max) {
+        pthread_mutex_unlock(&g_mu);
+        return 0;
+    }
+    prev = o->sem_count;
+    o->sem_count += (int)count;
+    pthread_cond_broadcast(&g_wait_cv);
+    pthread_mutex_unlock(&g_mu);
+    if (previous)
+        *previous = (w32_dword)prev;
+    return 1;
 }
 
 KIMI_WINAPI w32_handle shim_CreateEventA(const void *attrs, w32_bool manual, w32_bool initial,

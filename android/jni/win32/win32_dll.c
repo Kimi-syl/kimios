@@ -461,6 +461,32 @@ int kimi_dll_init_all(kimi_w32_ctx *c)
     return 0;
 }
 
+/* DLL_PROCESS_DETACH for every loaded companion DLL, reverse load order, so a
+ * DLL is not detached before modules loaded after it.  Guest code: must run
+ * while the guest GS/TEB are still installed. */
+void kimi_dll_detach_all(kimi_w32_ctx *c)
+{
+    int i;
+
+    (void)c;
+    for (i = KIMI_DLL_MAX - 1; i >= 0; i--) {
+        kimi_dll *d = &g_dlls[i];
+        typedef w32_bool(__attribute__((ms_abi)) * dllmain_fn)(void *, uint32_t, void *);
+        dllmain_fn fn;
+
+        if (!d->used || !d->initialized || d->unloaded || d->datafile)
+            continue;
+        if (d->img.entry_rva == 0) {
+            d->unloaded = 1;
+            continue;
+        }
+        d->unloaded = 1;
+        KIMI_EXIT_LOG1("dll-detach", (unsigned long)i);
+        fn = (dllmain_fn)(void *)(d->img.base + d->img.entry_rva);
+        fn(d->img.base, 0 /* DLL_PROCESS_DETACH */, NULL);
+    }
+}
+
 /* ------------------------------------------------------ module API ------- */
 
 static kimi_dll *dll_by_handle(w32_handle h)

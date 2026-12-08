@@ -1,4 +1,4 @@
-﻿/* KimiOS Windows compatibility layer - shim registry.
+/* KimiOS Windows compatibility layer - shim registry.
  *
  * KIMI_W32_SHIMS(X) is the single source of truth: the table in
  * win32_imports.c is generated from it, so a shim is either registered here or
@@ -1140,6 +1140,11 @@ void kimi_env_refresh(kimi_w32_ctx *c);
     X(cryptoapi, CryptCreateHash, shim_CryptCreateHash)        \
     X(cryptoapi, CryptHashData, shim_CryptHashData)            \
     X(cryptoapi, CryptReleaseContext, shim_CryptReleaseContext) \
+    X(advapi32, CryptAcquireContextW, shim_CryptAcquireContextW) \
+    X(advapi32, CryptAcquireContextA, shim_CryptAcquireContextA) \
+    X(advapi32, CryptReleaseContext, shim_CryptReleaseContext) \
+    X(advapi32, CryptGenRandom, shim_CryptGenRandom) \
+    X(cryptoapi, CryptGenRandom, shim_CryptGenRandom) \
     X(cryptoapi, CryptGetHashParam, shim_CryptGetHashParam)    \
     X(iphlpapi, if_nametoindex, shim_if_nametoindex)             \
     X(kernel32, GetHandleInformation, shim_GetHandleInformation)  \
@@ -1728,6 +1733,14 @@ KIMI_WINAPI void shim_qsort(void *base, w32_size n, w32_size width,
 KIMI_WINAPI void *shim_bsearch(const void *key, const void *base, w32_size n, w32_size width,
                                int (KIMI_WINAPI *cmp)(const void *, const void *));
 /* ---- bcrypt ---- */
+KIMI_WINAPI w32_bool shim_CryptAcquireContextW(void **prov, const uint16_t *container,
+                                               const uint16_t *provider, w32_dword type,
+                                               w32_dword flags);
+KIMI_WINAPI w32_bool shim_CryptAcquireContextA(void **prov, const char *container,
+                                               const char *provider, w32_dword type,
+                                               w32_dword flags);
+KIMI_WINAPI w32_bool shim_CryptReleaseContext(void *prov, w32_dword flags);
+KIMI_WINAPI w32_bool shim_CryptGenRandom(void *prov, w32_dword length, uint8_t *buffer);
 KIMI_WINAPI int32_t shim_BCryptGenRandom(void *algorithm, uint8_t *buffer, uint32_t length,
                                          uint32_t flags);
 /* ---- CRT breadth (win32_crt_string.c / win32_crt_format.c) ---- */
@@ -2167,11 +2180,9 @@ KIMI_UNSUP_PROTOS(CertFreeCertificateChain, void)
 KIMI_UNSUP_PROTOS(CertEnumCertificatesInStore, void *)
 KIMI_UNSUP_PROTOS(CryptStringToBinaryW, w32_bool)
 KIMI_UNSUP_PROTOS(PFXImportCertStore, void *)
-KIMI_UNSUP_PROTOS(CryptAcquireContextW, w32_bool)
 KIMI_UNSUP_PROTOS(CryptDestroyHash, w32_bool)
 KIMI_UNSUP_PROTOS(CryptCreateHash, w32_bool)
 KIMI_UNSUP_PROTOS(CryptHashData, w32_bool)
-KIMI_UNSUP_PROTOS(CryptReleaseContext, w32_bool)
 KIMI_UNSUP_PROTOS(CryptGetHashParam, w32_bool)
 KIMI_UNSUP_PROTOS(if_nametoindex, w32_dword)
 KIMI_UNSUP_PROTOS(InitSecurityInterfaceW, void *)

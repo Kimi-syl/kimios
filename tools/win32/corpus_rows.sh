@@ -53,6 +53,8 @@ row rg      "ripgrep"  "$C/rg/rg.exe" --version
 row jq      "^2$"      "$C/jq/jq.exe" -n 1+1
 row jq_eval "null"     "$C/jq/jq.exe" -n ".[0]"
 row openssl ""         "$C/openssl/openssl.exe" version
+row openssl_rand "" "$C/openssl/openssl.exe" rand -hex 8
+row openssl_dgst "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" "$C/openssl/openssl.exe" dgst -sha256
 row vim     ""         "$C/vim/vim.exe" --version
 row busybox "hi"       "$B/busybox.exe" echo hi
 row curl    ""         "$B/curl.exe" --version

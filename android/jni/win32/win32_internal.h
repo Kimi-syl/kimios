@@ -32,6 +32,20 @@
 
 #include "win32.h"
 
+/* Temporary termination-order probe (round: exit path).  Set to 0 to strip:
+ * every call site is compiled out, not just silent. */
+#ifndef KIMI_W32_EXIT_TRACE
+#define KIMI_W32_EXIT_TRACE 0
+#endif
+void kimi_exit_log(const char *event, unsigned long arg);
+#if KIMI_W32_EXIT_TRACE
+#define KIMI_EXIT_LOG(ev) kimi_exit_log((ev), 0)
+#define KIMI_EXIT_LOG1(ev, a) kimi_exit_log((ev), (unsigned long)(a))
+#else
+#define KIMI_EXIT_LOG(ev) ((void)0)
+#define KIMI_EXIT_LOG1(ev, a) ((void)0)
+#endif
+
 #if defined(__x86_64__)
 #define KIMI_WINAPI __attribute__((ms_abi))
 #define KIMI_HOST_X86_64 1
@@ -432,6 +446,11 @@ void kimi_gs_restore(kimi_w32_ctx *c);
 /* Init/term for the FILE* emulation layer. */
 void kimi_crt_init(kimi_w32_ctx *c);
 void kimi_crt_term(kimi_w32_ctx *c);
+/* Run the guest's atexit/_onexit handlers while the guest GS/TEB are still
+ * installed (guest code).  Called from the exit path before gs_restore. */
+void kimi_crt_run_atexit_guest(kimi_w32_ctx *c);
+/* DLL_PROCESS_DETACH for every loaded companion DLL, reverse load order. */
+void kimi_dll_detach_all(kimi_w32_ctx *c);
 
 /* Allocate a guest-visible kimi_file, or resolve a guest FILE* to its host
  * stream.  kimi_stream_fp returns NULL for an invalid guest pointer. */
@@ -544,6 +563,11 @@ int kimi_handle_close(w32_handle h); /* 1 when h was an object handle */
  * starts a child with fork() and runs it to completion synchronously, so the
  * handle is created already signalled with the exit code. */
 w32_handle kimi_process_object_create(int32_t pid, w32_dword exit_code);
+
+/* Counting semaphore object (win32_sync.c owns the handle table).  Used for
+ * the kernel32 semaphore API; an initial count of zero is legal. */
+w32_handle kimi_semaphore_create(w32_dword initial, w32_dword max);
+int kimi_semaphore_release(w32_handle h, w32_dword count, w32_dword *previous);
 int kimi_process_object_query(w32_handle h, int32_t *pid, w32_dword *exit_code,
                               int *done);
 w32_handle kimi_thread_object_done(w32_dword exit_code);

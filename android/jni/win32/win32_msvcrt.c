@@ -481,14 +481,34 @@ void kimi_crt_init(kimi_w32_ctx *c)
     kimi_compat_data_init(c);
 }
 
+static void run_atexit(void);
+
 void kimi_crt_term(kimi_w32_ctx *c)
 {
     if (!c)
         return;
     if (c->out)
         fflush(c->out);
-    kimi_ucrt_atexit_all();
+    /* Guest atexit handlers have already run in the exit path, while the
+     * guest GS/TEB were still installed (kimi_crt_run_atexit_guest).  Running
+     * them here would execute guest code with the host's GS base - the
+     * OpenSSL shutdown SIGSEGV. */
+    KIMI_EXIT_LOG("crt-term");
     c->files = NULL;
+}
+
+/* Guest atexit/_onexit handlers, in the only context where running guest code
+ * is safe: on the guest stack, with the guest TEB in GS. */
+void kimi_crt_run_atexit_guest(kimi_w32_ctx *c)
+{
+    if (!c)
+        return;
+    KIMI_EXIT_LOG("crt-atexit-start");
+    if (c->out)
+        fflush(c->out);
+    kimi_ucrt_atexit_all();
+    run_atexit();
+    KIMI_EXIT_LOG("crt-atexit-done");
 }
 
 /* Called after the image is mapped, mirroring what the real CRT does when
@@ -1072,6 +1092,7 @@ KIMI_WINAPI void shim__cexit(void)
 {
     kimi_w32_ctx *c = CX();
 
+    KIMI_EXIT_LOG("_cexit");
     if (c && c->out)
         fflush(c->out);
     kimi_ucrt_atexit_all();
@@ -1082,6 +1103,7 @@ KIMI_WINAPI void shim__exit(int32_t code)
 {
     kimi_w32_ctx *c = CX();
 
+    KIMI_EXIT_LOG1("_exit", (uint32_t)code);
     if (!c)
         _exit(code);
     if (c->out)
@@ -1093,6 +1115,7 @@ KIMI_WINAPI void shim_exit(int32_t code)
 {
     kimi_w32_ctx *c = CX();
 
+    KIMI_EXIT_LOG1("exit", (uint32_t)code);
     if (!c)
         _exit(code);
     if (c->out)
@@ -1104,6 +1127,7 @@ KIMI_WINAPI void shim_exit(int32_t code)
 
 KIMI_WINAPI void *shim__onexit(void *fn)
 {
+    KIMI_EXIT_LOG1("onexit-reg", (uintptr_t)fn);
     if (g_natexit < (int)(sizeof(g_atexit) / sizeof(g_atexit[0])))
         g_atexit[g_natexit++] = fn;
     return fn;
@@ -1111,6 +1135,7 @@ KIMI_WINAPI void *shim__onexit(void *fn)
 
 KIMI_WINAPI int32_t shim_atexit(void *fn)
 {
+    KIMI_EXIT_LOG1("atexit-reg", (uintptr_t)fn);
     shim__onexit(fn);
     return 0;
 }
@@ -1557,11 +1582,13 @@ KIMI_WINAPI int32_t shim__initialize_narrow_environment(void)
 
 KIMI_WINAPI int32_t shim__crt_atexit(void *fn)
 {
+    KIMI_EXIT_LOG1("crt-atexit-reg", (uintptr_t)fn);
     return kimi_onexit_register(NULL, fn);
 }
 
 KIMI_WINAPI int32_t shim__crt_at_quick_exit(void *fn)
 {
+    KIMI_EXIT_LOG1("quick-exit-reg", (uintptr_t)fn);
     if (fn && g_natexit < (int)(sizeof(g_atexit) / sizeof(g_atexit[0])))
         g_atexit[g_natexit++] = fn;
     return 0;
