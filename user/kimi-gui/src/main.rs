@@ -4765,27 +4765,51 @@ fn lighten(color: u32, percent: u32) -> u32 {
     out
 }
 
-fn draw_app_icon(screen: &Screen, app: AppKind, cx: i64, cy: i64, size: i64, pressed: bool) {
-    let base = app_accent(app);
+/// Integer square root for the icon corner insets (radius stays under 64).
+fn isqrt_small(v: i64) -> i64 {
+    let mut r = 0i64;
+    while (r + 1) * (r + 1) <= v {
+        r += 1;
+    }
+    r
+}
+
+fn draw_app_icon(screen: &Screen, app: AppKind, cx: i64, cy: i64, size: i64, pressed: bool) {    let base = app_accent(app);
     let x = cx - size / 2;
     let y = cy - size / 2;
     let radius = size / 4;
     // Soft contact shadow: the grid sits on the wallpaper, not on a card.
     screen.round_rect_blend(x, y + 3, size, size, radius, 0x0000_0000, 90);
-    screen.round_rect(x, y, size, size, radius, base);
-    // Lit-from-above shading as a few soft bands inset from the border, so the
-    // tile keeps its rounded corners and never shows a hard seam across the
-    // middle the way a single gloss rectangle did.
+    // Lit-from-above shading painted *inside* the silhouette: every row is
+    // inset by the same corner maths round_rect uses, so the gradient can never
+    // spill past a rounded corner the way a rectangular band did (that spill is
+    // what made each tile look like it had a folded tab at the top).
     let lit = size * 62 / 100;
-    let steps = [16u32, 11, 7, 3];
-    let mut band = 0i64;
-    while band < steps.len() as i64 {
-        let top = y + 3 + lit * band / steps.len() as i64;
-        let next = y + 3 + lit * (band + 1) / steps.len() as i64;
-        if next > top {
-            screen.fill(x + 3, top, size - 6, next - top, lighten(base, steps[band as usize]));
-        }
-        band += 1;
+    for row in 0..size {
+        let dy = if row < radius {
+            radius - row
+        } else if row >= size - radius {
+            row - (size - radius - 1)
+        } else {
+            0
+        };
+        let inset = if dy > 0 {
+            radius - isqrt_small((radius * radius - dy * dy).max(0))
+        } else {
+            0
+        };
+        let lift = if row < lit {
+            18 - 18 * row / lit.max(1)
+        } else {
+            0
+        };
+        screen.fill(
+            x + inset,
+            y + row,
+            (size - inset * 2).max(1),
+            1,
+            lighten(base, lift as u32),
+        );
     }
     if pressed {
         screen.round_rect_blend(x, y, size, size, radius, 0x0000_0000, 60);
