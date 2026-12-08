@@ -25,11 +25,13 @@ mod pet3d;
 mod sha256;
 mod vroid_dl;
 mod web;
+mod xform;
 mod icons;
 mod wallpaper;
 mod maps;
 mod photos;
 mod files_app;
+mod weather_app;
 
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -1984,6 +1986,10 @@ pub extern "C" fn kimi_test_render(app: u64, dst: u64) -> u64 {
     // between runs so two captures can be diffed.
     let clock = [0, 2026, 11, 29, 21, 25, 0];
     draw_scene(&screen, &mut ui, clock, true);
+    // The shell paints the status bar over the scene, not inside it, so the
+    // gallery has to ask for it explicitly or every capture is missing the one
+    // strip a user sees on every screen.
+    draw_status_bar(&screen, clock, &ui);
 
     let Some(handle) = k::create(path) else { return 1 };
     let header: &[u8] = b"P6\n1080 1920\n255\n";
@@ -4154,7 +4160,10 @@ fn drag_render(screen: &Screen, ui: &mut Ui, clock: [u64; 7]) {
 fn draw_status_bar(screen: &Screen, clock: [u64; 7], ui: &Ui) {
     screen.set_app_space(false);
     let width = screen.width();
-    screen.fill(0, 0, width, 28, BLACK());
+    // The bar is transparent over the wallpaper and over an app's own surface:
+    // a solid black strip here read as a letterbox on the immersive build. A
+    // short scrim keeps the glyphs legible on a bright gradient.
+    crate::wallpaper::scrim(screen, 0, 34, 40);
 
     let mut time = [0u8; 5];
     format_time(clock[4], clock[5], &mut time);
@@ -4163,26 +4172,14 @@ fn draw_status_bar(screen: &Screen, clock: [u64; 7], ui: &Ui) {
     // Notification dot.
     screen.circle(120, 14, 3, RED());
 
-    // Signal bars.
-    for index in 0..4 {
-        let bar = 4 + index * 4;
-        screen.fill(
-            width - 104 + index * 7,
-            22 - bar,
-            4,
-            bar,
-            if index < 3 { TEXT() } else { MUTED() },
-        );
+    icons::draw(screen, icons::Icon::Signal, width - 108, 6, 15, TEXT());
+    icons::draw(screen, icons::Icon::Wifi, width - 74, 6, 15, TEXT());
+    icons::draw(screen, icons::Icon::Battery, width - 40, 5, 17, TEXT());
+    if ui.settings.torch {
+        // Charging bolt, drawn small enough to sit inside the battery outline.
+        screen.fill(width - 24, 9, 3, 9, GREEN());
+        screen.fill(width - 26, 13, 3, 3, GREEN());
     }
-    screen.text(width - 76, 7, "5G", 1, MUTED());
-
-    // Battery.
-    let battery_x = width - 44;
-    screen.round_rect(battery_x, 8, 30, 15, 4, TEXT());
-    screen.round_rect(battery_x + 2, 10, 26, 11, 3, BLACK());
-    let charge = 20 * (if ui.settings.torch { 5 } else { 14 }) / 20;
-    screen.round_rect(battery_x + 4, 12, charge, 7, 2, GREEN());
-    screen.fill(battery_x + 31, 12, 2, 7, TEXT());
 }
 
 fn draw_lock(screen: &Screen, clock: [u64; 7], y_offset: i64) {

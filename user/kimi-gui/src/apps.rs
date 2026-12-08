@@ -44,6 +44,10 @@ pub type Photos = crate::photos::Gallery;
 /// `/disk/pet` and `/sdcard`, with image and text viewers.
 pub type Files = crate::files_app::FilesApp;
 
+/// The weather app lives in its own module: an Open-Meteo forecast with its
+/// own gradient per condition and a five-day strip.
+pub type Weather = crate::weather_app::WeatherApp;
+
 #[derive(Clone, Copy)]
 pub struct Proc {
     pid: u64,
@@ -171,67 +175,6 @@ pub fn monitor_sync(apps: &mut Apps, recents: &[AppKind], fps_x10: u64) {
         m.active[i][..len].copy_from_slice(&label[..len]);
         m.active_len[i] = len as u8;
         m.active_count += 1;
-    }
-}
-
-#[derive(Clone, Copy)]
-struct ForecastDay {
-    week: [u8; 3],
-    icon: u64,
-    max: i64,
-    min: i64,
-}
-
-const FEELS_NONE: i64 = i64::MIN;
-
-pub struct Weather {
-    fahrenheit: bool,
-    has_fix: bool,
-    has_data: bool,
-    temp: i64,
-    feels: i64,
-    humidity: i64,
-    wind: i64,
-    code: u64,
-    provider: u8,
-    cond: [u8; 24],
-    cond_len: usize,
-    lat: i64,
-    lon: i64,
-    accuracy: u64,
-    forecast: [ForecastDay; 9],
-    forecast_count: usize,
-    status: [u8; 64],
-    status_len: usize,
-}
-
-impl Weather {
-    fn new() -> Self {
-        Self {
-            fahrenheit: false,
-            has_fix: false,
-            has_data: false,
-            temp: 0,
-            feels: FEELS_NONE,
-            humidity: -1,
-            wind: -1,
-            code: 0,
-            provider: 0,
-            cond: [0u8; 24],
-            cond_len: 0,
-            lat: 0,
-            lon: 0,
-            accuracy: 0,
-            forecast: [ForecastDay { week: [b' '; 3], icon: 0, max: 0, min: 0 }; 9],
-            forecast_count: 0,
-            status: [0u8; 64],
-            status_len: 0,
-        }
-    }
-
-    fn set_cond(&mut self, text: &str) {
-        self.cond_len = text.len().min(self.cond.len());
-        self.cond[..self.cond_len].copy_from_slice(&text.as_bytes()[..self.cond_len]);
     }
 }
 
@@ -935,6 +878,7 @@ pub fn app_busy(apps: &Apps, app: AppKind) -> bool {
         AppKind::Photos => apps.photos.busy(),
         AppKind::Files => apps.files.busy(),
         AppKind::Browser => apps.browser.busy(),
+        AppKind::Weather => apps.weather.busy(),
         _ => false,
     }
 }
@@ -1885,26 +1829,6 @@ fn json_num_x10(data: &[u8], key: &[u8]) -> Option<i64> {
     Some(if negative { -value } else { value })
 }
 
-fn weather_text(code: u64) -> &'static str {
-    match code {
-        0 => "Clear",
-        1 => "Mainly clear",
-        2 => "Partly cloudy",
-        3 => "Overcast",
-        45 | 48 => "Fog",
-        51 | 53 | 55 => "Drizzle",
-        56 | 57 => "Freezing drizzle",
-        61 | 63 | 65 => "Rain",
-        66 | 67 => "Freezing rain",
-        71 | 73 | 75 => "Snow",
-        77 => "Snow grains",
-        80 | 81 | 82 => "Showers",
-        85 | 86 => "Snow showers",
-        95 => "Thunderstorm",
-        96 | 99 => "Thunderstorm, hail",
-        _ => "Unknown",
-    }
-}
 
 impl Music {
     fn set_status(&mut self, text: &str) {
@@ -2027,21 +1951,40 @@ pub fn home_music_toggle(apps: &mut Apps) {
     apps.music.toggle();
 }
 
-pub fn home_weather(weather: &Weather) -> Option<(i64, &str)> {
-    if !weather.has_data {
+pub fn home_weather(weather: &Weather) -> Option<(i64, &'static str)> {
+    if !weather.has_data() {
         return None;
     }
-    let temp = if weather.fahrenheit {
-        round_tenths(weather.temp * 9 / 5 + 320)
+    Some((weather.temp_degrees(), weather.condition_label()))
+}
+
+/// Tap in the weather app. Returns true when the tap hit a control; the shell
+/// ignores the value, but the Files/Photos handlers report it the same way.
+fn weather_tap(apps: &mut Apps, point: (i64, i64)) -> bool {
+    apps.weather.tap(point)
+}
+
+/// Weather: the module draws the gradient body; this owns the caller-owned
+/// header strip above it (title and the time of the last reading).
+fn draw_weather(screen: &Screen, weather: &Weather, _clock: [u64; 7]) {
+    let width = screen.width();
+    let height = screen.height();
+    screen.fill(0, 93, width, height - 93, BLACK());
+    screen.fill(0, 93, width, 36, SURFACE());
+    screen.text(16, 101, "Weather", 2, TEXT());
+    let mut stamp = [0u8; 8];
+    let n = weather.updated_label(&mut stamp);
+    let mut line = [0u8; 16];
+    let mut used = 0;
+    if n > 0 {
+        push_str(&mut line, &mut used, b"updated ");
+        push_str(&mut line, &mut used, &stamp[..n]);
     } else {
-        round_tenths(weather.temp)
-    };
-    let cond = if weather.cond_len > 0 {
-        slice_str(&weather.cond[..weather.cond_len])
-    } else {
-        weather_text(weather.code)
-    };
-    Some((temp, cond))
+        push_str(&mut line, &mut used, b"--");
+    }
+    let label = slice_str(&line[..used]);
+    screen.text(width - 16 - Screen::text_width(label, 1), 106, label, 1, MUTED());
+    weather.draw(screen, (0, 129, width, height - 129 - 16));
 }
 
 impl Notes {
@@ -2867,82 +2810,6 @@ pub fn busy_overlay(screen: &Screen, label: &str) {
     }
 }
 
-impl Weather {
-    fn set_status(&mut self, text: &str) {
-        self.status_len = text.len().min(self.status.len());
-        self.status[..self.status_len].copy_from_slice(&text.as_bytes()[..self.status_len]);
-    }
-
-    fn refresh(&mut self) {
-        let Some((lat, lon, accuracy)) = location_fix() else {
-            self.has_fix = false;
-            // Avoid echoing the card's "Location unavailable" in the status line.
-            self.set_status("Enable location access");
-            return;
-        };
-        self.has_fix = true;
-        self.lat = lat;
-        self.lon = lon;
-        self.accuracy = accuracy;
-        let hk = (221_500..=226_000).contains(&lat) && (1_138_000..=1_144_500).contains(&lon);
-        let mut body = [0u8; 8192];
-        if hk {
-            if k::fetch_url(
-                "https://data.weather.gov.hk/weatherAPI/opendata/weather.php?dataType=rhrread&lang=en",
-                "/disk/weather.json",
-            )
-            .is_none()
-            {
-                self.set_status("Fetch failed - check network");
-                return;
-            }
-            let n = read_disk_file("/disk/weather.json", &mut body);
-            if !parse_hko(self, &body[..n]) {
-                self.has_data = false;
-                self.set_status("Bad weather data");
-                return;
-            }
-            self.forecast_count = 0;
-            if k::fetch_url(
-                "https://data.weather.gov.hk/weatherAPI/opendata/weather.php?dataType=fnd&lang=en",
-                "/disk/weather_fnd.json",
-            )
-            .is_some()
-            {
-                let n = read_disk_file("/disk/weather_fnd.json", &mut body);
-                parse_fnd(self, &body[..n]);
-            }
-            self.has_data = true;
-            self.set_status("Live from HKO");
-        } else {
-            let mut url = [0u8; 256];
-            let mut used = 0;
-            push_str(&mut url, &mut used, b"https://api.open-meteo.com/v1/forecast?latitude=");
-            let mut coord = [0u8; 24];
-            push_str(&mut url, &mut used, format_coord(lat, &mut coord).as_bytes());
-            push_str(&mut url, &mut used, b"&longitude=");
-            push_str(&mut url, &mut used, format_coord(lon, &mut coord).as_bytes());
-            push_str(
-                &mut url,
-                &mut used,
-                b"&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m&timezone=auto",
-            );
-            if k::fetch_url(slice_str(&url[..used]), "/disk/weather.json").is_none() {
-                self.set_status("Fetch failed - check network");
-                return;
-            }
-            let n = read_disk_file("/disk/weather.json", &mut body);
-            if !parse_open_meteo(self, &body[..n]) {
-                self.has_data = false;
-                self.set_status("Bad weather data");
-                return;
-            }
-            self.forecast_count = 0;
-            self.has_data = true;
-            self.set_status("Live from Open-Meteo");
-        }
-    }
-}
 
 fn read_disk_file(path: &str, buf: &mut [u8]) -> usize {
     let Some(handle) = k::open(path) else {
@@ -3003,24 +2870,6 @@ fn json_int(data: &[u8], key: &[u8]) -> Option<i64> {
     Some(if negative { -value } else { value })
 }
 
-fn hko_place_value(data: &[u8], section: &[u8], place: &[u8]) -> Option<i64> {
-    let start = json_find(data, section)?;
-    let mut i = start + json_find(&data[start..], b"data")?;
-    loop {
-        while i < data.len() && matches!(data[i], b' ' | b'\t' | b'\r' | b'\n' | b':' | b',' | b'[') {
-            i += 1;
-        }
-        if i >= data.len() || data[i] != b'{' {
-            return None;
-        }
-        let close = data[i..].iter().position(|&b| b == b'}')?;
-        let obj = &data[i..i + close];
-        if json_str_is(obj, b"place", place) {
-            return json_num_x10(obj, b"value");
-        }
-        i += close + 1;
-    }
-}
 
 fn json_object_at(data: &[u8], from: usize) -> Option<(usize, usize)> {
     let mut i = from;
@@ -3062,110 +2911,9 @@ fn json_object_at(data: &[u8], from: usize) -> Option<(usize, usize)> {
     None
 }
 
-fn hko_icon_text(code: u64) -> &'static str {
-    match code {
-        50 => "Sunny",
-        51 => "Sunny Periods",
-        52 => "Sunny Intervals",
-        53 => "Sunny, Few Showers",
-        54 => "Sunny, Showers",
-        60 => "Cloudy",
-        61 => "Overcast",
-        62 => "Light Rain",
-        63 => "Rain",
-        64 => "Heavy Rain",
-        65 => "Thunderstorms",
-        70..=75 => "Fine",
-        76 => "Mainly Cloudy",
-        77 => "Mainly Fine",
-        80 => "Windy",
-        81 => "Dry",
-        82 => "Humid",
-        83 => "Fog",
-        84 => "Mist",
-        85 => "Haze",
-        90 => "Hot",
-        91 => "Warm",
-        92 => "Cool",
-        93 => "Cold",
-        _ => "Unknown",
-    }
-}
 
-fn parse_hko(weather: &mut Weather, data: &[u8]) -> bool {
-    let Some(temp) = hko_place_value(data, b"temperature", b"Hong Kong Observatory") else {
-        return false;
-    };
-    weather.temp = temp;
-    weather.humidity = hko_place_value(data, b"humidity", b"Hong Kong Observatory")
-        .map(|v| v / 10)
-        .unwrap_or(-1);
-    weather.feels = FEELS_NONE;
-    weather.wind = -1;
-    weather.code = 0;
-    weather.provider = 1;
-    let icon = json_int(data, b"icon").unwrap_or(0).max(0) as u64;
-    weather.set_cond(hko_icon_text(icon));
-    true
-}
 
-fn parse_open_meteo(weather: &mut Weather, data: &[u8]) -> bool {
-    let Some(start) = json_find(data, b"current") else {
-        return false;
-    };
-    let Some(open) = data[start..].iter().position(|&b| b == b'{') else {
-        return false;
-    };
-    let obj_start = start + open;
-    let Some(close) = data[obj_start..].iter().position(|&b| b == b'}') else {
-        return false;
-    };
-    let obj = &data[obj_start..obj_start + close];
-    let Some(temp) = json_num_x10(obj, b"temperature_2m") else {
-        return false;
-    };
-    weather.temp = temp;
-    weather.humidity = json_num_x10(obj, b"relative_humidity_2m")
-        .map(|v| v / 10)
-        .unwrap_or(-1);
-    weather.feels = json_num_x10(obj, b"apparent_temperature").unwrap_or(FEELS_NONE);
-    weather.wind = json_num_x10(obj, b"wind_speed_10m").unwrap_or(-1);
-    weather.code = (json_num_x10(obj, b"weather_code").unwrap_or(0) / 10).max(0) as u64;
-    weather.provider = 2;
-    weather.set_cond(weather_text(weather.code));
-    true
-}
 
-fn parse_fnd(weather: &mut Weather, data: &[u8]) {
-    weather.forecast_count = 0;
-    let Some(start) = json_find(data, b"weatherForecast") else {
-        return;
-    };
-    let mut i = start;
-    while weather.forecast_count < 9 {
-        let Some((s, e)) = json_object_at(data, i) else {
-            break;
-        };
-        let obj = &data[s..e];
-        let mut day = ForecastDay { week: [b' '; 3], icon: 0, max: 0, min: 0 };
-        let mut week = [0u8; 16];
-        if let Some(n) = json_str(obj, b"week", &mut week) {
-            for j in 0..3 {
-                day.week[j] = if j < n { week[j].to_ascii_uppercase() } else { b' ' };
-            }
-        }
-        day.icon = json_int(obj, b"ForecastIcon").unwrap_or(0).max(0) as u64;
-        if let Some(p) = json_find(obj, b"forecastMaxtemp") {
-            day.max = json_num_x10(&obj[p..], b"value").unwrap_or(0);
-        }
-        if let Some(p) = json_find(obj, b"forecastMintemp") {
-            day.min = json_num_x10(&obj[p..], b"value").unwrap_or(0);
-        }
-        weather.forecast[weather.forecast_count] = day;
-        weather.forecast_count += 1;
-        i = e;
-    }
-}
 
 impl Apps {
     pub fn new() -> Self {
@@ -3238,7 +2986,9 @@ pub fn open(apps: &mut Apps, app: AppKind) {
         AppKind::Music => apps.music.refresh(),
         AppKind::Notes => apps.notes.refresh(),
         AppKind::Maps => apps.maps.poll(),
-        AppKind::Weather => apps.weather.refresh(),
+        AppKind::Weather => {
+            apps.weather.poll();
+        }
         AppKind::Files => {
             apps.files.poll();
         }
@@ -3657,7 +3407,9 @@ pub fn tap(screen: &Screen, apps: &mut Apps, app: AppKind, point: (i64, i64), os
         AppKind::Files => {
             apps.files.tap(point);
         }
-        AppKind::Weather => weather_tap(apps, point),
+        AppKind::Weather => {
+            weather_tap(apps, point);
+        }
         AppKind::Browser => browser_tap(apps, point, osk),
         AppKind::Apk => apk_tap(apps, point),
         AppKind::Dvm => dvm_tap(apps, point),
@@ -3846,15 +3598,6 @@ fn photos_tap(apps: &mut Apps, point: (i64, i64)) {
     apps.photos.tap(point);
 }
 
-fn weather_tap(apps: &mut Apps, point: (i64, i64)) {
-    if point.1 >= 104 && point.1 <= 144 && point.0 >= 300 && point.0 <= 456 {
-        apps.weather.fahrenheit = !apps.weather.fahrenheit;
-        return;
-    }
-    if point.1 >= 368 && point.1 <= 408 && point.0 >= 20 && point.0 <= 160 {
-        apps.weather.refresh();
-    }
-}
 
 pub fn draw(screen: &Screen, apps: &mut Apps, app: AppKind, clock: [u64; 7], osk: bool) {
     match app {
@@ -4067,128 +3810,7 @@ fn draw_photos(screen: &Screen, ui_photos: &mut Photos) {
 }
 
 
-fn weather_temp_text<'a>(weather: &Weather, x10: i64, buf: &'a mut [u8; 20]) -> &'a str {
-    let value = if weather.fahrenheit { x10 * 9 / 5 + 320 } else { x10 };
-    signed(round_tenths(value), buf)
-}
 
-fn draw_weather(screen: &Screen, weather: &Weather, clock: [u64; 7]) {
-    let width = screen.width();
-    screen.fill(0, 93, width, screen.height() - 93, BLACK());
-    screen.round_rect(20, 104, width - 40, 240, 30, SURFACE());
-    button(screen, 304, 104, 152, 40, if weather.fahrenheit { "USE C" } else { "USE F" }, SURFACE_HI(), MUTED());
-    let unit = if weather.fahrenheit { "F" } else { "C" };
-    if weather.has_data {
-        let mut buf = [0u8; 20];
-        let text = weather_temp_text(weather, weather.temp, &mut buf);
-        screen.text(40, 132, text, 5, TEXT());
-        screen.text(40 + Screen::text_width(text, 5) + 8, 140, unit, 2, MUTED());
-        let cond = if weather.cond_len > 0 {
-            slice_str(&weather.cond[..weather.cond_len])
-        } else {
-            weather_text(weather.code)
-        };
-        screen.text(40, 220, cond, 2, TEXT());
-        if weather.feels != FEELS_NONE {
-            let mut feels = [0u8; 20];
-            let value = weather_temp_text(weather, weather.feels, &mut feels);
-            let mut line = [0u8; 48];
-            let mut used = 0;
-            push_str(&mut line, &mut used, b"Feels like ");
-            push_str(&mut line, &mut used, value.as_bytes());
-            push_str(&mut line, &mut used, b" ");
-            push_str(&mut line, &mut used, unit.as_bytes());
-            screen.text(40, 252, slice_str(&line[..used]), 1, MUTED());
-        }
-        let mut line = [0u8; 64];
-        let mut used = 0;
-        if weather.humidity >= 0 {
-            let mut buf = [0u8; 20];
-            push_str(&mut line, &mut used, b"Humidity ");
-            push_str(&mut line, &mut used, unsigned(weather.humidity as u64, &mut buf).as_bytes());
-            push_str(&mut line, &mut used, b"%");
-        }
-        if weather.wind >= 0 {
-            if used > 0 {
-                push_str(&mut line, &mut used, b"   ");
-            }
-            let mut wind = [0u8; 20];
-            push_str(&mut line, &mut used, b"Wind ");
-            push_str(&mut line, &mut used, format_tenths(weather.wind, &mut wind).as_bytes());
-            push_str(&mut line, &mut used, b" km/h");
-        }
-        if used > 0 {
-            screen.text(40, 276, slice_str(&line[..used]), 1, MUTED());
-        }
-        let provider = match weather.provider {
-            1 => "HKO - Hong Kong",
-            2 => "Open-Meteo",
-            _ => "",
-        };
-        screen.text(40, 306, provider, 1, OUTLINE());
-        screen.circle(392, 248, 34, 0x00f0_c050);
-        for (dx, dy) in [(0, -1), (1, 0), (0, 1), (-1, 0), (1, 1), (-1, 1), (1, -1), (-1, -1)] {
-            screen.line(392 + dx * 42, 248 + dy * 42, 392 + dx * 56, 248 + dy * 56, 2, 0x00f0_c050);
-        }
-    } else if weather.has_fix {
-        screen.text(40, 150, "No weather data", 2, MUTED());
-        screen.text(40, 190, "Tap Refresh to try again", 1, MUTED());
-    } else {
-        screen.text(40, 150, "Location unavailable", 2, MUTED());
-        screen.text(40, 190, "Waiting for a location fix", 1, MUTED());
-    }
-    button(screen, 20, 368, 140, 40, "Refresh", RED(), TEXT());
-    screen.text(24, 436, "CURRENT LOCATION", 1, MUTED());
-    if weather.has_fix {
-        let mut line = [0u8; 64];
-        let mut used = 0;
-        let mut coord = [0u8; 24];
-        push_str(&mut line, &mut used, b"Lat ");
-        push_str(&mut line, &mut used, format_coord(weather.lat, &mut coord).as_bytes());
-        push_str(&mut line, &mut used, b"  Lon ");
-        push_str(&mut line, &mut used, format_coord(weather.lon, &mut coord).as_bytes());
-        screen.text(24, 464, slice_str(&line[..used]), 1, TEXT());
-        let mut buf = [0u8; 20];
-        let acc = unsigned(weather.accuracy, &mut buf);
-        let mut line2 = [0u8; 48];
-        let mut used2 = 0;
-        push_str(&mut line2, &mut used2, b"Accuracy ");
-        push_str(&mut line2, &mut used2, acc.as_bytes());
-        push_str(&mut line2, &mut used2, b" m");
-        screen.text(24, 490, slice_str(&line2[..used2]), 1, MUTED());
-    } else {
-        screen.text(24, 464, "No fix", 1, MUTED());
-    }
-    if weather.provider == 1 && weather.forecast_count > 0 {
-        screen.text(24, 524, "9-DAY FORECAST", 1, MUTED());
-        for index in 0..4usize {
-            if index >= weather.forecast_count {
-                break;
-            }
-            let day = &weather.forecast[index];
-            let x = 20 + index as i64 * 110;
-            let y = 548i64;
-            screen.round_rect(x, y, 100, 150, 18, SURFACE());
-            screen.text(x + 12, y + 14, slice_str(&day.week), 1, TEXT());
-            let cond = hko_icon_text(day.icon);
-            let shown = cond.len().min(10);
-            screen.text(x + 12, y + 40, &cond[..shown], 1, MUTED());
-            let mut max_buf = [0u8; 20];
-            let max = weather_temp_text(weather, day.max, &mut max_buf);
-            let mut min_buf = [0u8; 20];
-            let min = weather_temp_text(weather, day.min, &mut min_buf);
-            let mut line = [0u8; 24];
-            let mut used = 0;
-            push_str(&mut line, &mut used, max.as_bytes());
-            push_str(&mut line, &mut used, b"/");
-            push_str(&mut line, &mut used, min.as_bytes());
-            screen.text(x + 12, y + 72, slice_str(&line[..used]), 2, TEXT());
-            screen.text(x + 12, y + 108, unit, 1, MUTED());
-        }
-    }
-    let _ = clock;
-    screen.text(24, 730, slice_str(&weather.status[..weather.status_len]), 1, MUTED());
-}
 
 fn term_fg(idx: u16, flags: u8) -> u32 {
     let mut i = idx;
@@ -7220,6 +6842,10 @@ fn seed_label(prefix: &[u8], i: usize, buf: &mut [u8; 32]) -> usize {
 pub fn test_seed(apps: &mut Apps, app: AppKind) {
     let mut buf = [0u8; 32];
     match app {
+        AppKind::Weather => {
+            #[cfg(not(target_os = "none"))]
+            apps.weather.test_seed_fixture();
+        }
 
         AppKind::Notes => {
             let notes = &mut apps.notes;
@@ -7296,50 +6922,15 @@ pub fn test_seed(apps: &mut Apps, app: AppKind) {
     }
 }
 
-/// Host-only test hook: parse a canned weather JSON body (mode 1 = HKO
-/// rhrread, 2 = Open-Meteo current, 3 = HKO fnd) into `out`.
+
+/// Host-only test hook kept for the C harness: parse a canned Open-Meteo body
+/// (mode 2) through the weather app's parser and report the fields.
 #[cfg(not(target_os = "none"))]
 pub fn weather_parse_test(data: &[u8], mode: u64, out: &mut [i64]) -> bool {
-    let mut weather = Weather::new();
-    match mode {
-        1 => {
-            if !parse_hko(&mut weather, data) {
-                return false;
-            }
-            out[0] = weather.temp;
-            out[1] = weather.humidity;
-            out[2] = weather.wind;
-            out[3] = weather.feels;
-            out[4] = weather.cond_len as i64;
-            out[5] = weather.provider as i64;
-            true
-        }
-        2 => {
-            if !parse_open_meteo(&mut weather, data) {
-                return false;
-            }
-            out[0] = weather.temp;
-            out[1] = weather.humidity;
-            out[2] = weather.wind;
-            out[3] = weather.feels;
-            out[4] = weather.code as i64;
-            out[5] = weather.provider as i64;
-            true
-        }
-        3 => {
-            parse_fnd(&mut weather, data);
-            out[0] = weather.forecast_count as i64;
-            if weather.forecast_count > 0 {
-                let day = weather.forecast[0];
-                out[1] = day.max;
-                out[2] = day.min;
-                out[3] = day.icon as i64;
-                out[4] = day.week[0] as i64;
-                out[5] = day.week[1] as i64;
-                out[6] = day.week[2] as i64;
-            }
-            weather.forecast_count > 0
-        }
-        _ => false,
+    // The old HKO feed went away with the old app; only the Open-Meteo body is
+    // parsed now, which is what the shell actually fetches.
+    if mode != 2 {
+        return false;
     }
+    crate::weather_app::test_parse(data, out)
 }
