@@ -33,6 +33,7 @@ mod photos;
 mod files_app;
 mod weather_app;
 mod notes_app;
+mod recents_thumb;
 
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -3932,7 +3933,7 @@ fn close_app(screen: &Screen, ui: &mut Ui, clock: [u64; 7]) {
     if let Scene::App(app) = ui.scene {
         // Grab the frame before the transition starts, so the switcher shows
         // the app as the user last saw it.
-        capture_shot(screen, app);
+        recents_thumb::capture(screen, app);
         if app == AppKind::Browser {
             apps::browser_pause(&mut ui.apps);
         }
@@ -3966,7 +3967,7 @@ fn open_recents(screen: &Screen, ui: &mut Ui, clock: [u64; 7]) {
         apps::browser_pause(&mut ui.apps);
     }
     if let Scene::App(app) = ui.scene {
-        capture_shot(screen, app);
+        recents_thumb::capture(screen, app);
     }
     screen.set_app_space(false);
     let height = screen.height();
@@ -4601,58 +4602,6 @@ fn draw_home(
 }
 
 
-/// Size of one recents thumbnail, captured from the framebuffer as an app is
-/// left. A quarter of the logical canvas is enough to recognise a screen at a
-/// glance, and three of them cost about 1.1 MiB.
-const SHOT_W: usize = 240;
-const SHOT_H: usize = 400;
-
-static mut SHOTS: [[u32; SHOT_W * SHOT_H]; 3] = [[0; SHOT_W * SHOT_H]; 3];
-/// `AppKind` index + 1 per slot, 0 meaning empty.
-static mut SHOT_APP: [u8; 3] = [0; 3];
-
-/// Copy the visible frame into the recents ring for `app`. Sampling is
-/// nearest-neighbour through `Screen::pixel`, which takes logical coordinates
-/// and does the logical-to-physical mapping itself. The stored pixels are
-/// packed in the RGBA byte order `Screen::image_scaled` expects (it reads alpha
-/// from the low byte) because the framebuffer is 0xAARRGGBB.
-fn capture_shot(screen: &Screen, app: AppKind) {
-    let slot = app as usize % 3;
-    let w = screen.width();
-    let h = screen.height();
-    if w <= 0 || h <= 0 {
-        return;
-    }
-    unsafe {
-        let buf = core::ptr::addr_of_mut!(SHOTS[slot]) as *mut u32;
-        for ty in 0..SHOT_H {
-            let py = (ty as i64 * h) / SHOT_H as i64;
-            for tx in 0..SHOT_W {
-                let px = (tx as i64 * w) / SHOT_W as i64;
-                let p = screen.pixel(px, py);
-                let r = (p >> 16) & 0xff;
-                let g = (p >> 8) & 0xff;
-                let b = p & 0xff;
-                *buf.add(ty * SHOT_W + tx) = (r << 24) | (g << 16) | (b << 8) | 0xff;
-            }
-        }
-        *core::ptr::addr_of_mut!(SHOT_APP[slot]) = app as u8 + 1;
-    }
-}
-
-/// The captured thumbnail for `app`, if the switcher has one.
-fn shot_for(app: AppKind) -> Option<&'static [u32]> {
-    unsafe {
-        for slot in 0..3usize {
-            if *core::ptr::addr_of!(SHOT_APP[slot]) == app as u8 + 1 {
-                let buf = core::ptr::addr_of!(SHOTS[slot]) as *const u32;
-                return Some(core::slice::from_raw_parts(buf, SHOT_W * SHOT_H));
-            }
-        }
-    }
-    None
-}
-
 fn slot_label(ui: &Ui, slot: Slot) -> &str {
     match slot {
         Slot::App(app) => app.label(),
@@ -4746,28 +4695,16 @@ fn draw_recents(screen: &Screen, ui: &Ui, y_offset: i64) {
         // rest, so the row reads as a small window instead of a text list entry.
         let thumb_w = card_w * 42 / 100;
         let thumb = (card_x + 10, y + 10, thumb_w, card_h - 20);
-        match shot_for(app) {
-            Some(shot) => screen.image_scaled(
-                thumb.0,
-                thumb.1,
-                thumb.2,
-                thumb.3,
-                shot,
-                SHOT_W as i64,
-                SHOT_H as i64,
-                [thumb.0, thumb.1, thumb.0 + thumb.2, thumb.1 + thumb.3],
-            ),
-            None => {
-                screen.round_rect(thumb.0, thumb.1, thumb.2, thumb.3, 16, SURFACE_HI());
-                draw_app_icon(
-                    screen,
-                    app,
-                    thumb.0 + thumb.2 / 2,
-                    thumb.1 + thumb.3 / 2,
-                    48,
-                    false,
-                );
-            }
+        if !recents_thumb::draw_card(screen, app, thumb.0, thumb.1, thumb.2, thumb.3) {
+            screen.round_rect(thumb.0, thumb.1, thumb.2, thumb.3, 16, SURFACE_HI());
+            draw_app_icon(
+                screen,
+                app,
+                thumb.0 + thumb.2 / 2,
+                thumb.1 + thumb.3 / 2,
+                48,
+                false,
+            );
         }
         let tx = thumb.0 + thumb.2 + 16;
         draw_app_icon(screen, app, tx + 17, y + 34, 34, false);

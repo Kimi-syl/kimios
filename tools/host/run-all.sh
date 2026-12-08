@@ -27,7 +27,7 @@ mkdir -p "$HOME/harness-out" "$ROOT" "$(dirname "$OUT")"
 # Harnesses that bring their own filesystem bridge (and, for the pure-logic
 # checks, their own "unavailable" syscall stubs, so they must not also link
 # kimi_host_fs.c).
-for name in oauth_checks gunzip_file model_load js; do
+for name in oauth_checks gunzip_file model_load js recents_thumb; do
     src=$HERE/harness_$name.c
     [ -f "$src" ] || continue
     $CC -o "$HOME/harness-out/$name" "$src" "$STUB" "$LIB" -lpthread -lm -static || {
