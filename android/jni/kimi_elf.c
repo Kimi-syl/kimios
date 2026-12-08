@@ -202,6 +202,7 @@ enum {
 #define K_SYS_LINKAT 37
 #define K_SYS_RENAMEAT 38
 #define K_SYS_TRUNCATE 45
+#define K_SYS_FTRUNCATE 46
 #define K_SYS_UTIMENSAT 88
 #define K_SYS_FCHMODAT 53
 #define K_SYS_FCHOWNAT 54
@@ -295,6 +296,7 @@ static inline long k_sys(long n, long a, long b, long c, long d, long e, long f)
 #define K_SYS_SYMLINKAT 266
 #define K_SYS_FCHMODAT 268
 #define K_SYS_TRUNCATE 76
+#define K_SYS_FTRUNCATE 77
 #define K_SYS_UTIME 132
 #define K_SYS_UTIMES 235
 #define K_SYS_UTIMENSAT 280
@@ -374,6 +376,11 @@ static int k_join(char *out, size_t cap, const char *a, const char *b, const cha
     return 0;
 }
 
+// Normalisers for guest paths (defined below, once g_sysroot exists).
+static int k_path_normalize(char *out, size_t cap, const char *path);
+static int k_norm_below_root(char *out, size_t cap, const char *in);
+static const char *k_norm_guest_path(const char *path, char *nb, size_t cap);
+
 // Root-filesystem symlinks inside the image carry absolute targets that were
 // written for a chroot ("/bin/busybox", "/lib/ld-musl-x86_64.so.1"). The kernel
 // would resolve those against the *Android* root, where they either do not
@@ -411,6 +418,11 @@ static int k_root_resolve(const char *sysroot, const char *path, char *out,
             nxt[w] = 0;
         }
         if (k_join(cur, sizeof cur, nxt, NULL, NULL) != 0) break;
+        if (strstr(cur, "..")) {
+            char clean[1024];
+            if (k_norm_below_root(clean, sizeof clean, cur) != 0) break;
+            if (k_join(cur, sizeof cur, clean, NULL, NULL) != 0) break;
+        }
     }
     return k_join(out, cap, cur, NULL, NULL);
 }
@@ -651,6 +663,64 @@ typedef struct {
 static k_img_span g_cur_exe, g_cur_itp; // image currently occupying the arena
 static uint64_t g_stack_top, g_stack_lo; // guest stack region (top, first byte)
 static char g_sysroot[512];              // sysroot of the current guest
+
+// Lexically normalise an absolute guest path with the GUEST root as the floor:
+// "/a/../b" -> "/b", "/../etc" -> "/etc", "//x//y" -> "/x/y", a trailing "/"
+// dropped (the root keeps its one slash). Nothing above "/" survives, which is
+// what a chroot does and what stops "/../../etc/passwd" from naming the host.
+static int k_path_normalize(char *out, size_t cap, const char *path) {
+    size_t o = 0;
+    const char *p = path;
+    if (!path || path[0] != '/' || cap < 2) return -1;
+    out[o++] = '/';
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char *seg = p;
+        size_t sl = 0;
+        while (p[sl] && p[sl] != '/') sl++;
+        p = seg + sl;
+        if (sl == 1 && seg[0] == '.') continue;
+        if (sl == 2 && seg[0] == '.' && seg[1] == '.') {
+            if (o > 1) {
+                o--;
+                while (o > 1 && out[o - 1] != '/') o--;
+            }
+            continue;
+        }
+        if (o + sl + 1 >= cap) return -1;
+        if (o > 1) out[o++] = '/';
+        __builtin_memcpy(out + o, seg, sl);
+        o += sl;
+    }
+    out[o] = 0;
+    return 0;
+}
+
+// Normalise a path that lies under the sysroot with the SYSROOT as the floor,
+// so a host path below it cannot climb above the guest root either.
+static int k_norm_below_root(char *out, size_t cap, const char *in) {
+    char tailbuf[1024], joined[1024];
+    size_t slen = strlen(g_sysroot);
+    const char *tail;
+    if (!in || in[0] != '/' || !slen) return -1;
+    tail = in;
+    if (strncmp(in, g_sysroot, slen) == 0 && (in[slen] == 0 || in[slen] == '/'))
+        tail = in + slen;
+    if (!tail[0]) tail = "/";
+    if (k_path_normalize(tailbuf, sizeof tailbuf, tail) != 0) return -1;
+    if (k_join(joined, sizeof joined, g_sysroot, tailbuf, 0) != 0) return -1;
+    return k_join(out, cap, joined, 0, 0);
+}
+
+// Normalise a guest path when it can climb (".."): returns a pointer to either
+// the caller's path or nb. Paths without ".." cost one strstr.
+static const char *k_norm_guest_path(const char *path, char *nb, size_t cap) {
+    if (!path || path[0] != '/' || !strstr(path, "..")) return path;
+    if (k_path_normalize(nb, cap, path) != 0) return 0; // -ENAMETOOLONG
+    return nb;
+}
+
 
 typedef struct {
     uint64_t base;    // load bias (0 for ET_EXEC)
@@ -2355,6 +2425,11 @@ static const char *k_virt_resolve(const char *path) {
         return g_virt_path;
     }
     if (k_join(g_virt_path, sizeof g_virt_path, g_sysroot, p, 0) != 0) return 0;
+    if (strstr(g_virt_path, "..")) {
+        static char clean[1024];
+        if (k_norm_below_root(clean, sizeof clean, g_virt_path) != 0) return 0;
+        __builtin_memcpy(g_virt_path, clean, strlen(clean) + 1);
+    }
     return g_virt_path;
 }
 
@@ -2409,7 +2484,10 @@ static int k_under_disk(const char *path) {
 static long k_proc_fake_open(const char *path);
 static long k_guest_open(const char *path, long flags, long mode) {
     long rc;
+    char nb[1024];
     if (!path) return k_open_untrapped(path, flags, mode);
+    path = k_norm_guest_path(path, nb, sizeof nb);
+    if (!path) return -36; // -ENAMETOOLONG
 
     // /proc files the sandbox denies but the guest expects to read.
     if ((flags & 3) == 0 && (flags & 0x200000) == 0) { // plain read, not O_PATH
@@ -2439,7 +2517,10 @@ static long k_guest_open(const char *path, long flags, long mode) {
 }
 static long k_guest_stat(long dirfd, const char *path, long buf, int nofollow) {
     long rc;
+    char nb[1024];
     if (!path) return -14;
+    path = k_norm_guest_path(path, nb, sizeof nb);
+    if (!path) return -36; // -ENAMETOOLONG
     if (dirfd == AT_FDCWD) {
         const char *d = k_disk_resolve(path);
         if (d) return k_stat_via_open(AT_FDCWD, d, buf, nofollow);
@@ -2465,7 +2546,10 @@ static long k_guest_stat(long dirfd, const char *path, long buf, int nofollow) {
 }
 static long k_guest_access(long dirfd, const char *path, long mode, long flags) {
     long rc;
+    char nb[1024];
     if (!path) return -14;
+    path = k_norm_guest_path(path, nb, sizeof nb);
+    if (!path) return -36; // -ENAMETOOLONG
     if (dirfd == AT_FDCWD) {
         const char *d = k_disk_resolve(path);
         if (d) return k_access_via_stat(AT_FDCWD, d, mode, flags);
@@ -2641,8 +2725,18 @@ static long k_path_call(int op, const char *p, const char *second, long a2,
         return k_sys(K_SYS_FCHMODAT, AT_FDCWD, (long)(uintptr_t)p, a2, 0, 0, 0);
     case K_PATHOP_CHOWN:
         return k_sys(K_SYS_FCHOWNAT, AT_FDCWD, (long)(uintptr_t)p, a2, a3, 0, 0);
-    case K_PATHOP_TRUNCATE:
-        return k_sys(K_SYS_TRUNCATE, (long)(uintptr_t)p, a2, 0, 0, 0, 0);
+    case K_PATHOP_TRUNCATE: {
+        // truncate(2) is a LEGACY trap (two instructions, no safe-path
+        // exemption), so re-issuing it from the handler traps again with SIGSYS
+        // blocked and the kernel kills the process. Emulate it as open +
+        // ftruncate, which are not trapped when the safe path is used.
+        long fd = k_safe_open(p, O_WRONLY, 0);
+        long r;
+        if (fd < 0) return fd;
+        r = k_sys(K_SYS_FTRUNCATE, fd, a2, 0, 0, 0, 0);
+        k_sys(K_SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+        return r;
+    }
     case K_PATHOP_UTIME: {
         // utime(2): struct utimbuf { time_t actime, modtime; } -> timespec[2].
         long ts[4];
@@ -2721,7 +2815,10 @@ static long k_guest_chdir(const char *path) {
     static char cand[3][1024];
     int nc = 0;
     long rc = -2; // -ENOENT
+    char nb[1024];
     if (!path) return -14; // -EFAULT
+    path = k_norm_guest_path(path, nb, sizeof nb);
+    if (!path) return -36; // -ENAMETOOLONG
     if (path[0] != '/') {
         // Relative to the (already correct) cwd: no remap needed.
         if (k_join(cand[nc], sizeof cand[0], path, 0, 0) == 0) nc++;
@@ -2776,7 +2873,14 @@ static long k_guest_pathop(int op, const char *path, const char *second, long a2
     static char sform[3][1024];
     int np = 0, ns = 0;
     long rc = -2;
+    char nb1[1024], nb2[1024];
     if (!path) return -14; // -EFAULT
+    path = k_norm_guest_path(path, nb1, sizeof nb1);
+    if (!path) return -36; // -ENAMETOOLONG
+    if (second && op != K_PATHOP_SYMLINK) {
+        second = k_norm_guest_path(second, nb2, sizeof nb2);
+        if (!second) return -36;
+    }
     // Same candidate order as k_guest_open: the /disk mount wins, then the
     // sysroot copy of a guest-absolute path, then the path exactly as given.
     // Both sides of a rename/link have to be resolved: the second path is a
