@@ -212,5 +212,16 @@ if [ -f "$HERE/harness_css_extra.c" ]; then
     qemu-aarch64-static "$HOME/harness-out/css_extra" "$HERE" || fail=1
 fi
 
+# Painting extras: object-fit/object-position, background-size/repeat/position,
+# box-shadow (offset, blur, spread, inset, rgb()/hex/named/stylesheet),
+# opacity, and text-decoration overline/line-through. Brings its own syscall
+# stubs and reads the page with stdio, so it does not link the FS bridge.
+if [ -f "$HERE/harness_paint_extra.c" ] && [ -f "$HERE/pages/paint_extras.html" ]; then
+    $CC -o "$HOME/harness-out/paint_extra" "$HERE/harness_paint_extra.c" "$STUB" "$LIB" \
+        -lpthread -lm -static || { echo "LINK FAILED: paint_extra"; fail=1; }
+    echo "--- paint_extra"
+    qemu-aarch64-static "$HOME/harness-out/paint_extra" "$HERE/pages/paint_extras.html" || fail=1
+fi
+
 echo "HARNESS_EXIT=$fail"
 exit $fail

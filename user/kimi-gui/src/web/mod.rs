@@ -977,8 +977,10 @@ pub struct Style {
     /// `css::parse_hide`.
     pub opacity: u8,
     /// `text-decoration-line` bits for the decorations `underline` cannot
-    /// express: 2 = overline, 4 = line-through. Bit 1 is unused here, the
-    /// underline still lives in `underline`.
+    /// express, packed down from the parser's 1 = underline / 2 = overline /
+    /// 4 = line-through mask by `css::parse_text_decoration`: bit 0 = overline
+    /// (1), bit 1 = line-through (2). The underline keeps its own
+    /// `underline` flag, so it is not repeated here.
     pub deco: u8,
     /// `text-decoration-color`; 0 means "same as the text colour".
     pub deco_color: u32,

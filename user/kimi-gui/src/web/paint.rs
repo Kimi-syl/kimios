@@ -399,6 +399,9 @@ pub fn draw(
                 if culled(x0, y0, x1, y1, &clip) {
                     continue;
                 }
+                // `opacity` multiplies into the background alpha; a
+                // shadow keeps its own soft alpha untouched.
+                let bg_a = ((st.bg_alpha as u32 * st.opacity as u32 + 127) / 255) as u32;
                 // Outer `box-shadow` paints behind the box (item 3).
                 if st.box_shadow.len > 0 {
                     paint_shadows(screen, dom, &st, x0, y0, x1, y1, &clip, false);
@@ -413,9 +416,9 @@ pub fn draw(
                         let radius = st.radius.max(0) as i64;
                         let inside =
                             x0 >= clip[0] && y0 >= clip[1] && x1 <= clip[2] && y1 <= clip[3];
-                        if radius > 0 && inside && st.bg_alpha >= 255 {
+                        if radius > 0 && inside && bg_a >= 255 {
                             screen.round_rect(x0, y0, x1 - x0, y1 - y0, radius, st.bg);
-                        } else if st.bg_alpha > 0 {
+                        } else if bg_a > 0 {
                             fill_rect(
                                 screen,
                                 x0,
@@ -424,7 +427,7 @@ pub fn draw(
                                 y1 - y0,
                                 clip,
                                 st.bg,
-                                st.bg_alpha as u32,
+                                bg_a,
                             );
                         }
                     }
@@ -443,13 +446,13 @@ pub fn draw(
                     }
                     continue;
                 }
-                if st.bg_alpha == 0 {
+                if bg_a == 0 {
                     continue;
                 }
                 let radius = st.radius.max(0) as i64;
                 let inside = x0 >= clip[0] && y0 >= clip[1] && x1 <= clip[2] && y1 <= clip[3];
                 if radius > 0 && inside {
-                    if st.bg_alpha >= 255 {
+                    if bg_a >= 255 {
                         screen.round_rect(x0, y0, x1 - x0, y1 - y0, radius, st.bg);
                     } else {
                         screen.round_rect_blend(
@@ -459,11 +462,11 @@ pub fn draw(
                             y1 - y0,
                             radius,
                             st.bg,
-                            st.bg_alpha as u32,
+                            bg_a,
                         );
                     }
                 } else {
-                    fill_rect(screen, x0, y0, x1 - x0, y1 - y0, clip, st.bg, st.bg_alpha as u32);
+                    fill_rect(screen, x0, y0, x1 - x0, y1 - y0, clip, st.bg, bg_a);
                 }
                 // Inset shadows paint on top of the background.
                 if st.box_shadow.len > 0 {
@@ -584,27 +587,59 @@ pub fn draw(
                 // everything else shares the page face, so a run wraps at the
                 // column layout measured it at.
                 let font = family_font(st.font_kind);
-                draw_run(screen, x, y, run, size, st.color, font);
+                // `opacity` on a run: the glyph atlas has no per-pixel alpha,
+                // so blend the ink towards the pixel behind the run. A run sits
+                // on one flat background in virtually every real page, which
+                // makes this exact there and only approximate over a picture.
+                let op = st.opacity.clamp(0, 255) as u32;
+                let ink = if op < 255 {
+                    let backdrop = screen.pixel(x, y + size / 2);
+                    blend_rgb(backdrop, st.color, op)
+                } else {
+                    st.color
+                };
+                draw_run(screen, x, y, run, size, ink, font);
                 let mut vis_w = run_width(run, size);
                 if !ell.is_empty() {
-                    draw_run(screen, x + vis_w, y, ell, size, st.color, font);
+                    draw_run(screen, x + vis_w, y, ell, size, ink, font);
                     vis_w += run_width(ell, size);
                 }
                 if st.bold {
-                    draw_run(screen, x + 1, y, run, size, st.color, font);
+                    draw_run(screen, x + 1, y, run, size, ink, font);
                     if !ell.is_empty() {
-                        draw_run(screen, x + 1 + run_width(run, size), y, ell, size, st.color, font);
+                        draw_run(screen, x + 1 + run_width(run, size), y, ell, size, ink, font);
                     }
                 }
+                let em = if font.em > 0 { font.em as i64 } else { 1 };
+                let uw = vis_w.min(clip[2] - x).max(1);
                 if st.underline {
-                    let em = if font.em > 0 { font.em as i64 } else { 1 };
                     let want = y + font.ascent.max(0) as i64 * size / em + 2;
                     // Stay inside the line box as well: the underline of a
                     // large run in a short line must not reach the next line.
                     let bot = (line_top + line_span - 1).max(y);
                     let uy = want.min(bot).max(y);
-                    let uw = vis_w.min(clip[2] - x).max(1);
-                    fill_rect(screen, x, uy, uw, 1, clip, st.color, 255);
+                    fill_rect(screen, x, uy, uw, 1, clip, ink, op);
+                }
+                // `Style.deco` holds the extra decorations in the cascade's
+                // own packing: bit 1 overline, bit 2 line-through (see
+                // `css.rs` `Prop::TextDecoration`, which shifts the CSS mask
+                // right by one). The underline still comes from
+                // `Style.underline`, so nothing here paints it twice.
+                if st.deco & 3 != 0 {
+                    let dc = if st.deco_color != 0 { st.deco_color } else { ink };
+                    let top = line_top;
+                    let bot = (line_top + line_span - 1).max(y);
+                    if st.deco & 1 != 0 {
+                        let oy = (y + scale_px(1, z)).min(bot + 1).max(top);
+                        fill_rect(screen, x, oy, uw, 1, clip, dc, op);
+                    }
+                    if st.deco & 2 != 0 {
+                        // Half-way up the x-height, which is roughly a quarter
+                        // of the em box above the baseline start of the glyphs.
+                        let mid = y + (font.ascent.max(0) as i64 * size / em) / 2;
+                        let ly = mid.clamp(top, bot.max(top));
+                        fill_rect(screen, x, ly, uw, 1, clip, dc, op);
+                    }
                 }
             }
             FragKind::Image => {
@@ -634,24 +669,37 @@ pub fn draw(
                 }
                 match resolve_image(images, frag.img) {
                     Some(img) => {
-                        let (dx, dy, dw, dh) = fit_rect(
-                            img.w as i64,
-                            img.h as i64,
-                            x0,
-                            y0,
-                            x1 - x0,
-                            y1 - y0,
-                        );
+                        // `object-fit` / `object-position`: the cascade keeps
+                        // the fit code (0 fill, 1 contain, 2 cover, 3 none,
+                        // 4 scale-down) and the raw position text, which the
+                        // painter splits on ';' (same trick as `bg_spec`).
+                        let bw = (x1 - x0).max(1);
+                        let bh = (y1 - y0).max(1);
+                        let fit = st.object_fit.min(4);
+                        let (dw, dh) = object_size(img.w as i64, img.h as i64, bw, bh, fit);
+                        // `object-position` rides the raw-text channel, so read
+                        // it through the arena/pool aware accessor.
+                        let pos = crate::web::css::grid_text(dom, st.object_pos);
+                        let (px, py) = object_offset(pos, bw - dw, bh - dh);
+                        let (dx, dy) = (x0 + px, y0 + py);
+                        // `cover`/`none` can overflow the content box; clip to
+                        // it so they never spill over neighbours.
+                        let overflow = dw > bw || dh > bh;
+                        let ictx = if overflow {
+                            [clip[0].max(x0), clip[1].max(y0), clip[2].min(x1), clip[3].min(y1)]
+                        } else {
+                            clip
+                        };
                         // A circular wrapper (an avatar) clips its image; a
                         // quiet 8 px card corner must not, so only inherit the
                         // radius when it rounds at least half the image box.
                         let radius = image_clip_radius(dom, styles, frag.node) as i64;
-                        if radius > 0 && radius * 2 >= dw.min(dh) {
+                        if radius > 0 && !overflow && radius * 2 >= dw.min(dh) {
                             draw_image_clipped(
-                                screen, images, img, dx, dy, dw, dh, radius, clip,
+                                screen, images, img, dx, dy, dw, dh, radius, ictx,
                             );
                         } else {
-                            draw_image(screen, images, img, dx, dy, dw, dh, clip);
+                            draw_image(screen, images, img, dx, dy, dw, dh, ictx);
                         }
                     }
                     None => placeholder(screen, x0, y0, x1 - x0, y1 - y0, clip),
@@ -942,7 +990,7 @@ fn shadow_color(tok: &[u8]) -> Option<(u32, u32)> {
         if b.get(close) != Some(&b')') {
             return None;
         }
-        let inner = t.get(5..close)?;
+        let inner = t.get(if starts_ci(b, b"rgba(") { 5 } else { 4 }..close)?;
         let mut it = inner.split(',');
         let r = it.next()?.trim().parse::<u32>().ok()?.min(255);
         let g = it.next()?.trim().parse::<u32>().ok()?.min(255);
@@ -1993,6 +2041,110 @@ fn fit_rect(sw: i64, sh: i64, x: i64, y: i64, w: i64, h: i64) -> (i64, i64, i64,
     (x + (w - dw) / 2, y + (h - dh) / 2, dw, dh)
 }
 
+/// Painted size of a replaced element for `object-fit`:
+/// 0 fill, 1 contain, 2 cover, 3 none, 4 scale-down.
+fn object_size(sw: i64, sh: i64, w: i64, h: i64, fit: u8) -> (i64, i64) {
+    if sw <= 0 || sh <= 0 || w <= 0 || h <= 0 {
+        return (w.max(1), h.max(1));
+    }
+    match fit {
+        0 => (w, h),
+        3 => (sw, sh),
+        4 => {
+            if sw <= w && sh <= h {
+                (sw, sh)
+            } else {
+                let mut dw = w;
+                let mut dh = (sh * w + sw / 2) / sw;
+                if dh > h {
+                    dh = h;
+                    dw = (sw * h + sh / 2) / sh;
+                }
+                (dw.clamp(1, w), dh.clamp(1, h))
+            }
+        }
+        2 => {
+            // cover: the smaller scale that still covers both axes.
+            if w * sh >= h * sw {
+                let dh = (sh * w + sw / 2) / sw;
+                (w, dh.max(1))
+            } else {
+                let dw = (sw * h + sh / 2) / sh;
+                (dw.max(1), h)
+            }
+        }
+        _ => {
+            let mut dw = w;
+            let mut dh = (sh * w + sw / 2) / sw;
+            if dh > h {
+                dh = h;
+                dw = (sw * h + sh / 2) / sh;
+            }
+            (dw.clamp(1, w), dh.clamp(1, h))
+        }
+    }
+}
+
+/// One axis of `object-position` as a fraction over `span` px of leftover
+/// space. Accepts `l|r|c|t|b` keywords, percentages and hundredths
+/// (`5000` = 50 %, the cascade's format); empty or unparsable means centre.
+fn obj_frac(part: &[u8], span: i64) -> i64 {
+    let p = bg_trim(part);
+    if p.is_empty() || span <= 0 {
+        return span / 2;
+    }
+    if p.len() == 1 {
+        match p[0] | 32 {
+            b'l' | b't' => return 0,
+            b'r' | b'b' => return span,
+            b'c' => return span / 2,
+            _ => {}
+        }
+    }
+    if let Some((v, pct)) = bg_len(p) {
+        return if pct { span * v / 100 } else { v.min(span) };
+    }
+    span / 2
+}
+
+/// Split `Style.object_pos` ("<x> <y>", whitespace separated, `;` also
+/// accepted) into a paint offset inside the leftover space of the content box.
+fn object_offset(pos: &[u8], span_x: i64, span_y: i64) -> (i64, i64) {
+    let mut parts = [&[][..]; 2];
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < pos.len() && n < 2 {
+        while i < pos.len()
+            && matches!(pos[i], b' ' | b'\t' | b'\r' | b'\n' | b';' | b',')
+        {
+            i += 1;
+        }
+        let start = i;
+        while i < pos.len() && !matches!(pos[i], b' ' | b'\t' | b'\r' | b'\n' | b';' | b',') {
+            i += 1;
+        }
+        if i > start {
+            parts[n] = &pos[start..i];
+            n += 1;
+        }
+    }
+    let x = if n >= 1 { obj_frac(parts[0], span_x) } else { span_x / 2 };
+    let y = if n >= 2 { obj_frac(parts[1], span_y) } else { span_y / 2 };
+    (x, y)
+}
+
+/// Blend `color` over `backdrop` at `alpha` (0..=255), for the places where
+/// the painter has a colour but no alpha channel (glyph runs).
+fn blend_rgb(backdrop: u32, color: u32, alpha: u32) -> u32 {
+    let br = (backdrop >> 16) & 0xff;
+    let bg = (backdrop >> 8) & 0xff;
+    let bb = backdrop & 0xff;
+    let r = (br * (255 - alpha) + ((color >> 16) & 0xff) * alpha + 127) / 255;
+    let g = (bg * (255 - alpha) + ((color >> 8) & 0xff) * alpha + 127) / 255;
+    let b = (bb * (255 - alpha) + (color & 0xff) * alpha + 127) / 255;
+    (r << 16) | (g << 8) | b
+}
+
 /// Blit a decoded image, guarding the pixel buffer bounds.
 fn draw_image(
     screen: &crate::draw::Screen,
@@ -2276,7 +2428,9 @@ fn parse_bg_spec(s: &[u8]) -> BgSpec {
     }
     if np >= 3 && !parts[2].is_empty() {
         let r = parts[2];
-        spec.repeat = if bg_kw(r, b"no-repeat") {
+        // `space`/`round` need per-tile gap rounding the blitter does not do;
+        // a single un-tiled image is the closest faithful approximation.
+        spec.repeat = if bg_kw(r, b"no-repeat") || bg_kw(r, b"space") || bg_kw(r, b"round") {
             1
         } else if bg_kw(r, b"repeat-x") {
             2
@@ -2503,4 +2657,60 @@ fn placeholder(
         let by = cy0 + (cy1 - cy0) / 2 - 6;
         screen.text(bx, by, "no image", 1, 0x0060_6266);
     }
+}
+/// Host probe: the raw `box-shadow` text the painter reads for an element id.
+/// Diagnostics for `tools/host/harness_paint_extra.c`; it proves what the
+/// cascade actually delivered after the raw-text channel hop.
+#[no_mangle]
+#[cfg(not(target_os = "none"))]
+pub extern "C" fn kimi_test_shadow_text(id: *const u8, idlen: usize, out: *mut u8, cap: usize) -> usize {
+    if id.is_null() || out.is_null() || idlen == 0 || cap == 0 {
+        return 0;
+    }
+    // SAFETY: the host harness passes readable/writable buffers.
+    let want = unsafe { core::slice::from_raw_parts(id, idlen) };
+    let e = super::engine::engine();
+    let mut i = 0usize;
+    while i < e.dom.count && i < 32768 {
+        let nd = e.dom.node(i as u16);
+        if nd.is_element() && e.dom.bytes(nd.id).eq_ignore_ascii_case(want) {
+            let st = e.styles.get(i as u16);
+            let text = crate::web::css::grid_text(&e.dom, st.box_shadow);
+            let n = text.len().min(cap);
+            unsafe {
+                core::ptr::copy_nonoverlapping(text.as_ptr(), out, n);
+            }
+            return n;
+        }
+        i += 1;
+    }
+    0
+}
+/// Host probe: decoration state for an element id: bits 0..2 are
+/// `Style.deco` (1 overline, 2 line-through), bit 4 is `Style.underline`,
+/// bits 8.. the decoration colour.
+#[no_mangle]
+#[cfg(not(target_os = "none"))]
+pub extern "C" fn kimi_test_deco_bits(id: *const u8, idlen: usize) -> u64 {
+    if id.is_null() || idlen == 0 {
+        return 0;
+    }
+    // SAFETY: the host harness passes a readable range.
+    let want = unsafe { core::slice::from_raw_parts(id, idlen) };
+    let e = super::engine::engine();
+    let mut i = 0usize;
+    while i < e.dom.count && i < 32768 {
+        let nd = e.dom.node(i as u16);
+        if nd.is_element() && e.dom.bytes(nd.id).eq_ignore_ascii_case(want) {
+            let st = e.styles.get(i as u16);
+            let mut v = (st.deco & 3) as u64;
+            if st.underline {
+                v |= 0x10;
+            }
+            v |= (st.deco_color as u64) << 8;
+            return v;
+        }
+        i += 1;
+    }
+    0
 }
