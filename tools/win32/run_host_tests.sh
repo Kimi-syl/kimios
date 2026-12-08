@@ -509,6 +509,33 @@ else
     echo "SKIP  busybox ANSI check (tools/win32/bin/busybox.exe not present)"
 fi
 
+# 52. _putenv("NAME=") must delete the name (msvcrt semantics), and the guest
+#     `_environ` data export must follow the change.  busybox's shell removes
+#     names by walking _environ; treating "NAME=" as "empty value" made its
+#     unsetenv loop forever, which hung every `busybox sh -c "cmd"`.
+out=$(run "$bin/env_clear.exe")
+check_rc "env_clear exit code" 0 $?
+check_contains "env_clear ran its checks" "env_clear ok" "$out"
+
+# 53. busybox `sh -c` can run a builtin with a redirection, and an applet,
+#     without a guest process (its nofork path) — guarded like #51.
+if [ -x "$bin/busybox.exe" ]; then
+    out=$(run "$bin/busybox.exe" sh -c "echo plain")
+    check_rc "busybox sh -c echo exit code" 0 $?
+    check_contains "busybox sh -c echo output" "plain" "$out"
+
+    out=$(run "$bin/busybox.exe" sh -c "echo hi > Z:$work/sh-redir.txt")
+    check_rc "busybox sh redirection exit code" 0 $?
+    check "busybox sh redirection wrote the file" "hi" \
+        "$(cat "$work/sh-redir.txt" 2>/dev/null)"
+
+    out=$(run "$bin/busybox.exe" sh -c "cat Z:$work/sh-redir.txt")
+    check_rc "busybox sh -c cat exit code" 0 $?
+    check_contains "busybox sh -c cat output" "hi" "$out"
+else
+    echo "SKIP  busybox shell checks (tools/win32/bin/busybox.exe not present)"
+fi
+
 echo
 echo "== $pass passed, $fail failed"
 rm -rf "$work"

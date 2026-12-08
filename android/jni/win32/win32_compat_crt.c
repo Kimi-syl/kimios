@@ -365,6 +365,7 @@ KIMI_WINAPI int32_t shim__dup2(int32_t oldfd, int32_t newfd)
 
     if (!c || newfd < 0)
         return -1;
+    io_dbg("[dup2] %d -> %d\n", (int)oldfd, (int)newfd);
     if (oldfd == newfd)
         return newfd;
     if (newfd <= 2) {
@@ -406,7 +407,17 @@ KIMI_WINAPI int32_t shim__dup2(int32_t oldfd, int32_t newfd)
         {
             kimi_file *dst = &c->std_files[newfd];
 
+            /* The std streams had their stdio buffer released when the CRT
+             * initialised (the guest never buffers 0/1/2 itself), so give the
+             * redirected stream a fresh one — the layer's read path fills it
+             * with fread and hands bytes out through _filbuf. */
+            if (!dst->base) {
+                dst->base = (char *)calloc(1, KIMI_STREAM_BUFSIZ);
+                dst->bufsiz = dst->base ? KIMI_STREAM_BUFSIZ : 0;
+            }
+            dst->ptr = dst->base;
             dst->fp = dfp;
+            dst->fd = newfd;
             dst->kind = KIMI_FILE_DISK;
             dst->eof = 0;
             dst->err = 0;

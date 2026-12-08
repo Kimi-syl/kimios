@@ -35,6 +35,8 @@ extern int32_t kimi_data__timezone;
 
 void *kimi_w32_data_find(const char *module, const char *name);
 void kimi_compat_data_init(kimi_w32_ctx *c);
+/* Rebuild the guest `_environ` array after the environment changes. */
+void kimi_env_refresh(kimi_w32_ctx *c);
 
 #define KIMI_W32_SHIMS(X)                            \
     /* ---- kernel32: console / process ---- */      \

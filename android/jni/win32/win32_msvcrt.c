@@ -1631,9 +1631,14 @@ KIMI_WINAPI char *shim_getenv(const char *name)
 
 KIMI_WINAPI int32_t shim__putenv(const char *kv)
 {
+    int rc;
+
     if (!kv)
         return -1;
-    return kimi_env_put(kv);
+    rc = kimi_env_put(kv);
+    if (rc == 0)
+        kimi_env_refresh(kimi_ctx());
+    return rc;
 }
 
 KIMI_WINAPI char *shim__strdup(const char *s)

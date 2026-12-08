@@ -86,6 +86,7 @@ exit with status 1.
 | `sortqsort.c` | `qsort` over `char*`, 16-byte structs and ints, printed with `%s%c`/`%.*s` (busybox `sort`). |
 | `redir.c` | CRT redirection primitives busybox's prelude uses: `_fcntl(F_DUPFD,10)`, `_dup`, `_dup2`, `freopen`-style append (`>>`), `2>`, `2>&1`, and restoring stdout/stderr afterwards. |
 | `tty.c` | `_isatty()` answers 0 for capture files, sockets and pipes, and 1 only for a real console — captured `ls` must not carry ANSI escapes. |
+| `env_clear.c` | `_putenv("NAME=")` deletes the variable and the `_environ` data export follows the change (the shell's unsetenv loop). |
 
 ## Round-3 notes (shell redirection, tty, processes)
 
@@ -98,11 +99,21 @@ exit with status 1.
   follows it.
 * `_isatty` resolves the descriptor through the same tables as `_write`, so a
   redirected stdout, a pipe or a socket is "not a tty".
-* Shell redirection in busybox (`sh -c "echo hi > file"`, `>>`) works on the
-  host. `sh -c "cat file"` still needs guest process creation: busybox `sh`
-  forks even for applets, and before reaching any spawn API it spins in
-  `_putenv`/`malloc`/`free` in its PATH/applet lookup. That loop plus the
-  missing `cmd1 | cmd2` path are the next round.
+* Shell redirection in busybox (`sh -c "echo hi > file"`, `>>`, `2>`, `2>&1`)
+  and applets without a fork (`sh -c "cat file"`, `sh -c "echo a; echo b"`)
+  work on the host.
+* `_putenv("NAME=")` deletes the name (msvcrt semantics). The guest `_environ`
+  data export is rebuilt after every change (`kimi_env_refresh()`), because
+  busybox's shell removes variables by walking `_environ`: with a stale array
+  it kept finding the name it had just removed and spun forever in
+  `putenv/malloc/free` — that was the `sh -c "cmd"` hang.
+* `wc -l < file` still reads nothing: the guest's stdio stdin path
+  (`_filbuf` on the retargeted `std_files[0]`) does not see the redirected
+  buffer yet. `cat file` (an applet argument, not `<`) is fine.
+* `cmd1 | cmd2` still crashes: busybox forks even for two applets, and before
+  any `CreateProcessA` call it reads its own image
+  (`GetModuleFileNameA`/`CreateFileA`/`GetCompressedFileSizeA`) to hand to the
+  child, then dies at address 0 — guest process creation is still missing.
 
 ## Relationship to the Android build
 

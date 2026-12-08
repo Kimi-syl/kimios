@@ -40,6 +40,43 @@ void kimi_compat_data_init(kimi_w32_ctx *c)
     kimi_data__timezone = (int32_t)(-timezone);
 }
 
+/* Rebuild the guest-visible environ array after a putenv/setenv change.
+ *
+ * _environ is a data export: the guest holds the address of the array, not a
+ * function, so when an entry is added or removed the array it points at must
+ * change too.  busybox's shell walks `_environ` one entry at a time while
+ * removing names (unsetenv/clearenv), and with a stale array it kept seeing
+ * the already-removed name and looped forever on putenv("NAME="). */
+void kimi_env_refresh(kimi_w32_ctx *c)
+{
+    int envc = 0;
+    int i;
+    char **table;
+    char **arr;
+
+    if (!c)
+        return;
+    table = kimi_env_table(&envc);
+    arr = (char **)kimi_guest_alloc(c, sizeof(char *) * (size_t)(envc + 1), 8);
+    if (!arr)
+        return;
+    for (i = 0; i < envc; i++) {
+        size_t n = strlen(table[i]) + 1;
+        char *g = (char *)kimi_guest_alloc(c, n, 1);
+
+        if (!g) {
+            arr[i] = NULL;
+            continue;
+        }
+        memcpy(g, table[i], n);
+        arr[i] = g;
+    }
+    arr[envc] = NULL;
+    c->g_envp = arr;
+    c->g_envc = envc;
+    kimi_data__environ = arr;
+}
+
 void *kimi_w32_data_find(const char *module, const char *name)
 {
 #define KIMI_DATA_ROW(dll, sym, var)                                           \

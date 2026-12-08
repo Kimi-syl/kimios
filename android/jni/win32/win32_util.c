@@ -794,9 +794,12 @@ int kimi_env_put(const char *kv)
     if (!kv)
         return -1;
     eq = strchr(kv, '=');
-    if (!eq) {
-        /* "NAME" alone removes the variable. */
-        n = strlen(kv);
+    if (!eq || eq[1] == '\0') {
+        /* "NAME" or "NAME=" removes the variable, which is the msvcrt
+           convention (`_putenv("NAME=")` deletes).  busybox's shell relies on
+           it: its unsetenv walks the environment removing one entry per pass,
+           so treating "NAME=" as "set to empty" makes it loop forever. */
+        n = eq ? (size_t)(eq - kv) : strlen(kv);
         for (i = 0; i < g_env_count; i++) {
             if (strncmp(g_env[i], kv, n) == 0 && g_env[i][n] == '=') {
                 free(g_env[i]);
