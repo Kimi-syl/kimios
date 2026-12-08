@@ -113,17 +113,23 @@
 //!   the containing block width); `max-height` clamps the content height after
 //!   the children are laid out (px, or a percentage of a definite containing
 //!   block height) and clips what overflows.
-//! * `float: left/right` is a bounded float: one float at a time. A floated box
-//!   is taken out of the flow, placed at the left/right edge of the next line
-//!   with its shrink-to-fit width (CSS width/percent, else max-content, tables
-//!   from their column widths), and it narrows the lines that follow until its
-//!   bottom edge is passed; after that the full width resumes. An unpainted
-//!   block child keeps its full-width box and wraps its own lines beside the
-//!   float line by line; a block that paints (background or border) is instead
-//!   narrowed to sit beside the float so its background cannot cover it. Floats
-//!   are not stacked side by side and there is no `clear` (the property is not
-//!   modelled). A `max-height` clamp is what a float reserves: content that
-//!   overflows the clamped box does not push the following flow down.
+//! * `float: left/right` is a bounded float. A floated box is taken out of the
+//!   flow, placed at the left/right edge of the next line with its
+//!   shrink-to-fit width (CSS width/percent, else max-content, tables from
+//!   their column widths), and it narrows the lines that follow until its
+//!   bottom edge is passed; after that the full width resumes. A second float
+//!   on the same side that is still overlapping the flow starts below the
+//!   active one instead of at the same spot (Wikipedia's side boxes). Floats
+//!   are not packed side by side in one row. `clear` moves a box below the
+//!   float it names, including a float placed inside an earlier sibling block:
+//!   the last float bottom on the page is kept in a register that `clear`
+//!   consumes and that every formatting context root (body, float, out-of-flow
+//!   box, table cell) resets. An unpainted block child keeps its full-width box
+//!   and wraps its own lines beside the float line by line; a block that paints
+//!   (background or border) is instead narrowed to sit beside the float so its
+//!   background cannot cover it. A `max-height` clamp is what a float reserves:
+//!   content that overflows the clamped box does not push the following flow
+//!   down.
 //! * An `<img>` with no size attribute and no CSS size is laid out at the
 //!   decoded bitmap's intrinsic size (`ImageStore`, matched by the tail of the
 //!   URL) instead of a 200x150 placeholder; a bitmap ratio replaces the 4:3
@@ -235,6 +241,13 @@ impl OutBox {
 /// `OUT_N` is the top, `build` resets it).
 static mut OUT: [OutBox; MAX_OUT] = [OutBox::EMPTY; MAX_OUT];
 static mut OUT_N: usize = 0;
+
+/// Document y of the bottom edge of the last float placed anywhere on the
+/// page, so that `clear` on a box in another block can still be pushed below
+/// it (a float is scoped to its containing block, but `clear` is not).
+/// Reset when a new formatting context starts (body, floats, out-of-flow
+/// boxes, table cells) and consumed by a cleared box.
+static mut CLEAR_BOTTOM: i32 = 0;
 
 /// Node whose border-box width was already decided by a flex row
 /// (`place_box` passes it as the available width). `layout_block` then uses
@@ -1089,7 +1102,19 @@ impl<'a> Flow<'a> {
         } else {
             self.base_x.saturating_add(ml)
         };
-        let fy = self.y;
+        // Stacking: a second float on the same side starts below the one that
+        // is still active instead of being placed at the same spot (Wikipedia's
+        // side boxes float next to each other and would otherwise overlap).
+        let fy = if self.float_side == side && self.y < self.float_bottom {
+            self.float_bottom
+        } else {
+            self.y
+        };
+        // SAFETY: single-threaded GUI; a float is its own formatting context,
+        // so a `clear` inside it must not see the enclosing float.
+        unsafe {
+            CLEAR_BOTTOM = 0;
+        }
         let fh = layout_block(
             self.dom,
             self.styles,
@@ -1111,6 +1136,14 @@ impl<'a> Flow<'a> {
         self.float_x = fx;
         self.float_w = fw;
         self.float_bottom = fy.saturating_add(fh);
+        // SAFETY: single-threaded GUI; the float's descendants were laid out
+        // with their own (reset) clear register, so expose this float's bottom
+        // to the rest of the page.
+        unsafe {
+            if self.float_bottom > CLEAR_BOTTOM {
+                CLEAR_BOTTOM = self.float_bottom;
+            }
+        }
         self.begin_line();
         true
     }
@@ -2663,16 +2696,30 @@ fn layout_children(
                     float_side = 0;
                 }
                 // `clear` drops the box below the float it names (`clear: both`
-                // clears either side).
-                if st.clear != 0 && float_side != 0 && flow.y < float_bottom {
-                    let cleared = match st.clear {
-                        1 => float_side == 1,
-                        2 => float_side == 2,
-                        _ => true,
-                    };
-                    if cleared {
-                        flow.y = flow.y.max(float_bottom);
-                        float_side = 0;
+                // clears either side), including a float that was placed inside
+                // an earlier block: the page-wide register holds the bottom of
+                // the last float anywhere on the page.
+                if st.clear != 0 {
+                    let mut target = flow.y;
+                    if float_side != 0 && flow.y < float_bottom {
+                        let local = match st.clear {
+                            1 => float_side == 1,
+                            2 => float_side == 2,
+                            _ => true,
+                        };
+                        if local {
+                            target = target.max(float_bottom);
+                            float_side = 0;
+                        }
+                    }
+                    // SAFETY: single-threaded GUI; the register is consumed.
+                    let page = unsafe { CLEAR_BOTTOM };
+                    target = target.max(page);
+                    if target > flow.y {
+                        flow.y = target;
+                    }
+                    unsafe {
+                        CLEAR_BOTTOM = 0;
                     }
                 }
                 let paints = st.bg != 0
@@ -2859,6 +2906,11 @@ fn layout_children(
         }
         if ost.inset_auto & 0b0101 == 0b0101 {
             oy = ob.y;
+        }
+        // SAFETY: single-threaded GUI; an out-of-flow box is its own
+        // formatting context for `clear` purposes.
+        unsafe {
+            CLEAR_BOTTOM = 0;
         }
         let _ = layout_block(
             dom,
@@ -4154,7 +4206,14 @@ fn solve_columns(
 /// Give the leftover space to the last column when the table has an explicit
 /// width. Without this a `width: 400px` table whose columns only want 278 px
 /// would leave a gap on the right instead of filling its box.
-fn fill_columns(col_w: &mut [i32; MAX_TCOLS], ncols: usize, avail: i32, fill: bool) {
+fn fill_columns(
+    col_w: &mut [i32; MAX_TCOLS],
+    ncols: usize,
+    avail: i32,
+    fill: bool,
+    desired: &[i32; MAX_TCOLS],
+    explicit: &[i32; MAX_TCOLS],
+) {
     if !fill || ncols == 0 {
         return;
     }
@@ -4164,8 +4223,49 @@ fn fill_columns(col_w: &mut [i32; MAX_TCOLS], ncols: usize, avail: i32, fill: bo
         sum = sum.saturating_add(col_w[c]);
         c += 1;
     }
-    if sum < avail {
-        col_w[ncols - 1] = col_w[ncols - 1].saturating_add(avail - sum);
+    if sum >= avail {
+        return;
+    }
+    // Browsers hand the leftover to the columns that have no declared width.
+    // Dumping it all into the last column would leave a flexible text column
+    // at its max-content width while a short trailing cell (a login link, a
+    // number) grows, which wraps the text for no reason.
+    let extra = avail - sum;
+    let mut weight = 0i32;
+    c = 0;
+    while c < ncols {
+        if explicit[c] == 0 {
+            weight = weight.saturating_add(desired[c].max(1));
+        }
+        c += 1;
+    }
+    if weight <= 0 {
+        col_w[ncols - 1] = col_w[ncols - 1].saturating_add(extra);
+        return;
+    }
+    let mut given = 0i32;
+    c = 0;
+    while c < ncols {
+        if explicit[c] == 0 {
+            let add = (extra as i64 * desired[c].max(1) as i64 / weight as i64) as i32;
+            col_w[c] = col_w[c].saturating_add(add);
+            given = given.saturating_add(add);
+        }
+        c += 1;
+    }
+    // The rounding remainder goes to the last flexible column so the widths
+    // add up to the table width exactly.
+    if given < extra {
+        let mut last = ncols - 1;
+        c = ncols;
+        while c > 0 {
+            c -= 1;
+            if explicit[c] == 0 {
+                last = c;
+                break;
+            }
+        }
+        col_w[last] = col_w[last].saturating_add(extra - given);
     }
 }
 
@@ -4176,7 +4276,7 @@ fn fill_columns(col_w: &mut [i32; MAX_TCOLS], ncols: usize, avail: i32, fill: bo
 /// the table would overflow. `table-layout: fixed` uses only the first row's
 /// declared widths and gives every undeclared column an equal share of what is
 /// left. A table with an explicit width also fills that width (`fill`), which
-/// a browser does by stretching the last column over the leftover. Returns the
+/// a browser does by handing the leftover to the flexible columns. Returns the
 /// column count (0 when the table has no cells).
 fn table_columns(
     dom: &Dom,
@@ -4304,14 +4404,14 @@ fn table_columns(
             c += 1;
         }
         solve_columns(ncols, inner, &desired, &min_w, &explicit, &zero, col_w);
-        fill_columns(col_w, ncols, inner, fill);
+        fill_columns(col_w, ncols, inner, fill, &desired, &explicit);
         unsafe {
             PLACE_N = mark;
         }
         return ncols;
     }
     solve_columns(ncols, inner, &desired, &min_w, &explicit, &pct, col_w);
-    fill_columns(col_w, ncols, inner, fill);
+    fill_columns(col_w, ncols, inner, fill, &desired, &explicit);
     unsafe {
         PLACE_N = mark;
     }
@@ -4707,6 +4807,11 @@ fn layout_cells(
     while k < ncells {
         let cw = col_w[k].max(1);
         let start = frags.count;
+        // SAFETY: single-threaded GUI; a cell is a new formatting context for
+        // `clear` purposes (a float in one cell must not clear the next one).
+        unsafe {
+            CLEAR_BOTTOM = 0;
+        }
         let h = layout_block(
             dom,
             styles,
@@ -5473,6 +5578,9 @@ pub fn build(
     // SAFETY: single-threaded GUI; reset before any box is recorded.
     unsafe {
         STICKY_N = 0;
+        // The body starts a fresh formatting context, so `clear` must not be
+        // pushed down by a float of the previous pass.
+        CLEAR_BOTTOM = 0;
     }
     if dom.count == 0 || dom.root == NIL || (dom.root as usize) >= dom.count {
         frags.height = 0;
