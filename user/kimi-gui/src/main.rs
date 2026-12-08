@@ -32,6 +32,7 @@ mod maps;
 mod photos;
 mod files_app;
 mod weather_app;
+mod notes_app;
 
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicU64, Ordering};
