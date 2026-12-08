@@ -1648,6 +1648,7 @@ impl Engine {
             *core::ptr::addr_of_mut!(BG_STAGE) = [0; 6];
         }
         queue_reset();
+        img_slots_reset();
         let mut buf = image_buf();
         let mut node = 0u16;
         // Walk the whole document: stopping the scan when the download queue is
@@ -1915,75 +1916,130 @@ impl Engine {
     /// Advance the background image download by (at most) one picture.
     /// Returns true when the page should be repainted.
     pub fn step_images(&mut self) -> bool {
-        if !sheets_done() || queue_pos() >= queue_len() {
+        if !sheets_done() {
             return false;
         }
-        let node = queue_get(queue_pos());
-        let kind = queue_kind(queue_pos());
-        let st = self.styles.get(node);
-        let src = match kind {
-            1 => st.bg_img,
-            2 => st.mask_img,
-            _ => self.dom.node(node).src,
-        };
-        let mut path = [0u8; 512];
-        let plen = if src.is_empty() {
-            0
-        } else {
-            self.resolve(src, &mut path)
-        };
-        if plen <= 1 {
+        let mut advanced = false;
+        // 1. Fill every free slot from the queue: four pictures travel at once.
+        //    The entry stays in the queue only until its request is accepted.
+        while queue_pos() < queue_len() {
+            let slot = match img_slot_free() {
+                Some(s) => s,
+                None => break,
+            };
+            let node = queue_get(queue_pos());
+            let kind = queue_kind(queue_pos());
             queue_advance();
-            return true;
-        }
-        let target = core::str::from_utf8(&path[..plen]).unwrap_or("");
-        if queue_busy() {
-            let mut progress = [0u64; 3];
-            if !k::fetch_progress(&mut progress) {
-                return false;
+            let st = self.styles.get(node);
+            let src = match kind {
+                1 => st.bg_img,
+                2 => st.mask_img,
+                _ => self.dom.node(node).src,
+            };
+            let mut path = [0u8; 512];
+            let plen = if src.is_empty() {
+                0
+            } else {
+                self.resolve(src, &mut path)
+            };
+            if plen <= 1 {
+                continue;
             }
-            match progress[2] {
-                2 => {
-                    queue_set_busy(false);
-                    let name = img_tmp_name();
-                    let mut buf = image_buf();
-                    let got = read_local(name, buf);
-                    if got > 0 {
-                        self.dbg[6] += got as u32;
-                        let tint = style_tint(&st, kind);
-                        if let Some(key) = image::decode_tinted(&buf[..got], &mut self.images, tint)
-                        {
-                            if kind == 0 {
-                                attach_key(&mut self.frags, node, key);
-                                imap_add(node, key);
-                            } else {
-                                bmap_add(node, key, if kind == 2 { 1 } else { 0 });
-                            }
-                            set_relayout_dirty(true);
-                            self.dbg[0] += 1;
-                            self.dbg[7] += 1;
+            let target = core::str::from_utf8(&path[..plen]).unwrap_or("");
+            img_note_start();
+            if k::fetch_async_slot(target, img_slot_name(slot), "", "", slot as u64) {
+                img_slot_set(slot, node, kind);
+            } else {
+                self.note_fail(target.as_bytes());
+            }
+            advanced = true;
+        }
+        // 2. Poll every slot; arrivals are queued in completion order.
+        let mut slot = 0usize;
+        while slot < IMG_SLOTS {
+            if img_slot_state(slot) == IMG_SLOT_BUSY {
+                let mut progress = [0u64; 3];
+                if k::fetch_progress_slot(slot as u64, &mut progress) {
+                    match progress[2] {
+                        2 => {
+                            img_slot_mark_ready(slot);
+                            advanced = true;
                         }
+                        3 => {
+                            let node = img_slot_node(slot);
+                            let kind = img_slot_kind(slot);
+                            let st = self.styles.get(node);
+                            let mut path = [0u8; 512];
+                            let src = match kind {
+                                1 => st.bg_img,
+                                2 => st.mask_img,
+                                _ => self.dom.node(node).src,
+                            };
+                            let plen = if src.is_empty() {
+                                0
+                            } else {
+                                self.resolve(src, &mut path)
+                            };
+                            if plen > 1 {
+                                let target = core::str::from_utf8(&path[..plen]).unwrap_or("");
+                                self.note_fail(target.as_bytes());
+                            }
+                            img_slot_clear(slot);
+                            advanced = true;
+                        }
+                        _ => {}
                     }
-                    queue_advance();
-                    return true;
                 }
-                3 => {
-                    queue_set_busy(false);
-                    queue_advance();
-                    return true;
-                }
-                _ => return false,
             }
+            slot += 1;
         }
-        let name = img_tmp_name();
-        queue_set_busy(true);
-        // No cookie header and no capture file: pictures are anonymous and
-        // their headers are not interesting.
-        if !k::fetch_async_ex(target, name, "", "") {
-            queue_set_busy(false);
-            queue_advance();
+        // 3. Decode at most one arrival per step: the decoder is a single
+        //    instance, so slots overlap the fetch but not the decode.
+        if let Some(slot) = img_slot_take_ready() {
+            let node = img_slot_node(slot);
+            let kind = img_slot_kind(slot);
+            let mut buf = image_buf();
+            let got = read_local(img_slot_name(slot), buf);
+            if got > 0 {
+                self.dbg[6] += got as u32;
+                let st = self.styles.get(node);
+                let tint = style_tint(&st, kind);
+                if let Some(key) = image::decode_tinted(&buf[..got], &mut self.images, tint) {
+                    if kind == 0 {
+                        attach_key(&mut self.frags, node, key);
+                        imap_add(node, key);
+                    } else {
+                        bmap_add(node, key, if kind == 2 { 1 } else { 0 });
+                    }
+                    set_relayout_dirty(true);
+                    self.dbg[0] += 1;
+                    self.dbg[7] += 1;
+                    unsafe {
+                        *core::ptr::addr_of_mut!(IMG_DONE_N) += 1;
+                    }
+                } else {
+                    let mut path = [0u8; 512];
+                    let src = match kind {
+                        1 => st.bg_img,
+                        2 => st.mask_img,
+                        _ => self.dom.node(node).src,
+                    };
+                    let plen = if src.is_empty() {
+                        0
+                    } else {
+                        self.resolve(src, &mut path)
+                    };
+                    if plen > 1 {
+                        let target = core::str::from_utf8(&path[..plen]).unwrap_or("");
+                        self.note_fail(target.as_bytes());
+                    }
+                }
+            }
+            img_slot_clear(slot);
+            advanced = true;
         }
-        true
+        img_log_done();
+        advanced || img_busy_any()
     }
 }
 
@@ -2822,12 +2878,218 @@ fn queue_advance() {
     }
 }
 
+#[allow(dead_code)]
 fn queue_busy() -> bool {
     unsafe { *core::ptr::addr_of!(IMG_BUSY) }
 }
 
+#[allow(dead_code)]
 fn queue_set_busy(b: bool) {
     unsafe { *core::ptr::addr_of_mut!(IMG_BUSY) = b }
+}
+
+
+// -- parallel image fetches -------------------------------------------------
+//
+// `step_images` used to serialise a page's pictures into a chain of round
+// trips: start one download, poll every frame, decode, start the next. The
+// bridge now offers four independent slots, so every slot keeps one request in
+// flight against its own temp file. The decoder is still a single instance, so
+// arrivals are queued and decoded one per step: fetch overlaps, decode does
+// not.
+
+const IMG_SLOTS: usize = 4;
+const IMG_SLOT_IDLE: u8 = 0;
+const IMG_SLOT_BUSY: u8 = 1;
+const IMG_SLOT_READY: u8 = 2;
+
+static mut IMG_SLOT_STATE: [u8; IMG_SLOTS] = [IMG_SLOT_IDLE; IMG_SLOTS];
+static mut IMG_SLOT_NODE: [u16; IMG_SLOTS] = [0; IMG_SLOTS];
+static mut IMG_SLOT_KIND: [u8; IMG_SLOTS] = [0; IMG_SLOTS];
+/// Slots whose bytes have landed, in completion order.
+static mut IMG_READY: [u8; IMG_SLOTS] = [0; IMG_SLOTS];
+static mut IMG_READY_N: usize = 0;
+/// First request of the current page, and how many pictures have been decoded.
+static mut IMG_T0_MS: u64 = 0;
+static mut IMG_DONE_N: usize = 0;
+static mut IMG_LOGGED: bool = false;
+
+fn img_slots_reset() {
+    unsafe {
+        *core::ptr::addr_of_mut!(IMG_SLOT_STATE) = [IMG_SLOT_IDLE; IMG_SLOTS];
+        *core::ptr::addr_of_mut!(IMG_READY_N) = 0;
+        *core::ptr::addr_of_mut!(IMG_T0_MS) = 0;
+        *core::ptr::addr_of_mut!(IMG_DONE_N) = 0;
+        *core::ptr::addr_of_mut!(IMG_LOGGED) = false;
+    }
+}
+
+fn img_slot_name(slot: usize) -> &'static str {
+    match slot {
+        0 => "/disk/tmp/web_img0.bin",
+        1 => "/disk/tmp/web_img1.bin",
+        2 => "/disk/tmp/web_img2.bin",
+        _ => "/disk/tmp/web_img3.bin",
+    }
+}
+
+fn img_slot_state(slot: usize) -> u8 {
+    unsafe { (*core::ptr::addr_of!(IMG_SLOT_STATE))[slot] }
+}
+
+fn img_slot_free() -> Option<usize> {
+    let mut i = 0usize;
+    while i < IMG_SLOTS {
+        if img_slot_state(i) == IMG_SLOT_IDLE {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn img_slot_node(slot: usize) -> u16 {
+    unsafe { (*core::ptr::addr_of!(IMG_SLOT_NODE))[slot] }
+}
+
+fn img_slot_kind(slot: usize) -> u8 {
+    unsafe { (*core::ptr::addr_of!(IMG_SLOT_KIND))[slot] }
+}
+
+fn img_slot_set(slot: usize, node: u16, kind: u8) {
+    unsafe {
+        (*core::ptr::addr_of_mut!(IMG_SLOT_NODE))[slot] = node;
+        (*core::ptr::addr_of_mut!(IMG_SLOT_KIND))[slot] = kind;
+        (*core::ptr::addr_of_mut!(IMG_SLOT_STATE))[slot] = IMG_SLOT_BUSY;
+    }
+}
+
+fn img_slot_clear(slot: usize) {
+    unsafe {
+        (*core::ptr::addr_of_mut!(IMG_SLOT_STATE))[slot] = IMG_SLOT_IDLE;
+    }
+}
+
+fn img_slot_mark_ready(slot: usize) {
+    unsafe {
+        (*core::ptr::addr_of_mut!(IMG_SLOT_STATE))[slot] = IMG_SLOT_READY;
+        let n = *core::ptr::addr_of!(IMG_READY_N);
+        if n < IMG_SLOTS {
+            let mut i = 0usize;
+            while i < n {
+                if (*core::ptr::addr_of!(IMG_READY))[i] == slot as u8 {
+                    return;
+                }
+                i += 1;
+            }
+            (*core::ptr::addr_of_mut!(IMG_READY))[n] = slot as u8;
+            *core::ptr::addr_of_mut!(IMG_READY_N) = n + 1;
+        }
+    }
+}
+
+fn img_slot_take_ready() -> Option<usize> {
+    unsafe {
+        let n = *core::ptr::addr_of!(IMG_READY_N);
+        if n == 0 {
+            return None;
+        }
+        let slot = (*core::ptr::addr_of!(IMG_READY))[0] as usize;
+        let mut i = 1usize;
+        while i < n {
+            (*core::ptr::addr_of_mut!(IMG_READY))[i - 1] = (*core::ptr::addr_of!(IMG_READY))[i];
+            i += 1;
+        }
+        *core::ptr::addr_of_mut!(IMG_READY_N) = n - 1;
+        Some(slot)
+    }
+}
+
+fn img_busy_any() -> bool {
+    let mut i = 0usize;
+    while i < IMG_SLOTS {
+        if img_slot_state(i) != IMG_SLOT_IDLE {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn img_note_start() {
+    unsafe {
+        if *core::ptr::addr_of!(IMG_T0_MS) == 0 {
+            *core::ptr::addr_of_mut!(IMG_T0_MS) = k::uptime_ms();
+        }
+    }
+}
+
+fn img_put_bytes(out: &mut [u8; 48], used: &mut usize, text: &[u8]) {
+    let mut i = 0usize;
+    while i < text.len() && *used < out.len() {
+        out[*used] = text[i];
+        *used += 1;
+        i += 1;
+    }
+}
+
+fn img_put_int(out: &mut [u8; 48], used: &mut usize, value: u64) {
+    let mut digits = [0u8; 20];
+    let mut n = 0usize;
+    let mut v = value;
+    if v == 0 {
+        img_put_bytes(out, used, b"0");
+        return;
+    }
+    while v > 0 && n < digits.len() {
+        digits[n] = b'0' + (v % 10) as u8;
+        v /= 10;
+        n += 1;
+    }
+    while n > 0 {
+        n -= 1;
+        if *used < out.len() {
+            out[*used] = digits[n];
+            *used += 1;
+        }
+    }
+}
+
+/// One line per navigation: `images N in M ms`, measured from the first image
+/// request to the last decode. This is the number that shows whether the page
+/// fills in parallel or one round trip at a time.
+fn img_log_done() {
+    unsafe {
+        if *core::ptr::addr_of!(IMG_LOGGED) {
+            return;
+        }
+        let done = *core::ptr::addr_of!(IMG_DONE_N);
+        if done == 0 {
+            return;
+        }
+        if *core::ptr::addr_of!(IMG_READY_N) != 0 {
+            return;
+        }
+        let t0 = *core::ptr::addr_of!(IMG_T0_MS);
+        if t0 == 0 {
+            return;
+        }
+        if img_busy_any() || queue_pos() < queue_len() {
+            return;
+        }
+        let ms = k::uptime_ms().saturating_sub(t0);
+        let mut line = [0u8; 48];
+        let mut used = 0usize;
+        img_put_bytes(&mut line, &mut used, b"images ");
+        img_put_int(&mut line, &mut used, done as u64);
+        img_put_bytes(&mut line, &mut used, b" in ");
+        img_put_int(&mut line, &mut used, ms);
+        img_put_bytes(&mut line, &mut used, b" ms");
+        if let Ok(text) = core::str::from_utf8(&line[..used]) {
+            k::print(text);
+        }
+        *core::ptr::addr_of_mut!(IMG_LOGGED) = true;
+    }
 }
 
 /// Point every image fragment for `node` at store key `key` (+1, because 0
@@ -3191,6 +3453,7 @@ fn mark_hidden(frags: &mut FragList, node: u16) {
 
 /// Where a background image download lands.  One name is enough: the queue
 /// fetches one picture at a time and decodes it before starting the next.
+#[allow(dead_code)]
 fn img_tmp_name() -> &'static str {
     "/disk/tmp/web_img.bin"
 }

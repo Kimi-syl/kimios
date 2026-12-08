@@ -5332,7 +5332,22 @@ fn nav_button(screen: &Screen, x: i64, y: i64, width: i64, height: i64, label: &
 
 fn browser_tap(apps: &mut Apps, point: (i64, i64), osk: bool) {
     let width = 480i64;
-    let _ = osk;
+    let zy = if osk { 452 } else { 702 };
+    if point.1 >= zy && point.1 <= zy + 34 {
+        let engine = crate::web::engine::engine();
+        if point.0 >= width - 124 && point.0 < width - 76 {
+            engine.set_zoom(engine.zoom() - 100);
+            apps.browser.sync_engine();
+            apps.browser.set_status("Zoom out");
+            return;
+        }
+        if point.0 >= width - 68 && point.0 < width - 20 {
+            engine.set_zoom(engine.zoom() + 100);
+            apps.browser.sync_engine();
+            apps.browser.set_status("Zoom in");
+            return;
+        }
+    }
     if point.0 >= width - 84 && point.0 <= width - 20 && point.1 >= 104 && point.1 <= 148 {
         browser_go(apps);
         return;
@@ -5632,9 +5647,43 @@ fn draw_browser(screen: &Screen, browser: &mut Browser, osk: bool) {
     let status_y = if osk { 452 } else { 706 };
     if status_y + 18 <= screen.height() {
         let status = slice_str(&browser.status[..browser.status_len]);
-        let sn = status.len().min(56);
+        let sn = status.len().min(40);
         screen.text(20, status_y, &status[..sn], 1, MUTED());
     }
+
+    // A page with no viewport meta tag is laid out 980 CSS px wide and drawn
+    // scaled down, so its text arrives small. Two buttons and the percentage
+    // are the whole zoom UI: a phone has no pinch to spare while the page is
+    // also the only surface that can scroll.
+    let zoom = crate::web::engine::engine().zoom();
+    let zy = if osk { 452 } else { 702 };
+    let mut pct = [0u8; 20];
+    let pct_text = unsigned((zoom / 10) as u64, &mut pct);
+    screen.text(width - 168, zy + 8, pct_text, 1, MUTED());
+    screen.round_rect(width - 124, zy, 48, 30, 15, SURFACE_HI());
+    screen.text_centered(
+        width - 100,
+        zy + 8,
+        "A-",
+        1,
+        if zoom > crate::web::engine::MIN_ZOOM {
+            TEXT()
+        } else {
+            MUTED()
+        },
+    );
+    screen.round_rect(width - 68, zy, 48, 30, 15, SURFACE_HI());
+    screen.text_centered(
+        width - 44,
+        zy + 8,
+        "A+",
+        1,
+        if zoom < crate::web::engine::MAX_ZOOM {
+            TEXT()
+        } else {
+            MUTED()
+        },
+    );
 }
 
 fn apk_tap(apps: &mut Apps, point: (i64, i64)) {

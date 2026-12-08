@@ -43,6 +43,9 @@ void rust_eh_personality(void) {}
 
 #define LOG(...) __android_log_print(ANDROID_LOG_INFO, "KimiOS", __VA_ARGS__)
 #define ERROR UINT64_MAX
+// Async fetches run in parallel slots; the browser keeps up to four image
+// downloads in flight, each with its own destination file and progress words.
+#define FETCH_SLOTS 4
 // HAL_PIXEL_FORMAT_BGRX_8888 (not exposed as a WINDOW_FORMAT_ constant in the
 // NDK). Matches the GUI's 0x00RRGGBB memory layout (B,G,R,X) for memcpy blits.
 #ifndef WINDOW_FORMAT_BGRX_8888
@@ -72,6 +75,7 @@ static jclass g_bridge;
 static jmethodID g_fetch_async_mid, g_fetch_progress_mid, g_fetch_auth_mid, g_fetch_hdr_mid, g_fetch_post_mid;
 static jmethodID g_fetch_ex_mid;
 static jmethodID g_fetch_async_ex_mid;
+static jmethodID g_fetch_async_ex_slot_mid, g_fetch_progress_slot_mid;
 static jmethodID g_fetch_mid, g_local_time_mid, g_location_mid, g_open_url_mid,
                  g_audio_mid, g_audio_query_mid, g_import_mid,
                  g_sysinfo_mid, g_proclist_mid;
@@ -692,8 +696,7 @@ struct fetch_async_ex_req {
     uint64_t hdr_ptr, hdr_len;
 };
 
-static uint64_t fs_fetch_async_ex(uint64_t a0) {
-    struct fetch_async_ex_req *rq = (struct fetch_async_ex_req *)(uintptr_t)a0;
+static uint64_t fs_fetch_async_ex_common(struct fetch_async_ex_req *rq, uint64_t slot) {
     char url[1024], dest[512], cookie[1024], hdr[512], p[512], hp[512];
     if (!rq) return ERROR;
     if (!str_arg(rq->url_ptr, rq->url_len, url, sizeof url)) return ERROR;
@@ -711,23 +714,54 @@ static uint64_t fs_fetch_async_ex(uint64_t a0) {
         if (!safe_rel(hdr + 6)) return ERROR;
         disk_path(hdr + 6, hp, sizeof hp);
     }
-    if (!g_bridge || !g_fetch_async_ex_mid) return ERROR;
-    LOG("fetchAsyncEx url='%s' dest='%s' cookie=%ds hdr='%s'", url, p,
-        (int)strlen(cookie), hp);
+    if (!g_bridge) return ERROR;
+    if (slot == 0 ? !g_fetch_async_ex_mid : !g_fetch_async_ex_slot_mid) return ERROR;
+    LOG("fetchAsyncEx slot=%d url='%s' dest='%s' cookie=%ds hdr='%s'",
+        (int)slot, url, p, (int)strlen(cookie), hp);
     int attached = 0; JNIEnv *env = gui_env(&attached);
     if (!env) return ERROR;
     jstring ju = (*env)->NewStringUTF(env, url);
     jstring jd = (*env)->NewStringUTF(env, p);
     jstring jc = cookie[0] ? (*env)->NewStringUTF(env, cookie) : NULL;
     jstring jh = hp[0] ? (*env)->NewStringUTF(env, hp) : NULL;
-    if (!(*env)->ExceptionCheck(env))
-        (*env)->CallStaticLongMethod(env, g_bridge, g_fetch_async_ex_mid, ju, jd, jc, jh);
+    if (!(*env)->ExceptionCheck(env)) {
+        if (slot == 0)
+            (*env)->CallStaticLongMethod(env, g_bridge, g_fetch_async_ex_mid, ju, jd, jc, jh);
+        else
+            (*env)->CallStaticLongMethod(env, g_bridge, g_fetch_async_ex_slot_mid,
+                                         ju, jd, jc, jh, (jlong)slot);
+    }
     if (ju) (*env)->DeleteLocalRef(env, ju);
     if (jd) (*env)->DeleteLocalRef(env, jd);
     if (jc) (*env)->DeleteLocalRef(env, jc);
     if (jh) (*env)->DeleteLocalRef(env, jh);
     gui_done(env, attached);
     return 0;
+}
+
+// SYS 65: legacy shape, always slot 0.
+static uint64_t fs_fetch_async_ex(uint64_t a0) {
+    return fs_fetch_async_ex_common((struct fetch_async_ex_req *)(uintptr_t)a0, 0);
+}
+
+// SYS 66: same request plus a trailing `slot` word.
+struct fetch_async_slot_req {
+    uint64_t url_ptr, url_len;
+    uint64_t dest_ptr, dest_len;
+    uint64_t cookie_ptr, cookie_len;
+    uint64_t hdr_ptr, hdr_len;
+    uint64_t slot;
+};
+
+static uint64_t fs_fetch_async_ex_slot(uint64_t a0) {
+    struct fetch_async_slot_req *rq = (struct fetch_async_slot_req *)(uintptr_t)a0;
+    struct fetch_async_ex_req base;
+    if (!rq || rq->slot >= FETCH_SLOTS) return ERROR;
+    base.url_ptr = rq->url_ptr; base.url_len = rq->url_len;
+    base.dest_ptr = rq->dest_ptr; base.dest_len = rq->dest_len;
+    base.cookie_ptr = rq->cookie_ptr; base.cookie_len = rq->cookie_len;
+    base.hdr_ptr = rq->hdr_ptr; base.hdr_len = rq->hdr_len;
+    return fs_fetch_async_ex_common(&base, rq->slot);
 }
 
 // SYS 58: write [done,total,state] into u64[3] at a0.
@@ -737,6 +771,28 @@ static uint64_t fs_fetch_progress(uint64_t a0) {
     if (!env) return ERROR;
     uint64_t *o = (uint64_t *)a0;
     jobject arr = (*env)->CallStaticObjectMethod(env, g_bridge, g_fetch_progress_mid);
+    if (arr && !(*env)->ExceptionCheck(env)) {
+        jlong *v = (*env)->GetLongArrayElements(env, (jlongArray)arr, NULL);
+        if (v) {
+            o[0] = (uint64_t)v[0]; o[1] = (uint64_t)v[1]; o[2] = (uint64_t)v[2];
+            (*env)->ReleaseLongArrayElements(env, (jlongArray)arr, v, JNI_ABORT);
+        }
+        (*env)->DeleteLocalRef(env, arr);
+    }
+    gui_done(env, attached);
+    return 0;
+}
+
+// SYS 67: [done,total,state] for one download slot.
+static uint64_t fs_fetch_progress_slot(uint64_t a0, uint64_t slot) {
+    if (slot >= FETCH_SLOTS) return ERROR;
+    if (!g_bridge || !g_fetch_progress_slot_mid) return ERROR;
+    int attached = 0; JNIEnv *env = gui_env(&attached);
+    if (!env) return ERROR;
+    uint64_t *o = (uint64_t *)a0;
+    if (!o) { gui_done(env, attached); return ERROR; }
+    jobject arr = (*env)->CallStaticObjectMethod(env, g_bridge,
+                                                 g_fetch_progress_slot_mid, (jint)slot);
     if (arr && !(*env)->ExceptionCheck(env)) {
         jlong *v = (*env)->GetLongArrayElements(env, (jlongArray)arr, NULL);
         if (v) {
@@ -1540,6 +1596,8 @@ uint64_t kimi_host_syscall(uint64_t n, uint64_t a0, uint64_t a1, uint64_t a2, ui
     case 63: return fs_fetch_ex(a0, a1, a2); // SYS_FETCH_EX
     case 64: return fs_win32_run(a0);        // SYS_WIN32_RUN
     case 65: return fs_fetch_async_ex(a0);   // SYS_FETCH_ASYNC_EX
+    case 66: return fs_fetch_async_ex_slot(a0);      // SYS_FETCH_ASYNC_SLOT
+    case 67: return fs_fetch_progress_slot(a0, a1);  // SYS_FETCH_PROGRESS_SLOT
     default: LOG("unhandled syscall %llu", (unsigned long long)n); return ERROR;
     }
 }
@@ -1565,6 +1623,8 @@ Java_com_kimios_libos_KimiBridge_nativeInit(JNIEnv *env, jclass cls, jstring fil
         g_fetch_mid       = (*env)->GetStaticMethodID(env, g_bridge, "nativeFetchUrl",  "(Ljava/lang/String;Ljava/lang/String;)J");
         g_fetch_async_mid = (*env)->GetStaticMethodID(env, g_bridge, "nativeFetchAsync","(Ljava/lang/String;Ljava/lang/String;)J");
         g_fetch_async_ex_mid = (*env)->GetStaticMethodID(env, g_bridge, "nativeFetchAsyncEx","(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)J");
+        g_fetch_async_ex_slot_mid = (*env)->GetStaticMethodID(env, g_bridge, "nativeFetchAsyncExSlot","(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)J");
+        g_fetch_progress_slot_mid = (*env)->GetStaticMethodID(env, g_bridge, "nativeFetchProgressSlot","(I)[J");
         g_fetch_auth_mid = (*env)->GetStaticMethodID(env, g_bridge, "nativeFetchAuth","(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)J");
     g_fetch_hdr_mid = (*env)->GetStaticMethodID(env, g_bridge, "nativeFetchHdr","(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)J");
         g_fetch_post_mid = (*env)->GetStaticMethodID(env, g_bridge, "nativeFetchPost","(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)J");

@@ -10,6 +10,7 @@ mod draw;
 mod font_data;
 mod keyboard;
 mod theme;
+mod ui_splash;
 mod font_store;
 mod vt;
 mod ai;
@@ -848,6 +849,7 @@ fn gui_run() -> ! {
     let mut last_minute = u64::MAX;
     let mut last_second = u64::MAX;
     let mut dirty = true;
+    ui_splash::begin(k::uptime_ms());
 
     loop {
         istamp(k::IBOX_HB, k::cntpct());
@@ -1289,6 +1291,55 @@ pub extern "C" fn kimi_test_pet_pack(jp: u64, jl: u64, pp: u64, pl: u64) -> u64 
             return u64::MAX;
         };
         k::fetch_hdr(u, "/disk/pet/hub.json", n, v).unwrap_or(u64::MAX)
+    }
+
+    /// Host-only test hook: drive the parallel async fetch slots. Returns a
+    /// bitmask of failed checks (0 = good). The C harness also inspects its own
+    /// mock slot records, so this only has to exercise the real wrappers.
+    #[no_mangle]
+    #[cfg(not(target_os = "none"))]
+    pub extern "C" fn kimi_test_fetch_slots() -> u64 {
+        let mut err = 0u64;
+        // Legacy entry points must still drive slot 0.
+        if !k::fetch_async_ex("https://t/legacy.png", "/disk/tmp/a.bin", "c=1",
+                              "/disk/tmp/a.hdr") {
+            err |= 1;
+        }
+        let mut p0 = [0u64; 3];
+        if !k::fetch_progress(&mut p0) || p0 != [100, 1000, 1] {
+            err |= 2;
+        }
+        // Two downloads in flight on different slots.
+        if !k::fetch_async_slot("https://t/one.png", "/disk/tmp/one.bin", "", "", 1) {
+            err |= 4;
+        }
+        if !k::fetch_async_slot("https://t/three.png", "/disk/tmp/three.bin", "", "", 3) {
+            err |= 8;
+        }
+        let (mut p1, mut p3) = ([0u64; 3], [0u64; 3]);
+        if !k::fetch_progress_slot(1, &mut p1) || p1 != [200, 1500, 1] {
+            err |= 16;
+        }
+        if !k::fetch_progress_slot(3, &mut p3) || p3 != [400, 2500, 1] {
+            err |= 32;
+        }
+        // A second poll must keep every slot's numbers its own, including the
+        // legacy slot 0 that nobody has polled since.
+        if !k::fetch_progress_slot(1, &mut p1) || p1[0] != 400 {
+            err |= 64;
+        }
+        if !k::fetch_progress_slot(3, &mut p3) || p3[0] != 800 {
+            err |= 128;
+        }
+        if !k::fetch_progress(&mut p0) || p0 != [200, 1000, 1] {
+            err |= 256;
+        }
+        // Slot 2 was never started; polling it must be a harmless zero triple.
+        let mut p2 = [0u64; 3];
+        if !k::fetch_progress_slot(2, &mut p2) || p2 != [0, 0, 0] {
+            err |= 512;
+        }
+        err
     }
 
     /// Host-only test hook: gunzip one file to another and byte-compare it to a
@@ -3468,6 +3519,16 @@ fn go_home(screen: &Screen, ui: &mut Ui, clock: [u64; 7]) {
 
 fn render(screen: &Screen, ui: &mut Ui, clock: [u64; 7]) {
     screen.reset_dirty();
+    // The splash owns the frame for the first moments: it is drawn before the
+    // scene so a slow start shows the product mark instead of a half-built
+    // home screen, and a fast start shows it for `HOLD_MS` so it cannot flash.
+    let now = k::uptime_ms();
+    if ui_splash::active(now) {
+        ui_splash::draw(screen, ui_splash::elapsed(now));
+        ui.paint_bg = false;
+        present_dirty(screen);
+        return;
+    }
     let paint = ui.paint_bg;
     draw_scene(screen, ui, clock, paint);
     if ui.shade {

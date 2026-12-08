@@ -663,7 +663,12 @@ pub fn fetch_async(url: &str, dest: &str) -> bool {
 
 /// `[done, total, state]` for the async fetch (state: 0 idle,1 run,2 done,3 err).
 pub fn fetch_progress(out: &mut [u64; 3]) -> bool {
-    syscall3(SYS_FETCH_PROGRESS, out.as_mut_ptr() as u64, 0, 0) != ERROR
+    fetch_progress_slot(0, out)
+}
+
+/// `[done, total, state]` for one parallel async fetch slot (0..=3).
+pub fn fetch_progress_slot(slot: u64, out: &mut [u64; 3]) -> bool {
+    syscall3(SYS_FETCH_PROGRESS_SLOT, out.as_mut_ptr() as u64, slot, 0) != ERROR
 }
 
 /// Async HTTP(S) GET with a `Cookie` request header and a response-header
@@ -671,20 +676,30 @@ pub fn fetch_progress(out: &mut [u64; 3]) -> bool {
 /// `STATUS <code>` plus every response header, which is how the browser keeps
 /// a cookie jar for pages it navigated to.
 pub fn fetch_async_ex(url: &str, dest: &str, cookie: &str, hdrs_out: &str) -> bool {
+    fetch_async_slot(url, dest, cookie, hdrs_out, 0)
+}
+
+/// Async HTTP(S) GET into one of the parallel download slots (0..=3). Each
+/// slot has its own destination file and progress triple, so several images
+/// can be in flight at once. Same cookie/header-capture semantics as
+/// `fetch_async_ex`.
+pub fn fetch_async_slot(url: &str, dest: &str, cookie: &str, hdrs_out: &str, slot: u64) -> bool {
     #[repr(C)]
     struct Req {
         up: u64, ul: u64,
         dp: u64, dl: u64,
         cp: u64, cl: u64,
         hp: u64, hl: u64,
+        slot: u64,
     }
     let req = Req {
         up: url.as_ptr() as u64, ul: url.len() as u64,
         dp: dest.as_ptr() as u64, dl: dest.len() as u64,
         cp: cookie.as_ptr() as u64, cl: cookie.len() as u64,
         hp: hdrs_out.as_ptr() as u64, hl: hdrs_out.len() as u64,
+        slot,
     };
-    syscall3(SYS_FETCH_ASYNC_EX, &req as *const _ as u64, 0, 0) != ERROR
+    syscall3(SYS_FETCH_ASYNC_SLOT, &req as *const _ as u64, 0, 0) != ERROR
 }
 
 /// Authenticated HTTPS GET of `url` -> `/disk/...` dest with a Bearer token.
@@ -924,6 +939,10 @@ pub const SYS_FETCH_EX: u64 = 63;
 pub const SYS_WIN32_RUN: u64 = 64;
 /// Async GET with a cookie header and response-header capture. Host-only.
 pub const SYS_FETCH_ASYNC_EX: u64 = 65;
+/// Same request plus a download slot index; lets several fetches overlap.
+pub const SYS_FETCH_ASYNC_SLOT: u64 = 66;
+/// Progress triple for one download slot (arg1 = slot).
+pub const SYS_FETCH_PROGRESS_SLOT: u64 = 67;
 
 /// Instant UI-element snapshot from the host accessibility layer (Android
 /// AccessibilityService). Writes a text snapshot into `out`; returns the byte

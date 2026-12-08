@@ -263,12 +263,23 @@ public final class KimiBridge {
     }
 
     // ---- async download with real progress (for installers) ----
-    private static volatile long dlDone, dlTotal;
-    private static volatile int dlState; // 0 idle, 1 running, 2 done, 3 error
+    /** How many downloads may be in flight at once. The browser fetches images
+     *  through slots 0..FETCH_SLOTS-1 so a page with a dozen pictures does not
+     *  serialise every round trip. Slot 0 is what every legacy caller uses. */
+    static final int FETCH_SLOTS = 4;
+    // One progress triple per slot, so two images downloading at the same time
+    // cannot overwrite each other's counters. Atomic variants are used because
+    // the download threads write them while the GUI thread polls them.
+    private static final java.util.concurrent.atomic.AtomicLongArray dlDone =
+        new java.util.concurrent.atomic.AtomicLongArray(FETCH_SLOTS);
+    private static final java.util.concurrent.atomic.AtomicLongArray dlTotal =
+        new java.util.concurrent.atomic.AtomicLongArray(FETCH_SLOTS);
+    private static final java.util.concurrent.atomic.AtomicIntegerArray dlState =
+        new java.util.concurrent.atomic.AtomicIntegerArray(FETCH_SLOTS); // 0 idle, 1 running, 2 done, 3 error
 
     /** Start a background HTTP(S) GET -> file, updating dlDone/dlTotal. */
     public static long nativeFetchAsync(String url, String dest) {
-        return nativeFetchAsyncEx(url, dest, null, null);
+        return nativeFetchAsyncExSlot(url, dest, null, null, 0);
     }
 
     /** Same as {@link #nativeFetchAsync(String,String)} but sends `cookie` (a
@@ -278,7 +289,19 @@ public final class KimiBridge {
      *  HttpURLConnection hides the 302's Set-Cookie otherwise. */
     public static long nativeFetchAsyncEx(final String url, final String dest,
                                           final String cookie, final String headerFile) {
-        dlDone = 0; dlTotal = 0; dlState = 1;
+        return nativeFetchAsyncExSlot(url, dest, cookie, headerFile, 0);
+    }
+
+    /** Same as {@link #nativeFetchAsyncEx} but in download slot `slot`
+     *  (0..FETCH_SLOTS-1). Each slot keeps its own destination file and its own
+     *  progress triple, so several requests can run concurrently. */
+    public static long nativeFetchAsyncExSlot(final String url, final String dest,
+                                              final String cookie, final String headerFile,
+                                              final int slot) {
+        if (slot < 0 || slot >= FETCH_SLOTS) return -1;
+        dlDone.set(slot, 0);
+        dlTotal.set(slot, 0);
+        dlState.set(slot, 1);
         final String u = url, d = dest;
         new Thread(new Runnable() {
             @Override public void run() {
@@ -354,35 +377,41 @@ public final class KimiBridge {
                     if (code < 200 || code >= 300) {
                         // Report the status back through dlTotal (negative) so the
                         // guest can say "HTTP 404 not found" instead of guessing.
-                        dlTotal = -code;
+                        dlTotal.set(slot, -code);
                         android.util.Log.i("KimiOS", "asyncFetch[" + u + "] HTTP " + code);
-                        dlState = 3;
+                        dlState.set(slot, 3);
                         c.disconnect();
                         return;
                     }
                     long total = c.getContentLengthLong();
-                    dlTotal = total > 0 ? total : 0;
+                    dlTotal.set(slot, total > 0 ? total : 0);
                     java.io.InputStream in = c.getInputStream();
                     java.io.FileOutputStream out = new java.io.FileOutputStream(f);
                     byte[] buf = new byte[65536];
                     int n; long tot = 0;
-                    while ((n = in.read(buf)) > 0) { out.write(buf, 0, n); tot += n; dlDone = tot; }
+                    while ((n = in.read(buf)) > 0) { out.write(buf, 0, n); tot += n; dlDone.set(slot, tot); }
                     out.close(); in.close(); c.disconnect();
-                    dlState = 2;
+                    dlState.set(slot, 2);
                 } catch (Throwable e) {
                     android.util.Log.e("KimiOS", "asyncFetch[" + u + "]: " + e);
-                    dlState = 3;
+                    dlState.set(slot, 3);
                 } finally {
                     try { if (hw != null) hw.close(); } catch (Throwable ignored) { }
                 }
             }
-        }, "kimi-dl").start();
+        }, "kimi-dl-" + slot).start();
         return 0;
     }
 
-    /** [done, total, state] for the async download. */
+    /** [done, total, state] for download slot 0 (legacy callers). */
     public static long[] fetchProgress() {
-        return new long[] { dlDone, dlTotal, dlState };
+        return nativeFetchProgressSlot(0);
+    }
+
+    /** [done, total, state] for download slot `slot`. */
+    public static long[] nativeFetchProgressSlot(int slot) {
+        if (slot < 0 || slot >= FETCH_SLOTS) return new long[] { 0, 0, 0 };
+        return new long[] { dlDone.get(slot), dlTotal.get(slot), dlState.get(slot) };
     }
 
     /** Called from C (SYS_LOCAL_TIME): local device time as
