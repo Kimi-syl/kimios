@@ -646,6 +646,7 @@ static w32_dword wait_objects(kimi_w32_ctx *c, const w32_handle *handles, w32_dw
     struct timespec deadline;
     w32_dword i;
     int infinite = timeout == INFINITE;
+    int any_proc = 0;
 
     if (!handles || !kimi_ptr_ok(handles, (size_t)count * sizeof(w32_handle)))
         return (fail(c, ERROR_INVALID_PARAMETER), WAIT_FAILED);
@@ -679,6 +680,12 @@ static w32_dword wait_objects(kimi_w32_ctx *c, const w32_handle *handles, w32_dw
     }
 
     pthread_mutex_lock(&g_mu);
+    for (i = 0; i < count; i++) {
+        kimi_object *o0 = object_get(handles[i]);
+
+        if (o0 && o0->kind == OBJ_PROCESS)
+            any_proc = 1;
+    }
     for (;;) {
         int satisfied = 0;
         int first = -1;
@@ -727,7 +734,18 @@ static w32_dword wait_objects(kimi_w32_ctx *c, const w32_handle *handles, w32_dw
             return WAIT_TIMEOUT;
         }
         if (infinite) {
-            pthread_cond_wait(&g_wait_cv, &g_mu);
+            /* A forked child cannot broadcast g_wait_cv, so an INFINITE wait
+             * that includes a process handle must re-check object_ready()
+             * periodically instead of sleeping until a signal that will never
+             * come.  Events keep their blocking behaviour. */
+            if (any_proc) {
+                struct timespec slice;
+
+                deadline_after(10, &slice);
+                pthread_cond_timedwait(&g_wait_cv, &g_mu, &slice);
+            } else {
+                pthread_cond_wait(&g_wait_cv, &g_mu);
+            }
         } else if (pthread_cond_timedwait(&g_wait_cv, &g_mu, &deadline) == ETIMEDOUT) {
             /* One last look for a concurrent signal, then report the timeout. */
             pthread_mutex_unlock(&g_mu);

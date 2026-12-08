@@ -1350,15 +1350,15 @@ static int cp_handle_fd(kimi_w32_ctx *c, w32_handle h)
     if (v == (uintptr_t)(w32_intptr)-10)
         return fileno(stdin);
     if (v == (uintptr_t)(w32_intptr)-11)
-        return fileno(stdout);
+        return fileno(c->out ? c->out : stdout);
     if (v == (uintptr_t)(w32_intptr)-12)
-        return fileno(stderr);
+        return fileno(c->out ? c->out : stderr);
     if (h == (w32_handle)(uintptr_t)c->std_in)
         return fileno(stdin);
     if (h == (w32_handle)(uintptr_t)c->std_out)
-        return fileno(stdout);
+        return fileno(c->out ? c->out : stdout);
     if (h == (w32_handle)(uintptr_t)c->std_err)
-        return fileno(stderr);
+        return fileno(c->out ? c->out : stderr);
     f = (kimi_file *)(uintptr_t)h;
     if (f && kimi_ptr_ok(f, sizeof(*f)) && f->magic == KIMI_FILE_MAGIC && f->fp)
         return fileno(f->fp);
