@@ -24,18 +24,10 @@ ROOT=${3:-$HERE/kimiroot}
 fail=0
 mkdir -p "$HOME/harness-out" "$ROOT" "$(dirname "$OUT")"
 
-# Harnesses that need the syscall bridge (they may still touch /disk).
-for name in oauth_checks; do
-    src=$HERE/harness_$name.c
-    [ -f "$src" ] || continue
-    $CC -o "$HOME/harness-out/$name" "$src" "$FS" "$STUB" "$LIB" -lpthread -lm -static || {
-        echo "LINK FAILED: $name"; fail=1; continue; }
-    echo "--- $name"
-    qemu-aarch64-static "$HOME/harness-out/$name" || fail=1
-done
-
-# Harnesses that bring their own filesystem bridge.
-for name in gunzip_file model_load; do
+# Harnesses that bring their own filesystem bridge (and, for the pure-logic
+# checks, their own "unavailable" syscall stubs, so they must not also link
+# kimi_host_fs.c).
+for name in oauth_checks gunzip_file model_load; do
     src=$HERE/harness_$name.c
     [ -f "$src" ] || continue
     $CC -o "$HOME/harness-out/$name" "$src" "$STUB" "$LIB" -lpthread -lm -static || {
@@ -123,6 +115,24 @@ if [ -f "$HERE/harness_browser_target.c" ]; then
         "$FS" "$STUB" "$LIB" -lpthread -lm -static || { echo "LINK FAILED: browser_target"; fail=1; }
     echo "--- browser_target"
     qemu-aarch64-static "$HOME/harness-out/browser_target" || fail=1
+fi
+
+# Form controls, driven through the engine: typing, caret, textarea newline,
+# the select menu, checkboxes, radios and Tab order.
+if [ -f "$HERE/harness_forms_ui.c" ] && [ -f "$HERE/pages/forms_basic.html" ]; then
+    $CC -o "$HOME/harness-out/forms_ui" "$HERE/harness_forms_ui.c" "$FS" "$STUB" "$LIB" \
+        -lpthread -lm -static || { echo "LINK FAILED: forms_ui"; fail=1; }
+    echo "--- forms_ui"
+    qemu-aarch64-static "$HOME/harness-out/forms_ui" "$HERE/pages/forms_basic.html" || fail=1
+fi
+
+# Address bar: a page control that had the keyboard must give it up when the
+# reader taps the URL pill, so typing edits the address instead of the field.
+if [ -f "$HERE/harness_browser_addr.c" ] && [ -f "$HERE/pages/forms_basic.html" ]; then
+    $CC -o "$HOME/harness-out/browser_addr" "$HERE/harness_browser_addr.c" "$STUB" "$LIB" \
+        -lpthread -lm -static || { echo "LINK FAILED: browser_addr"; fail=1; }
+    echo "--- browser_addr"
+    qemu-aarch64-static "$HOME/harness-out/browser_addr" "$HERE/pages/forms_basic.html" || fail=1
 fi
 
 echo "HARNESS_EXIT=$fail"
