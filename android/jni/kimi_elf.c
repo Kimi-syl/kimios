@@ -1,4 +1,4 @@
-// KimiOS libOS - native Linux ELF execution on the Android host kernel.
+﻿// KimiOS libOS - native Linux ELF execution on the Android host kernel.
 //
 // Strategy: Android IS a Linux kernel. We fork a child, map the guest program
 // and its PT_INTERP (musl ld-musl-<arch>.so.1 or glibc ld-linux-<arch>.so.2)
@@ -119,6 +119,13 @@ enum {
 
 #if defined(__aarch64__)
 #define K_SYS_OPENAT 56
+#define K_SYS_READLINKAT 78
+#define K_SYS_NEWFSTATAT 79
+#define K_SYS_FACCESSAT 48
+#define K_NR_OPENAT2 437
+#define K_NR_RSEQ 293
+#define K_NR_ROBUST_LIST 99
+#define K_NR_FACCESSAT2 452
 #define K_SYS_CLOSE 57
 #define K_SYS_READ 63
 #define K_SYS_WRITE 64
@@ -136,6 +143,7 @@ enum {
 #define K_SYS_GETRANDOM 278
 #define K_SYS_SETSID 157
 #define K_SYS_IOCTL 29
+#define K_SYS_PRCTL 167
 
 static inline long k_sys(long n, long a, long b, long c, long d, long e, long f) {
     register long x8 __asm__("x8") = n;
@@ -155,6 +163,13 @@ static inline long k_sys(long n, long a, long b, long c, long d, long e, long f)
 #else // __x86_64__
 
 #define K_SYS_OPENAT 257
+#define K_SYS_READLINKAT 267
+#define K_SYS_NEWFSTATAT 262
+#define K_SYS_FACCESSAT 269
+#define K_NR_OPENAT2 437
+#define K_NR_RSEQ 334
+#define K_NR_ROBUST_LIST 273
+#define K_NR_FACCESSAT2 439
 #define K_SYS_CLOSE 3
 #define K_SYS_READ 0
 #define K_SYS_WRITE 1
@@ -172,6 +187,7 @@ static inline long k_sys(long n, long a, long b, long c, long d, long e, long f)
 #define K_SYS_GETRANDOM 318
 #define K_SYS_SETSID 112
 #define K_SYS_IOCTL 16
+#define K_SYS_PRCTL 157
 
 static inline long k_sys(long n, long a, long b, long c, long d, long e, long f) {
     register long r10 __asm__("r10") = d;
@@ -221,6 +237,47 @@ static int k_join(char *out, size_t cap, const char *a, const char *b, const cha
     if (c) memcpy(out + la + lb, c, lc);
     out[la + lb + lc] = 0;
     return 0;
+}
+
+// Root-filesystem symlinks inside the image carry absolute targets that were
+// written for a chroot ("/bin/busybox", "/lib/ld-musl-x86_64.so.1"). The kernel
+// would resolve those against the *Android* root, where they either do not
+// exist or mean something else, so nothing exec'd through such a link would
+// ever run (/bin/sh -> /bin/busybox was the first casualty). Walk the link
+// chain by hand and re-root absolute targets under the sysroot. Returns 0 and
+// writes `out` (always a usable path, the input unchanged when it is not a
+// link); -1 only when `out` cannot hold the result.
+static int k_root_resolve(const char *sysroot, const char *path, char *out,
+                          size_t cap) {
+    char cur[1024];
+    if (k_join(cur, sizeof cur, path, NULL, NULL) != 0) return -1;
+    for (int hop = 0; hop < 8; hop++) {
+        char link[768];
+        long n = k_sys(K_SYS_READLINKAT, AT_FDCWD, (long)(uintptr_t)cur,
+                       (long)(uintptr_t)link, (long)sizeof link - 1, 0, 0);
+        if (n <= 0 || n >= (long)sizeof link) break; // not a link: open as is
+        link[n] = 0;
+        char nxt[1024];
+        if (link[0] == '/') {
+            if (k_join(nxt, sizeof nxt, sysroot, link, NULL) != 0) break;
+        } else {
+            // Relative link: resolve against the directory holding `cur`.
+            const char *base = k_basename(cur);
+            size_t dlen = (size_t)(base - cur);
+            size_t need = dlen + ((dlen && cur[dlen - 1] != '/') ? 1 : 0) +
+                          (size_t)n + 1;
+            if (need > sizeof nxt) break;
+            size_t w = 0;
+            memcpy(nxt, cur, dlen);
+            w = dlen;
+            if (dlen && cur[dlen - 1] != '/') nxt[w++] = '/';
+            memcpy(nxt + w, link, (size_t)n);
+            w += (size_t)n;
+            nxt[w] = 0;
+        }
+        if (k_join(cur, sizeof cur, nxt, NULL, NULL) != 0) break;
+    }
+    return k_join(out, cap, cur, NULL, NULL);
 }
 
 static long k_pread(int fd, void *buf, long n, uint64_t off) {
@@ -851,17 +908,32 @@ __attribute__((naked)) static void k_sigreturn(void) {
     __asm__ volatile("mov x8, #139\n\tsvc #0\n\t"); // rt_sigreturn
 }
 
-static inline void k_sig_set_retval(void *ucv) {
+static inline void k_sig_set_result(void *ucv, long v) {
     ucontext_t *uc = (ucontext_t *)ucv;
-    uc->uc_mcontext.regs[0] = (uint64_t)(-38); // -ENOSYS
-    // Only step over the syscall when the trap pc really points at one: on
-    // some kernels the seccomp trap is delivered just past the instruction,
-    // and an unconditional +4 then lands mid-instruction (guest dies SIGILL).
+    uc->uc_mcontext.regs[0] = (uint64_t)v;
+}
+
+// Only step over the syscall when the trap pc really points at one: on some
+// kernels the seccomp trap is delivered just past the instruction, and an
+// unconditional +4 then lands mid-instruction (guest dies SIGILL).
+static inline void k_sig_advance(void *ucv) {
+    ucontext_t *uc = (ucontext_t *)ucv;
     uint64_t pc = (uint64_t)uc->uc_mcontext.pc;
     uint32_t insn;
     __builtin_memcpy(&insn, (const void *)(uintptr_t)pc, sizeof insn);
     if (insn == 0xd4000001u) // `svc #0`
         uc->uc_mcontext.pc = pc + 4;
+}
+
+static inline void k_sig_set_retval(void *ucv) {
+    k_sig_set_result(ucv, -38); // -ENOSYS
+    k_sig_advance(ucv);
+}
+
+static inline long k_sig_arg(void *ucv, int i) {
+    ucontext_t *uc = (ucontext_t *)ucv;
+    if (i < 0 || i > 5) return 0;
+    return (long)uc->uc_mcontext.regs[i];
 }
 
 static inline uint64_t k_sig_pc(void *ucv) {
@@ -875,16 +947,34 @@ __attribute__((naked)) static void k_sigreturn(void) {
     __asm__ volatile("movq $15, %rax\n\tsyscall\n\t"); // rt_sigreturn
 }
 
-static inline void k_sig_set_retval(void *ucv) {
+static inline void k_sig_set_result(void *ucv, long v) {
     ucontext_t *uc = (ucontext_t *)ucv;
-    uc->uc_mcontext.gregs[REG_RAX] = (uint64_t)(-38); // -ENOSYS
-    // Step over the 2-byte `syscall` only when the trap pc points at one; a
-    // blind +2 on a kernel that already advanced pc skips a real instruction
-    // and the guest dies with SIGILL.
+    uc->uc_mcontext.gregs[REG_RAX] = (uint64_t)v;
+}
+
+// Step over the 2-byte `syscall` only when the trap pc points at one; a blind
+// +2 on a kernel that already advanced pc skips a real instruction and the
+// guest dies with SIGILL.
+static inline void k_sig_advance(void *ucv) {
+    ucontext_t *uc = (ucontext_t *)ucv;
     uint64_t pc = (uint64_t)uc->uc_mcontext.gregs[REG_RIP];
     const unsigned char *p = (const unsigned char *)(uintptr_t)pc;
     if (p[0] == 0x0f && p[1] == 0x05)
         uc->uc_mcontext.gregs[REG_RIP] = pc + 2;
+}
+
+static inline void k_sig_set_retval(void *ucv) {
+    k_sig_set_result(ucv, -38); // -ENOSYS
+    k_sig_advance(ucv);
+}
+
+// Syscall argument order is rdi, rsi, rdx, r10, r8, r9.
+static inline long k_sig_arg(void *ucv, int i) {
+    ucontext_t *uc = (ucontext_t *)ucv;
+    static const int regs[6] = { REG_RDI, REG_RSI, REG_RDX, REG_R10, REG_R8,
+                                 REG_R9 };
+    if (i < 0 || i > 5) return 0;
+    return (long)uc->uc_mcontext.gregs[regs[i]];
 }
 
 static inline uint64_t k_sig_pc(void *ucv) {
@@ -912,6 +1002,13 @@ static void k_sig_default(int sig) {
     k_sys(K_SYS_RT_SIGACTION, sig, (long)&dfl, 0, 8, 0, 0);
 }
 
+static char *hex64(char *p, uint64_t v);
+static long k_seccomp_emulate(long nr, void *ucv);
+// Trap logging costs a write and lands in the guest's capture when liblog
+// cannot reach logd (it falls back to stderr), so it is opt-in: create
+// /disk/pet/seccomp_trace to turn it on.
+static int g_seccomp_trace;
+
 __attribute__((no_stack_protector))
 static void sigsys_handler(int sig, siginfo_t *si, void *ucv) {
     if (si->si_code == SYS_SECCOMP) {
@@ -921,8 +1018,65 @@ static void sigsys_handler(int sig, siginfo_t *si, void *ucv) {
         // filters use SECCOMP_RET_KILL_PROCESS, which cannot be caught here
         // (observed: busybox applets on an API 35 x86_64 AVD exit 159 with no
         // handler entry, while `busybox` and `busybox --help` succeed).
-        k_sig_set_retval(ucv);
+        // Log the trapped syscall number: Android's filter reports it in
+        // `si_syscall` (offset 24 on every 64-bit kernel layout) and the
+        // exact `syscall` instruction address in `si_call_addr` (offset 16).
+        // Without this line a SIGSYS death is undiagnosable on device.
+        {
+            char buf[160];
+            char *p = buf;
+            const char *m = "GUEST-SECCOMP nr=";
+            while (*m) *p++ = *m++;
+            long nr = (long)*(int *)((char *)si + 24);
+            uint64_t ca = *(uint64_t *)((char *)si + 16);
+            if (nr < 0) {
+                *p++ = '-';
+                nr = -nr;
+            }
+            char d[24];
+            int i = 0;
+            if (!nr) d[i++] = '0';
+            while (nr) {
+                d[i++] = (char)('0' + (int)(nr % 10));
+                nr /= 10;
+            }
+            while (i) *p++ = d[--i];
+            m = " pc=";
+            while (*m) *p++ = *m++;
+            p = hex64(p, k_sig_pc(ucv));
+            m = " call=";
+            while (*m) *p++ = *m++;
+            p = hex64(p, ca);
+            *p = 0;
+            if (g_seccomp_trace)
+                __android_log_write(ANDROID_LOG_INFO, "KimiOS-seccomp", buf);
+        }
+        {
+            long nr = (long)*(int *)((char *)si + 24);
+            k_sig_set_result(ucv, k_seccomp_emulate(nr, ucv));
+            k_sig_advance(ucv);
+        }
         return;
+    }
+    {
+        char buf[96];
+        char *p = buf;
+        const char *m = "GUEST-SIGSYS code=";
+        while (*m) *p++ = *m++;
+        long code = (long)si->si_code;
+        if (code < 0) {
+            *p++ = '-';
+            code = -code;
+        }
+        if (code > 99) code = 99;
+        *p++ = (char)('0' + (int)(code / 10));
+        *p++ = (char)('0' + (int)(code % 10));
+        m = " pc=";
+        while (*m) *p++ = *m++;
+        p = hex64(p, k_sig_pc(ucv));
+        *p = 0;
+        if (g_seccomp_trace)
+            __android_log_write(ANDROID_LOG_INFO, "KimiOS-seccomp", buf);
     }
     k_sig_default(sig); // not a seccomp trap: real SIGSYS -> fatal
 }
@@ -966,6 +1120,257 @@ static void install_sigsys_shim(void) {
     kimi_fatal_diagnose_install();
 }
 
+// ---------------- seccomp compatibility filter ----------------
+// Android's seccomp policy answers the set-id family with SECCOMP_RET_TRAP.
+// That *is* catchable (proven with tools/dev/probe_seccomp.c: setgid(own)
+// returns -38 through sigsys_handler), but real binaries die anyway:
+// glibc's setxid path runs `rt_sigprocmask(SIG_BLOCK, ~[RTMIN RT_1 RT_2])`
+// right before the setgid call, and a trap whose SIGSYS is blocked kills the
+// process outright (`busybox <applet>` exits 159, only the bare multiplexer
+// survives). Two filters cannot "loosen" each other either: the kernel keeps
+// the most restrictive action, so a filter installed after Android's can only
+// repeat what Android already does.
+//
+// So this filter (installed after Android's, hence evaluated first) does two
+// things for the guest, both of which only *trap* - the handler does the real
+// work through the sigsys_handler below:
+//   1. rt_sigprocmask(SIG_BLOCK, ...) traps so the handler can strip SIGSYS
+//      out of the new mask and install it with SIG_SETMASK. Without this the
+//      very next trapped syscall is fatal.
+//   2. the set-id family (setuid/setgid/setre*, setres*, setgroups,
+//      setfs*id, personality) traps so the handler can answer it: dropping to
+//      the uid/gid the process already has is a no-op, so "success" is the
+//      honest answer, and anything else becomes EPERM.
+// The handler only ever issues SIG_SETMASK-style syscalls itself, which this
+// filter deliberately does not trap, so there is no recursion.
+struct k_sock_filter {
+    uint16_t code;
+    uint8_t jt;
+    uint8_t jf;
+    uint32_t k;
+};
+struct k_sock_fprog {
+    uint16_t len;
+    struct k_sock_filter *filter;
+};
+
+#define K_BPF_LD_W_ABS 0x20u
+#define K_BPF_JMP_JEQ_K 0x15u
+#define K_BPF_RET_K 0x06u
+#define K_SECCOMP_RET_TRAP 0x00030000u
+#define K_SECCOMP_RET_ALLOW 0x7fff0000u
+#define K_PR_SET_NO_NEW_PRIVS 38
+#define K_PR_SET_SECCOMP 22
+#define K_SECCOMP_MODE_FILTER 2
+#define K_SIGSET_KERNEL_SIZE 8
+
+#if defined(__aarch64__)
+#define K_SYS_RT_SIGPROCMASK_FILTER 135
+#define K_NR_SETUID 146
+#define K_NR_SETGID 144
+#define K_NR_SETREUID 145
+#define K_NR_SETREGID 143
+#define K_NR_SETRESUID 147
+#define K_NR_SETRESGID 149
+#define K_NR_SETGROUPS 159
+#define K_NR_SETFSUID 151
+#define K_NR_SETFSGID 152
+#define K_NR_PERSONALITY 92
+static const int k_fake_syscalls[] = {
+    92,  // personality
+    143, // setregid
+    144, // setgid
+    145, // setreuid
+    146, // setuid
+    147, // setresuid
+    149, // setresgid
+    151, // setfsuid
+    152, // setfsgid
+    159, // setgroups
+};
+#else
+#define K_SYS_RT_SIGPROCMASK_FILTER 14
+#define K_NR_SETUID 105
+#define K_NR_SETGID 106
+#define K_NR_SETREUID 113
+#define K_NR_SETREGID 114
+#define K_NR_SETRESUID 117
+#define K_NR_SETRESGID 119
+#define K_NR_SETGROUPS 116
+#define K_NR_SETFSUID 122
+#define K_NR_SETFSGID 123
+#define K_NR_PERSONALITY 135
+static const int k_fake_syscalls[] = {
+    105, // setuid
+    106, // setgid
+    113, // setreuid
+    114, // setregid
+    116, // setgroups
+    117, // setresuid
+    119, // setresgid
+    122, // setfsuid
+    123, // setfsgid
+    135, // personality
+};
+#endif
+
+#define K_FAKE_COUNT \
+    ((int)(sizeof k_fake_syscalls / sizeof k_fake_syscalls[0]))
+
+static void install_seccomp_compat(void) {
+    // Layout (the jump offsets below are hand-computed, keep them in sync):
+    //   0 LD nr                       A = seccomp_data.nr
+    //   1 JEQ rt_sigprocmask jf=+1    -> 3 when it is not rt_sigprocmask
+    //   2 RET TRAP                    every mask change goes through
+    //                                 sigsys_handler, which rewrites the
+    //                                 ucontext mask so SIGSYS can never be
+    //                                 blocked (a blocked trap is fatal)
+    //   3 LD nr                       A = nr again for the set-id list
+    //   4.. set-id pairs
+    //   last RET ALLOW
+    static struct k_sock_filter prog[5 + 2 * K_FAKE_COUNT];
+    unsigned n = 0;
+
+    prog[n].code = K_BPF_LD_W_ABS;
+    prog[n].jt = 0;
+    prog[n].jf = 0;
+    prog[n].k = 0; // offsetof(seccomp_data, nr)
+    n++;
+    prog[n].code = K_BPF_JMP_JEQ_K;
+    prog[n].jt = 0;
+    prog[n].jf = 1;
+    prog[n].k = (uint32_t)K_SYS_RT_SIGPROCMASK_FILTER;
+    n++;
+    prog[n].code = K_BPF_RET_K;
+    prog[n].jt = 0;
+    prog[n].jf = 0;
+    prog[n].k = K_SECCOMP_RET_TRAP;
+    n++;
+    prog[n].code = K_BPF_LD_W_ABS;
+    prog[n].jt = 0;
+    prog[n].jf = 0;
+    prog[n].k = 0;
+    n++;
+    for (int i = 0; i < K_FAKE_COUNT; i++) {
+        prog[n].code = K_BPF_JMP_JEQ_K;
+        prog[n].jt = 0; // match: fall through to the RET below
+        prog[n].jf = 1; // no match: skip it
+        prog[n].k = (uint32_t)k_fake_syscalls[i];
+        n++;
+        prog[n].code = K_BPF_RET_K;
+        prog[n].jt = 0;
+        prog[n].jf = 0;
+        prog[n].k = K_SECCOMP_RET_TRAP;
+        n++;
+    }
+    prog[n].code = K_BPF_RET_K;
+    prog[n].jt = 0;
+    prog[n].jf = 0;
+    prog[n].k = K_SECCOMP_RET_ALLOW;
+    n++;
+    struct k_sock_fprog fp;
+    fp.len = (uint16_t)n;
+    fp.filter = prog;
+    long r1 = k_sys(K_SYS_PRCTL, K_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0, 0);
+    long r2 = k_sys(K_SYS_PRCTL, K_PR_SET_SECCOMP, K_SECCOMP_MODE_FILTER,
+                    (long)(uintptr_t)&fp, 0, 0, 0);
+    if (r1 != 0 || r2 != 0)
+        LOGE("seccomp compat filter install failed (nnp=%ld filt=%ld)", r1, r2);
+}
+
+// Answer a trapped syscall. Runs with SIGSYS masked (the kernel does that for
+// the duration of the handler), so nothing in here may issue a syscall that
+// the filter above traps - the only one it calls is rt_sigprocmask with
+// SIG_SETMASK, which the filter deliberately lets through.
+static long k_ids_ok(void *ucv, int n, long own) {
+    for (int i = 0; i < n; i++) {
+        long v = k_sig_arg(ucv, i);
+        if (v != -1 && v != own) return -1; // -EPERM
+    }
+    return 0;
+}
+
+__attribute__((no_stack_protector))
+static long k_seccomp_emulate(long nr, void *ucv) {
+    long own_uid = (long)g_uid;
+    long own_gid = (long)g_gid;
+
+    switch (nr) {
+    case K_SYS_RT_SIGPROCMASK_FILTER: {
+        // Never call rt_sigprocmask here: it is trapped too (see the filter),
+        // so the only way out is to rewrite the mask the pending rt_sigreturn
+        // is about to install. That also keeps SIGSYS out of the blocked set,
+        // which glibc's setxid path would otherwise put back.
+        ucontext_t *uc = (ucontext_t *)ucv;
+        long how = k_sig_arg(ucv, 0);
+        long setp = k_sig_arg(ucv, 1);
+        long oldp = k_sig_arg(ucv, 2);
+        long sz = k_sig_arg(ucv, 3);
+        if (sz != K_SIGSET_KERNEL_SIZE) return -38;
+        if (how != 0 && how != 1 && how != 2) return -38; // BLOCK/UNBLOCK/SET
+        uint64_t cur;
+        __builtin_memcpy(&cur, &uc->uc_sigmask, sizeof cur);
+        if (oldp) __builtin_memcpy((void *)(uintptr_t)oldp, &cur, sizeof cur);
+        uint64_t in = 0;
+        if (setp) __builtin_memcpy(&in, (const void *)(uintptr_t)setp, sizeof in);
+        uint64_t next = how == 0 ? (cur | in) : how == 1 ? (cur & ~in) : in;
+        next &= ~(1ULL << (SIGSYS - 1));
+        __builtin_memcpy(&uc->uc_sigmask, &next, sizeof next);
+        return 0;
+    }
+    case K_NR_SETUID:
+        return k_sig_arg(ucv, 0) == own_uid ? 0 : -1;
+    case K_NR_SETGID:
+        return k_sig_arg(ucv, 0) == own_gid ? 0 : -1;
+    case K_NR_SETREUID:
+        return k_ids_ok(ucv, 2, own_uid);
+    case K_NR_SETREGID:
+        return k_ids_ok(ucv, 2, own_gid);
+    case K_NR_SETRESUID:
+        return k_ids_ok(ucv, 3, own_uid);
+    case K_NR_SETRESGID:
+        return k_ids_ok(ucv, 3, own_gid);
+    case K_NR_SETGROUPS:
+        return k_sig_arg(ucv, 0) == 0 ? 0 : -1;
+    case K_NR_SETFSUID:
+        return own_uid; // returns the previous fsuid, which we never change
+    case K_NR_SETFSGID:
+        return own_gid;
+    case K_NR_PERSONALITY:
+        return 0;
+#if !defined(__aarch64__)
+    // Legacy x86_64 entry points Android's policy answers with ENOSYS. Each
+    // one has an exact modern equivalent that the sandbox does allow, so the
+    // fix is a forward, not an approximation: same arguments, same struct
+    // layout, same return convention.
+    case 4: // stat
+        return k_sys(K_SYS_NEWFSTATAT, AT_FDCWD, k_sig_arg(ucv, 0),
+                     k_sig_arg(ucv, 1), 0, 0, 0);
+    case 6: // lstat
+        return k_sys(K_SYS_NEWFSTATAT, AT_FDCWD, k_sig_arg(ucv, 0),
+                     k_sig_arg(ucv, 1), 0x100 /*AT_SYMLINK_NOFOLLOW*/, 0, 0);
+    case 21: // access
+        return k_sys(K_SYS_FACCESSAT, AT_FDCWD, k_sig_arg(ucv, 0),
+                     k_sig_arg(ucv, 1), 0, 0, 0);
+#endif
+    case K_NR_FACCESSAT2: // faccessat2 -> faccessat (flags dropped)
+        return k_sys(K_SYS_FACCESSAT, k_sig_arg(ucv, 0), k_sig_arg(ucv, 1),
+                     k_sig_arg(ucv, 2), 0, 0, 0);
+    case K_NR_OPENAT2: { // openat2 -> openat (the resolve field is advisory)
+        long howp = k_sig_arg(ucv, 2);
+        long sz = k_sig_arg(ucv, 3);
+        if (!howp || (sz != 24 && sz != 32)) return -22; // -EINVAL
+        const uint64_t *how = (const uint64_t *)(uintptr_t)howp;
+        return k_sys(K_SYS_OPENAT, k_sig_arg(ucv, 0), k_sig_arg(ucv, 1),
+                     (long)how[0], (long)how[1], 0, 0);
+    }
+    case K_NR_RSEQ:      // registration is optional bookkeeping
+    case K_NR_ROBUST_LIST: // futex robustness is process-local, never armed
+        return 0;
+    default:
+        return -38; // -ENOSYS
+    }
+}
 // ===========================================================================
 // Load + enter
 // ===========================================================================
@@ -981,7 +1386,12 @@ static int kimi_elf_load(const char *exe, const char *sysroot,
 
     static kimi_elf_info exe_i;
     static kimi_elf_info itp_i;
-    int rc = map_elf(exe, &exe_i);
+    // An absolute symlink inside the image ("/bin/sh" -> "/bin/busybox") has to
+    // be re-rooted under the sysroot before the kernel is asked to open it.
+    static char exe_real[1024];
+    if (k_root_resolve(sysroot, exe, exe_real, sizeof exe_real) != 0)
+        return KE_ARG;
+    int rc = map_elf(exe_real, &exe_i);
     if (rc != KE_OK) return rc;
 
     kimi_elf_info *ip = NULL;
@@ -993,7 +1403,10 @@ static int kimi_elf_load(const char *exe, const char *sysroot,
                    " inside the sysroot");
             return KE_INTERP;
         }
-        rc = map_elf(ipath, &itp_i);
+        static char ireal[1024];
+        if (k_root_resolve(sysroot, ipath, ireal, sizeof ireal) != 0)
+            return KE_ARG;
+        rc = map_elf(ireal, &itp_i);
         if (rc != KE_OK) return rc;
         ip = &itp_i;
     }
@@ -1085,8 +1498,10 @@ static void capture_host_aux(void) {
 static void child_run(const char *exe, const char *sysroot, char *const argv[],
                       char *const envp[]) {
     install_sigsys_shim();
+    install_seccomp_compat();
     // cwd = sysroot so relative data paths (etc/resolv.conf, etc/ssl) resolve.
     k_sys(K_SYS_CHDIR, (long)(uintptr_t)sysroot, 0, 0, 0, 0, 0);
+    g_seccomp_trace = k_is_file("/disk/pet/seccomp_trace") ? 1 : 0;
     kimi_image img;
     int rc = kimi_elf_load(exe, sysroot, argv, envp, &img);
     if (rc != KE_OK) {
@@ -1095,8 +1510,11 @@ static void child_run(const char *exe, const char *sysroot, char *const argv[],
         k_sys(K_SYS_EXIT, 127, 0, 0, 0, 0, 0);
     }
     // Unblock all signals (bionic may have left SIGSYS masked) and enter.
+    // SIG_SETMASK, not SIG_BLOCK: the compat filter traps SIG_BLOCK calls so it
+    // can keep SIGSYS out of the blocked set, and the loader has no handler
+    // budget to spare for trapping itself here.
     uint64_t empty = 0;
-    k_sys(K_SYS_RT_SIGPROCMASK, 0 /*SIG_SETMASK*/, (long)&empty, 0, 8, 0, 0);
+    k_sys(K_SYS_RT_SIGPROCMASK, 2 /*SIG_SETMASK*/, (long)&empty, 0, 8, 0, 0);
     kimi_elf_enter(img.sp, img.entry);
 }
 

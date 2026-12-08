@@ -821,6 +821,27 @@ pub struct Style {
     /// `justify-content` on a row container: 0 = start, 1 = centre,
     /// 2 = end. Ignored elsewhere.
     pub justify: u8,
+    /// `gap` between the children of a row flex container, in px (0 = none).
+    /// The shorthand's two values collapse to the larger one.
+    pub gap: i16,
+    /// `aspect-ratio` as width/height * 100 (0 = none).
+    pub aspect: i16,
+    /// `text-transform`: 0 none, 1 upper, 2 lower, 3 capitalize.
+    pub transform: u8,
+    /// `overflow-x` / `overflow-y`: 0 visible, 1 hidden, 2 scroll, 3 auto.
+    pub overflow_x: u8,
+    pub overflow_y: u8,
+    /// `flex-wrap`: 0 nowrap, 1 wrap, 2 wrap-reverse.
+    pub flex_wrap: u8,
+    /// `order` (advisory; only the row flex path consults it).
+    pub order: i16,
+    /// `background-image: url(...)` and mask sources, as arena strings.
+    /// `mask_flags` bit0 = a mask image is set, bit1 = paint it tinted with
+    /// the node's `bg` colour (the `mask-image` + `background-color` icon
+    /// idiom), bit2 = the source is a `data:` URI.
+    pub bg_img: Str,
+    pub mask_img: Str,
+    pub mask_flags: u8,
 }
 
 impl Style {
@@ -866,6 +887,16 @@ impl Style {
         valign: 0,
         flex: 0,
         justify: 0,
+        gap: 0,
+        aspect: 0,
+        transform: 0,
+        overflow_x: 0,
+        overflow_y: 0,
+        flex_wrap: 0,
+        order: 0,
+        bg_img: Str::EMPTY,
+        mask_img: Str::EMPTY,
+        mask_flags: 0,
     };
 
     /// Line box height in CSS px.
@@ -979,6 +1010,31 @@ pub enum Prop {
     BorderRight,
     BorderBottom,
     BorderLeft,
+    /// `background-image: url(...)`: the URL is interned in the text arena and
+    /// carried through the cascade as an index into css.rs' image table.
+    BgImage,
+    /// `mask-image` / `-webkit-mask-image` (same encoding as `BgImage`).
+    MaskImage,
+    /// `gap` / `row-gap` / `column-gap` in px; a two-value list collapses to
+    /// the larger value (the flex row path uses one spacing).
+    Gap,
+    /// `aspect-ratio` as width/height x 100.
+    Aspect,
+    /// `text-transform` keyword (0 none, 1 upper, 2 lower, 3 capitalize).
+    TextTransform,
+    /// `overflow-x` / `overflow-y` keyword (0 visible, 1 hidden, 2 scroll,
+    /// 3 auto).
+    OverflowX,
+    OverflowY,
+    /// `flex-wrap` keyword (0 nowrap, 1 wrap, 2 wrap-reverse).
+    FlexWrap,
+    /// `order`, advisory for the flex row path.
+    Order,
+    /// Painting-only background props: parsed and accepted so sheets are not
+    /// reported as unsupported, handed to web-image through the DOM later.
+    BgRepeat,
+    BgPos,
+    BgSize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

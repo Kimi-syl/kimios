@@ -1,0 +1,31 @@
+<!doctype html>
+<html><head><style>
+:root { --brand: #3366cc; --pad: 12px; }
+body { color: #222; font-size: 16px; margin: 0; }
+section { --brand: #cc3333; padding: var(--pad); background: #f4f4f4; }
+h1 { color: var(--brand); margin: 0 0 var(--pad) 0; }
+p { margin: 0 0 var(--pad) 0; }
+blockquote { border-left: 4px solid var(--brand, #999999); padding-left: var(--pad, 8px); margin: 0; }
+.broken { color: var(--does-not-exist); }
+.fallback { color: var(--does-not-exist, #008040); }
+.nest { color: var(--a, var(--b, #770077)); }
+.box { width: calc(100% - 40px); height: 20px; background: var(--brand); }
+.box2 { --w: 200px; width: var(--w); height: 12px; background: #00aa00; }
+.box3 { --w: 120px; width: calc(var(--w) + 40px); height: 12px; background: #aa00aa; }
+.inline { color: #000; }
+</style></head>
+<body>
+<h1>Custom property heading</h1>
+<section>
+  <h1>Section heading (local variable)</h1>
+  <p>Paragraph padding comes from var(--pad).</p>
+</section>
+<blockquote>Quote border and padding from variables.</blockquote>
+<p class="broken">This colour must stay inherited (invalid var).</p>
+<p class="fallback">This colour must be green (fallback).</p>
+<p class="nest">Nested fallback must be purple.</p>
+<div class="box"></div>
+<div class="box2"></div>
+<div class="box3"></div>
+<p class="inline" style="color: var(--brand);">Inline var must be red inside the section, blue outside.</p>
+</body></html>

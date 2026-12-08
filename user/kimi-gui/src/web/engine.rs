@@ -9,7 +9,7 @@
 
 use super::{
     cookies, css, html, image, layout, paint, Dom, FragKind, FragList, ImageStore, Rect, Sheet, Str,
-    Styles, Tag, Viewport, IMG_HIDDEN, NIL,
+    Style, Styles, Tag, Viewport, IMG_HIDDEN, NIL,
 };
 use crate::draw::Screen;
 use libkimi as k;
@@ -143,6 +143,7 @@ impl Engine {
             self.frags.height = MAX_DOC_HEIGHT;
         }
         imap_apply(&mut self.frags);
+        bmap_apply(&mut self.frags);
         self.clamp_scroll();
     }
 
@@ -159,6 +160,7 @@ impl Engine {
         // The rebuilt fragments started out with no image keys; put back the
         // ones the map remembers instead of downloading everything again.
         imap_apply(&mut self.frags);
+        bmap_apply(&mut self.frags);
         self.clamp_scroll();
     }
 
@@ -801,6 +803,7 @@ impl Engine {
     pub fn clear_images(&mut self) {
         self.images.clear();
         imap_reset();
+        bmap_reset();
     }
 
     /// Fetch and decode the images referenced by the document.
@@ -819,15 +822,27 @@ impl Engine {
             if nd.tag == Tag::Img && !nd.src.is_empty() {
                 self.dbg[2] += 1;
                 self.dbg[3] += 1;
+                // Inline data: URIs never touch the network.
+                let src_bytes = self.dom.text.bytes(nd.src);
+                if src_bytes.len() > 5 && src_bytes[..5].eq_ignore_ascii_case(b"data:") {
+                    if let Some(key) = image::decode(src_bytes, &mut self.images) {
+                        attach_key(&mut self.frags, node, key);
+                        imap_add(node, key);
+                        set_relayout_dirty(true);
+                        self.dbg[0] += 1;
+                    }
+                    node = self.dom.next_in_tree(node);
+                    continue;
+                }
                 let mut path = [0u8; 512];
                 let plen = self.resolve(nd.src, &mut path);
                 if plen > 1 {
                     self.dbg[4] += 1;
                     let target = core::str::from_utf8(&path[..plen]).unwrap_or("");
-                    // SVG cannot be decoded here.  Mark the fragment as
+                    // WebP is still unsupported: mark the fragment as
                     // deliberately blank instead of leaving a placeholder box
-                    // where a site's logo or icon belongs.
-                    if has_suffix_ci(target, ".svg") {
+                    // where a site's logo belongs.
+                    if has_suffix_ci(target, ".webp") {
                         self.dbg[5] += 1;
                         mark_hidden(&mut self.frags, node);
                         node = self.dom.next_in_tree(node);
@@ -856,6 +871,55 @@ impl Engine {
             node = self.dom.next_in_tree(node);
         }
         self.dbg[7] = self.dbg[0];
+        // CSS background-image / mask-image references: icons, logos and
+        // sprite masks.  These run after the <img> list so article pictures
+        // keep priority in the image budget.
+        let mut snode = 0u16;
+        while snode != NIL && bmap_len() < BMAP_MAX {
+            let st = self.styles.get(snode);
+            if !st.bg_img.is_empty() || !st.mask_img.is_empty() {
+                let mut kind = 1u8;
+                while kind <= 2u8 {
+                    let src = if kind == 1 { st.bg_img } else { st.mask_img };
+                    if src.is_empty() {
+                        kind += 1;
+                        continue;
+                    }
+                    let tint = style_tint(&st, kind);
+                    let bytes = self.dom.text.bytes(src);
+                    if bytes.len() > 5 && bytes[..5].eq_ignore_ascii_case(b"data:") {
+                        if let Some(key) = image::decode_tinted(bytes, &mut self.images, tint) {
+                            bmap_add(snode, key, if kind == 2 { 1 } else { 0 });
+                            set_relayout_dirty(true);
+                            self.dbg[0] += 1;
+                        }
+                        kind += 1;
+                        continue;
+                    }
+                    let mut path = [0u8; 512];
+                    let plen = self.resolve(src, &mut path);
+                    if plen > 1 {
+                        let target = core::str::from_utf8(&path[..plen]).unwrap_or("");
+                        if let Some(local) = local_path(target) {
+                            let got = read_local(local, buf);
+                            if got > 0 {
+                                if let Some(key) =
+                                    image::decode_tinted(&buf[..got], &mut self.images, tint)
+                                {
+                                    bmap_add(snode, key, if kind == 2 { 1 } else { 0 });
+                                    set_relayout_dirty(true);
+                                    self.dbg[0] += 1;
+                                }
+                            }
+                        } else {
+                            queue_push_kind(snode, kind);
+                        }
+                    }
+                    kind += 1;
+                }
+            }
+            snode = self.dom.next_in_tree(snode);
+        }
         // Local pictures are already decoded, so their boxes are known now;
         // remote ones settle later through settle().
         if relayout_dirty() {
@@ -873,9 +937,19 @@ impl Engine {
             return false;
         }
         let node = queue_get(queue_pos());
-        let nd = self.dom.node(node);
+        let kind = queue_kind(queue_pos());
+        let st = self.styles.get(node);
+        let src = match kind {
+            1 => st.bg_img,
+            2 => st.mask_img,
+            _ => self.dom.node(node).src,
+        };
         let mut path = [0u8; 512];
-        let plen = self.resolve(nd.src, &mut path);
+        let plen = if src.is_empty() {
+            0
+        } else {
+            self.resolve(src, &mut path)
+        };
         if plen <= 1 {
             queue_advance();
             return true;
@@ -894,9 +968,15 @@ impl Engine {
                     let got = read_local(name, buf);
                     if got > 0 {
                         self.dbg[6] += got as u32;
-                        if let Some(key) = image::decode(&buf[..got], &mut self.images) {
-                            attach_key(&mut self.frags, node, key);
-                            imap_add(node, key);
+                        let tint = style_tint(&st, kind);
+                        if let Some(key) = image::decode_tinted(&buf[..got], &mut self.images, tint)
+                        {
+                            if kind == 0 {
+                                attach_key(&mut self.frags, node, key);
+                                imap_add(node, key);
+                            } else {
+                                bmap_add(node, key, if kind == 2 { 1 } else { 0 });
+                            }
                             set_relayout_dirty(true);
                             self.dbg[0] += 1;
                             self.dbg[7] += 1;
@@ -1057,6 +1137,87 @@ fn imap_apply(frags: &mut FragList) {
     }
 }
 
+/// CSS background-image / mask-image attachments: node -> (store key, flags).
+/// The painter finds them through the `img` field of the node's Bg fragment,
+/// which carries `key + 1` and sets `BMAP_MASK_BIT` for tinted SVG masks.
+const BMAP_MAX: usize = 32;
+pub const BMAP_MASK_BIT: u16 = 0x8000;
+pub const BMAP_KEY_MASK: u16 = 0x7fff;
+static mut BMAP: [(u16, u16, u8); BMAP_MAX] = [(0, 0, 0); BMAP_MAX];
+static mut BMAP_N: usize = 0;
+
+fn bmap_reset() {
+    unsafe {
+        *core::ptr::addr_of_mut!(BMAP_N) = 0;
+    }
+}
+
+fn bmap_len() -> usize {
+    unsafe { *core::ptr::addr_of!(BMAP_N) }
+}
+
+/// Colour a mask should be tinted with: the element's background colour when
+/// CSS set one, otherwise its text colour (the mask itself is an alpha stencil).
+fn style_tint(st: &Style, kind: u8) -> Option<u32> {
+    if kind != 2 {
+        return None;
+    }
+    let rgb = if st.mask_flags & 2 != 0 { st.bg } else { st.color };
+    Some(rgb | 0xff)
+}
+
+fn bmap_add(node: u16, key: u16, flags: u8) {
+    unsafe {
+        let n = *core::ptr::addr_of!(BMAP_N);
+        let map = core::ptr::addr_of_mut!(BMAP);
+        // Replacing an entry keeps repeated settle() passes cheap.
+        let mut i = 0usize;
+        while i < n {
+            if (*map)[i].0 == node {
+                (*map)[i] = (node, key, flags);
+                return;
+            }
+            i += 1;
+        }
+        if n >= BMAP_MAX {
+            return;
+        }
+        (*map)[n] = (node, key, flags);
+        *core::ptr::addr_of_mut!(BMAP_N) = n + 1;
+    }
+}
+
+/// Copy the background / mask keys onto the node's Bg fragments.
+fn bmap_apply(frags: &mut FragList) {
+    unsafe {
+        let n = *core::ptr::addr_of!(BMAP_N);
+        let map = core::ptr::addr_of!(BMAP);
+        if n == 0 {
+            return;
+        }
+        let mut i = 0usize;
+        while i < frags.count {
+            if frags.items[i].kind == FragKind::Bg && frags.items[i].img == 0 {
+                let node = frags.items[i].node;
+                let mut j = 0usize;
+                while j < n {
+                    let (mnode, key, flags) = (*map)[j];
+                    if mnode == node {
+                        let mut v = key.saturating_add(1) & BMAP_KEY_MASK;
+                        if flags & 1 != 0 {
+                            v |= BMAP_MASK_BIT;
+                        }
+                        frags.items[i].img = v;
+                        break;
+                    }
+                    j += 1;
+                }
+            }
+            i += 1;
+        }
+    }
+}
+
 /// Page bytes buffer. 256 KiB is enough for the HTML of ordinary pages; a
 /// bigger document is truncated rather than rejected.
 pub const PAGE_BUF_LEN: usize = 1_048_576;
@@ -1075,6 +1236,9 @@ pub fn page_buf() -> &'static mut [u8] {
 
 const IMG_Q_MAX: usize = 16;
 static mut IMG_Q: [u16; IMG_Q_MAX] = [0; IMG_Q_MAX];
+/// Kind of each queued reference: 0 = `<img>` src, 1 = background-image,
+/// 2 = mask-image.
+static mut IMG_QK: [u8; IMG_Q_MAX] = [0; IMG_Q_MAX];
 static mut IMG_QN: u8 = 0;
 static mut IMG_AT: u8 = 0;
 static mut IMG_BUSY: bool = false;
@@ -1099,13 +1263,22 @@ fn queue_get(at: u8) -> u16 {
     unsafe { (*core::ptr::addr_of!(IMG_Q))[at as usize] }
 }
 
+fn queue_kind(at: u8) -> u8 {
+    unsafe { (*core::ptr::addr_of!(IMG_QK))[at as usize] }
+}
+
 fn queue_push(node: u16) -> bool {
+    queue_push_kind(node, 0)
+}
+
+fn queue_push_kind(node: u16, kind: u8) -> bool {
     unsafe {
         let n = *core::ptr::addr_of!(IMG_QN) as usize;
         if n >= IMG_Q_MAX {
             return false;
         }
         (*core::ptr::addr_of_mut!(IMG_Q))[n] = node;
+        (*core::ptr::addr_of_mut!(IMG_QK))[n] = kind;
         *core::ptr::addr_of_mut!(IMG_QN) = (n + 1) as u8;
     }
     true

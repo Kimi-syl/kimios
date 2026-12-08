@@ -90,11 +90,45 @@ pub fn draw(
         };
         match frag.kind {
             FragKind::Bg => {
-                if st.bg_alpha == 0 {
-                    continue;
-                }
                 let (x0, y0, x1, y1) = bounds(&frag, ox, oy);
                 if culled(x0, y0, x1, y1, &clip) {
+                    continue;
+                }
+                let bg_key = frag.img & super::engine::BMAP_KEY_MASK;
+                if bg_key != 0 {
+                    // CSS background-image / mask-image: the engine decoded
+                    // the picture (SVG masks already carry the element's
+                    // background colour) and recorded it on this fragment.
+                    let is_mask = frag.img & super::engine::BMAP_MASK_BIT != 0;
+                    if !is_mask {
+                        let radius = st.radius.max(0) as i64;
+                        let inside =
+                            x0 >= clip[0] && y0 >= clip[1] && x1 <= clip[2] && y1 <= clip[3];
+                        if radius > 0 && inside && st.bg_alpha >= 255 {
+                            screen.round_rect(x0, y0, x1 - x0, y1 - y0, radius, st.bg);
+                        } else if st.bg_alpha > 0 {
+                            fill_rect(
+                                screen,
+                                x0,
+                                y0,
+                                x1 - x0,
+                                y1 - y0,
+                                clip,
+                                st.bg,
+                                st.bg_alpha as u32,
+                            );
+                        }
+                    }
+                    if let Some(img) = resolve_image(images, bg_key) {
+                        let dw_box = x1 - x0;
+                        let dh_box = y1 - y0;
+                        let (dx, dy, dw, dh) =
+                            fit_rect(img.w as i64, img.h as i64, x0, y0, dw_box, dh_box);
+                        draw_image(screen, images, img, dx, dy, dw, dh, clip);
+                    }
+                    continue;
+                }
+                if st.bg_alpha == 0 {
                     continue;
                 }
                 let radius = st.radius.max(0) as i64;

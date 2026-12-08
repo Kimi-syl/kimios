@@ -27,11 +27,18 @@
 //!   files and 4-component (CMYK) files.
 //! - BMP: "BM", BITMAPINFO header, 24/32 bpp, BI_RGB uncompressed, bottom-up
 //!   or top-down.
+//! - SVG: static subset rasterised by `svg` (see `svg.rs`); sizes come from
+//!   width/height, then the viewBox, then the CSS default 300x150. Masks use
+//!   `decode_tinted` so the painting colour can follow `background-color`.
 //!
 //! Everything lives in fixed static scratch (no heap, no allocator, no floats)
 //! and every read is bounds checked.
 
 use super::{ImageStore, MAX_IMG_PX};
+
+/// SVG rasteriser, used for `<img src=x.svg>` and CSS mask images.
+#[path = "svg.rs"]
+pub mod svg;
 
 /// Largest accepted width or height in pixels.
 const MAX_DIM: usize = 4096;
@@ -80,13 +87,24 @@ pub fn format(bytes: &[u8]) -> Format {
 
 /// Decode `bytes` into `store`, returning the new image id.
 pub fn decode(data: &[u8], store: &mut ImageStore) -> Option<u16> {
+    decode_tinted(data, store, None)
+}
+
+/// Decode `bytes` and, for SVG sources, rasterise every painted pixel with
+/// `tint` (0xRRGGBBAA) so CSS masks get the element's background colour.
+pub fn decode_tinted(data: &[u8], store: &mut ImageStore, tint: Option<u32>) -> Option<u16> {
     let used0 = store.used;
     let count0 = store.count;
-    let r = match format(data) {
+    // Inline `data:` URIs hold percent-encoded SVG in CSS and img attributes;
+    // base64 payloads are not supported and decode to None.
+    let is_data = data.len() > 5 && data[..5].eq_ignore_ascii_case(b"data:");
+    let f = if is_data { Format::Svg } else { format(data) };
+    let r = match f {
         Format::Png => png_decode(data, store),
         Format::Gif => gif_decode(data, store),
         Format::Jpeg => jpeg_decode(data, store),
         Format::Bmp => bmp_decode(data, store),
+        Format::Svg => svg_decode(data, store, tint),
         _ => None,
     };
     if r.is_none() {
@@ -94,6 +112,88 @@ pub fn decode(data: &[u8], store: &mut ImageStore) -> Option<u16> {
         store.count = count0;
     }
     r
+}
+
+/// Rasterise an SVG document into the image store at its intrinsic size.
+/// Static buffer for a percent-decoded `data:` URI payload (CSS icons are
+/// small; anything bigger is rejected rather than copied).
+const SVG_DOC_MAX: usize = 65536;
+static mut SVG_DOC: [u8; SVG_DOC_MAX] = [0; SVG_DOC_MAX];
+
+fn hex_digit(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Expand a `data:image/svg+xml,...` payload (percent escapes decoded) into a
+/// static buffer. Plain markup is returned as-is.
+fn svg_payload<'a>(data: &'a [u8]) -> Option<&'a [u8]> {
+    if data.len() < 5 || !data[..5].eq_ignore_ascii_case(b"data:") {
+        return Some(data);
+    }
+    let mut comma = 0usize;
+    while comma < data.len() && data[comma] != b',' {
+        comma += 1;
+    }
+    if comma >= data.len() {
+        return None;
+    }
+    // Reject base64 payloads: they would need a decoder we do not have.
+    let meta = &data[5..comma];
+    let mut i = 0usize;
+    while i + 7 <= meta.len() {
+        if meta[i..i + 7].eq_ignore_ascii_case(b";base64") {
+            return None;
+        }
+        i += 1;
+    }
+    let payload = &data[comma + 1..];
+    // SAFETY: single-threaded decoding, same contract as the scratch buffer.
+    let buf = unsafe { &mut *core::ptr::addr_of_mut!(SVG_DOC) };
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < payload.len() {
+        if n >= buf.len() {
+            return None;
+        }
+        let c = payload[i];
+        if c == b'%' && i + 2 < payload.len() {
+            let hi = hex_digit(payload[i + 1])?;
+            let lo = hex_digit(payload[i + 2])?;
+            buf[n] = hi * 16 + lo;
+            i += 3;
+        } else {
+            buf[n] = c;
+            i += 1;
+        }
+        n += 1;
+    }
+    let out: &'static [u8] = &buf[..n];
+    Some(out)
+}
+
+fn svg_decode(data: &[u8], store: &mut ImageStore, tint: Option<u32>) -> Option<u16> {
+    let data = svg_payload(data)?;
+    let (w16, h16) = svg::intrinsic_size(data)?;
+    let w = w16 as usize;
+    let h = h16 as usize;
+    if !dims_ok(w, h) {
+        return None;
+    }
+    let (key, off) = store.alloc(w as i32, h as i32)?;
+    let n = w * h;
+    let off = off as usize;
+    if off + n > store.px.len() {
+        return None;
+    }
+    if !svg::rasterize(data, w, h, tint, &mut store.px[off..off + n]) {
+        return None;
+    }
+    Some(key)
 }
 
 // ---------------------------------------------------------------------------

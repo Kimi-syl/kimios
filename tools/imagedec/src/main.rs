@@ -1,4 +1,4 @@
-﻿//! Stand-alone validation harness for the browser image decoders.
+//! Stand-alone validation harness for the browser image decoders.
 //!
 //! The real decoder lives at user/kimi-gui/src/web/image.rs and is compiled
 //! here through a faithful shim of the `web` module (`ImageStore`, `Image`,
@@ -436,6 +436,8 @@ fn run() -> bool {
     );
     expect_none(&mut st, &mut store2, &tiny, "image rejected past MAX_IMAGES");
 
+    svg_tests(&mut st);
+
     println!();
     println!(
         "summary: {} passed, {} failed, {} tolerant comparisons",
@@ -447,6 +449,269 @@ fn run() -> bool {
         println!("  tolerance {}: maxdiff={} mean={}", name, maxdiff, mean);
     }
     st.fail == 0
+}
+
+/// A decoded picture copied out of the store so tests can drop the store.
+struct Shot {
+    w: usize,
+    h: usize,
+    px: Vec<u32>,
+}
+
+impl Shot {
+    fn at(&self, x: usize, y: usize) -> u32 {
+        self.px[y * self.w + x]
+    }
+
+    fn alpha(&self, x: usize, y: usize) -> u32 {
+        self.at(x, y) & 0xff
+    }
+
+    /// Sum of all alpha bytes: an anti-aliased proxy for covered area.
+    fn area(&self) -> u64 {
+        self.px.iter().map(|p| (p & 0xff) as u64).sum()
+    }
+
+    /// Number of pixels with any coverage.
+    fn lit(&self) -> usize {
+        self.px.iter().filter(|p| (**p & 0xff) != 0).count()
+    }
+
+    /// Sum of alpha over one row.
+    fn row_area(&self, y: usize) -> u64 {
+        (0..self.w).map(|x| self.alpha(x, y) as u64).sum()
+    }
+}
+
+fn svg_shot(src: &str) -> Option<Shot> {
+    svg_shot_tinted(src, None)
+}
+
+fn svg_shot_tinted(src: &str, tint: Option<u32>) -> Option<Shot> {
+    let mut store = Box::new(ImageStore::new());
+    let id = web::image::decode_tinted(src.as_bytes(), &mut store, tint)?;
+    let img = *store.get(id)?;
+    let w = img.w as usize;
+    let h = img.h as usize;
+    let off = img.off as usize;
+    let mut px = Vec::with_capacity(w * h);
+    for i in 0..w * h {
+        px.push(*store.px.get(off + i)?);
+    }
+    Some(Shot { w, h, px })
+}
+
+fn near(a: u64, b: u64, tol: u64) -> bool {
+    if a > b { a - b <= tol } else { b - a <= tol }
+}
+
+fn svg_tests(st: &mut Stats) {
+    println!();
+    println!("== svg raster ==");
+
+    // A plain rect: the top-left quadrant must be solid, the rest empty.
+    let s = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 10 10\">\
+             <rect x=\"0\" y=\"0\" width=\"5\" height=\"5\"/></svg>";
+    match svg_shot(s) {
+        Some(shot) => {
+            st.expect(shot.w == 24 && shot.h == 24, "svg rect size 24x24", "wrong dimensions");
+            st.expect(shot.alpha(11, 11) >= 250, "svg rect inside opaque", "quadrant not filled");
+            st.expect(shot.alpha(20, 20) == 0, "svg rect outside empty", "leaked outside rect");
+            st.expect(shot.alpha(3, 3) == 0x000000ff, "svg rect default fill black", "wrong fill");
+            st.expect(near(shot.area(), 12 * 12 * 255, 2 * 12 * 255), "svg rect area", "wrong area");
+        }
+        None => st.bad("svg rect", "decode failed"),
+    }
+
+    // Circle: analytic area for r = 8 is about 201 pixels.
+    let s = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"32\" height=\"32\"><circle cx=\"16\" cy=\"16\" r=\"8\"/></svg>";
+    match svg_shot(s) {
+        Some(shot) => {
+            st.expect(shot.alpha(16, 16) == 255, "svg circle centre opaque", "hole in circle");
+            st.expect(shot.alpha(16, 22) == 255, "svg circle near edge inside", "gap near edge");
+            // The bottom-most pixel is about 98% covered (sampled sub-rows).
+            st.expect(shot.alpha(16, 23) >= 240, "svg circle boundary coverage", "bad antialias");
+            st.expect(shot.alpha(16, 25) == 0, "svg circle outside", "bleed outside circle");
+            st.expect(shot.alpha(0, 0) == 0, "svg circle corner empty", "bleed into corner");
+            let want = 201 * 255;
+            st.expect(near(shot.area(), want, want / 20), "svg circle area ~ r^2 pi", "area off by >5%");
+        }
+        None => st.bad("svg circle", "decode failed"),
+    }
+
+    // Even-odd hole vs non-zero solid centre.
+    let eo = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40\" height=\"40\">\
+              <path fill-rule=\"evenodd\" d=\"M0 0H40V40H0Z M10 10H30V30H10Z\"/></svg>";
+    match svg_shot(eo) {
+        Some(shot) => {
+            st.expect(shot.alpha(20, 20) == 0, "svg evenodd hole", "hole not punched");
+            st.expect(shot.alpha(5, 20) == 255, "svg evenodd ring filled", "ring missing");
+        }
+        None => st.bad("svg evenodd", "decode failed"),
+    }
+    let nz = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40\" height=\"40\">\
+              <path d=\"M0 0H40V40H0Z M10 10H30V30H10Z\"/></svg>";
+    match svg_shot(nz) {
+        Some(shot) => {
+            st.expect(shot.alpha(20, 20) == 255, "svg nonzero centre filled", "winding rule wrong");
+        }
+        None => st.bad("svg nonzero", "decode failed"),
+    }
+
+    // Stroke: 4 px wide line centred on y = 10 in a 40x20 canvas.
+    let s = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40\" height=\"20\">\
+             <line x1=\"0\" y1=\"10\" x2=\"40\" y2=\"10\" stroke=\"#000\" stroke-width=\"4\"/></svg>";
+    match svg_shot(s) {
+        Some(shot) => {
+            st.expect(shot.alpha(20, 9) == 255 && shot.alpha(20, 10) == 255, "svg stroke band", "band missing");
+            st.expect(shot.alpha(20, 7) == 0 && shot.alpha(20, 13) == 0, "svg stroke thin", "band too wide");
+            st.expect(near(shot.area(), 40 * 4 * 255, 40 * 255), "svg stroke area", "stroke area off");
+        }
+        None => st.bad("svg stroke", "decode failed"),
+    }
+
+    // Group transform: translate(8,8) then a solid 8x8 rect.
+    let s = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\">\
+             <g transform=\"translate(8,8)\"><rect width=\"8\" height=\"8\"/></g></svg>";
+    match svg_shot(s) {
+        Some(shot) => {
+            st.expect(shot.alpha(9, 9) == 255, "svg translate inside", "group transform ignored");
+            st.expect(shot.alpha(7, 7) == 0, "svg translate outside", "group transform leaked");
+            st.expect(shot.alpha(15, 15) == 255, "svg translate far corner", "rect clipped early");
+        }
+        None => st.bad("svg translate", "decode failed"),
+    }
+
+    // translate followed by scale, and inheritance of fill from the group.
+    let s = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\">\
+             <g transform=\"translate(4,0) scale(2)\" fill=\"#ff0000\"><rect width=\"4\" height=\"4\"/></g></svg>";
+    match svg_shot(s) {
+        Some(shot) => {
+            st.expect(shot.at(5, 1) == 0xff0000ff, "svg scale+tint colour", "fill inheritance/scale wrong");
+            st.expect(shot.alpha(13, 1) == 0, "svg scale extent", "scale wrong");
+        }
+        None => st.bad("svg scale", "decode failed"),
+    }
+
+    // preserveAspectRatio meet: 10x10 viewBox in a 40x20 canvas -> scale 2,
+    // centred horizontally at x = 10.
+    let s = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40\" height=\"20\" viewBox=\"0 0 10 10\">\
+             <rect width=\"10\" height=\"10\"/></svg>";
+    match svg_shot(s) {
+        Some(shot) => {
+            st.expect(shot.alpha(10, 10) == 255, "svg meet left edge", "letterbox missing");
+            st.expect(shot.alpha(5, 10) == 0, "svg meet letterbox empty", "no letterbox");
+            st.expect(shot.alpha(29, 10) == 255, "svg meet right edge", "meet width wrong");
+        }
+        None => st.bad("svg meet", "decode failed"),
+    }
+
+    // Arc: from (2,18) to (18,18) with sweep=1 bulges upward through (10,10).
+    let s = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"20\" height=\"32\">\
+             <path d=\"M2 18 A8 8 0 0 1 18 18\" fill=\"none\" stroke=\"#000\" stroke-width=\"2\"/></svg>";
+    match svg_shot(s) {
+        Some(shot) => {
+            let top: u64 = (8..13).map(|y| shot.row_area(y)).sum();
+            let bottom: u64 = (24..27).map(|y| shot.row_area(y)).sum();
+            st.expect(top > 0, "svg arc bulges up for sweep=1", "arc not drawn");
+            st.expect(bottom == 0, "svg arc does not bulge down", "sweep direction wrong");
+        }
+        None => st.bad("svg arc", "decode failed"),
+    }
+
+    // Relative path commands and rounded rect radius.
+    let s = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\">\
+             <path d=\"m 4 4 h 8 v 8 h -8 z\"/></svg>";
+    match svg_shot(s) {
+        Some(shot) => {
+            st.expect(shot.alpha(6, 6) == 255, "svg relative path inside", "relative h/v broken");
+            st.expect(shot.alpha(2, 2) == 0, "svg relative path outside", "relative path leaked");
+        }
+        None => st.bad("svg relative path", "decode failed"),
+    }
+
+    // Mask style tint: painted pixels take the tint colour, everything else
+    // stays fully transparent.
+    let s = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"20\" height=\"20\"><circle cx=\"10\" cy=\"10\" r=\"8\"/></svg>";
+    match svg_shot_tinted(s, Some(0x3366ccff)) {
+        Some(shot) => {
+            st.expect(shot.at(10, 10) == 0x3366ccff, "svg tint colour", "tint ignored");
+            st.expect(shot.alpha(0, 0) == 0, "svg tint clear outside", "tint leaked");
+        }
+        None => st.bad("svg tint", "decode failed"),
+    }
+
+    // currentColor from a colour attribute.
+    let s = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\">\
+             <rect width=\"10\" height=\"10\" color=\"#123456\" style=\"fill:currentColor\"/></svg>";
+    match svg_shot(s) {
+        Some(shot) => {
+            st.expect(shot.at(5, 5) == 0x123456ff, "svg currentColor", "currentColor not resolved");
+        }
+        None => st.bad("svg currentColor", "decode failed"),
+    }
+
+    // <defs> content is not painted.
+    let s = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\">\
+             <defs><rect width=\"16\" height=\"16\"/></defs></svg>";
+    match svg_shot(s) {
+        Some(shot) => {
+            st.expect(shot.lit() == 0, "svg defs ignored", "defs painted");
+        }
+        None => st.bad("svg defs", "decode failed"),
+    }
+
+    // Intrinsic size rules: attributes, viewBox, CSS default.
+    let cases: [(&str, Option<(u16, u16)>); 4] = [
+        ("<svg width=\"200\" height=\"120\"><rect width=\"1\" height=\"1\"/></svg>", Some((200, 120))),
+        ("<svg viewBox=\"0 0 20 10\"><rect width=\"1\" height=\"1\"/></svg>", Some((20, 10))),
+        ("<svg><rect width=\"1\" height=\"1\"/></svg>", Some((300, 150))),
+        ("<svg width=\"200\" viewBox=\"0 0 40 20\"></svg>", Some((200, 100))),
+    ];
+    for (src, want) in cases {
+        let got = web::image::svg::intrinsic_size(src.as_bytes());
+        st.expect(
+            got == want,
+            "svg intrinsic size",
+            &format!("wanted {:?} got {:?}", want, got),
+        );
+    }
+
+    // Inline percent-encoded data URI (the form CSS masks use on real pages).
+    let du = "data:image/svg+xml;utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='8' height='8'%3E%3Crect width='8' height='8'/%3E%3C/svg%3E";
+    match svg_shot(du) {
+        Some(shot) => {
+            st.expect(shot.w == 8 && shot.h == 8, "svg data uri size", "wrong size");
+            st.expect(shot.alpha(4, 4) == 255, "svg data uri painted", "data uri not decoded");
+        }
+        None => st.bad("svg data uri", "decode failed"),
+    }
+
+    // Oversized SVGs are rejected by the image budget, not clipped.
+    let huge = "<svg width=\"4096\" height=\"4096\" viewBox=\"0 0 1 1\"><rect width=\"1\" height=\"1\"/></svg>";
+    {
+        let mut store = Box::new(ImageStore::new());
+        let used = store.used;
+        let r = decode(huge.as_bytes(), &mut store);
+        st.expect(r.is_none(), "svg over budget rejected", "4096x4096 accepted");
+        st.expect(store.used == used, "svg reject leaves arena untouched", "arena leaked");
+    }
+
+    // Malformed paths must not panic and must leave the picture intact.
+    let weird = "<svg width=\"16\" height=\"16\"><path d=\"M0 0 L\"/><path d=\"bogus\"/><rect width=\"16\" height=\"16\"/></svg>";
+    match svg_shot(weird) {
+        Some(shot) => {
+            st.expect(shot.alpha(8, 8) == 255, "svg survives malformed paths", "valid rect lost");
+        }
+        None => st.bad("svg malformed paths", "decode failed"),
+    }
+
+    // Non-SVG payloads and an empty document.
+    {
+        let mut store = Box::new(ImageStore::new());
+        st.expect(decode(b"<html>hi</html>", &mut store).is_none(), "svg without svg element rejected", "accepted");
+        st.expect(decode(b"", &mut store).is_none(), "empty svg rejected", "accepted");
+    }
 }
 
 /// `imagedec dump <image> <out.rgba>`: write the decoded pixels as raw RGBA
