@@ -1,5 +1,6 @@
 use crate::draw::Screen;
 use crate::AppKind;
+use core::sync::atomic::Ordering;
 use libkimi as k;
 use crate::theme::{BLACK, SURFACE, SURFACE_HI, SURFACE_MAX, OUTLINE, TEXT, MUTED, RED, RED_DIM, GREEN};
 
@@ -590,8 +591,8 @@ impl Browser {
                 push_int(&mut line, &mut used, got);
                 push_str(&mut line, &mut used, b" bytes, layout ");
                 push_int(&mut line, &mut used, crate::web::engine::engine().layout_width() as usize);
-                push_str(&mut line, &mut used, b" zoom ");
-                push_int(&mut line, &mut used, crate::web::engine::engine().zoom() as usize);
+                push_str(&mut line, &mut used, b" zoom% ");
+                push_int(&mut line, &mut used, crate::web::engine::engine().zoom() as usize / 10);
                 k::print(slice_str(&line[..used]));
                 self.web_ok = ok;
                 if !ok {
@@ -1037,6 +1038,28 @@ pub fn browser_touch_up(apps: &mut Apps, point: (i64, i64)) {
         }
     }
     if len == 0 {
+        // Nothing navigable under the finger: hand the tap to the page. A
+        // DOM click listener on the element fires at once; the zoom gesture
+        // needs a second tap near the same spot, because toggling the scale
+        // on every stray touch of an inert area would be unusable.
+        let engine = crate::web::engine::engine();
+        let now = k::uptime_ms();
+        let last = LAST_TAP_MS.load(Ordering::Relaxed);
+        let packed = LAST_TAP_XY.load(Ordering::Relaxed);
+        let lx = (packed >> 32) as i32;
+        let ly = (packed & 0xffff_ffff) as i32;
+        let double = now.wrapping_sub(last) < 350
+            && (point.0 as i32 - lx).abs() < 40
+            && (point.1 as i32 - ly).abs() < 40;
+        LAST_TAP_MS.store(now, Ordering::Relaxed);
+        LAST_TAP_XY.store(
+            ((point.0 as i32 as u32 as u64) << 32) | (point.1 as i32 as u32 as u64),
+            Ordering::Relaxed,
+        );
+        if engine.tap(point.0 as i32 - rect.x, point.1 as i32 - rect.y, double) {
+            browser.scroll_px = engine.vp.scroll_y as i64;
+            browser.sync_engine();
+        }
         return;
     }
     let mut url = [0u8; 512];
@@ -1530,6 +1553,11 @@ fn push_int(dst: &mut [u8], used: &mut usize, mut v: usize) {
 /// drawn, so a relaunch shows the list instantly instead of an empty page.
 static HUB_CACHE_TRIED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
+
+/// Last page tap, for the double-tap zoom gesture: the uptime in ms and the
+/// packed `(x << 32) | y` app point of that tap.
+static LAST_TAP_MS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static LAST_TAP_XY: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// One-shot guard: fetch the remote avatar catalog the first time the Avatars
 /// tab is opened in a session.

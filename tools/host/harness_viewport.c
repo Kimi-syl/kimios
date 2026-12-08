@@ -2,8 +2,11 @@
  *
  * The engine lays a page out at `layout_w` CSS px and paints it scaled by
  * `zoom` per mille. Pages without a viewport meta use the mobile-browser
- * default of 980 CSS px scaled to the screen; `width=device-width` and an
- * explicit pixel width override that, and `initial-scale` pins the zoom.
+ * default of 980 CSS px scaled to the screen. `width=device-width` pages are
+ * laid out at the mobile viewport width (340 CSS px on a 440-480 px screen,
+ * matching the 320-350 CSS px a real phone reports), so their default zoom is
+ * above 100%. An explicit pixel width pins the layout width, and
+ * `initial-scale` pins the zoom.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -48,7 +51,7 @@ int main(int argc, char **argv) {
         unsigned char *b = slurp(argv[i], &n);
         if (!b) { printf("[viewport] %s: read failed\n", argv[i]); failures++; continue; }
         if (strstr(argv[i], "viewport_none")) check("no meta (fixture)", b, n, 980, 449);
-        else if (strstr(argv[i], "viewport_device")) check("width=device-width", b, n, 440, 1000);
+        else if (strstr(argv[i], "viewport_device")) check("width=device-width", b, n, 340, 1294);
         else if (strstr(argv[i], "viewport_fixed")) check("width=1280", b, n, 1280, 343);
         else check(argv[i], b, n, 0, 0);
         free(b);
@@ -57,7 +60,7 @@ int main(int argc, char **argv) {
     check("no meta (inline)", (const unsigned char *)"<html><body>x</body></html>", 30, 980, 449);
     check("width=device-width (inline)",
           (const unsigned char *)"<meta name=viewport content=\"width=device-width, initial-scale=1\">",
-          65, 440, 1000);
+          65, 340, 1294);
     check("width=1280 (inline)",
           (const unsigned char *)"<meta name=\"viewport\" content=\"width=1280\">", 46, 1280, 343);
     check("initial-scale=0.5 (inline)",

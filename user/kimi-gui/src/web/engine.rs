@@ -21,11 +21,17 @@ pub const MAX_DOC_HEIGHT: i32 = 200_000;
 /// Real mobile browsers fall back to a 980 CSS px layout viewport and scale
 /// the result down to the screen, which is what makes desktop pages usable.
 pub const DEFAULT_LAYOUT_W: i64 = 980;
-/// Zoom limits honoured by [`Engine::set_zoom`], in per mille.
-pub const MIN_ZOOM: i64 = 250;
-pub const MAX_ZOOM: i64 = 2000;
-/// Smallest / largest layout viewport accepted from a `width=` value.
-const MIN_LAYOUT_W: i64 = 240;
+/// CSS viewport width a `width=device-width` page is laid out at on a 480 px
+/// screen. Real mobile engines land at 320-350 CSS px (their default viewport
+/// is narrower than the physical screen so text is readable), so 340 here.
+pub const DEFAULT_MOBILE_W: i64 = 340;
+/// Zoom limits honoured by [`Engine::set_zoom`], in per mille (33% - 300%).
+pub const MIN_ZOOM: i64 = 330;
+pub const MAX_ZOOM: i64 = 3000;
+/// Smallest / largest layout viewport accepted from a `width=` value. The
+/// lower bound is 160 so a 300% zoom (480 / 3) still has a consistent layout
+/// width instead of being clamped away from the paint scale.
+const MIN_LAYOUT_W: i64 = 160;
 const MAX_LAYOUT_W: i64 = 4096;
 
 /// `<select>` menu rows handled per open menu (matches `Engine::sel_opts`).
@@ -49,6 +55,25 @@ pub struct Engine {
     /// Per-mille scale applied when painting `layout_w`-wide output into the
     /// content rect (1000 = 1:1). 0 is never stored.
     pub zoom: i64,
+    /// True while the page is "zoomed out to fit": the whole design width is
+    /// visible at once, so the layout viewport is taller than the window and a
+    /// tap zooms to 100%. Desktop pages start this way.
+    pub full_screen: bool,
+    /// Two-finger gesture state (see [`Engine::pinch_begin`]).
+    pinch_active: bool,
+    /// Finger distance when the pinch started, in window px (0 = no pinch).
+    pinch_dist0: i32,
+    /// Zoom when the pinch started, in per mille.
+    pinch_zoom0: i64,
+    /// Window point held still by the pinch (CSS px inside the content rect).
+    pinch_x: i32,
+    pinch_y: i32,
+    /// Layout-space point under [`Engine::pinch_x`]/`pinch_y` at pinch start.
+    pinch_cx: i32,
+    pinch_cy: i32,
+    /// True when the current zoom came from a pinch, so pinching back to 33%
+    /// can return to the full-screen presentation.
+    pinch_dynamic: bool,
     /// Viewport meta width handling: 0 = absent, 1 = `device-width`,
     /// 2 = explicit CSS px in `vp_w`.
     vp_kind: u8,
@@ -212,6 +237,15 @@ impl Engine {
         },
         layout_w: 0,
         zoom: 0,
+        full_screen: false,
+        pinch_active: false,
+        pinch_dist0: 0,
+        pinch_zoom0: 0,
+        pinch_x: 0,
+        pinch_y: 0,
+        pinch_cx: 0,
+        pinch_cy: 0,
+        pinch_dynamic: false,
         vp_kind: 0,
         vp_w: 0,
         vp_scale: 0,
@@ -441,14 +475,198 @@ impl Engine {
         self.zoom
     }
 
-    /// Pin the paint scale (per mille) and re-run layout at `layout_w`. The
-    /// browser chrome's zoom buttons call this; the scale sticks across
-    /// window resizes until it is set again.
+    /// Pin the paint scale (per mille) and re-run layout at the new viewport.
+    /// The browser chrome's zoom buttons call this.
     pub fn set_zoom(&mut self, per_mille: i64) {
         let z = per_mille.clamp(MIN_ZOOM, MAX_ZOOM);
         self.zoom_override = z as i32;
+        self.full_screen = false;
+        self.pinch_dynamic = false;
         let (w, h) = (self.vp.width, self.vp.height);
         self.relayout(w, h);
+    }
+
+    /// Per-mille zoom that shows the page's whole design width ("A+" mode).
+    pub fn fit_zoom(&self) -> i64 {
+        let design = plan_layout_w(self.vp_kind, self.vp_w, self.vp.width);
+        plan_zoom(self.vp_kind, design, self.vp.width, 0, 0)
+    }
+
+    /// Tap on the page: toggle between zoom-to-fit and 100%.
+    ///
+    /// A mobile page's default presentation is already fit (its layout viewport
+    /// is the 340 px design width), so the first tap zooms *out* to 100% and the
+    /// next one returns to fit. Desktop pages start at fit (below 100%) and the
+    /// first tap zooms in.
+    pub fn toggle_zoom(&mut self) {
+        let fit = self.fit_zoom();
+        if self.full_screen || self.zoom == fit {
+            self.set_zoom(1000);
+        } else {
+            // A mobile page's fit *is* its natural presentation, so do not
+            // mark it as "full screen": a pinch must zoom from there instead
+            // of re-expanding a menu.
+            self.full_screen = self.vp_kind != 1;
+            self.zoom_override = 0;
+            self.pinch_dynamic = false;
+            let (w, h) = (self.vp.width, self.vp.height);
+            self.relayout(w, h);
+        }
+    }
+
+    /// Deepest element under a window point (CSS px, relative to the content
+    /// rect): the node itself for an element fragment, its parent for a text
+    /// fragment, `NIL` when the point is outside every fragment.
+    ///
+    /// Used by the browser shell to turn a page tap into a DOM click so JS
+    /// `click` listeners run for real taps, and by the harnesses.
+    pub fn node_at(&self, x: i32, y: i32) -> u16 {
+        // Window point in, document point out: fragment rects are document
+        // space, the same convention `link_at` uses (it adds scroll_y itself).
+        // Without this a tap on a scrolled page would probe the wrong element.
+        let y = y + self.vp.scroll_y;
+        let mut best = NIL;
+        let mut best_depth = 0u8;
+        let scan = self.frags.count.min(super::MAX_FRAGS);
+        let mut i = 0usize;
+        while i < scan {
+            let f = self.frags.items[i];
+            i += 1;
+            let r = f.rect;
+            if r.w <= 0 || r.h <= 0 || (f.node as usize) >= self.dom.count {
+                continue;
+            }
+            if x < r.x || y < r.y || x >= r.right() || y >= r.bottom() {
+                continue;
+            }
+            let node = if self.dom.node(f.node).is_text {
+                let p = self.dom.node(f.node).parent;
+                if p == NIL {
+                    continue;
+                }
+                p
+            } else {
+                f.node
+            };
+            let depth = self.dom.node(node).depth;
+            if best == NIL || depth >= best_depth {
+                best = node;
+                best_depth = depth;
+            }
+        }
+        best
+    }
+
+    /// A page tap at a window point (CSS px, relative to the content rect).
+    ///
+    /// Content comes first: a tap on a link or any element with a JS `click`
+    /// listener is dispatched as a DOM click (so `onclick=`/`addEventListener`
+    /// runs). A tap on inert page area toggles between fit and 100% zoom,
+    /// which is the escape hatch when a page renders too wide.
+    ///
+    /// `allow_zoom_toggle` is the shell's call: a stray single tap on inert
+    /// area should do nothing, and only a double tap should rescale the page,
+    /// so the shell passes false on the first tap and true on the second.
+    /// Probes that want the gesture in one call pass true.
+    ///
+    /// Returns true when the frame needs a repaint.
+    pub fn tap(&mut self, x: i32, y: i32, allow_zoom_toggle: bool) -> bool {
+        let node = self.node_at(x, y);
+        if node != NIL {
+            let has = js::dom::listeners_for(node, js::dom::KIND_CLICK, &mut [0u16; 1]) > 0;
+            let href = self.dom.node(node).href;
+            if has || !href.is_empty() || self.link_at(self.content_rect(), x, y).is_some() {
+                if has {
+                    return self.dispatch_click(node);
+                }
+                // A plain link: the shell's navigation path handles it, but a
+                // same-page anchor should still feel like a click.
+                return false;
+            }
+        }
+        if !allow_zoom_toggle {
+            return false;
+        }
+        self.toggle_zoom();
+        true
+    }
+
+    /// The content rect the shell paints the page into (in screen px).
+    pub fn content_rect(&self) -> Rect {
+        Rect {
+            x: 0,
+            y: 0,
+            w: self.vp.width,
+            h: self.vp.height,
+        }
+    }
+
+    /// Begin a two-finger pinch at window point (`x`, `y`) with the fingers
+    /// `dist` px apart. Pixels are CSS px inside the browser content rect.
+    ///
+    /// A pinch on a full-screen page first restores 100% (so the first motion
+    /// zooms in from there instead of growing an already-shrunk page).
+    pub fn pinch_begin(&mut self, x: i32, y: i32, dist: i32) {
+        if self.full_screen {
+            self.full_screen = false;
+            self.zoom_override = 1000;
+            self.pinch_dynamic = true;
+            let (w, h) = (self.vp.width, self.vp.height);
+            self.relayout(w, h);
+        }
+        self.pinch_active = true;
+        self.pinch_dist0 = dist.max(1);
+        self.pinch_zoom0 = self.zoom.max(1);
+        self.pinch_x = x;
+        self.pinch_y = y;
+        // Content point under the fingers, in layout px (0..layout_w).
+        let z = self.pinch_zoom0.max(1);
+        self.pinch_cx = (x as i64 * 1000 / z) as i32;
+        self.pinch_cy = ((y as i64 + self.vp.scroll_y as i64) * 1000 / z) as i32;
+        self.pinch_dynamic = true;
+    }
+
+    /// Update a pinch: fingers are now `dist` px apart around (`x`, `y`).
+    pub fn pinch_update(&mut self, x: i32, y: i32, dist: i32) {
+        if !self.pinch_active {
+            return;
+        }
+        let d = dist.max(1) as i64;
+        let d0 = self.pinch_dist0.max(1) as i64;
+        // A few px of jitter must not change the zoom.
+        if (d - d0).abs() < 8 {
+            return;
+        }
+        let target = (self.pinch_zoom0 as i64 * d / d0).clamp(MIN_ZOOM, MAX_ZOOM);
+        self.pinch_x = x;
+        self.pinch_y = y;
+        self.zoom_override = target as i32;
+        self.full_screen = false;
+        self.pinch_dynamic = true;
+        let (w, h) = (self.vp.width, self.vp.height);
+        self.relayout(w, h);
+        // Keep the content point under the fingers under the fingers.
+        let z = self.zoom.max(1);
+        self.vp.scroll_y = ((self.pinch_cy as i64 * z / 1000) - y as i64)
+            .clamp(0, i32::MAX as i64) as i32;
+        self.clamp_scroll();
+    }
+
+    /// End the pinch. A page zoomed all the way out returns to full screen,
+    /// matching "pinch out to fit the page".
+    pub fn pinch_end(&mut self) {
+        if !self.pinch_active {
+            return;
+        }
+        self.pinch_active = false;
+        if self.pinch_dynamic && self.zoom <= MIN_ZOOM + 5 && self.vp_kind != 2 {
+            self.full_screen = true;
+            self.zoom_override = 0;
+            self.pinch_dynamic = false;
+            let (w, h) = (self.vp.width, self.vp.height);
+            self.relayout(w, h);
+        }
+        self.pinch_dynamic = false;
     }
 
     /// Height of the layout viewport. The layout viewport keeps the window's
@@ -468,8 +686,22 @@ impl Engine {
         self.vp_kind = kind;
         self.vp_w = w;
         self.vp_scale = scale;
-        self.layout_w = plan_layout_w(self.vp_kind, self.vp_w, self.vp.width);
-        self.zoom = plan_zoom(self.vp_kind, self.layout_w, self.vp.width, self.zoom_override, self.vp_scale);
+        // A new document starts at its natural presentation: desktop designs
+        // (no viewport declaration) in full screen, mobile pages at their
+        // default 340 CSS px viewport. A new page also drops any zoom the
+        // reader had set on the previous one.
+        self.zoom_override = 0;
+        self.pinch_dynamic = false;
+        self.pinch_active = false;
+        self.full_screen = kind == 0;
+        let design = plan_layout_w(kind, w, self.vp.width);
+        let fit = plan_zoom(kind, design, self.vp.width, 0, 0);
+        self.zoom = if self.full_screen {
+            fit
+        } else {
+            plan_zoom(kind, design, self.vp.width, 0, scale)
+        };
+        self.layout_w = layout_w_for_zoom(kind, w, self.vp.width, self.zoom);
     }
 
     /// Give `<option>` nodes their label in `Node.text` when the parser left it
@@ -816,6 +1048,12 @@ fn sheet_log_num(line: &mut [u8; 64], at: &mut usize, mut v: u64) {
 
     /// Re-run the cascade and layout after new rules arrived.
     fn recompute(&mut self) {
+        // A cascade pass can introduce or remove transitioned nodes and can
+        // change values of nodes already tracked; the timeline refreshes its
+        // remembered values once before the next paint.
+        unsafe {
+            TRANS_SCAN = true;
+        }
         self.styles = crate::web::Styles::EMPTY;
         self.publish_state();
         css::compute_window(
@@ -873,8 +1111,11 @@ fn sheet_log_num(line: &mut [u8; 64], at: &mut usize, mut v: u64) {
     /// One reflow for the whole page, not one per picture: a Wikipedia article
     /// carries a dozen images and each pass walks the entire box tree.
     pub fn settle(&mut self) -> bool {
+        // CSS transitions first: they are a paint-time value change, not a
+        // reflow, and they must run even while the picture queue is quiet.
+        let mut animating = self.step_transitions();
         if !relayout_dirty() || !sheets_done() || queue_pos() < queue_len() || queue_busy() {
-            return false;
+            return animating;
         }
         set_relayout_dirty(false);
         self.relayout_boxes();
@@ -1054,8 +1295,14 @@ fn sheet_log_num(line: &mut [u8; 64], at: &mut usize, mut v: u64) {
         self.vp.height = height;
         // The layout viewport (and therefore the zoom the painter applies)
         // follows the window; `@media` and vw/vh lengths resolve against it.
-        self.layout_w = plan_layout_w(self.vp_kind, self.vp_w, width);
-        self.zoom = plan_zoom(self.vp_kind, self.layout_w, width, self.zoom_override, self.vp_scale);
+        let design = plan_layout_w(self.vp_kind, self.vp_w, width);
+        let fit = plan_zoom(self.vp_kind, design, width, 0, 0);
+        self.zoom = if self.full_screen {
+            fit
+        } else {
+            plan_zoom(self.vp_kind, design, width, self.zoom_override, self.vp_scale)
+        };
+        self.layout_w = layout_w_for_zoom(self.vp_kind, self.vp_w, width, self.zoom);
         let lw = self.layout_w as i32;
         let lh = self.layout_h();
         self.publish_state();
@@ -2813,11 +3060,21 @@ fn parse_scale_value(v: &[u8]) -> Option<i32> {
 }
 
 /// CSS layout width for a document's viewport declaration.
+///
+/// `width=device-width` means "the site is mobile": lay it out at
+/// [`DEFAULT_MOBILE_W`] (340 CSS px), which is what makes text readable on a
+/// 480 px screen. The window is then 1.4x wider than the viewport, so the
+/// default zoom is above 100% and the page fills the screen.
 fn plan_layout_w(kind: u8, vp_w: i32, content_w: i32) -> i64 {
     let w = match kind {
-        1 => content_w.max(1) as i64,
+        1 => DEFAULT_MOBILE_W,
         2 => vp_w as i64,
-        _ => DEFAULT_LAYOUT_W,
+        _ => {
+            // No declaration: the desktop 980 px fallback, which needs the
+            // content width to know the scale; layout width stays 980.
+            let _ = content_w;
+            DEFAULT_LAYOUT_W
+        }
     };
     w.clamp(MIN_LAYOUT_W, MAX_LAYOUT_W)
 }
@@ -2833,6 +3090,16 @@ fn plan_zoom(kind: u8, layout_w: i64, content_w: i32, override_zoom: i32, scale:
     if override_zoom > 0 {
         return (override_zoom as i64).clamp(MIN_ZOOM, MAX_ZOOM);
     }
+    // A mobile viewport is laid out at DEFAULT_MOBILE_W CSS px regardless of
+    // `initial-scale`, because that value describes a real phone's density
+    // (320-350 CSS px across a 1080 px panel), not a scale factor for our
+    // 480 px framebuffer. Keeping it would lay the page out at 480 CSS px,
+    // which is what makes the text look oversized next to a real engine.
+    if kind == 1 {
+        let cw = content_w.max(1) as i64;
+        let lw = layout_w.max(1);
+        return ((cw * 1000 + lw / 2) / lw).clamp(MIN_ZOOM, MAX_ZOOM);
+    }
     if scale > 0 {
         return (scale as i64).clamp(MIN_ZOOM, MAX_ZOOM);
     }
@@ -2844,6 +3111,27 @@ fn plan_zoom(kind: u8, layout_w: i64, content_w: i32, override_zoom: i32, scale:
         (cw * 1000 + lw / 2) / lw
     };
     z.clamp(MIN_ZOOM, MAX_ZOOM)
+}
+
+/// Layout width for a paint scale, in CSS px.
+///
+/// The layout viewport is the window seen through the zoom, so zooming in
+/// narrows it (100% on a 480 px screen = 480 CSS px wide; 200% = 240). Pages
+/// that declare an explicit `width=` keep that width; their zoom is a pure
+/// paint scale. `full_screen` also lands here because its zoom is chosen by
+/// [`plan_zoom`] to make the design width fit.
+fn layout_w_for_zoom(kind: u8, vp_w: i32, content_w: i32, zoom: i64) -> i64 {
+    // Desktop fallback and explicit-width pages keep their design width: for
+    // them the zoom is a paint scale, exactly like a desktop browser's page
+    // zoom (the layout does not reflow). Only `width=device-width` pages are
+    // laid out at the window width seen through the zoom, which is what makes
+    // pinch-zoom on a mobile page reflow the text.
+    if kind != 1 {
+        return plan_layout_w(kind, vp_w, content_w);
+    }
+    let cw = content_w.max(1) as i64;
+    let z = zoom.max(1);
+    ((cw * 1000 + z / 2) / z).clamp(MIN_LAYOUT_W, MAX_LAYOUT_W)
 }
 
 /// Host harness probe: layout width and per-mille zoom for a raw document.
@@ -2877,8 +3165,118 @@ pub extern "C" fn kimi_test_viewport(
     1
 }
 
+/// Host harness probe: layout width, layout height and per-mille zoom for a
+/// raw document, plus the result of one gesture operation.
+///
+/// `ops` bits: 1 = tap toggle (`toggle_zoom`), 2 = pinch from 100 px to 200 px
+/// around the centre, 4 = `set_zoom(1000)`, 8 = pinch all the way out,
+/// 16 = tap toggle twice (must return to the presentation it started in).
+/// `out[0] = layout_w`, `out[1] = layout_h`, `out[2] = zoom`,
+/// `out[3] = full_screen`, `out[4] = fit_zoom`, `out[5] = scroll_y`;
+/// returns 1 on success, 0 when the probe could not run.
+#[no_mangle]
+pub extern "C" fn kimi_test_viewport_zoom(
+    html: *const u8,
+    len: usize,
+    page_w: i32,
+    page_h: i32,
+    ops: u32,
+    out: *mut u64,
+    cap: usize,
+) -> u64 {
+    if out.is_null() || cap < 6 {
+        return 0;
+    }
+    let src: &[u8] = if html.is_null() || len == 0 {
+        b""
+    } else {
+        // SAFETY: the host harness passes a readable buffer of `len` bytes.
+        unsafe { core::slice::from_raw_parts(html, len) }
+    };
+    let e = engine();
+    let (w, h) = (if page_w > 0 { page_w } else { 480 }, if page_h > 0 { page_h } else { 800 });
+    e.load_html(src, "file:///disk/preview.html", w, h);
+    if ops & 1 != 0 {
+        e.toggle_zoom();
+    }
+    if ops & 2 != 0 {
+        e.pinch_begin(w / 2, h / 2, 100);
+        e.pinch_update(w / 2, h / 2, 200);
+        e.pinch_end();
+    }
+    if ops & 4 != 0 {
+        e.set_zoom(1000);
+    }
+    if ops & 8 != 0 {
+        e.pinch_begin(w / 2, h / 2, 200);
+        e.pinch_update(w / 2, h / 2, 20);
+        e.pinch_end();
+    }
+    if ops & 16 != 0 {
+        e.toggle_zoom();
+        e.toggle_zoom();
+    }
+    // SAFETY: `cap >= 6` was checked above and `out` is not null.
+    unsafe {
+        *out = e.layout_w as u64;
+        *out.add(1) = e.layout_h() as u64;
+        *out.add(2) = e.zoom as u64;
+        *out.add(3) = u64::from(e.full_screen);
+        *out.add(4) = e.fit_zoom() as u64;
+        *out.add(5) = e.vp.scroll_y as u64;
+    }
+    1
+}
+
+/// Host harness probe: one page tap at a window point.
+///
+/// Loads `html` at `page_w` x `page_h`, records the zoom before the tap, runs
+/// `Engine::tap(x, y)` and reports the resulting state:
+/// `out[0] = zoom before`, `out[1] = zoom after`, `out[2] = node at the point
+/// (NIL when inert)`, `out[3] = scroll_y`, `out[4] = full_screen`.
+/// Returns 1 on success, 0 when the probe could not run.
+#[no_mangle]
+pub extern "C" fn kimi_test_page_tap(
+    html: *const u8,
+    len: usize,
+    page_w: i32,
+    page_h: i32,
+    x: i32,
+    y: i32,
+    out: *mut u64,
+    cap: usize,
+) -> u64 {
+    if out.is_null() || cap < 5 {
+        return 0;
+    }
+    let src: &[u8] = if html.is_null() || len == 0 {
+        b""
+    } else {
+        // SAFETY: the host harness passes a readable buffer of `len` bytes.
+        unsafe { core::slice::from_raw_parts(html, len) }
+    };
+    let e = engine();
+    let (w, h) = (
+        if page_w > 0 { page_w } else { 480 },
+        if page_h > 0 { page_h } else { 800 },
+    );
+    e.load_html(src, "file:///disk/preview.html", w, h);
+    let zoom_before = e.zoom;
+    let node = e.node_at(x, y);
+    let _ = e.tap(x, y, true);
+    // SAFETY: `cap >= 5` was checked above and `out` is not null.
+    unsafe {
+        *out = zoom_before as u64;
+        *out.add(1) = e.zoom as u64;
+        *out.add(2) = node as u64;
+        *out.add(3) = e.vp.scroll_y as u64;
+        *out.add(4) = u64::from(e.full_screen);
+    }
+    1
+}
+
 // ---------------------------------------------------------------------------
-// TEMP probe: cascade audit (instrumentation only, no behaviour change).
+    // TEMP probe: cascade audit (instrumentation only, no behaviour change).
 // Written for the live Minerva page, where the engine drops most of the
 // stylesheet while the same page lays out correctly in the offline harness.
 // ---------------------------------------------------------------------------
@@ -6002,5 +6400,541 @@ pub extern "C" fn kimi_test_zoom_shot(
     };
     e.draw(&screen, content);
     (W as u64) * (H as u64) * 4
+}
+
+/* --------------------------------------------------------------------------- */
+/* CSS transition timeline                                                     */
+/* --------------------------------------------------------------------------- */
+//
+// A transition is a paint-time animation of one property from the value that
+// was painted last to the value the cascade just computed. The timer therefore
+// lives between the cascade and the painter: the cascade keeps its normal
+// "winning declaration" semantics, and the values the timeline writes back into
+// `Styles` are what `paint` reads (layout never looks at colour or opacity, so
+// a transition never triggers a reflow).
+//
+// Structure follows LibWeb's split (style system records the transition, an
+// animation timeline owns the clock): we do not port any of its code and we do
+// not build a general animation engine -- only the four paint properties the
+// `transition_mask` bits name.
+//
+// Cost control: `TRANS_LAST` is capped, and a node only enters it when the
+// just-cascaded style declares `transition_mask != 0`, so a page without
+// transitions pays one scan per style pass and nothing per frame. Past the cap
+// the excess nodes snap instead of animating (same as `TRANS_ANIM_CAP`), which
+// is predictable; real pages animate far fewer nodes at once.
+
+/// Nodes whose last painted animated values are remembered. Keyed by node id
+/// (`Styles.items` is indexed by node), not by style index.
+const TRANS_LAST_CAP: usize = 512;
+/// Simultaneous property animations. Four properties per node at most, so 64
+/// covers a quarter of the node table and reuses finished slots.
+const TRANS_ANIM_CAP: usize = 64;
+
+#[derive(Clone, Copy)]
+struct TransLast {
+    node: u16,
+    used: bool,
+    mask: u8,
+    /// Last painted opacity (0..=255).
+    opacity: u8,
+    color: u32,
+    bg: u32,
+    border: u32,
+}
+
+impl TransLast {
+    const EMPTY: TransLast = TransLast {
+        node: NIL,
+        used: false,
+        mask: 0,
+        opacity: 255,
+        color: 0,
+        bg: 0,
+        border: 0,
+    };
+}
+
+#[derive(Clone, Copy)]
+struct TransAnim {
+    node: u16,
+    /// `Style.transition_mask` bit animated by this entry.
+    bit: u8,
+    used: bool,
+    /// Uptime when interpolation reaches its first keyframe (start + delay).
+    start_ms: u64,
+    dur_ms: u32,
+    ease: u8,
+    from: u32,
+    to: u32,
+}
+
+impl TransAnim {
+    const EMPTY: TransAnim = TransAnim {
+        node: NIL,
+        bit: 0,
+        used: false,
+        start_ms: 0,
+        dur_ms: 0,
+        ease: 0,
+        from: 0,
+        to: 0,
+    };
+}
+
+static mut TRANS_LAST: [TransLast; TRANS_LAST_CAP] = [TransLast::EMPTY; TRANS_LAST_CAP];
+static mut TRANS_ANIMS: [TransAnim; TRANS_ANIM_CAP] = [TransAnim::EMPTY; TRANS_ANIM_CAP];
+static mut TRANS_LAST_N: usize = 0;
+static mut TRANS_ANIM_N: usize = 0;
+/// Set by a cascade pass; the timeline refreshes `TRANS_LAST` once after it.
+static mut TRANS_SCAN: bool = true;
+
+/// Named timing functions sampled at 17 x-positions, output in 0..=1000
+/// (1000 = 1.0). Piecewise-linear interpolation between the samples is cheap
+/// and matches `cubic-bezier(...)` shapes closely enough for a phone UI.
+const EASE_LUT: [[u16; 17]; 5] = [
+    // linear
+    [
+        0, 62, 125, 188, 250, 312, 375, 438, 500, 562, 625, 688, 750, 812, 875, 938, 1000,
+    ],
+    // ease = cubic-bezier(.25, .1, .25, 1)
+    [
+        0, 46, 137, 267, 409, 538, 645, 733, 802, 858, 901, 935, 960, 979, 991, 998, 1000,
+    ],
+    // ease-in = cubic-bezier(.42, 0, 1, 1)
+    [
+        0, 7, 26, 55, 93, 139, 192, 251, 315, 385, 459, 538, 622, 710, 801, 898, 1000,
+    ],
+    // ease-out = cubic-bezier(0, 0, .58, 1)
+    [
+        0, 102, 199, 290, 378, 462, 541, 615, 685, 749, 808, 861, 907, 945, 974, 993, 1000,
+    ],
+    // ease-in-out = cubic-bezier(.42, 0, .58, 1)
+    [
+        0, 8, 31, 72, 129, 204, 293, 393, 500, 607, 707, 796, 871, 928, 969, 992, 1000,
+    ],
+];
+
+/// Evaluate a timing function at `t` (0..=1000) and return 0..=1000.
+fn trans_ease_at(ease: u8, t: i32) -> i32 {
+    let t = t.clamp(0, 1000);
+    let row = &EASE_LUT[(ease as usize).min(4)];
+    let pos = t as i64 * 16; // 0..=16000
+    let i = (pos / 1000) as usize;
+    if i >= 16 {
+        return row[16] as i32;
+    }
+    let frac = pos % 1000;
+    let a = row[i] as i64;
+    let b = row[i + 1] as i64;
+    (a + (b - a) * frac / 1000) as i32
+}
+
+/// Interpolate one 8-bit channel or byte value.
+fn trans_lerp_byte(from: u32, to: u32, t: i32) -> u32 {
+    let t = t.clamp(0, 1000) as i64;
+    let a = from as i64;
+    let d = to as i64 - a;
+    (a + d * t / 1000) as u32
+}
+
+/// Interpolate a 0x00RRGGBB colour.
+fn trans_lerp_rgb(from: u32, to: u32, t: i32) -> u32 {
+    let r = trans_lerp_byte((from >> 16) & 0xff, (to >> 16) & 0xff, t);
+    let g = trans_lerp_byte((from >> 8) & 0xff, (to >> 8) & 0xff, t);
+    let b = trans_lerp_byte(from & 0xff, to & 0xff, t);
+    (r << 16) | (g << 8) | b
+}
+
+fn trans_clear() {
+    unsafe {
+        TRANS_LAST_N = 0;
+        TRANS_ANIM_N = 0;
+        let mut i = 0usize;
+        while i < TRANS_LAST_CAP {
+            *core::ptr::addr_of_mut!(TRANS_LAST[i]) = TransLast::EMPTY;
+            i += 1;
+        }
+        let mut j = 0usize;
+        while j < TRANS_ANIM_CAP {
+            *core::ptr::addr_of_mut!(TRANS_ANIMS[j]) = TransAnim::EMPTY;
+            j += 1;
+        }
+        TRANS_SCAN = false;
+    }
+}
+
+fn trans_find_last(node: u16) -> Option<usize> {
+    let n = unsafe { TRANS_LAST_N };
+    let mut i = 0usize;
+    while i < n {
+        let e = unsafe { *core::ptr::addr_of!(TRANS_LAST[i]) };
+        if e.used && e.node == node {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Register a node for transition detection, seeding it with the values the
+/// cascade just produced (a freshly loaded page must not animate from zero).
+fn trans_register(node: u16, s: &Style) -> Option<usize> {
+    let slot = unsafe { TRANS_LAST_N };
+    if slot >= TRANS_LAST_CAP {
+        return None;
+    }
+    let e = TransLast {
+        node,
+        used: true,
+        mask: s.transition_mask,
+        opacity: s.opacity,
+        color: s.color,
+        bg: s.bg,
+        border: s.border_color,
+    };
+    unsafe {
+        *core::ptr::addr_of_mut!(TRANS_LAST[slot]) = e;
+        TRANS_LAST_N = slot + 1;
+    }
+    Some(slot)
+}
+
+/// Value a property is showing right now: a running animation's interpolated
+/// value when one exists, otherwise the last painted value.
+fn trans_visible(slot: usize, bit: u8, now: u64) -> u32 {
+    let node = unsafe { (*core::ptr::addr_of!(TRANS_LAST[slot])).node };
+    let n = unsafe { TRANS_ANIM_N };
+    let mut i = 0usize;
+    while i < n {
+        let a = unsafe { *core::ptr::addr_of!(TRANS_ANIMS[i]) };
+        if a.used && a.node == node && a.bit == bit {
+            let elapsed = now.saturating_sub(a.start_ms) as u32;
+            let t = if a.dur_ms == 0 {
+                1000
+            } else {
+                ((elapsed as u64 * 1000) / a.dur_ms as u64).min(1000) as i32
+            };
+            let eased = trans_ease_at(a.ease, t);
+            if bit == 1 {
+                return trans_lerp_byte(a.from, a.to, eased);
+            }
+            return trans_lerp_rgb(a.from, a.to, eased);
+        }
+        i += 1;
+    }
+    let e = unsafe { *core::ptr::addr_of!(TRANS_LAST[slot]) };
+    match bit {
+        1 => e.opacity as u32,
+        2 => e.color,
+        4 => e.bg,
+        _ => e.border,
+    }
+}
+
+/// Start (or restart) one property animation. Reuses a finished slot, so the
+/// table cannot grow past `TRANS_ANIM_CAP` and never allocates.
+fn trans_start(
+    node: u16,
+    bit: u8,
+    from: u32,
+    to: u32,
+    dur_ms: u32,
+    delay_ms: u32,
+    ease: u8,
+) {
+    let now = k::uptime_ms();
+    let mut idx = usize::MAX;
+    let n = unsafe { TRANS_ANIM_N };
+    let mut i = 0usize;
+    while i < n {
+        let a = unsafe { *core::ptr::addr_of!(TRANS_ANIMS[i]) };
+        if !a.used {
+            if idx == usize::MAX {
+                idx = i;
+            }
+        } else if a.node == node && a.bit == bit {
+            idx = i;
+            break;
+        }
+        i += 1;
+    }
+    if idx == usize::MAX {
+        if n >= TRANS_ANIM_CAP {
+            return;
+        }
+        idx = n;
+        unsafe {
+            TRANS_ANIM_N = n + 1;
+        }
+    }
+    let a = TransAnim {
+        node,
+        bit,
+        used: true,
+        start_ms: now + delay_ms as u64,
+        dur_ms,
+        ease,
+        from,
+        to,
+    };
+    unsafe {
+        *core::ptr::addr_of_mut!(TRANS_ANIMS[idx]) = a;
+    }
+}
+
+impl Engine {
+    /// Refresh remembered values after a cascade pass and start transitions
+    /// for every property whose computed value moved. Returns true when a
+    /// transition started (a repaint is needed).
+    fn transitions_sync(&mut self) -> bool {
+        let now = k::uptime_ms();
+        let mut dirty = false;
+        // Discover nodes that declared a transition. One pass over the node
+        // table, only after a style pass, only for `transition_mask != 0`.
+        let mut node = 0usize;
+        while node < self.dom.count {
+            let s = self.styles.get(node as u16);
+            if s.transition_mask != 0 && trans_find_last(node as u16).is_none() {
+                trans_register(node as u16, &s);
+            }
+            node += 1;
+        }
+        // Detect moved values on remembered nodes.
+        let n = unsafe { TRANS_LAST_N };
+        let mut i = 0usize;
+        while i < n {
+            let last = unsafe { *core::ptr::addr_of!(TRANS_LAST[i]) };
+            if !last.used {
+                i += 1;
+                continue;
+            }
+            let s = self.styles.get(last.node);
+            let mask = s.transition_mask;
+            let bits: [u8; 4] = [1, 2, 4, 8];
+            let values: [u32; 4] = [s.opacity as u32, s.color, s.bg, s.border_color];
+            let olds: [u32; 4] = [last.opacity as u32, last.color, last.bg, last.border];
+            let mut k = 0usize;
+            while k < 4 {
+                let bit = bits[k];
+                let cur = values[k];
+                if mask & bit != 0 && cur != olds[k] {
+                    // Start from whatever is painted now, which may be a
+                    // running animation, so a class flip mid-flight does not
+                    // jump.
+                    let from = trans_visible(i, bit, now);
+                    if s.transition_ms == 0 {
+                        // No duration: the value snaps, CSS's behaviour.
+                        let mut st = s;
+                        match bit {
+                            1 => st.opacity = cur as u8,
+                            2 => st.color = cur,
+                            4 => st.bg = cur,
+                            _ => st.border_color = cur,
+                        }
+                        self.styles.set(last.node, st);
+                    } else {
+                        trans_start(
+                            last.node,
+                            bit,
+                            from,
+                            cur,
+                            s.transition_ms as u32,
+                            s.transition_delay as u32,
+                            s.transition_ease,
+                        );
+                        // Paint the starting value right away (also holds it
+                        // during the delay, exactly as CSS does).
+                        let mut st = s;
+                        match bit {
+                            1 => st.opacity = from as u8,
+                            2 => st.color = from,
+                            4 => st.bg = from,
+                            _ => st.border_color = from,
+                        }
+                        self.styles.set(last.node, st);
+                        dirty = true;
+                    }
+                }
+                // Refresh the remembered values either way: the target is the
+                // new last value from now on.
+                let mut e = unsafe { *core::ptr::addr_of!(TRANS_LAST[i]) };
+                e.mask = mask;
+                match bit {
+                    1 => e.opacity = cur as u8,
+                    2 => e.color = cur,
+                    4 => e.bg = cur,
+                    _ => e.border = cur,
+                }
+                unsafe {
+                    *core::ptr::addr_of_mut!(TRANS_LAST[i]) = e;
+                }
+                k += 1;
+            }
+            i += 1;
+        }
+        dirty
+    }
+
+    /// Advance the CSS transition timeline one frame. Returns true when a
+    /// repaint is needed; with nothing animating it returns false and touches
+    /// no state, which is what keeps a no-transition page from ticking.
+    pub fn step_transitions(&mut self) -> bool {
+        let now = k::uptime_ms();
+        let mut dirty = false;
+        if unsafe { TRANS_SCAN } {
+            unsafe {
+                TRANS_SCAN = false;
+            }
+            dirty |= self.transitions_sync();
+        }
+        let n = unsafe { TRANS_ANIM_N };
+        let mut i = 0usize;
+        while i < n {
+            let a = unsafe { *core::ptr::addr_of!(TRANS_ANIMS[i]) };
+            if !a.used {
+                i += 1;
+                continue;
+            }
+            let elapsed = now.saturating_sub(a.start_ms) as u32;
+            let done = elapsed >= a.dur_ms;
+            let t = if a.dur_ms == 0 {
+                1000
+            } else {
+                ((elapsed as u64 * 1000) / a.dur_ms as u64).min(1000) as i32
+            };
+            let eased = trans_ease_at(a.ease, t);
+            let v = if a.bit == 1 {
+                trans_lerp_byte(a.from, a.to, eased)
+            } else {
+                trans_lerp_rgb(a.from, a.to, eased)
+            };
+            let mut st = self.styles.get(a.node);
+            match a.bit {
+                1 => st.opacity = v as u8,
+                2 => st.color = v,
+                4 => st.bg = v,
+                _ => st.border_color = v,
+            }
+            self.styles.set(a.node, st);
+            dirty = true;
+            if done {
+                unsafe {
+                    (*core::ptr::addr_of_mut!(TRANS_ANIMS[i])).used = false;
+                }
+            }
+            i += 1;
+        }
+        dirty
+    }
+
+    /// Number of property animations running right now (host tests).
+    pub fn transition_active(&self) -> usize {
+        let n = unsafe { TRANS_ANIM_N };
+        let mut count = 0usize;
+        let mut i = 0usize;
+        while i < n {
+            if unsafe { (*core::ptr::addr_of!(TRANS_ANIMS[i])).used } {
+                count += 1;
+            }
+            i += 1;
+        }
+        count
+    }
+}
+
+/// TEMP debug hook (remove before commit): the transition spec a node carries,
+/// packed as mask | ms << 8 | delay << 24 | ease << 40.
+#[no_mangle]
+pub extern "C" fn kimi_test_transition_debug(node: u64) -> u64 {
+    let e = engine();
+    if (node as usize) >= e.dom.count {
+        return 0;
+    }
+    let s = e.styles.get(node as u16);
+    (s.transition_mask as u64)
+        | ((s.transition_ms as u64) << 8)
+        | ((s.transition_delay as u64) << 24)
+        | ((s.transition_ease as u64) << 40)
+}
+
+/// Host test hook: reset the transition timeline (fresh scenario, same page).
+#[no_mangle]
+pub extern "C" fn kimi_test_transition_reset() -> u64 {
+    trans_clear();
+    unsafe {
+        TRANS_SCAN = true;
+    }
+    1
+}
+
+/// Host test hook: how many property animations are running.
+#[no_mangle]
+pub extern "C" fn kimi_test_transition_active() -> u64 {
+    engine().transition_active() as u64
+}
+
+/// Host test hook: the values paint would use for `node` right now, packed as
+/// `opacity | color << 8 | bg << 32` (colour = 0x00RRGGBB), or 0 when the node
+/// is outside the document.
+#[no_mangle]
+pub extern "C" fn kimi_test_transition_state(node: u64) -> u64 {
+    let e = engine();
+    if (node as usize) >= e.dom.count {
+        return 0;
+    }
+    let s = e.styles.get(node as u16);
+    ((s.opacity as u64) | ((s.color as u64) << 8) | ((s.bg as u64) << 32))
+        & 0x00ff_ffff_ffff_ffff
+}
+
+/// Test hook: advance the timeline one frame and paint the current document
+/// into the 480x800 logical framebuffer. Used by the transition evidence
+/// driver; also the progressive-render entry point (`kimi_test_render_page`
+/// reparses, this one does not).
+#[no_mangle]
+pub extern "C" fn kimi_test_transition_frame(out: u64, cap: u64) -> u64 {
+    static mut TRANS_FB: [u32; (480 * 800) as usize] = [0; (480 * 800) as usize];
+    const W: u64 = 480;
+    const H: u64 = 800;
+    if out == 0 || cap < W * H * 4 {
+        return 0;
+    }
+    let e = engine();
+    let animating = e.step_transitions();
+    let screen = Screen::new(core::ptr::addr_of_mut!(TRANS_FB) as u64, W, H, W * 4);
+    let clip = Rect {
+        x: 20,
+        y: 196,
+        w: 440,
+        h: 504,
+    };
+    e.draw(&screen, clip);
+    let dst = unsafe { core::slice::from_raw_parts_mut(out as *mut u32, (W * H) as usize) };
+    dst.copy_from_slice(unsafe { &*core::ptr::addr_of!(TRANS_FB) });
+    ((kimi_test_transition_active() & 0xff) << 8) | (animating as u64)
+}
+
+/// Permanent test hook: replace the `class` attribute of DOM node `node` with
+/// the UTF-8 bytes at `class`/`len`, then re-run the cascade. Returns 1 when
+/// the node exists. A JS `className = ...` assignment and this hook both end in
+/// the cascade, so a transition fired either way is the same code path.
+#[no_mangle]
+pub extern "C" fn kimi_test_set_class(node: u64, class: u64, len: u64) -> u64 {
+    let e = engine();
+    if (node as usize) >= e.dom.count || class == 0 {
+        return 0;
+    }
+    let bytes = unsafe { core::slice::from_raw_parts(class as *const u8, len as usize) };
+    if bytes.is_empty() {
+        return 0;
+    }
+    let handle = e.dom.text.intern(bytes);
+    if handle.is_empty() {
+        return 0;
+    }
+    e.dom.nodes[node as usize].class = handle;
+    e.recompute();
+    1
 }
 

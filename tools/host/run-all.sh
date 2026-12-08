@@ -233,5 +233,18 @@ if [ -f "$HERE/harness_paint_extra.c" ] && [ -f "$HERE/pages/paint_extras.html" 
     qemu-aarch64-static "$HOME/harness-out/paint_extra" "$HERE/pages/paint_extras.html" || fail=1
 fi
 
+# Zoom model: 980 for desktop designs, 340 CSS px mobile viewport for
+# width=device-width pages, tap toggling between fit and 100%. Reads pages with
+# stdio and pulls in the whole engine, so it links the FS bridge for the syscall
+# stubs the library needs.
+if [ -f "$HERE/harness_zoommodel.c" ]; then
+    $CC -o "$HOME/harness-out/zoommodel" "$HERE/harness_zoommodel.c" "$FS" "$STUB" "$LIB" \
+        -lpthread -lm -static || { echo "LINK FAILED: zoommodel"; fail=1; }
+    echo "--- zoommodel"
+    for p in viewport_none.html viewport_device.html; do
+        qemu-aarch64-static "$HOME/harness-out/zoommodel" "$HERE/pages/$p" || fail=1
+    done
+fi
+
 echo "HARNESS_EXIT=$fail"
 exit $fail
