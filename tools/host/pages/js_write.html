@@ -1,0 +1,16 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>JS write</title>
+<style>body{margin:10px;background:#ffffff;color:#000000}</style>
+</head>
+<body>
+<script>
+// Round-1 JS proof: the visible heading and paragraph below are produced by
+// document.write, so a blank page here means the interpreter or its DOM sink
+// broke, not the HTML parser.
+console.log("js_write: start");
+var title = "document.write works";
+document.write("<h2>" + title + "</h2>");
+document.write("<p>Written by a script: " + (6 * 7) + "</p>");
+console.log("js_write: done " + 42);
+</script>
+</body></html>

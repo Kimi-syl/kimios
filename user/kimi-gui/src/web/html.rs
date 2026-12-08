@@ -114,6 +114,36 @@ pub fn parse(dom: &mut Dom, src: &[u8]) -> bool {
     true
 }
 
+/// Parse `src` as an HTML fragment and append the produced nodes under
+/// `parent`. Used by `document.write`: unlike `parse` it never clears the
+/// arena, so the document keeps everything it has so far. Returns the number
+/// of nodes appended (0 on a malformed or empty fragment).
+pub fn parse_fragment(dom: &mut Dom, parent: u16, src: &[u8]) -> usize {
+    if src.is_empty() || parent == NIL || parent as usize >= dom.count {
+        return 0;
+    }
+    let before = dom.count;
+    let mut p = Parser {
+        dom,
+        src,
+        i: 0,
+        stack: [NIL; MAX_STACK],
+        sp: 1,
+        html: parent,
+        head: parent,
+        body: parent,
+        in_body: true,
+        doc_space: true,
+    };
+    p.stack[0] = parent;
+    p.run();
+    // The raw-text controls written by the script need the same post-pass the
+    // document parser runs, otherwise a written <textarea> keeps its markup.
+    p.finish_controls();
+    p.finish_pictures();
+    p.dom.count.saturating_sub(before)
+}
+
 impl<'a> Parser<'a> {
     fn run(&mut self) {
         while self.i < self.src.len() {
@@ -647,7 +677,16 @@ impl<'a> Parser<'a> {
         let content = &src[from..ce];
         self.i = after;
         match kind {
-            RawKind::Script => {}
+            RawKind::Script => {
+                // Round 1 of the JS engine: keep the script body so the
+                // interpreter can run it, and mark the node so the engine can
+                // find it without a tag scan guess (`kind` = "js").
+                if !content.is_empty() {
+                    self.insert_text(id, content, false, false);
+                }
+                let k = self.dom.intern(b"js");
+                self.dom.nodes[id as usize].kind = k;
+            }
             RawKind::Style => {
                 if !content.is_empty() {
                     self.insert_text(id, content, false, false);

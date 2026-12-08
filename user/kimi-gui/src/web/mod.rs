@@ -24,6 +24,7 @@ pub mod css;
 pub mod engine;
 pub mod html;
 pub mod image;
+pub mod js;
 pub mod layout;
 pub mod paint;
 

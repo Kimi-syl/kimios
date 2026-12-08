@@ -58,8 +58,13 @@
 //!   columns hands the missing columns to its first empty cell (the usual
 //!   `<td colspan="2"></td>` placeholder), or spreads them over the empty cells
 //!   at the start of the row; `rowspan` and `<col width>` are not supported. An
-//!   author `width` on a cell acts as a floor. `cellspacing` is honoured (two
-//!   pixels when the attribute is missing), so cells have a gutter around them.
+//!   author `width` on a cell acts as a floor, while a percentage width is a
+//!   share of the table width, not a floor: a `width: 100%` cell gives way to
+//!   the min-content width of a nowrap neighbour instead of squeezing it out of
+//!   its own box. A `white-space: nowrap` (or `pre`) run is one unbreakable
+//!   word, so the column it lives in is never narrower than the run itself.
+//!   `cellspacing` is honoured (two pixels when the attribute is missing), so
+//!   cells have a gutter around them.
 //! * `width="50%"` / `height="50%"` on an element are resolved against the
 //!   containing block's content width (a percentage height has no reference and
 //!   is read as a percentage of that width), and `width="50%"` on an `<img>`

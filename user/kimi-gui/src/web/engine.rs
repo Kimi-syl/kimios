@@ -8,8 +8,8 @@
 //! Implemented by the Lead.
 
 use super::{
-    cookies, css, html, image, layout, paint, Dom, FragKind, FragList, ImageStore, Rect, Sheet, Str,
-    Style, Styles, Tag, Viewport, IMG_HIDDEN, NIL,
+    cookies, css, html, image, js, layout, paint, Dom, FragKind, FragList, ImageStore, Rect, Sheet,
+    Str, Style, Styles, Tag, Viewport, IMG_HIDDEN, NIL,
 };
 use crate::draw::Screen;
 use libkimi as k;
@@ -96,6 +96,48 @@ pub struct Engine {
     pub ph_count: u8,
 }
 
+fn js_print(prefix: &[u8], msg: &[u8]) {
+    let mut buf = [0u8; 256];
+    let mut n = 0usize;
+    let k1 = prefix.len().min(buf.len());
+    buf[..k1].copy_from_slice(&prefix[..k1]);
+    n += k1;
+    let k2 = msg.len().min(buf.len().saturating_sub(n));
+    buf[n..n + k2].copy_from_slice(&msg[..k2]);
+    n += k2;
+    match core::str::from_utf8(&buf[..n]) {
+        Ok(s) => k::print(s),
+        Err(_) => k::print("js: (non-utf8 message)"),
+    }
+}
+
+fn js_log_error(code: u8) {
+    let name = js::eval::JErr::new(code).kind_name();
+    js_print(b"js: error ", name.as_bytes());
+}
+
+/// `document.write` sink: fragments parsed by the HTML parser are appended to
+/// the body, so a page that builds its content in JS renders normally.
+struct JsIo<'a> {
+    dom: &'a mut Dom,
+    parent: u16,
+}
+
+impl<'a> js::Io for JsIo<'a> {
+    fn write(&mut self, bytes: &[u8]) {
+        html::parse_fragment(self.dom, self.parent, bytes);
+    }
+
+    fn log(&mut self, level: u8, msg: &[u8]) {
+        let prefix: &[u8] = match level {
+            1 => b"js: warning: ",
+            2 => b"js: error: ",
+            _ => b"js: ",
+        };
+        js_print(prefix, msg);
+    }
+}
+
 impl Engine {
     pub const EMPTY: Engine = Engine {
         dom: Dom::EMPTY,
@@ -146,6 +188,10 @@ impl Engine {
         self.images.clear();
         self.sheet.clear();
         self.ok = html::parse(&mut self.dom, bytes);
+        // Inline scripts run before anything reads the DOM, so a page that
+        // builds its body with `document.write` is complete before the
+        // cascade and layout see it.
+        self.run_scripts();
         self.focus = NIL;
         self.caret = 0;
         self.close_select();
@@ -186,6 +232,57 @@ impl Engine {
         let n = tb.len().min(self.title.len());
         self.title[..n].copy_from_slice(&tb[..n]);
         self.title_len = n;
+    }
+
+    /// Execute the page's inline scripts. Round 1 of the JS engine supports
+    /// `document.write` only: written markup is appended to the body through
+    /// the HTML fragment parser, so anything a script writes is laid out and
+    /// painted like ordinary markup. A failing or runaway script logs one line
+    /// and the rest of the page still renders.
+    fn run_scripts(&mut self) {
+        let body = self.dom.find(self.dom.root, Tag::Body);
+        if body == NIL {
+            return;
+        }
+        const MAX_SCRIPTS: usize = 64;
+        let mut ids = [NIL; MAX_SCRIPTS];
+        let mut n = 0usize;
+        let count = self.dom.count;
+        let mut i = 0usize;
+        while i < count && n < MAX_SCRIPTS {
+            if self.dom.nodes[i].tag == Tag::Script {
+                ids[n] = i as u16;
+                n += 1;
+            }
+            i += 1;
+        }
+        let mut s = 0usize;
+        while s < n {
+            let id = ids[s];
+            s += 1;
+            let child = self.dom.nodes[id as usize].first;
+            if child == NIL || (child as usize) >= self.dom.count {
+                continue;
+            }
+            let txt = self.dom.nodes[child as usize].text;
+            // The arena is a fixed static, so the slice stays valid while the
+            // interpreter (and its document writes) run.
+            let bytes = self.dom.text.bytes(txt);
+            if bytes.is_empty() {
+                continue;
+            }
+            js::load_source(bytes);
+            let mut io = JsIo {
+                dom: &mut self.dom,
+                parent: body,
+            };
+            let r = js::run(&mut io);
+            if r.budget {
+                k::print("js: budget exceeded");
+            } else if !r.ok {
+                js_log_error(r.err);
+            }
+        }
     }
 
     /// CSS width the document is laid out at (may be wider than the window when

@@ -1,0 +1,1985 @@
+//! JavaScript interpreter: tree-walking evaluator for the syntax tree.
+//!
+//! The evaluator owns its own environments and value heap (see `value.rs`),
+//! reports errors as `Result<_, JErr>` and enforces the run budget: a step
+//! counter plus a wall-clock deadline checked against `k::uptime_ms()`.
+
+use super::parse::{self, Expr, Stmt};
+use super::value::{self, jstr_concat, num_to_jstr, JStr, Value, NIL as NIL16};
+use crate::web::js::{Io, BUDGET_STEPS};
+use libkimi as k;
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+pub const ERR_NONE: u8 = 0;
+pub const ERR_SYNTAX: u8 = 1;
+pub const ERR_REFERENCE: u8 = 2;
+pub const ERR_TYPE: u8 = 3;
+pub const ERR_RANGE: u8 = 4;
+pub const ERR_THROW: u8 = 5;
+pub const ERR_UNSUPPORTED: u8 = 6;
+pub const ERR_BUDGET: u8 = 7;
+pub const ERR_OVERFLOW: u8 = 8;
+
+#[derive(Clone, Copy)]
+pub struct JErr {
+    pub code: u8,
+    pub msg: JStr,
+}
+
+impl JErr {
+    pub fn new(code: u8) -> JErr {
+        JErr {
+            code,
+            msg: JStr::EMPTY,
+        }
+    }
+
+    pub fn kind_name(&self) -> &'static str {
+        match self.code {
+            ERR_SYNTAX => "SyntaxError",
+            ERR_REFERENCE => "ReferenceError",
+            ERR_TYPE => "TypeError",
+            ERR_RANGE => "RangeError",
+            ERR_THROW => "throw",
+            ERR_UNSUPPORTED => "UnsupportedError",
+            ERR_BUDGET => "budget",
+            ERR_OVERFLOW => "InternalError",
+            _ => "Error",
+        }
+    }
+}
+
+pub fn is_throw(e: JErr) -> bool {
+    e.code == ERR_THROW
+}
+
+// ---------------------------------------------------------------------------
+// Environments
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct Env {
+    parent: u16,
+    first: u16,
+    last: u16,
+}
+
+const ENV_EMPTY: Env = Env {
+    parent: NIL16,
+    first: NIL16,
+    last: NIL16,
+};
+
+#[derive(Clone, Copy)]
+struct Binding {
+    name: JStr,
+    val: Value,
+    next: u16,
+}
+
+const BINDING_EMPTY: Binding = Binding {
+    name: JStr::EMPTY,
+    val: Value::Undefined,
+    next: NIL16,
+};
+
+const MAX_ENVS: usize = 512;
+const MAX_BINDINGS: usize = 2048;
+
+static mut ENVS: [Env; MAX_ENVS] = [ENV_EMPTY; MAX_ENVS];
+static mut ENV_N: usize = 0;
+static mut BINDS: [Binding; MAX_BINDINGS] = [BINDING_EMPTY; MAX_BINDINGS];
+static mut BIND_N: usize = 0;
+
+fn env_reset() {
+    unsafe {
+        ENV_N = 0;
+        BIND_N = 0;
+    }
+}
+
+fn env_new(parent: u16) -> u16 {
+    let n = unsafe { ENV_N };
+    if n >= MAX_ENVS {
+        return NIL16;
+    }
+    // SAFETY: bounds checked.
+    unsafe {
+        ENVS[n] = Env {
+            parent,
+            first: NIL16,
+            last: NIL16,
+        };
+        ENV_N = n + 1;
+    }
+    n as u16
+}
+
+fn env_at(e: u16) -> Option<&'static mut Env> {
+    if e == NIL16 || e as usize >= unsafe { ENV_N } {
+        return None;
+    }
+    // SAFETY: index checked; single-threaded.
+    unsafe { Some(&mut *ENVS.as_mut_ptr().add(e as usize)) }
+}
+
+fn env_declare(e: u16, name: JStr, val: Value) {
+    if e == NIL16 {
+        return;
+    }
+    let n = unsafe { BIND_N };
+    if n >= MAX_BINDINGS {
+        return;
+    }
+    // SAFETY: bounds checked.
+    unsafe {
+        BINDS[n] = Binding {
+            name,
+            val,
+            next: NIL16,
+        };
+        BIND_N = n + 1;
+        if let Some(env) = env_at(e) {
+            if env.first == NIL16 {
+                env.first = n as u16;
+            } else if env.last != NIL16 {
+                BINDS[env.last as usize].next = n as u16;
+            }
+            env.last = n as u16;
+        }
+    }
+}
+
+fn env_find(e: u16, name: JStr) -> Option<Value> {
+    let mut cur = e;
+    let mut guard = 0;
+    while cur != NIL16 && guard < MAX_ENVS {
+        guard += 1;
+        let env = match env_at(cur) {
+            Some(x) => x,
+            None => return None,
+        };
+        let mut k = env.first;
+        let mut g2 = 0;
+        while k != NIL16 && (k as usize) < unsafe { BIND_N } && g2 < MAX_BINDINGS {
+            g2 += 1;
+            // SAFETY: index checked.
+            let b = unsafe { &*BINDS.as_ptr().add(k as usize) };
+            if value::jstr_eq(b.name, name) {
+                return Some(b.val);
+            }
+            k = b.next;
+        }
+        cur = env.parent;
+    }
+    None
+}
+
+fn env_assign(e: u16, name: JStr, v: Value) -> bool {
+    let mut cur = e;
+    let mut guard = 0;
+    while cur != NIL16 && guard < MAX_ENVS {
+        guard += 1;
+        let env = match env_at(cur) {
+            Some(x) => x,
+            None => return false,
+        };
+        let mut k = env.first;
+        let mut g2 = 0;
+        while k != NIL16 && (k as usize) < unsafe { BIND_N } && g2 < MAX_BINDINGS {
+            g2 += 1;
+            // SAFETY: index checked.
+            let b = unsafe { &mut *BINDS.as_mut_ptr().add(k as usize) };
+            if value::jstr_eq(b.name, name) {
+                b.val = v;
+                return true;
+            }
+            k = b.next;
+        }
+        cur = env.parent;
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Control flow
+// ---------------------------------------------------------------------------
+
+pub enum Flow {
+    Normal,
+    Break,
+    Continue,
+    Return(Value),
+}
+
+// ---------------------------------------------------------------------------
+// Native function ids (values encoded as Value::Func(0x8000 | id))
+// ---------------------------------------------------------------------------
+
+pub const NATIVE_BASE: u16 = 0x8000;
+
+pub const N_CONSOLE_LOG: u8 = 0;
+pub const N_CONSOLE_WARN: u8 = 1;
+pub const N_CONSOLE_ERROR: u8 = 2;
+pub const N_MATH_ABS: u8 = 10;
+pub const N_MATH_FLOOR: u8 = 11;
+pub const N_MATH_CEIL: u8 = 12;
+pub const N_MATH_ROUND: u8 = 13;
+pub const N_MATH_RANDOM: u8 = 14;
+pub const N_MATH_MIN: u8 = 15;
+pub const N_MATH_MAX: u8 = 16;
+pub const N_MATH_POW: u8 = 17;
+pub const N_MATH_SQRT: u8 = 18;
+pub const N_PARSE_INT: u8 = 20;
+pub const N_PARSE_FLOAT: u8 = 21;
+pub const N_ISNAN: u8 = 22;
+pub const N_STRING: u8 = 23;
+pub const N_NUMBER: u8 = 24;
+pub const N_BOOLEAN: u8 = 25;
+pub const N_JSON_STRINGIFY: u8 = 26;
+pub const N_JSON_PARSE: u8 = 27;
+pub const N_DOC_WRITE: u8 = 28;
+pub const N_STRING_FROM_CHAR: u8 = 29;
+pub const N_NUMBER_ISNAN: u8 = 30;
+pub const N_ARRAY_ISARRAY: u8 = 31;
+
+fn native_value(id: u8) -> Value {
+    Value::Func(NATIVE_BASE | id as u16)
+}
+
+// ---------------------------------------------------------------------------
+// Interpreter
+// ---------------------------------------------------------------------------
+
+pub struct Interp<'a> {
+    pub io: &'a mut dyn Io,
+    pub steps: u32,
+    pub deadline: u64,
+    pub aborted: bool,
+    env: u16,
+    global: u16,
+    this: Value,
+    depth: u8,
+    math_obj: u16,
+    console_obj: u16,
+    json_obj: u16,
+    doc_obj: u16,
+    rand_state: u32,
+}
+
+impl<'a> Interp<'a> {
+    pub fn new(io: &'a mut dyn Io, deadline: u64) -> Interp<'a> {
+        env_reset();
+        let global = env_new(NIL16);
+        let mut it = Interp {
+            io,
+            steps: 0,
+            deadline,
+            aborted: false,
+            env: global,
+            global,
+            this: Value::Undefined,
+            depth: 0,
+            math_obj: NIL16,
+            console_obj: NIL16,
+            json_obj: NIL16,
+            doc_obj: NIL16,
+            rand_state: 0x1234_5678,
+        };
+        it.math_obj = value::obj_new(value::OBJ_MATH);
+        it.console_obj = value::obj_new(value::OBJ_CONSOLE);
+        it.json_obj = value::obj_new(value::OBJ_JSON);
+        it.doc_obj = value::obj_new(value::OBJ_DOCUMENT);
+        it
+    }
+
+    // -- budget -------------------------------------------------------------
+
+    fn tick(&mut self) -> Result<(), JErr> {
+        self.steps = self.steps.saturating_add(1);
+        if self.steps > BUDGET_STEPS {
+            return Err(JErr::new(ERR_BUDGET));
+        }
+        if (self.steps & 0x3FF) == 0 && self.deadline != 0 {
+            let now = k::uptime_ms();
+            if now >= self.deadline {
+                return Err(JErr::new(ERR_BUDGET));
+            }
+        }
+        Ok(())
+    }
+
+    // -- program ------------------------------------------------------------
+
+    pub fn run_program(&mut self, stmts: &[u32]) -> (u8, u32) {
+        for &s in stmts {
+            match self.exec(s) {
+                Ok(_) => {}
+                Err(e) => {
+                    if e.code == ERR_BUDGET {
+                        self.aborted = true;
+                    }
+                    return (e.code, self.steps);
+                }
+            }
+        }
+        (ERR_NONE, self.steps)
+    }
+
+    /// Like `run_program`, but returns the value of the last top-level
+    /// expression statement (used for the harness and `javascript:` URLs).
+    pub fn run_program_value(&mut self, stmts: &[u32]) -> (u8, Option<Value>) {
+        let mut last: Option<Value> = None;
+        for &s in stmts {
+            let st = match parse::stmt_at(s) {
+                Some(x) => x,
+                None => continue,
+            };
+            let r = if st.kind == parse::S_EXPR {
+                match self.eval(st.a) {
+                    Ok(v) => {
+                        last = Some(v);
+                        Ok(Flow::Normal)
+                    }
+                    Err(e) => Err(e),
+                }
+            } else {
+                self.exec(s)
+            };
+            if let Err(e) = r {
+                if e.code == ERR_BUDGET {
+                    self.aborted = true;
+                }
+                return (e.code, last);
+            }
+        }
+        (ERR_NONE, last)
+    }
+
+    pub fn steps(&self) -> u32 {
+        self.steps
+    }
+
+    // -- statements ---------------------------------------------------------
+
+    fn exec(&mut self, s: u32) -> Result<Flow, JErr> {
+        self.tick()?;
+        let st = match parse::stmt_at(s) {
+            Some(x) => *x,
+            None => return Ok(Flow::Normal),
+        };
+        match st.kind {
+            parse::S_EMPTY => Ok(Flow::Normal),
+            parse::S_EXPR => {
+                self.eval(st.a)?;
+                Ok(Flow::Normal)
+            }
+            parse::S_VAR => {
+                let mut i = 0u32;
+                while i < st.b {
+                    let name = parse::var_name(st.a + i);
+                    let init = parse::var_init(st.a + i);
+                    let v = if init == parse::NILX {
+                        Value::Undefined
+                    } else {
+                        self.eval(init)?
+                    };
+                    if env_find(self.env, name).is_none() {
+                        env_declare(self.env, name, v);
+                    } else {
+                        env_assign(self.env, name, v);
+                    }
+                    i += 1;
+                }
+                Ok(Flow::Normal)
+            }
+            parse::S_FUNC => {
+                let f = st.a.min(0xFFFF) as u16;
+                if f != NIL16 {
+                    if let Some(fun) = value::func_get(f) {
+                        let name = fun.name;
+                        self.set_func_env(f, self.env);
+                        if !name.is_empty() {
+                            env_declare(self.env, name, Value::Func(f));
+                        }
+                    }
+                }
+                Ok(Flow::Normal)
+            }
+            parse::S_IF => {
+                let c = self.eval(st.a)?;
+                if c.truthy() {
+                    self.exec(st.b)
+                } else if st.c != parse::NILX {
+                    self.exec(st.c)
+                } else {
+                    Ok(Flow::Normal)
+                }
+            }
+            parse::S_BLOCK => {
+                let mut node = st.a;
+                while node != parse::NILX {
+                    let child = parse::aux_at(node);
+                    let f = self.exec(child)?;
+                    match f {
+                        Flow::Normal => {}
+                        other => return Ok(other),
+                    }
+                    node = parse::aux_next(node);
+                }
+                Ok(Flow::Normal)
+            }
+            parse::S_WHILE => {
+                loop {
+                    self.tick()?;
+                    let c = self.eval(st.a)?;
+                    if !c.truthy() {
+                        break;
+                    }
+                    match self.exec(st.b)? {
+                        Flow::Break => break,
+                        Flow::Return(v) => return Ok(Flow::Return(v)),
+                        _ => {}
+                    }
+                }
+                Ok(Flow::Normal)
+            }
+            parse::S_DO => {
+                loop {
+                    self.tick()?;
+                    match self.exec(st.b)? {
+                        Flow::Break => break,
+                        Flow::Return(v) => return Ok(Flow::Return(v)),
+                        _ => {}
+                    }
+                    let c = self.eval(st.a)?;
+                    if !c.truthy() {
+                        break;
+                    }
+                }
+                Ok(Flow::Normal)
+            }
+            parse::S_FOR => {
+                let mut scope = self.env;
+                if st.a != parse::NILX {
+                    // var/let init runs in the current environment.
+                    self.exec(st.a)?;
+                }
+                loop {
+                    self.tick()?;
+                    if st.b != parse::NILX {
+                        let c = self.eval(st.b)?;
+                        if !c.truthy() {
+                            break;
+                        }
+                    }
+                    match self.exec(st.d)? {
+                        Flow::Break => break,
+                        Flow::Return(v) => return Ok(Flow::Return(v)),
+                        _ => {}
+                    }
+                    if st.c != parse::NILX {
+                        self.eval(st.c)?;
+                    }
+                }
+                self.env = scope;
+                Ok(Flow::Normal)
+            }
+            parse::S_FOROF => {
+                let iter = self.eval(st.a)?;
+                let arr = match iter {
+                    Value::Obj(o) if value::obj_kind(o) == value::OBJ_ARRAY => o,
+                    _ => return Ok(Flow::Normal),
+                };
+                let n = value::arr_len(arr);
+                let mut i = 0usize;
+                while i < n {
+                    self.tick()?;
+                    let v = value::arr_get(arr, i);
+                    if env_find(self.env, st.s).is_none() {
+                        env_declare(self.env, st.s, v);
+                    } else {
+                        env_assign(self.env, st.s, v);
+                    }
+                    match self.exec(st.b)? {
+                        Flow::Break => break,
+                        Flow::Return(v) => return Ok(Flow::Return(v)),
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                Ok(Flow::Normal)
+            }
+            parse::S_RETURN => {
+                let v = if st.a == parse::NILX {
+                    Value::Undefined
+                } else {
+                    self.eval(st.a)?
+                };
+                Ok(Flow::Return(v))
+            }
+            parse::S_BREAK => Ok(Flow::Break),
+            parse::S_CONTINUE => Ok(Flow::Continue),
+            parse::S_TRY => {
+                match self.exec(st.a) {
+                    Ok(Flow::Normal) => Ok(Flow::Normal),
+                    Ok(other) => Ok(other),
+                    Err(e) => {
+                        if e.code == ERR_BUDGET {
+                            return Err(e);
+                        }
+                        if st.b == parse::NILX {
+                            return Err(e);
+                        }
+                        if !st.s.is_empty() {
+                            let msg = if e.msg.is_empty() {
+                                value::arena_str(e.kind_name())
+                            } else {
+                                e.msg
+                            };
+                            env_declare(self.env, st.s, Value::Str(msg));
+                        }
+                        self.exec(st.b)
+                    }
+                }
+            }
+            parse::S_THROW => {
+                let v = self.eval(st.a)?;
+                let msg = self.to_str(v);
+                Err(JErr {
+                    code: ERR_THROW,
+                    msg,
+                })
+            }
+            _ => Ok(Flow::Normal),
+        }
+    }
+
+    fn set_func_env(&mut self, f: u16, env: u16) {
+        value::func_set_env(f, env);
+    }
+
+    // -- expressions --------------------------------------------------------
+
+    pub fn eval(&mut self, e: u32) -> Result<Value, JErr> {
+        self.tick()?;
+        let ex = match parse::expr_at(e) {
+            Some(x) => *x,
+            None => return Err(JErr::new(ERR_SYNTAX)),
+        };
+        match ex.kind {
+            parse::E_NUM => Ok(Value::Num(ex.num)),
+            parse::E_STR => Ok(Value::Str(ex.s)),
+            parse::E_BOOL => Ok(Value::Bool(ex.a != 0)),
+            parse::E_NULL => Ok(Value::Null),
+            parse::E_UNDEF => Ok(Value::Undefined),
+            parse::E_THIS => Ok(self.this),
+            parse::E_IDENT => self.lookup(ex.s),
+            parse::E_ARRAY => {
+                let o = value::arr_new();
+                if o == NIL16 {
+                    return Err(JErr::new(ERR_OVERFLOW));
+                }
+                let mut node = ex.a;
+                while node != parse::NILX {
+                    let child = parse::aux_at(node);
+                    let v = self.eval(child)?;
+                    value::arr_push(o, v);
+                    node = parse::aux_next(node);
+                }
+                Ok(Value::Obj(o))
+            }
+            parse::E_OBJECT => {
+                let o = value::obj_new(value::OBJ_PLAIN);
+                if o == NIL16 {
+                    return Err(JErr::new(ERR_OVERFLOW));
+                }
+                let mut node = ex.a;
+                while node != parse::NILX {
+                    let pair = parse::aux_at(node);
+                    let k = parse::obj_key(pair);
+                    let v = self.eval(parse::obj_val(pair))?;
+                    value::prop_set(o, k, v);
+                    node = parse::aux_next(node);
+                }
+                Ok(Value::Obj(o))
+            }
+            parse::E_FUNC => {
+                let f = ex.a as u16;
+                value::func_set_env(f, self.env);
+                Ok(Value::Func(f))
+            }
+            parse::E_MEMBER => {
+                let obj = self.eval(ex.a)?;
+                Ok(self.get_member(obj, ex.s))
+            }
+            parse::E_INDEX => {
+                let obj = self.eval(ex.a)?;
+                let key = self.eval(ex.b)?;
+                Ok(self.get_index(obj, key))
+            }
+            parse::E_CALL => self.eval_call(ex),
+            parse::E_NEW => self.eval_new(ex),
+            parse::E_UNARY => {
+                let v = self.eval_unary_operand(ex)?;
+                self.unary(ex.a as u8, v)
+            }
+            parse::E_BINARY => {
+                let l = self.eval(ex.b)?;
+                let r = self.eval(ex.c)?;
+                self.binary(ex.a as u8, l, r)
+            }
+            parse::E_LOGIC => {
+                let l = self.eval(ex.b)?;
+                match ex.a as u8 {
+                    parse::L_AND => {
+                        if l.truthy() {
+                            self.eval(ex.c)
+                        } else {
+                            Ok(l)
+                        }
+                    }
+                    parse::L_OR => {
+                        if l.truthy() {
+                            Ok(l)
+                        } else {
+                            self.eval(ex.c)
+                        }
+                    }
+                    _ => {
+                        // Nullish coalescing.
+                        if l.is_nullish() {
+                            self.eval(ex.c)
+                        } else {
+                            Ok(l)
+                        }
+                    }
+                }
+            }
+            parse::E_COND => {
+                let c = self.eval(ex.a)?;
+                if c.truthy() {
+                    self.eval(ex.b)
+                } else {
+                    self.eval(ex.c)
+                }
+            }
+            parse::E_ASSIGN => self.eval_assign(ex),
+            parse::E_UPDATE => self.eval_update(ex),
+            parse::E_SEQ => {
+                let mut v = Value::Undefined;
+                let mut node = ex.a;
+                while node != parse::NILX {
+                    v = self.eval(parse::aux_at(node))?;
+                    node = parse::aux_next(node);
+                }
+                Ok(v)
+            }
+            _ => Err(JErr::new(ERR_UNSUPPORTED)),
+        }
+    }
+
+    fn eval_unary_operand(&mut self, ex: Expr) -> Result<Value, JErr> {
+        if ex.a as u8 == parse::U_TYPEOF {
+            // `typeof undeclaredName` is "undefined", not a ReferenceError.
+            if let Some(op) = parse::expr_at(ex.b) {
+                if op.kind == parse::E_IDENT {
+                    return Ok(match env_find(self.env, op.s) {
+                        Some(v) => v,
+                        None => match self.builtin(op.s) {
+                            Some(v) => v,
+                            None => Value::Undefined,
+                        },
+                    });
+                }
+            }
+        }
+        self.eval(ex.b)
+    }
+
+    fn unary(&mut self, op: u8, v: Value) -> Result<Value, JErr> {
+        match op {
+            parse::U_NOT => Ok(Value::Bool(!v.truthy())),
+            parse::U_NEG => Ok(Value::Num(-v.to_num())),
+            parse::U_POS => Ok(Value::Num(v.to_num())),
+            parse::U_BITNOT => Ok(Value::Num((!(v.to_num() as i64) as i32) as f64)),
+            parse::U_VOID => Ok(Value::Undefined),
+            parse::U_TYPEOF => {
+                let s = match v {
+                    Value::Undefined => "undefined",
+                    Value::Null | Value::Obj(_) => "object",
+                    Value::Bool(_) => "boolean",
+                    Value::Num(_) => "number",
+                    Value::Str(_) => "string",
+                    Value::Func(_) => "function",
+                };
+                Ok(Value::Str(value::arena_str(s)))
+            }
+            _ => Ok(Value::Undefined),
+        }
+    }
+
+    fn binary(&mut self, op: u8, l: Value, r: Value) -> Result<Value, JErr> {
+        match op {
+            parse::OP_ADD => {
+                if matches!(l, Value::Str(_)) || matches!(r, Value::Str(_)) {
+                    let a = self.to_str(l);
+                    let b = self.to_str(r);
+                    Ok(Value::Str(jstr_concat(a, b)))
+                } else {
+                    Ok(Value::Num(l.to_num() + r.to_num()))
+                }
+            }
+            parse::OP_SUB => Ok(Value::Num(l.to_num() - r.to_num())),
+            parse::OP_MUL => Ok(Value::Num(l.to_num() * r.to_num())),
+            parse::OP_DIV => Ok(Value::Num(l.to_num() / r.to_num())),
+            parse::OP_MOD => Ok(Value::Num(l.to_num() % r.to_num())),
+            parse::OP_EQ => Ok(Value::Bool(self.loose_eq(l, r))),
+            parse::OP_NEQ => Ok(Value::Bool(!self.loose_eq(l, r))),
+            parse::OP_SEQ => Ok(Value::Bool(self.strict_eq(l, r))),
+            parse::OP_SNEQ => Ok(Value::Bool(!self.strict_eq(l, r))),
+            parse::OP_LT => Ok(Value::Bool(self.less(l, r))),
+            parse::OP_GT => Ok(Value::Bool(self.less(r, l))),
+            parse::OP_LE => Ok(Value::Bool(!self.less(r, l))),
+            parse::OP_GE => Ok(Value::Bool(!self.less(l, r))),
+            parse::OP_BAND => Ok(Value::Num(((l.to_num() as i64) & (r.to_num() as i64)) as f64)),
+            parse::OP_BOR => Ok(Value::Num(((l.to_num() as i64) | (r.to_num() as i64)) as f64)),
+            parse::OP_BXOR => Ok(Value::Num(((l.to_num() as i64) ^ (r.to_num() as i64)) as f64)),
+            parse::OP_SHL => Ok(Value::Num(
+                (((l.to_num() as i64) << ((r.to_num() as u32) & 31)) as f64),
+            )),
+            parse::OP_SHR => Ok(Value::Num(
+                (((l.to_num() as i64) >> ((r.to_num() as u32) & 31)) as f64),
+            )),
+            parse::OP_USHR => Ok(Value::Num(
+                (((l.to_num() as u32) >> ((r.to_num() as u32) & 31)) as f64),
+            )),
+            _ => Ok(Value::Undefined),
+        }
+    }
+
+    /// Relational ordering: `less(l, r)` is true when `l < r`.
+    fn less(&mut self, l: Value, r: Value) -> bool {
+        if let (Value::Str(a), Value::Str(b)) = (l, r) {
+            return a.bytes() < b.bytes();
+        }
+        l.to_num() < r.to_num()
+    }
+
+    fn loose_eq(&self, l: Value, r: Value) -> bool {
+        match (l, r) {
+            (Value::Undefined, Value::Null) | (Value::Null, Value::Undefined) => true,
+            (Value::Num(a), Value::Num(b)) => a == b,
+            (Value::Str(a), Value::Str(b)) => value::jstr_eq(a, b),
+            (Value::Bool(a), Value::Bool(b)) => a == b,
+            (Value::Null, Value::Null) | (Value::Undefined, Value::Undefined) => true,
+            (Value::Obj(a), Value::Obj(b)) => a == b,
+            (Value::Func(a), Value::Func(b)) => a == b,
+            _ => {
+                if l.is_nullish() || r.is_nullish() {
+                    return false;
+                }
+                l.to_num() == r.to_num()
+            }
+        }
+    }
+
+    fn strict_eq(&self, l: Value, r: Value) -> bool {
+        match (l, r) {
+            (Value::Undefined, Value::Undefined) | (Value::Null, Value::Null) => true,
+            (Value::Bool(a), Value::Bool(b)) => a == b,
+            (Value::Num(a), Value::Num(b)) => a == b,
+            (Value::Str(a), Value::Str(b)) => value::jstr_eq(a, b),
+            (Value::Obj(a), Value::Obj(b)) => a == b,
+            (Value::Func(a), Value::Func(b)) => a == b,
+            _ => false,
+        }
+    }
+
+    fn eval_call(&mut self, ex: Expr) -> Result<Value, JErr> {
+        // Method call: evaluate the receiver once and dispatch by name.
+        if let Some(callee) = parse::expr_at(ex.a) {
+            if callee.kind == parse::E_MEMBER {
+                let recv = self.eval(callee.a)?;
+                let args = self.eval_args(ex.b, ex.c)?;
+                return self.call_method(recv, callee.s, &args);
+            }
+        }
+        let f = self.eval(ex.a)?;
+        let args = self.eval_args(ex.b, ex.c)?;
+        self.call_value(f, args)
+    }
+
+    fn eval_args(&mut self, start: u32, _n: u32) -> Result<[Value; 8], JErr> {
+        let mut args = [Value::Undefined; 8];
+        let mut node = start;
+        let mut i = 0usize;
+        while node != parse::NILX && i < args.len() {
+            args[i] = self.eval(parse::aux_at(node))?;
+            node = parse::aux_next(node);
+            i += 1;
+        }
+        Ok(args)
+    }
+
+    fn arg(args: &[Value], i: usize) -> Value {
+        if i < args.len() {
+            args[i]
+        } else {
+            Value::Undefined
+        }
+    }
+
+    fn eval_new(&mut self, ex: Expr) -> Result<Value, JErr> {
+        let args = self.eval_args(ex.b, ex.c)?;
+        let f = self.eval(ex.a)?;
+        // Builtin constructors return primitives; user constructors build an
+        // object and run their body (without `this` support, they return their
+        // explicit return value when there is one).
+        if let Value::Func(idx) = f {
+            if idx >= NATIVE_BASE {
+                return self.call_native((idx & 0x7FFF) as u8, &args);
+            }
+        }
+        self.call_value(f, args)
+    }
+
+    fn eval_assign(&mut self, ex: Expr) -> Result<Value, JErr> {
+        let target = match parse::expr_at(ex.b) {
+            Some(t) => *t,
+            None => return Err(JErr::new(ERR_SYNTAX)),
+        };
+        let rhs = self.eval(ex.c)?;
+        let v = if ex.a as u8 == parse::A_SET {
+            rhs
+        } else {
+            let cur = self.read_target(target)?;
+            self.binary(assign_to_binary(ex.a as u8), cur, rhs)?
+        };
+        match target.kind {
+            parse::E_IDENT => {
+                if !env_assign(self.env, target.s, v) {
+                    env_declare(self.global, target.s, v);
+                }
+            }
+            parse::E_MEMBER => {
+                let obj = self.eval(target.a)?;
+                self.set_member(obj, target.s, v);
+            }
+            parse::E_INDEX => {
+                let obj = self.eval(target.a)?;
+                let key = self.eval(target.b)?;
+                self.set_index(obj, key, v);
+            }
+            _ => return Err(JErr::new(ERR_SYNTAX)),
+        }
+        Ok(v)
+    }
+
+    fn read_target(&mut self, t: Expr) -> Result<Value, JErr> {
+        match t.kind {
+            parse::E_IDENT => self.lookup(t.s),
+            parse::E_MEMBER => {
+                let o = self.eval(t.a)?;
+                Ok(self.get_member(o, t.s))
+            }
+            parse::E_INDEX => {
+                let o = self.eval(t.a)?;
+                let k = self.eval(t.b)?;
+                Ok(self.get_index(o, k))
+            }
+            _ => Err(JErr::new(ERR_SYNTAX)),
+        }
+    }
+
+    fn eval_update(&mut self, ex: Expr) -> Result<Value, JErr> {
+        let target = match parse::expr_at(ex.b) {
+            Some(t) => *t,
+            None => return Err(JErr::new(ERR_SYNTAX)),
+        };
+        let old = self.read_target(target)?;
+        let delta = if ex.a == 1 { 1.0 } else { -1.0 };
+        let newv = Value::Num(old.to_num() + delta);
+        match target.kind {
+            parse::E_IDENT => {
+                if !env_assign(self.env, target.s, newv) {
+                    env_declare(self.global, target.s, newv);
+                }
+            }
+            parse::E_MEMBER => {
+                let o = self.eval(target.a)?;
+                self.set_member(o, target.s, newv);
+            }
+            parse::E_INDEX => {
+                let o = self.eval(target.a)?;
+                let k = self.eval(target.b)?;
+                self.set_index(o, k, newv);
+            }
+            _ => {}
+        }
+        Ok(if ex.c != 0 { newv } else { old })
+    }
+
+    // -- property access ----------------------------------------------------
+
+    pub fn lookup(&mut self, name: JStr) -> Result<Value, JErr> {
+        if let Some(v) = env_find(self.env, name) {
+            return Ok(v);
+        }
+        if let Some(v) = self.builtin(name) {
+            return Ok(v);
+        }
+        let mut msg = [0u8; 96];
+        let nb = name.bytes();
+        let mut n = 0usize;
+        let pre = b"ReferenceError: ";
+        msg[..pre.len()].copy_from_slice(pre);
+        n += pre.len();
+        let k = nb.len().min(msg.len() - n - 16);
+        msg[n..n + k].copy_from_slice(&nb[..k]);
+        n += k;
+        let tail = b" is not defined";
+        let k2 = tail.len().min(msg.len() - n);
+        msg[n..n + k2].copy_from_slice(&tail[..k2]);
+        n += k2;
+        Err(JErr {
+            code: ERR_REFERENCE,
+            msg: value::arena_alloc(&msg[..n]),
+        })
+    }
+
+    fn builtin(&mut self, name: JStr) -> Option<Value> {
+        let b = name.bytes();
+        if b == b"Math" {
+            return Some(Value::Obj(self.math_obj));
+        }
+        if b == b"console" {
+            return Some(Value::Obj(self.console_obj));
+        }
+        if b == b"JSON" {
+            return Some(Value::Obj(self.json_obj));
+        }
+        if b == b"document" {
+            return Some(Value::Obj(self.doc_obj));
+        }
+        let id = match b {
+            b"parseInt" => N_PARSE_INT,
+            b"parseFloat" => N_PARSE_FLOAT,
+            b"isNaN" => N_ISNAN,
+            b"String" => N_STRING,
+            b"Number" => N_NUMBER,
+            b"Boolean" => N_BOOLEAN,
+            b"undefined" => return Some(Value::Undefined),
+            b"NaN" => return Some(Value::Num(f64::NAN)),
+            b"Infinity" => return Some(Value::Num(f64::INFINITY)),
+            _ => return None,
+        };
+        Some(native_value(id))
+    }
+
+    fn get_member(&mut self, obj: Value, name: JStr) -> Value {
+        match obj {
+            Value::Obj(o) => self.obj_member(o, name),
+            Value::Str(s) => {
+                if name.eq_ascii(b"length") {
+                    Value::Num(s.bytes().len() as f64)
+                } else {
+                    Value::Undefined
+                }
+            }
+            Value::Func(f) => {
+                if name.eq_ascii(b"name") {
+                    match value::func_get(f) {
+                        Some(fun) => Value::Str(fun.name),
+                        None => Value::Undefined,
+                    }
+                } else {
+                    Value::Undefined
+                }
+            }
+            _ => Value::Undefined,
+        }
+    }
+
+    fn obj_member(&mut self, o: u16, name: JStr) -> Value {
+        match value::obj_kind(o) {
+            value::OBJ_ARRAY => {
+                if name.eq_ascii(b"length") {
+                    return Value::Num(value::arr_len(o) as f64);
+                }
+                if let Some(i) = parse_index(name.bytes()) {
+                    return value::arr_get(o, i);
+                }
+                Value::Undefined
+            }
+            value::OBJ_MATH => {
+                let id = match name.bytes() {
+                    b"abs" => N_MATH_ABS,
+                    b"floor" => N_MATH_FLOOR,
+                    b"ceil" => N_MATH_CEIL,
+                    b"round" => N_MATH_ROUND,
+                    b"random" => N_MATH_RANDOM,
+                    b"min" => N_MATH_MIN,
+                    b"max" => N_MATH_MAX,
+                    b"pow" => N_MATH_POW,
+                    b"sqrt" => N_MATH_SQRT,
+                    b"PI" => return Value::Num(core::f64::consts::PI),
+                    _ => return Value::Undefined,
+                };
+                native_value(id)
+            }
+            value::OBJ_CONSOLE => {
+                let id = match name.bytes() {
+                    b"log" => N_CONSOLE_LOG,
+                    b"warn" => N_CONSOLE_WARN,
+                    b"error" => N_CONSOLE_ERROR,
+                    _ => return Value::Undefined,
+                };
+                native_value(id)
+            }
+            value::OBJ_JSON => {
+                let id = match name.bytes() {
+                    b"stringify" => N_JSON_STRINGIFY,
+                    b"parse" => N_JSON_PARSE,
+                    _ => return Value::Undefined,
+                };
+                native_value(id)
+            }
+            value::OBJ_DOCUMENT => {
+                if name.eq_ascii(b"write") {
+                    return native_value(N_DOC_WRITE);
+                }
+                Value::Undefined
+            }
+            _ => value::prop_get(o, name),
+        }
+    }
+
+    fn get_index(&mut self, obj: Value, key: Value) -> Value {
+        match obj {
+            Value::Obj(o) => match key {
+                Value::Num(n) => {
+                    if value::obj_kind(o) == value::OBJ_ARRAY && n >= 0.0 {
+                        value::arr_get(o, n as usize)
+                    } else {
+                        let k = num_to_jstr(n);
+                        self.obj_member(o, k)
+                    }
+                }
+                Value::Str(s) => self.obj_member(o, s),
+                _ => Value::Undefined,
+            },
+            Value::Str(s) => {
+                let i = key.to_num();
+                if i >= 0.0 {
+                    let b = s.bytes();
+                    let idx = i as usize;
+                    if idx < b.len() {
+                        return Value::Str(value::arena_alloc(&b[idx..idx + 1]));
+                    }
+                }
+                Value::Undefined
+            }
+            _ => Value::Undefined,
+        }
+    }
+
+    fn set_member(&mut self, obj: Value, name: JStr, v: Value) {
+        if let Value::Obj(o) = obj {
+            if value::obj_kind(o) == value::OBJ_ARRAY && name.eq_ascii(b"length") {
+                let n = v.to_num();
+                if n >= 0.0 {
+                    value::arr_truncate(o, n as usize);
+                }
+                return;
+            }
+            value::prop_set(o, name, v);
+        }
+    }
+
+    fn set_index(&mut self, obj: Value, key: Value, v: Value) {
+        if let Value::Obj(o) = obj {
+            match key {
+                Value::Num(n) if n >= 0.0 && value::obj_kind(o) == value::OBJ_ARRAY => {
+                    value::arr_set(o, n as usize, v);
+                }
+                Value::Num(n) => {
+                    let k = value::num_to_jstr(n);
+                    value::prop_set(o, k, v);
+                }
+                Value::Str(s) => {
+                    if let Some(i) = parse_index(s.bytes()) {
+                        if value::obj_kind(o) == value::OBJ_ARRAY {
+                            value::arr_set(o, i, v);
+                            return;
+                        }
+                    }
+                    value::prop_set(o, s, v);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // -- calls --------------------------------------------------------------
+
+    fn call_value(&mut self, f: Value, args: [Value; 8]) -> Result<Value, JErr> {
+        match f {
+            Value::Func(idx) => {
+                if idx >= NATIVE_BASE {
+                    return self.call_native((idx & 0x7FFF) as u8, &args);
+                }
+                self.call_user(idx, &args)
+            }
+            Value::Obj(_) => Err(JErr::new(ERR_TYPE)),
+            _ => {
+                let mut msg = [0u8; 64];
+                let b = self.to_str(f);
+                let nb = b.bytes();
+                let pre = b"TypeError: ";
+                msg[..pre.len()].copy_from_slice(pre);
+                let k = nb.len().min(msg.len() - pre.len() - 20);
+                msg[pre.len()..pre.len() + k].copy_from_slice(&nb[..k]);
+                let tail = b" is not a function";
+                let k2 = tail.len().min(msg.len() - pre.len() - k);
+                msg[pre.len() + k..pre.len() + k + k2].copy_from_slice(&tail[..k2]);
+                Err(JErr {
+                    code: ERR_TYPE,
+                    msg: value::arena_alloc(&msg[..pre.len() + k + k2]),
+                })
+            }
+        }
+    }
+
+    fn call_user(&mut self, f: u16, args: &[Value]) -> Result<Value, JErr> {
+        if self.depth >= 32 {
+            return Err(JErr::new(ERR_RANGE));
+        }
+        let fun = match value::func_get(f) {
+            Some(x) => *x,
+            None => return Err(JErr::new(ERR_TYPE)),
+        };
+        let parent = fun.env;
+        let env = env_new(parent);
+        if env == NIL16 {
+            return Err(JErr::new(ERR_OVERFLOW));
+        }
+        let mut i = 0usize;
+        while i < fun.nparams as usize && i < 4 {
+            let v = Self::arg(args, i);
+            env_declare(env, fun.params[i], v);
+            i += 1;
+        }
+        let save_env = self.env;
+        self.env = env;
+        self.depth += 1;
+        let flow = self.exec(fun.body);
+        self.depth = self.depth.saturating_sub(1);
+        self.env = save_env;
+        match flow? {
+            Flow::Return(v) => Ok(v),
+            _ => Ok(Value::Undefined),
+        }
+    }
+
+    fn call_native(&mut self, id: u8, args: &[Value]) -> Result<Value, JErr> {
+        let a0 = Self::arg(args, 0);
+        let a1 = Self::arg(args, 1);
+        match id {
+            N_CONSOLE_LOG => {
+                self.log(0, args);
+                Ok(Value::Undefined)
+            }
+            N_CONSOLE_WARN => {
+                self.log(1, args);
+                Ok(Value::Undefined)
+            }
+            N_CONSOLE_ERROR => {
+                self.log(2, args);
+                Ok(Value::Undefined)
+            }
+            N_MATH_ABS => Ok(Value::Num(fabs(a0.to_num()))),
+            N_MATH_FLOOR => Ok(Value::Num(floor(a0.to_num()))),
+            N_MATH_CEIL => Ok(Value::Num(ceil(a0.to_num()))),
+            N_MATH_ROUND => Ok(Value::Num(round(a0.to_num()))),
+            N_MATH_RANDOM => {
+                self.rand_state = self.rand_state.wrapping_mul(1664525).wrapping_add(1013904223);
+                let v = (self.rand_state >> 8) as f64 / ((1u32 << 24) as f64);
+                Ok(Value::Num(v))
+            }
+            N_MATH_MIN => {
+                let mut v = f64::INFINITY;
+                for &x in args.iter() {
+                    if !matches!(x, Value::Undefined) {
+                        v = v.min(x.to_num());
+                    }
+                }
+                Ok(Value::Num(v))
+            }
+            N_MATH_MAX => {
+                let mut v = f64::NEG_INFINITY;
+                for &x in args.iter() {
+                    if !matches!(x, Value::Undefined) {
+                        v = v.max(x.to_num());
+                    }
+                }
+                Ok(Value::Num(v))
+            }
+            N_MATH_POW => Ok(Value::Num(pow(a0.to_num(), a1.to_num()))),
+            N_MATH_SQRT => Ok(Value::Num(sqrt(a0.to_num()))),
+            N_PARSE_INT => {
+                let s = self.to_str(a0);
+                let radix = a1.to_num();
+                let (v, _) = value::parse_int_prefix(s.bytes(), if radix.is_finite() { radix as i32 } else { 0 });
+                Ok(Value::Num(v))
+            }
+            N_PARSE_FLOAT => {
+                let s = self.to_str(a0);
+                let (v, _) = value::parse_float_prefix(s.bytes());
+                Ok(Value::Num(v))
+            }
+            N_ISNAN => Ok(Value::Bool(a0.to_num().is_nan())),
+            N_STRING => Ok(Value::Str(self.to_str(a0))),
+            N_STRING_FROM_CHAR => {
+                let mut buf = [0u8; 8];
+                let mut n = 0usize;
+                let cp = a0.to_num() as u32;
+                if cp < 0x80 {
+                    buf[0] = cp as u8;
+                    n = 1;
+                }
+                Ok(Value::Str(value::arena_alloc(&buf[..n])))
+            }
+            N_NUMBER => Ok(Value::Num(a0.to_num())),
+            N_NUMBER_ISNAN => Ok(Value::Bool(match a0 {
+                Value::Num(n) => n.is_nan(),
+                _ => false,
+            })),
+            N_BOOLEAN => Ok(Value::Bool(a0.truthy())),
+            N_JSON_STRINGIFY => {
+                let s = value::json_stringify(a0);
+                Ok(Value::Str(s))
+            }
+            N_JSON_PARSE => {
+                let s = self.to_str(a0);
+                match value::json_parse(s) {
+                    Some(v) => Ok(v),
+                    None => Err(JErr::new(ERR_SYNTAX)),
+                }
+            }
+            N_DOC_WRITE => {
+                let s = self.to_str(a0);
+                self.io.write(s.bytes());
+                Ok(Value::Undefined)
+            }
+            N_ARRAY_ISARRAY => Ok(Value::Bool(matches!(a0, Value::Obj(o) if value::obj_kind(o) == value::OBJ_ARRAY))),
+            _ => Err(JErr::new(ERR_UNSUPPORTED)),
+        }
+    }
+
+    fn log(&mut self, level: u8, args: &[Value]) {
+        let mut buf = [0u8; 512];
+        let mut n = 0usize;
+        for (i, &v) in args.iter().enumerate() {
+            if i > 0 && n < buf.len() {
+                buf[n] = b' ';
+                n += 1;
+            }
+            let s = self.to_str(v);
+            let b = s.bytes();
+            let k = b.len().min(buf.len() - n);
+            buf[n..n + k].copy_from_slice(&b[..k]);
+            n += k;
+        }
+        self.io.log(level, &buf[..n]);
+    }
+
+    // -- conversions --------------------------------------------------------
+
+    pub fn to_str(&mut self, v: Value) -> JStr {
+        match v {
+            Value::Undefined => value::arena_str("undefined"),
+            Value::Null => value::arena_str("null"),
+            Value::Bool(b) => value::arena_str(if b { "true" } else { "false" }),
+            Value::Num(n) => num_to_jstr(n),
+            Value::Str(s) => s,
+            Value::Func(_) => value::arena_str("function () { [native or script code] }"),
+            Value::Obj(o) => {
+                if value::obj_kind(o) == value::OBJ_ARRAY {
+                    let mut buf = [0u8; 512];
+                    let mut n = 0usize;
+                    let len = value::arr_len(o);
+                    let mut i = 0usize;
+                    while i < len && n < buf.len() {
+                        if i > 0 {
+                            buf[n] = b',';
+                            n += 1;
+                        }
+                        let e = value::arr_get(o, i);
+                        let s = self.to_str(e);
+                        let b = s.bytes();
+                        let k = b.len().min(buf.len() - n);
+                        buf[n..n + k].copy_from_slice(&b[..k]);
+                        n += k;
+                        i += 1;
+                    }
+                    value::arena_alloc(&buf[..n])
+                } else {
+                    value::arena_str("[object Object]")
+                }
+            }
+        }
+    }
+
+    // -- string / array methods --------------------------------------------
+
+    fn call_method(&mut self, recv: Value, name: JStr, args: &[Value; 8]) -> Result<Value, JErr> {
+        let a0 = Self::arg(args, 0);
+        let a1 = Self::arg(args, 1);
+        match recv {
+            Value::Str(s) => self.string_method(s, name, a0, a1, args),
+            Value::Obj(o) if value::obj_kind(o) == value::OBJ_ARRAY => {
+                self.array_method(o, name, a0, a1, args)
+            }
+            Value::Num(n) => {
+                if name.eq_ascii(b"toString") {
+                    Ok(Value::Str(num_to_jstr(n)))
+                } else if name.eq_ascii(b"toFixed") {
+                    let d = a0.to_num();
+                    let digits = if d.is_finite() { (d as i32).clamp(0, 8) as u32 } else { 0 };
+                    let mut buf = [0u8; 40];
+                    let k = value::fmt_num(n, &mut buf);
+                    let _ = digits;
+                    Ok(Value::Str(value::arena_alloc(&buf[..k])))
+                } else {
+                    Err(JErr::new(ERR_TYPE))
+                }
+            }
+            Value::Obj(o) => {
+                // Builtin namespaces (Math/console/JSON/document) resolve their
+                // members through `obj_member`, which yields a native function.
+                if value::obj_kind(o) != value::OBJ_PLAIN {
+                    let f = self.obj_member(o, name);
+                    if let Value::Func(_) = f {
+                        return self.call_value(f, *args);
+                    }
+                }
+                // Generic object methods.
+                if name.eq_ascii(b"hasOwnProperty") && !matches!(a0, Value::Undefined) {
+                    if let Value::Str(k) = a0 {
+                        let v = value::prop_get(o, k);
+                        return Ok(Value::Bool(!matches!(v, Value::Undefined)));
+                    }
+                }
+                // Plain objects can hold functions (`{ get: function() {} }`).
+                let p = value::prop_get(o, name);
+                if let Value::Func(_) = p {
+                    let save_this = self.this;
+                    self.this = Value::Obj(o);
+                    let r = self.call_value(p, *args);
+                    self.this = save_this;
+                    return r;
+                }
+                Err(JErr::new(ERR_TYPE))
+            }
+            _ => Err(JErr::new(ERR_TYPE)),
+        }
+    }
+
+    fn string_method(
+        &mut self,
+        s: JStr,
+        name: JStr,
+        a0: Value,
+        a1: Value,
+        args: &[Value; 8],
+    ) -> Result<Value, JErr> {
+        let b = s.bytes();
+        let n = b.len();
+        let nm = name.bytes();
+        match nm {
+            b"charAt" => {
+                let i = a0.to_num();
+                let idx = if i.is_finite() && i >= 0.0 { i as usize } else { 0 };
+                if idx < n {
+                    Ok(Value::Str(value::arena_alloc(&b[idx..idx + 1])))
+                } else {
+                    Ok(Value::Str(JStr::EMPTY))
+                }
+            }
+            b"charCodeAt" => {
+                let i = a0.to_num();
+                let idx = if i.is_finite() && i >= 0.0 { i as usize } else { 0 };
+                if idx < n {
+                    Ok(Value::Num(b[idx] as f64))
+                } else {
+                    Ok(Value::Num(f64::NAN))
+                }
+            }
+            b"slice" | b"substring" => {
+                let mut start = a0.to_num();
+                let mut end = a1.to_num();
+                if !start.is_finite() {
+                    start = 0.0;
+                }
+                if !end.is_finite() {
+                    end = n as f64;
+                }
+                if nm == b"slice" && start < 0.0 {
+                    start = (n as f64 + start).max(0.0);
+                }
+                if nm == b"slice" && end < 0.0 {
+                    end = (n as f64 + end).max(0.0);
+                }
+                let mut i = start.max(0.0) as usize;
+                let mut j = end.max(0.0) as usize;
+                if nm == b"substring" && i > j {
+                    core::mem::swap(&mut i, &mut j);
+                }
+                let i = i.min(n);
+                let j = j.min(n);
+                if j <= i {
+                    return Ok(Value::Str(JStr::EMPTY));
+                }
+                Ok(Value::Str(value::arena_alloc(&b[i..j])))
+            }
+            b"indexOf" => {
+                let needle = self.to_str(a0);
+                let nb = needle.bytes();
+                if nb.is_empty() {
+                    return Ok(Value::Num(0.0));
+                }
+                let mut i = 0usize;
+                while i + nb.len() <= n {
+                    if &b[i..i + nb.len()] == nb {
+                        return Ok(Value::Num(i as f64));
+                    }
+                    i += 1;
+                }
+                Ok(Value::Num(-1.0))
+            }
+            b"lastIndexOf" => {
+                let needle = self.to_str(a0);
+                let nb = needle.bytes();
+                if nb.is_empty() || nb.len() > n {
+                    return Ok(Value::Num(-1.0));
+                }
+                let mut i = n - nb.len();
+                loop {
+                    if &b[i..i + nb.len()] == nb {
+                        return Ok(Value::Num(i as f64));
+                    }
+                    if i == 0 {
+                        break;
+                    }
+                    i -= 1;
+                }
+                Ok(Value::Num(-1.0))
+            }
+            b"toUpperCase" => Ok(Value::Str(upper(b))),
+            b"toLowerCase" => Ok(Value::Str(lower(b))),
+            b"trim" => {
+                let mut i = 0usize;
+                let mut j = n;
+                while i < j && value::is_js_ws(b[i]) {
+                    i += 1;
+                }
+                while j > i && value::is_js_ws(b[j - 1]) {
+                    j -= 1;
+                }
+                Ok(Value::Str(value::arena_alloc(&b[i..j])))
+            }
+            b"includes" => {
+                let needle = self.to_str(a0);
+                Ok(Value::Bool(find_bytes(b, needle.bytes()).is_some()))
+            }
+            b"startsWith" => {
+                let needle = self.to_str(a0);
+                let nb = needle.bytes();
+                Ok(Value::Bool(nb.len() <= n && &b[..nb.len()] == nb))
+            }
+            b"endsWith" => {
+                let needle = self.to_str(a0);
+                let nb = needle.bytes();
+                Ok(Value::Bool(nb.len() <= n && &b[n - nb.len()..] == nb))
+            }
+            b"split" => {
+                let sep = self.to_str(a0);
+                let sb = sep.bytes();
+                let o = value::arr_new();
+                if sb.is_empty() {
+                    let mut i = 0usize;
+                    while i < n {
+                        value::arr_push(o, Value::Str(value::arena_alloc(&b[i..i + 1])));
+                        i += 1;
+                    }
+                    return Ok(Value::Obj(o));
+                }
+                let mut start = 0usize;
+                let mut i = 0usize;
+                while i + sb.len() <= n {
+                    if &b[i..i + sb.len()] == sb {
+                        value::arr_push(o, Value::Str(value::arena_alloc(&b[start..i])));
+                        i += sb.len();
+                        start = i;
+                    } else {
+                        i += 1;
+                    }
+                }
+                value::arr_push(o, Value::Str(value::arena_alloc(&b[start..])));
+                Ok(Value::Obj(o))
+            }
+            b"replace" => {
+                let pat = self.to_str(a0);
+                let rep = self.to_str(a1);
+                let pb = pat.bytes();
+                match find_bytes(b, pb) {
+                    Some(i) => {
+                        let before = value::arena_alloc(&b[..i]);
+                        let after = value::arena_alloc(&b[i + pb.len()..]);
+                        let mid = jstr_concat(before, rep);
+                        Ok(Value::Str(jstr_concat(mid, after)))
+                    }
+                    None => Ok(Value::Str(s)),
+                }
+            }
+            b"concat" => {
+                let mut acc = s;
+                for &x in args.iter() {
+                    if !matches!(x, Value::Undefined) {
+                        let t = self.to_str(x);
+                        acc = jstr_concat(acc, t);
+                    }
+                }
+                Ok(Value::Str(acc))
+            }
+            b"toString" => Ok(Value::Str(s)),
+            _ => Err(JErr::new(ERR_TYPE)),
+        }
+    }
+
+    fn array_method(
+        &mut self,
+        o: u16,
+        name: JStr,
+        a0: Value,
+        a1: Value,
+        args: &[Value; 8],
+    ) -> Result<Value, JErr> {
+        let len = value::arr_len(o);
+        let nm = name.bytes();
+        match nm {
+            b"push" => {
+                for &x in args.iter() {
+                    if !matches!(x, Value::Undefined) {
+                        value::arr_push(o, x);
+                    }
+                }
+                Ok(Value::Num(value::arr_len(o) as f64))
+            }
+            b"pop" => Ok(value::arr_pop(o)),
+            b"shift" => {
+                if len == 0 {
+                    return Ok(Value::Undefined);
+                }
+                let first = value::arr_get(o, 0);
+                let mut i = 1usize;
+                let mut vals = [Value::Undefined; 64];
+                let mut n = 0usize;
+                while i < len && n < vals.len() {
+                    vals[n] = value::arr_get(o, i);
+                    n += 1;
+                    i += 1;
+                }
+                value::arr_truncate(o, 0);
+                let mut k = 0usize;
+                while k < n {
+                    value::arr_push(o, vals[k]);
+                    k += 1;
+                }
+                Ok(first)
+            }
+            b"join" => {
+                let sep = if matches!(a0, Value::Undefined) {
+                    value::arena_str(",")
+                } else {
+                    self.to_str(a0)
+                };
+                let sb = sep.bytes();
+                let mut buf = [0u8; 1024];
+                let mut n = 0usize;
+                let mut i = 0usize;
+                while i < len {
+                    if i > 0 {
+                        let k = sb.len().min(buf.len() - n);
+                        buf[n..n + k].copy_from_slice(&sb[..k]);
+                        n += k;
+                    }
+                    let s = self.to_str(value::arr_get(o, i));
+                    let b = s.bytes();
+                    let k = b.len().min(buf.len() - n);
+                    buf[n..n + k].copy_from_slice(&b[..k]);
+                    n += k;
+                    i += 1;
+                    if n >= buf.len() {
+                        break;
+                    }
+                }
+                Ok(Value::Str(value::arena_alloc(&buf[..n])))
+            }
+            b"indexOf" => {
+                let want = a0;
+                let mut i = 0usize;
+                while i < len {
+                    let v = value::arr_get(o, i);
+                    if self.strict_eq(v, want) {
+                        return Ok(Value::Num(i as f64));
+                    }
+                    i += 1;
+                }
+                Ok(Value::Num(-1.0))
+            }
+            b"map" | b"filter" | b"forEach" => {
+                let cb = a0;
+                let out = if nm == b"map" || nm == b"filter" {
+                    value::arr_new()
+                } else {
+                    NIL16
+                };
+                let mut i = 0usize;
+                while i < len {
+                    let v = value::arr_get(o, i);
+                    let mut cargs = [Value::Undefined; 8];
+                    cargs[0] = v;
+                    cargs[1] = Value::Num(i as f64);
+                    cargs[2] = Value::Obj(o);
+                    let r = self.call_value(cb, cargs)?;
+                    if nm == b"map" {
+                        value::arr_push(out, r);
+                    } else if nm == b"filter" {
+                        if r.truthy() {
+                            value::arr_push(out, v);
+                        }
+                    }
+                    i += 1;
+                }
+                if nm == b"forEach" {
+                    Ok(Value::Undefined)
+                } else {
+                    Ok(Value::Obj(out))
+                }
+            }
+            b"slice" => {
+                let mut start = a0.to_num();
+                let mut end = a1.to_num();
+                if !start.is_finite() {
+                    start = 0.0;
+                }
+                if !end.is_finite() {
+                    end = len as f64;
+                }
+                if start < 0.0 {
+                    start = (len as f64 + start).max(0.0);
+                }
+                if end < 0.0 {
+                    end = (len as f64 + end).max(0.0);
+                }
+                let i = (start as usize).min(len);
+                let j = (end as usize).min(len);
+                let out = value::arr_new();
+                let mut k = i;
+                while k < j {
+                    value::arr_push(out, value::arr_get(o, k));
+                    k += 1;
+                }
+                Ok(Value::Obj(out))
+            }
+            b"concat" => {
+                let out = value::arr_new();
+                let mut i = 0usize;
+                while i < len {
+                    value::arr_push(out, value::arr_get(o, i));
+                    i += 1;
+                }
+                for &x in args.iter() {
+                    match x {
+                        Value::Undefined => {}
+                        Value::Obj(a) if value::obj_kind(a) == value::OBJ_ARRAY => {
+                            let al = value::arr_len(a);
+                            let mut k = 0usize;
+                            while k < al {
+                                value::arr_push(out, value::arr_get(a, k));
+                                k += 1;
+                            }
+                        }
+                        other => value::arr_push(out, other),
+                    }
+                }
+                Ok(Value::Obj(out))
+            }
+            b"includes" => {
+                let mut i = 0usize;
+                while i < len {
+                    if self.strict_eq(value::arr_get(o, i), a0) {
+                        return Ok(Value::Bool(true));
+                    }
+                    i += 1;
+                }
+                Ok(Value::Bool(false))
+            }
+            b"reverse" => {
+                let mut vals = [Value::Undefined; 64];
+                let n = len.min(vals.len());
+                let mut i = 0usize;
+                while i < n {
+                    vals[i] = value::arr_get(o, i);
+                    i += 1;
+                }
+                value::arr_truncate(o, 0);
+                let mut k = n;
+                while k > 0 {
+                    value::arr_push(o, vals[k - 1]);
+                    k -= 1;
+                }
+                Ok(Value::Obj(o))
+            }
+            b"toString" => self.call_method(Value::Obj(o), value::arena_str("join"), args),
+            _ => Err(JErr::new(ERR_TYPE)),
+        }
+    }
+
+    // -- public helpers -----------------------------------------------------
+
+    pub fn aborted(&self) -> bool {
+        false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Numeric helpers (core only; no libm)
+// ---------------------------------------------------------------------------
+
+pub fn fabs(x: f64) -> f64 {
+    if x < 0.0 {
+        -x
+    } else if x.is_nan() {
+        x
+    } else {
+        x
+    }
+}
+
+pub fn floor(x: f64) -> f64 {
+    if !x.is_finite() || x == 0.0 {
+        return x;
+    }
+    let t = x as i64 as f64;
+    if t > x {
+        t - 1.0
+    } else {
+        t
+    }
+}
+
+pub fn ceil(x: f64) -> f64 {
+    if !x.is_finite() || x == 0.0 {
+        return x;
+    }
+    let t = x as i64 as f64;
+    if t < x {
+        t + 1.0
+    } else {
+        t
+    }
+}
+
+pub fn round(x: f64) -> f64 {
+    floor(x + 0.5)
+}
+
+pub fn sqrt(x: f64) -> f64 {
+    if x < 0.0 {
+        return f64::NAN;
+    }
+    if x == 0.0 || !x.is_finite() {
+        return x;
+    }
+    let mut g = x;
+    let mut i = 0;
+    while i < 40 {
+        let next = 0.5 * (g + x / g);
+        if fabs(next - g) < 1e-12 {
+            return next;
+        }
+        g = next;
+        i += 1;
+    }
+    g
+}
+
+pub fn pow(base: f64, exp: f64) -> f64 {
+    if !exp.is_finite() {
+        return f64::NAN;
+    }
+    // Integer exponents are exact and cover the common page uses.
+    if exp == floor(exp) && fabs(exp) <= 64.0 {
+        let mut n = exp as i32;
+        let neg = n < 0;
+        if neg {
+            n = -n;
+        }
+        let mut v = 1.0f64;
+        let mut k = 0;
+        while k < n {
+            v *= base;
+            k += 1;
+        }
+        return if neg { 1.0 / v } else { v };
+    }
+    if base <= 0.0 {
+        return f64::NAN;
+    }
+    // General case: exp(exp * ln(base)).
+    let l = ln(base);
+    exp_val(exp * l)
+}
+
+fn ln(x: f64) -> f64 {
+    // ln(x) = k*ln2 + ln(m), m in [1,2).
+    let mut m = x;
+    let mut k = 0.0f64;
+    while m >= 2.0 {
+        m *= 0.5;
+        k += 1.0;
+    }
+    while m < 1.0 {
+        m *= 2.0;
+        k -= 1.0;
+    }
+    // atanh series: ln(m) = 2*(t + t^3/3 + t^5/5 + ...), t=(m-1)/(m+1).
+    let t = (m - 1.0) / (m + 1.0);
+    let t2 = t * t;
+    let mut term = t;
+    let mut sum = 0.0f64;
+    let mut d = 1.0f64;
+    let mut i = 0;
+    while i < 12 {
+        sum += term / d;
+        term *= t2;
+        d += 2.0;
+        i += 1;
+    }
+    k * 0.6931471805599453 + 2.0 * sum
+}
+
+fn exp_val(x: f64) -> f64 {
+    if x > 700.0 {
+        return f64::INFINITY;
+    }
+    if x < -700.0 {
+        return 0.0;
+    }
+    // Range reduction by ln2.
+    let n = round(x / 0.6931471805599453);
+    let r = x - n * 0.6931471805599453;
+    let mut term = 1.0f64;
+    let mut sum = 1.0f64;
+    let mut i = 1;
+    while i < 18 {
+        term *= r / i as f64;
+        sum += term;
+        i += 1;
+    }
+    // Multiply by 2^n.
+    let mut v = sum;
+    let ni = n as i32;
+    if ni >= 0 {
+        let mut k = 0;
+        while k < ni {
+            v *= 2.0;
+            k += 1;
+        }
+    } else {
+        let mut k = 0;
+        while k < -ni {
+            v *= 0.5;
+            k += 1;
+        }
+    }
+    v
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+fn parse_index(b: &[u8]) -> Option<usize> {
+    if b.is_empty() || b.len() > 6 {
+        return None;
+    }
+    let mut v = 0usize;
+    for &c in b {
+        if !c.is_ascii_digit() {
+            return None;
+        }
+        v = v * 10 + (c - b'0') as usize;
+    }
+    Some(v)
+}
+
+fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    if needle.len() > hay.len() {
+        return None;
+    }
+    let mut i = 0usize;
+    while i + needle.len() <= hay.len() {
+        if &hay[i..i + needle.len()] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn lower(b: &[u8]) -> JStr {
+    let mut tmp = [0u8; 512];
+    let n = b.len().min(tmp.len());
+    let mut i = 0usize;
+    while i < n {
+        let c = b[i];
+        tmp[i] = if c.is_ascii_uppercase() { c + 32 } else { c };
+        i += 1;
+    }
+    value::arena_alloc(&tmp[..n])
+}
+
+fn upper(b: &[u8]) -> JStr {
+    let mut tmp = [0u8; 512];
+    let n = b.len().min(tmp.len());
+    let mut i = 0usize;
+    while i < n {
+        let c = b[i];
+        tmp[i] = if c.is_ascii_lowercase() { c - 32 } else { c };
+        i += 1;
+    }
+    value::arena_alloc(&tmp[..n])
+}
+
+fn assign_to_binary(a: u8) -> u8 {
+    match a {
+        parse::A_ADD => parse::OP_ADD,
+        parse::A_SUB => parse::OP_SUB,
+        parse::A_MUL => parse::OP_MUL,
+        parse::A_DIV => parse::OP_DIV,
+        parse::A_MOD => parse::OP_MOD,
+        _ => parse::OP_ADD,
+    }
+}
+
+fn _unused(_v: &[Value; 8], _s: &Stmt, _e: &Expr) {}
