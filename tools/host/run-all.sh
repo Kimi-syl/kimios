@@ -147,6 +147,15 @@ if [ -f "$HERE/harness_viewport.c" ]; then
         "$HERE/pages/viewport_fixed.html" || fail=1
 fi
 
+# Font family classification: the sheet's `font-family` collapses to the one
+# of the three bitmap atlases (serif, sans, monospace) and inherits.
+if [ -f "$HERE/harness_fontkind.c" ]; then
+    $CC -o "$HOME/harness-out/fontkind" "$HERE/harness_fontkind.c" "$FS" "$STUB" "$LIB" \
+        -lpthread -lm -static || { echo "LINK FAILED: fontkind"; fail=1; }
+    echo "--- fontkind"
+    qemu-aarch64-static "$HOME/harness-out/fontkind" "$ROOT" || fail=1
+fi
+
 # Parallel async fetch slots: slot 0 stays compatible with the legacy entry
 # points, and two overlapping downloads keep independent progress words.
 if [ -f "$HERE/harness_fetch_slots.c" ]; then

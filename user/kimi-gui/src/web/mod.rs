@@ -774,6 +774,11 @@ pub struct Style {
     pub bg_alpha: u8,
     pub font_size: i16,
     pub line_height: i16,
+    /// Font family classification for the painter: 0 = the default serif UI
+    /// atlas, 1 = sans-serif, 2 = monospace. There is one bitmap atlas per
+    /// class, so the cascade only records the class of the first usable
+    /// `font-family` candidate; a kind with no atlas falls back to 0.
+    pub font_kind: u8,
     pub bold: bool,
     pub italic: bool,
     pub underline: bool,
@@ -949,6 +954,7 @@ impl Style {
         bg_alpha: 0,
         font_size: 16,
         line_height: 0,
+        font_kind: 0,
         bold: false,
         italic: false,
         underline: false,
@@ -1225,6 +1231,10 @@ pub enum Prop {
     /// `vertical-align` keyword -> `Style.valign_kw`; lengths and
     /// `sub`/`super` still use `Style.valign`.
     VAlignKw,
+    /// `font-family`: the family class for the painter (`0` serif, `1` sans,
+    /// `2` monospace). A value is `Val::Kw(class)`; unknown families resolve
+    /// to `0` after walking every comma-separated candidate.
+    FontFamily,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

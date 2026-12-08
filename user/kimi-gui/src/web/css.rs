@@ -77,7 +77,7 @@ fn set_rem_base(px: i32) {
 /// in the enum, so adding a variant after it must move this constant's anchor
 /// too — the `const _` check below fails the build if `ALL_PROPS` then names a
 /// property with no cascade slot.
-const NPROPS: usize = Prop::VAlignKw as usize + 1;
+const NPROPS: usize = Prop::FontFamily as usize + 1;
 
 /// Every property the cascade can carry must have a slot above.
 const _: () = assert!(ALL_PROPS.len() <= NPROPS);
@@ -1438,6 +1438,7 @@ pub fn default_style(tag: Tag, parent: Style) -> Style {
     // Inheritable properties. UA rules for the tag may override them below.
     s.bold = parent.bold;
     s.italic = parent.italic;
+    s.font_kind = parent.font_kind;
     s.underline = parent.underline;
     s.align = parent.align;
     s.white = parent.white;
@@ -2579,6 +2580,7 @@ pub extern "C" fn kimi_test_style_word(idx: u32, field: u32) -> i32 {
         15 => s.font_size as i32,
         16 => s.grid_col_span as i32,
         17 => s.grid_col_start as i32,
+        18 => s.font_kind as i32,
         _ => 0x7fff_ffff,
     }
 }
@@ -3126,13 +3128,15 @@ impl Cascade {
     }
 }
 
-const ALL_PROPS: [Prop; 73] = [
+const ALL_PROPS: [Prop; 74] = [
     Prop::Unknown,
     Prop::Color,
     Prop::BgColor,
     Prop::FontSize,
     Prop::FontWeight,
     Prop::FontStyle,
+    // Font family class, inherited like the other typographic longhands.
+    Prop::FontFamily,
     Prop::TextDecoration,
     Prop::TextAlign,
     Prop::Display,
@@ -3219,7 +3223,7 @@ const ALL_PROPS: [Prop; 73] = [
 
 // Order in which winning declarations are applied. Flex factors and generated
 // content apply last; `content` only ever fires for `::before`/`::after` rules.
-const APPLY_ORDER: [Prop; 69] = [
+const APPLY_ORDER: [Prop; 70] = [
     Prop::Display,
     // `flex-direction` and `justify-content` apply after `display` so a
     // `display: flex; flex-direction: column` pair ends with `flex = 2`.
@@ -3230,6 +3234,7 @@ const APPLY_ORDER: [Prop; 69] = [
     Prop::FontSize,
     Prop::FontWeight,
     Prop::FontStyle,
+    Prop::FontFamily,
     Prop::TextDecoration,
     Prop::TextAlign,
     Prop::WhiteSpace,
@@ -3398,6 +3403,13 @@ fn apply_val(dom: Option<&Dom>, s: &mut Style, prop: Prop, val: Val, base_fs: i1
                     s.italic = false;
                 }
             }
+            _ => {}
+        },
+        Prop::FontFamily => match val {
+            // Only the three atlases exist; anything else (including a
+            // `Val::None` clear) goes back to the default serif class.
+            Val::Kw(k) => s.font_kind = if k <= 2 { k as u8 } else { 0 },
+            Val::None => s.font_kind = 0,
             _ => {}
         },
         Prop::TextDecoration => match val {
@@ -6218,6 +6230,7 @@ fn copy_prop(dst: &mut Style, p: Prop, src: &Style) {
         Prop::FontSize => dst.font_size = src.font_size,
         Prop::FontWeight => dst.bold = src.bold,
         Prop::FontStyle => dst.italic = src.italic,
+        Prop::FontFamily => dst.font_kind = src.font_kind,
         Prop::TextDecoration => dst.underline = src.underline,
         Prop::TextAlign => dst.align = src.align,
         Prop::Display => dst.display = src.display,
@@ -6741,6 +6754,11 @@ fn parse_declaration(
         Prop::FontStyle => {
             if let Some(v) = parse_font_style(value) {
                 c.offer(Prop::FontStyle, v, spec, order);
+            }
+        }
+        Prop::FontFamily => {
+            if let Some(v) = parse_font_family(value) {
+                c.offer(Prop::FontFamily, v, spec, order);
             }
         }
         Prop::TextDecoration => {
@@ -7949,8 +7967,11 @@ fn parse_font_shorthand(value: &[u8], spec: u16, order: u16, c: &mut Cascade) {
     c.offer(Prop::FontWeight, Val::Kw(KW_NORMAL), spec, order);
     c.offer(Prop::FontStyle, Val::Kw(KW_NORMAL), spec, order);
     c.offer(Prop::LineHeight, Val::None, spec, order);
+    // `font` also resets the family to its initial value (the default atlas).
+    c.offer(Prop::FontFamily, Val::Kw(0), spec, order);
     let mut i = 0usize;
     let mut size_seen = false;
+    let mut fam_at: Option<usize> = None;
     while let Some((s, e, next)) = next_token(value, i) {
         i = next;
         let tok = &value[s..e];
@@ -7976,6 +7997,7 @@ fn parse_font_shorthand(value: &[u8], spec: u16, order: u16, c: &mut Cascade) {
             if let Some(v) = parse_font_size(a) {
                 c.offer(Prop::FontSize, v, spec, order);
                 size_seen = true;
+                fam_at = Some(next);
             }
             if let Some(v) = parse_line_height(b) {
                 c.offer(Prop::LineHeight, v, spec, order);
@@ -7986,9 +8008,173 @@ fn parse_font_shorthand(value: &[u8], spec: u16, order: u16, c: &mut Cascade) {
             if let Some(v) = parse_font_size(tok) {
                 c.offer(Prop::FontSize, v, spec, order);
                 size_seen = true;
+                fam_at = Some(next);
             }
+        } else if fam_at.is_none() {
+            // The token after the size (and after an optional line-height)
+            // starts the family list.
+            fam_at = Some(s);
         }
     }
+    // `font: ... <family list>`: classify from the first usable candidate.
+    if let Some(at) = fam_at {
+        let fam = &value[at..];
+        if !trim_bytes(fam).is_empty() {
+            c.offer(Prop::FontFamily, Val::Kw(classify_family_list(fam)), spec, order);
+        }
+    }
+}
+
+/// `font-family` -> `Val::Kw(class)` where class is 0 serif, 1 sans-serif,
+/// 2 monospace. Candidates are tried left to right and an unknown family
+/// (a web font that cannot be loaded) is skipped, so
+/// `"Custom Web Font", sans-serif` still ends at sans-serif.
+fn parse_font_family(value: &[u8]) -> Option<Val> {
+    let t = trim_bytes(value);
+    if t.is_empty() {
+        return None;
+    }
+    if t.eq_ignore_ascii_case(b"inherit") {
+        return Some(Val::Kw(KW_INHERIT));
+    }
+    if t.eq_ignore_ascii_case(b"initial") || t.eq_ignore_ascii_case(b"unset") {
+        return Some(Val::None);
+    }
+    Some(Val::Kw(classify_family_list(t)))
+}
+
+/// Classify a comma-separated family list; 0 (the default serif atlas) when
+/// no candidate is recognised.
+fn classify_family_list(list: &[u8]) -> u8 {
+    let mut i = 0usize;
+    while i <= list.len() {
+        let start = i;
+        let mut quote = 0u8;
+        while i < list.len() {
+            let b = list[i];
+            if quote != 0 {
+                if b == quote {
+                    quote = 0;
+                }
+            } else if b == b'"' || b == b'\'' {
+                quote = b;
+            } else if b == b',' {
+                break;
+            }
+            i += 1;
+        }
+        let name = trim_bytes(&list[start..i]);
+        if !name.is_empty() {
+            if let Some(kind) = classify_family(name) {
+                return kind;
+            }
+        }
+        if i >= list.len() {
+            break;
+        }
+        i += 1;
+    }
+    0
+}
+
+/// Classify one family name: quotes are ignored and the match is ASCII
+/// case-insensitive. Generic keywords (`sans-serif`, `monospace`, `serif`,
+/// `system-ui`, `ui-*`) and the common bitmap-era families are known.
+fn classify_family(name: &[u8]) -> Option<u8> {
+    let mut buf = [0u8; 64];
+    let mut n = 0usize;
+    let mut k = 0usize;
+    while k < name.len() && n < buf.len() {
+        let b = name[k];
+        k += 1;
+        if b == b'"' || b == b'\'' {
+            continue;
+        }
+        buf[n] = if b.is_ascii_uppercase() { b + 32 } else { b };
+        n += 1;
+    }
+    let s = &buf[..n];
+    // Generic families first: `sans-serif` also contains `serif`, so the
+    // specific checks have to run before the generic serif test.
+    if substring(s, b"mono") {
+        return Some(2);
+    }
+    if substring(s, b"sans") {
+        return Some(1);
+    }
+    if substring(s, b"serif") {
+        return Some(0);
+    }
+    const MONO: &[&[u8]] = &[
+        b"courier",
+        b"consolas",
+        b"menlo",
+        b"monaco",
+        b"sfmono-regular",
+        b"lucida console",
+    ];
+    const SANS: &[&[u8]] = &[
+        b"verdana",
+        b"arial",
+        b"helvetica",
+        b"tahoma",
+        b"trebuchet",
+        b"segoe ui",
+        b"system-ui",
+        b"-apple-system",
+        b"roboto",
+        b"liberation sans",
+        b"dejavu sans",
+    ];
+    const SERIF: &[&[u8]] = &[
+        b"times",
+        b"georgia",
+        b"garamond",
+        b"palatino",
+        b"cambria",
+    ];
+    let mut i = 0usize;
+    while i < MONO.len() {
+        if substring(s, MONO[i]) {
+            return Some(2);
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < SANS.len() {
+        if substring(s, SANS[i]) {
+            return Some(1);
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < SERIF.len() {
+        if substring(s, SERIF[i]) {
+            return Some(0);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// ASCII substring search (`needle` must be non-empty).
+fn substring(hay: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || hay.len() < needle.len() {
+        return false;
+    }
+    let last = hay.len() - needle.len();
+    let mut i = 0usize;
+    while i <= last {
+        let mut j = 0usize;
+        while j < needle.len() && hay[i + j] == needle[j] {
+            j += 1;
+        }
+        if j == needle.len() {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -8008,6 +8194,8 @@ fn prop_for_name(name: &[u8]) -> Prop {
         Prop::FontWeight
     } else if name.eq_ignore_ascii_case(b"font-style") {
         Prop::FontStyle
+    } else if name.eq_ignore_ascii_case(b"font-family") {
+        Prop::FontFamily
     } else if name.eq_ignore_ascii_case(b"text-decoration")
         || name.eq_ignore_ascii_case(b"text-decoration-line")
     {
@@ -8239,7 +8427,6 @@ fn prop_for_name(name: &[u8]) -> Prop {
 fn ignored_prop(name: &[u8]) -> bool {
     const NAMES: &[&[u8]] = &[
         b"content",
-        b"font-family",
         b"font-display",
         b"font-feature-settings",
         b"font-variation-settings",

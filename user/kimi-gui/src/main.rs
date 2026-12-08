@@ -840,6 +840,7 @@ fn gui_run() -> ! {
     oauthflow::init();
     // Japanese Hub names need the bundled CJK fallback atlas.
     let _ = font_store::init_cjk();
+    let _ = font_store::init_families();
     // One-shot atlas report: tells a bad bundled atlas (missing/box glyphs) apart
     // from a bad draw path on a device, where there is no debugger.
     font_store::diag(

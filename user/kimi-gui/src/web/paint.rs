@@ -229,7 +229,7 @@ pub fn draw(
     }
     let ox = content.x as i64;
     let oy = content.y as i64 - scroll_y as i64;
-    let font = crate::theme::ui_font();
+    let font = crate::font_store::page_font();
     // Paint order without re-layout: one bitmask pass classifies every
     // fragment (2 bits per fragment - "positioned" and "inside a fixed/sticky
     // subtree"), then the two paint passes walk it again. Phase 0 is the
@@ -580,6 +580,10 @@ pub fn draw(
                 if run.is_empty() && ell.is_empty() {
                     continue;
                 }
+                // A style that asks for monospace gets the monospace atlas;
+                // everything else shares the page face, so a run wraps at the
+                // column layout measured it at.
+                let font = family_font(st.font_kind);
                 draw_run(screen, x, y, run, size, st.color, font);
                 let mut vis_w = run_width(run, size);
                 if !ell.is_empty() {
@@ -1102,6 +1106,19 @@ fn fill_rect(
     }
 }
 
+/// The face for a style's `font-family` class.
+///
+/// Measurement stays on one face (`layout::char_px`), so a monospace run is
+/// painted in monospace but wrapped at the sans advance; the two differ by a
+/// fraction of a pixel per glyph at body sizes, which is cheaper than threading
+/// a face through the layout cache.
+fn family_font(kind: u8) -> &'static crate::font_data::Font {
+    match kind {
+        2 => crate::font_store::mono().unwrap_or_else(crate::font_store::page_font),
+        _ => crate::font_store::page_font(),
+    }
+}
+
 /// Trim `text` so it does not start a glyph at or beyond `max_x`.
 ///
 /// `font_text` has no clip argument, so horizontal clipping is done by handing
@@ -1413,7 +1430,7 @@ fn field_text(screen: &crate::draw::Screen, x: i64, y: i64, text: &str, px: i64,
     if text.is_empty() || px < 2 {
         return;
     }
-    screen.font_text(x, y, text, px, color, crate::theme::ui_font());
+    screen.font_text(x, y, text, px, color, crate::font_store::page_font());
 }
 
 
@@ -1507,7 +1524,7 @@ fn draw_field(
             if shown.is_empty() {
                 return;
             }
-            let half = crate::draw::Screen::font_width(shown, px, crate::theme::ui_font()) / 2;
+            let half = crate::draw::Screen::font_width(shown, px, crate::font_store::page_font()) / 2;
             let cx = x0 + w / 2;
             if cx - half >= clip[0] && cx + half <= clip[2] {
                 field_text(screen, cx - half, ty, shown, px, FIELD_TEXT);

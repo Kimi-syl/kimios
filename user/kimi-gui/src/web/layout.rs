@@ -435,7 +435,7 @@ impl FloatBox {
 /// arithmetic (`paint::text_px`) for list markers.
 pub fn char_px(ch: char, size: i32) -> i32 {
     let size = size.clamp(1, 512);
-    let font = crate::theme::ui_font();
+    let font = crate::font_store::page_font();
     let em = if font.em > 0 { font.em as i32 } else { 1 };
     if let Some(g) = font.glyph_for(ch as u32) {
         let adv = if ch == ' ' {
@@ -470,7 +470,7 @@ fn scale_advance(units: i32, size: i32, em: i32) -> i32 {
 /// Advance of one character in 1/64 px, mirroring `Screen::font_text`.
 fn adv_64(ch: char, size: i32) -> i64 {
     let size = size.clamp(1, 512) as i64;
-    let font = crate::theme::ui_font();
+    let font = crate::font_store::page_font();
     let em = if font.em > 0 { font.em as i64 } else { 1 };
     if let Some(g) = font.glyph_for(ch as u32) {
         let adv = if ch == ' ' {
