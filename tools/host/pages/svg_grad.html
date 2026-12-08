@@ -1,73 +1,14 @@
 <!DOCTYPE html>
-<html>
-<head>
-<meta charset="utf-8">
-<title>Gradient fixture</title>
+<html><head><meta charset="utf-8"><title>SVG gradient check</title>
 <style>
-  body { margin: 0; padding: 0; background: #ffffff; font-family: sans-serif; }
-  .bar {
-    height: 48px;
-    background-image: linear-gradient(to right, #1a237e 0%, #0277bd 60%, #26c6da 100%);
-    color: #ffffff;
-    padding: 14px 12px;
-    font-size: 15px;
-  }
-  .radial {
-    height: 90px;
-    background-image: radial-gradient(circle at 25% 50%, #ffeb3b 0%, #f4511e 55%, #000000 100%);
-  }
-  .repeat {
-    height: 40px;
-    background-image: repeating-linear-gradient(45deg, #00695c 0px, #00695c 8px, #b2dfdb 8px, #b2dfdb 16px);
-  }
-  .transparent-end {
-    height: 60px;
-    background-image: linear-gradient(to bottom, rgba(0, 128, 0, 1) 0%, rgba(0, 128, 0, 0) 100%);
-    background-color: #ffeeee;
-  }
-  .cover {
-    height: 80px;
-    background-image: url(static/images/icons/wikipedia-wordmark-en-25.svg);
-    background-size: cover;
-    background-position: 50% 50%;
-    background-repeat: no-repeat;
-    background-color: #eeeeee;
-  }
-  .icon-row { padding: 8px 10px; }
-  .icon {
-    display: inline-block;
-    width: 24px;
-    height: 24px;
-    background-color: #3366cc;
-    -webkit-mask-image: url(static/images/icons/menu.svg);
-    mask-image: url(static/images/icons/menu.svg);
-  }
-  p { margin: 6px 10px; font-size: 12px; }
-</style>
-</head>
+body { background:#fff; color:#000; font:14px sans-serif; margin:8px; }
+img { width:240px; height:140px; border:1px solid #ccc; }
+.cap { font-size:12px; color:#555; margin:2px 0 8px 0; }
+</style></head>
 <body>
-  <div class="bar">Gradient header bar</div>
-  <div class="radial"></div>
-  <div class="repeat"></div>
-  <div class="transparent-end">transparent end stop</div>
-  <div class="cover"></div>
-  <div class="icon-row"><span class="icon"></span> mask icon over flat colour</div>
-  <p>SVG paint servers below</p>
-  <svg xmlns="http://www.w3.org/2000/svg" width="120" height="90" viewBox="0 0 120 90">
-    <defs>
-      <linearGradient id="pet" x1="0" y1="0" x2="1" y2="0">
-        <stop offset="0" stop-color="#d32f2f"/>
-        <stop offset="1" stop-color="#ffa000"/>
-      </linearGradient>
-      <radialGradient id="ring">
-        <stop offset="0" stop-color="#00c853" stop-opacity="1"/>
-        <stop offset="1" stop-color="#00c853" stop-opacity="0"/>
-      </radialGradient>
-    </defs>
-    <path d="M10 20 C 40 -10, 90 50, 60 80 L 20 70 Z" fill="url(#pet)"/>
-    <circle cx="90" cy="45" r="26" fill="url(#ring)"/>
-    <rect x="8" y="62" width="40" height="16" fill="none" stroke="url(#pet)" stroke-width="5"/>
-    <rect x="60" y="66" width="30" height="14" fill="url(#nope)"/>
-  </svg>
-</body>
-</html>
+<h3>linear and radial gradients</h3>
+<img src="Pics/grad.svg" width="240" height="140" alt="">
+<p class="cap">userSpaceOnUse red-&gt;blue rect; objectBoundingBox green-&gt;brown
+rect; radial white-&gt;magenta on a path; stop-opacity 1-&gt;0 fading over a solid
+backdrop; a gradient on a stroke; and a gradient inherited through a group.</p>
+</body></html>
