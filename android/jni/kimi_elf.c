@@ -186,6 +186,12 @@ enum {
 #define K_SYS_IOCTL 29
 #define K_SYS_PRCTL 167
 #define K_SYS_MUNMAP 215
+// aarch64 has no select/poll/epoll_wait entry points at all: the legacy forms
+// do not exist in its table, and the only forms present (pselect6, ppoll,
+// epoll_pwait) are the ones the policy already allows. Nothing to trap.
+#define K_SYS_PSELECT6 72
+#define K_SYS_PPOLL 73
+#define K_SYS_EPOLL_PWAIT 22
 // Path call numbers shared by the emulation layer on both arches. On aarch64
 // the legacy (dirfd-less) entry points do not exist at all and the *at forms
 // carry the asm-generic numbers, so these are the guest's only path syscalls.
@@ -196,6 +202,7 @@ enum {
 #define K_SYS_LINKAT 37
 #define K_SYS_RENAMEAT 38
 #define K_SYS_TRUNCATE 45
+#define K_SYS_UTIMENSAT 88
 #define K_SYS_FCHMODAT 53
 #define K_SYS_FCHOWNAT 54
 #define K_SYS_FSTAT 80
@@ -288,6 +295,9 @@ static inline long k_sys(long n, long a, long b, long c, long d, long e, long f)
 #define K_SYS_SYMLINKAT 266
 #define K_SYS_FCHMODAT 268
 #define K_SYS_TRUNCATE 76
+#define K_SYS_UTIME 132
+#define K_SYS_UTIMES 235
+#define K_SYS_UTIMENSAT 280
 #ifndef AT_REMOVEDIR
 #define AT_REMOVEDIR 0x200
 #endif
@@ -304,6 +314,15 @@ static inline long k_sys(long n, long a, long b, long c, long d, long e, long f)
 #define K_SYS_FCHDIR 81
 #define K_SYS_ACCESS 21        // access(2), forwards faccessat
 #define K_SYS_FACCESSAT2 439    // faccessat2(2), untrapped: the handler's forward
+// Legacy poll entry points the Android app policy refuses with ENOSYS. They
+// are rewritten in k_seccomp_emulate onto the entry points the policy allows:
+// poll -> ppoll, select -> pselect6, epoll_wait -> epoll_pwait.
+#define K_SYS_SELECT 23
+#define K_SYS_POLL 7
+#define K_SYS_EPOLL_WAIT 232
+#define K_SYS_PSELECT6 270
+#define K_SYS_PPOLL 271
+#define K_SYS_EPOLL_PWAIT 281
 
 static inline long k_sys(long n, long a, long b, long c, long d, long e, long f) {
     register long r10 __asm__("r10") = d;
@@ -456,6 +475,21 @@ static long k_safe_open(const char *path, long flags, long mode) {
 #endif
     if (g_elf_trace) k_diag(rc < 0 ? "safe=neg " : "safe=pos ", 0, 0);
     return rc;
+}
+
+// Copy a resolved host path into the magic page so a re-issued syscall can
+// pass the filter's safe-pointer exemption. Returns 0 or -ENAMETOOLONG.
+static int k_safe_path_copy(const char *path) {
+#if defined(__x86_64__)
+    if (g_safe_path_ready) {
+        long n = k_strlen(path);
+        if (n >= K_SAFE_PATH_CAP) return -36;
+        memcpy((char *)(uintptr_t)K_SAFE_PATH_ADDR, path, (size_t)n + 1);
+    }
+#else
+    (void)path;
+#endif
+    return 0;
 }
 
 static long k_open_untrapped(const char *path, long flags, long mode) {
@@ -1213,6 +1247,13 @@ static inline uint64_t k_sig_sp(void *ucv) {
     return (uint64_t)uc->uc_mcontext.sp;
 }
 
+// The kernel starts a clone(2) child with %sp == child_stack; the signal
+// context restore would hand it the parent's %sp instead (see the x86_64 twin).
+static inline void k_sig_set_sp(void *ucv, uint64_t sp) {
+    ucontext_t *uc = (ucontext_t *)ucv;
+    uc->uc_mcontext.sp = sp;
+}
+
 // Rewrite the pending signal context into a fresh process start, exactly like
 // the kernel's exec path: every general register zero, SP pointing at argc,
 // PC at the entry point, and an empty signal mask (exec clears the mask).
@@ -1266,6 +1307,14 @@ static inline uint64_t k_sig_pc(void *ucv) {
 static inline uint64_t k_sig_sp(void *ucv) {
     ucontext_t *uc = (ucontext_t *)ucv;
     return (uint64_t)uc->uc_mcontext.gregs[REG_RSP];
+}
+
+// The kernel starts a clone(2) child with %rsp == child_stack. Our fork-based
+// emulation returns through the signal context, which would restore the
+// parent's %rsp instead, so the child has to be given the stack explicitly.
+static inline void k_sig_set_sp(void *ucv, uint64_t sp) {
+    ucontext_t *uc = (ucontext_t *)ucv;
+    uc->uc_mcontext.gregs[REG_RSP] = (greg_t)sp;
 }
 
 // Rewrite the pending signal context into a fresh process start, exactly like
@@ -1625,11 +1674,21 @@ static const int k_fake_syscalls[] = {
 static const uint32_t k_path_trap_nrs[] = {
     K_SYS_STAT,      K_SYS_LSTAT,     K_SYS_OPENAT,   K_SYS_NEWFSTATAT,
     K_SYS_ACCESS,    K_SYS_FACCESSAT, K_SYS_FACCESSAT2, K_SYS_OPEN,
+    // The time calls take a path too. Git's local clone copies each loose
+    // object and then calls utime() to restore its times; an untrapped
+    // utime() resolves the guest path in the host namespace and answers
+    // ENOENT, which is exactly what made `git clone` fail while
+    // init/add/commit worked. They belong here rather than in the legacy block
+    // because the handler re-issues utimensat with the magic-path pointer and
+    // needs the safe-pointer exemption to get it through the filter.
+    K_SYS_UTIME, K_SYS_UTIMES, K_SYS_UTIMENSAT,
 };
 // Byte offset of the path pointer inside struct seccomp_data: args[n] lives at
 // 16 + 8*n, so stat/lstat/access (path in args[0]) use 16 and the *at variants
 // (dirfd first, path in args[1]) use 24.
-static const uint32_t k_path_trap_args[] = {16, 16, 24, 24, 16, 24, 24, 16};
+static const uint32_t k_path_trap_args[] = {
+    16, 16, 24, 24, 16, 24, 24, 16, 16, 16, 24,
+};
 _Static_assert(sizeof k_path_trap_nrs / sizeof k_path_trap_nrs[0] ==
                    sizeof k_path_trap_args / sizeof k_path_trap_args[0],
                "one path-argument offset per trapped path syscall");
@@ -1689,6 +1748,27 @@ static const uint32_t k_fixup_nrs[] = {K_SYS_CHDIR};
 #define K_FIXUP_PROG_BUDGET 0
 #endif
 
+// Legacy poll entry points the Android app policy answers with ENOSYS:
+// select(2), poll(2) and epoll_wait(2) are all refused, which is what killed
+// `python3 -m http.server` in selectors.py ("OSError: [Errno 38]") and what
+// breaks every user-space event loop. Only those three numbers are trapped;
+// the handler rewrites them onto ppoll/pselect6/epoll_pwait, which the policy
+// allows. The allowed forms must never be trapped, or the handler's own
+// re-issue would trap from inside the SIGSYS handler and kill the process.
+// aarch64 has no legacy numbers at all, so the table is x86_64-only.
+#if defined(__x86_64__)
+static const uint32_t k_denied_nrs[] = {K_SYS_SELECT, K_SYS_POLL,
+                                        K_SYS_EPOLL_WAIT};
+#define K_DENIED_TRAP_COUNT \
+    ((int)(sizeof k_denied_nrs / sizeof k_denied_nrs[0]))
+#define K_DENIED_TRAP_INSTR 2
+#define K_DENIED_PROG_BUDGET (K_DENIED_TRAP_COUNT * K_DENIED_TRAP_INSTR)
+#else
+#define K_DENIED_TRAP_COUNT 0
+#define K_DENIED_TRAP_INSTR 2
+#define K_DENIED_PROG_BUDGET 0
+#endif
+
 // Exactly the number of instructions install_seccomp_compat() emits.
 #define K_SECCOMP_PROG_MAX                                                   \
     (8                          /* rt_sigprocmask magic-pointer block */     \
@@ -1697,6 +1777,7 @@ static const uint32_t k_fixup_nrs[] = {K_SYS_CHDIR};
      + K_PATH_PROG_BUDGET       /* 7 instructions per trapped path call */   \
      + 1 + K_LEGACY_PROG_BUDGET /* LD nr + the legacy path pairs */          \
      + 1 + K_FIXUP_PROG_BUDGET  /* LD nr + the chdir/getcwd pairs */       \
+     + 1 + K_DENIED_PROG_BUDGET /* LD nr + select/poll/epoll_wait pairs */  \
      + 6                        /* rt_sigaction(SIGSYS) -> EPERM guard */   \
      + 1 + 2 * K_FAKE_COUNT     /* LD nr + the set-id pairs */               \
      + 1)                       /* final RET ALLOW */
@@ -2035,6 +2116,29 @@ static long install_seccomp_compat(void) {
         }
     }
 #endif
+    // Legacy poll entry points (k_denied_nrs, two instructions each after one
+    // LD nr). aarch64 has none of these syscalls, so only the LD is emitted.
+    {
+        prog[n].code = K_BPF_LD_W_ABS;
+        prog[n].jt = 0;
+        prog[n].jf = 0;
+        prog[n].k = 0;
+        n++;
+#if defined(__x86_64__)
+        for (int i = 0; i < K_DENIED_TRAP_COUNT; i++) {
+            prog[n].code = K_BPF_JMP_JEQ_K;
+            prog[n].jt = 0;
+            prog[n].jf = 1;
+            prog[n].k = k_denied_nrs[i];
+            n++;
+            prog[n].code = K_BPF_RET_K;
+            prog[n].jt = 0;
+            prog[n].jf = 0;
+            prog[n].k = K_SECCOMP_RET_TRAP;
+            n++;
+        }
+#endif
+    }
     prog[n].code = K_BPF_LD_W_ABS;
     prog[n].jt = 0;
     prog[n].jf = 0;
@@ -2258,6 +2362,7 @@ static long k_proc_fake_open(const char *path);
 static long k_guest_open(const char *path, long flags, long mode) {
     long rc;
     if (!path) return k_open_untrapped(path, flags, mode);
+
     // /proc files the sandbox denies but the guest expects to read.
     if ((flags & 3) == 0 && (flags & 0x200000) == 0) { // plain read, not O_PATH
         long f = k_proc_fake_open(path);
@@ -2438,8 +2543,26 @@ enum {
     K_PATHOP_LINK,
     K_PATHOP_CHMOD,
     K_PATHOP_CHOWN,
-    K_PATHOP_TRUNCATE
+    K_PATHOP_TRUNCATE,
+    K_PATHOP_UTIME,
+    K_PATHOP_UTIMES,
+    K_PATHOP_UTIMENSAT
 };
+
+// Set atime/mtime on an already resolved host path. utime/utimes do not exist
+// on aarch64, and even on x86_64 the loader can only re-issue utimensat, so all
+// three guest calls funnel through here. On x86_64 the path is handed over in
+// the magic page, which the filter allows through for the trapped utimensat.
+static long k_settimes(const char *p, long tsarg, long flags) {
+#if defined(__x86_64__)
+    if (k_safe_path_copy(p) != 0) return -36; // -ENAMETOOLONG
+    return k_sys(K_SYS_UTIMENSAT, AT_FDCWD, (long)K_SAFE_PATH_ADDR, tsarg, flags,
+                 0, 0);
+#else
+    return k_sys(K_SYS_UTIMENSAT, AT_FDCWD, (long)(uintptr_t)p, tsarg, flags, 0,
+                 0);
+#endif
+}
 
 static long k_path_call(int op, const char *p, const char *second, long a2,
                         long a3, char *buf, long bufsz) {
@@ -2469,6 +2592,37 @@ static long k_path_call(int op, const char *p, const char *second, long a2,
         return k_sys(K_SYS_FCHOWNAT, AT_FDCWD, (long)(uintptr_t)p, a2, a3, 0, 0);
     case K_PATHOP_TRUNCATE:
         return k_sys(K_SYS_TRUNCATE, (long)(uintptr_t)p, a2, 0, 0, 0, 0);
+    case K_PATHOP_UTIME: {
+        // utime(2): struct utimbuf { time_t actime, modtime; } -> timespec[2].
+        long ts[4];
+        const long *ub = (const long *)(uintptr_t)a2;
+        long tsarg = 0;
+        ts[0] = ts[1] = ts[2] = ts[3] = 0;
+        if (a2) {
+            ts[0] = ub[0]; // actime seconds
+            ts[2] = ub[1]; // modtime seconds
+            tsarg = (long)(uintptr_t)ts;
+        }
+        return k_settimes(p, tsarg, 0);
+    }
+    case K_PATHOP_UTIMES: {
+        // utimes(2): struct timeval[2] { sec, usec } -> timespec[2].
+        long ts[4];
+        const long *tv = (const long *)(uintptr_t)a2;
+        long tsarg = 0;
+        ts[0] = ts[1] = ts[2] = ts[3] = 0;
+        if (a2) {
+            ts[0] = tv[0];         // atime seconds
+            ts[1] = tv[1] * 1000L; // atime usec -> nsec
+            ts[2] = tv[2];         // mtime seconds
+            ts[3] = tv[3] * 1000L; // mtime usec -> nsec
+            tsarg = (long)(uintptr_t)ts;
+        }
+        return k_settimes(p, tsarg, 0);
+    }
+    case K_PATHOP_UTIMENSAT:
+        // utimensat(dirfd, path, const struct timespec[2], flags)
+        return k_settimes(p, a2, a3);
     }
     return -95; // -EOPNOTSUPP
 }
@@ -2611,7 +2765,13 @@ static long k_guest_pathop(int op, const char *path, const char *second, long a2
             }
         }
     }
-    k_path_escape_log(path);
+    if (np == 1) {
+        // Only the raw path was a candidate: no disk or sysroot mapping exists
+        // for it at all, so this really is a guest path escaping the root.
+        // A path that maps but does not exist is just ENOENT and saying it
+        // "escaped the sysroot" (as it did for /etc/gitconfig) is noise.
+        k_path_escape_log(path);
+    }
     return rc;
 }
 
@@ -2790,7 +2950,22 @@ static long k_seccomp_emulate(long nr, void *ucv) {
         if ((fl & 0x4100L) != 0x4100L)
             return k_sys(K_SYS_CLONE, fl, k_sig_arg(ucv, 1), k_sig_arg(ucv, 2),
                          k_sig_arg(ucv, 3), k_sig_arg(ucv, 4), 0);
-        return k_sys(K_SYS_CLONE, K_SIGCHLD, 0, 0, 0, 0, 0);
+        // Keep CLONE_VM cleared (a private address space, which is what fixed
+        // the suspended-vfork-parent corruption) and do NOT hand the caller's
+        // child stack to clone(2): this handler still has to run in the child
+        // before it returns, and the caller's stack is only a small thread
+        // reservation (musl's clone() carves it out of the caller's buffer), so
+        // the handler's frames overran its mapping. Let the child share the
+        // parent's stack for the duration of the handler, then hand it the real
+        // child stack through rt_sigreturn: musl's __clone trampoline expects
+        // %rsp == the clone child_stack argument and reads its closure from
+        // there. Doing only one of the two never worked: stack in clone(2) but
+        // the parent's %rsp restored -> popped garbage and jumped to 0; stack in
+        // the context but not in clone(2) -> handler overflowed the guest stack.
+        long stack = k_sig_arg(ucv, 1);
+        long cr = k_sys(K_SYS_CLONE, K_SIGCHLD, 0, 0, 0, 0, 0);
+        if (cr == 0 && stack != 0) k_sig_set_sp(ucv, (uint64_t)stack);
+        return cr;
     }
     // Legacy path entry points trapped by Android's app policy: answer them
     // with the *at variants (see k_guest_pathop for the fallback chain).
@@ -2840,6 +3015,33 @@ static long k_seccomp_emulate(long nr, void *ucv) {
         return k_guest_pathop(K_PATHOP_TRUNCATE,
                               (const char *)(uintptr_t)k_sig_arg(ucv, 0), 0,
                               k_sig_arg(ucv, 1), 0, 0, 0);
+    // utime(path, times) / utimes(path, times) / utimensat(AT_FDCWD,
+    // path, times, flags): same guest-path mapping as chmod, with the
+    // times pointer passed through unchanged.
+    case K_SYS_UTIME: // utime(path, const struct utimbuf *)
+        return k_guest_pathop(K_PATHOP_UTIME,
+                              (const char *)(uintptr_t)k_sig_arg(ucv, 0), 0,
+                              k_sig_arg(ucv, 1), 0, 0, 0);
+    case K_SYS_UTIMES: // utimes(path, const struct timeval *)
+        return k_guest_pathop(K_PATHOP_UTIMES,
+                              (const char *)(uintptr_t)k_sig_arg(ucv, 0), 0,
+                              k_sig_arg(ucv, 1), 0, 0, 0);
+    case K_SYS_UTIMENSAT: { // utimensat(dirfd, path, times, flags)
+        long dfd = (int)k_sig_arg(ucv, 0); // sign-extend AT_FDCWD (-100)
+        if (dfd != AT_FDCWD) {
+            // utimensat is trapped, so re-issuing it with the raw pointer would
+            // trap again inside the handler. Hand the path over in the magic
+            // page, which the filter exempts.
+            const char *sp = (const char *)(uintptr_t)k_sig_arg(ucv, 1);
+            if (sp && k_safe_path_copy(sp) != 0) return -36;
+            return k_sys(K_SYS_UTIMENSAT, dfd,
+                         sp ? (long)K_SAFE_PATH_ADDR : 0, k_sig_arg(ucv, 2),
+                         k_sig_arg(ucv, 3), 0, 0);
+        }
+        return k_guest_pathop(K_PATHOP_UTIMENSAT,
+                              (const char *)(uintptr_t)k_sig_arg(ucv, 1), 0,
+                              k_sig_arg(ucv, 2), k_sig_arg(ucv, 3), 0, 0);
+    }
     // dup/dup2/dup3 are trapped by Android's app policy as well, and busybox
     // ash's redirect path retries them forever when they answer -ENOSYS (one
     // "echo x > file" burned a whole CPU on a raw trap loop). Re-implement
@@ -2917,6 +3119,53 @@ static long k_seccomp_emulate(long nr, void *ucv) {
     // leaks the host sysroot path.
     case K_SYS_CHDIR:
         return k_guest_chdir((const char *)(uintptr_t)k_sig_arg(ucv, 0));
+
+    // Legacy poll entry points Android refuses with ENOSYS (see k_denied_nrs).
+    // The guest fds are host fds, so the allowed equivalent entry points keep
+    // the full kernel semantics (timeout including infinity, EINTR, POLLHUP/
+    // POLLERR), unlike a loader-owned pollfd table:
+    //   poll(fds, n, ms)             -> ppoll(fds, n, {ms}, NULL, 0)
+    //   select(n, r, w, e, timeval)  -> pselect6(n, r, w, e, {tv->ts}, NULL)
+    //   epoll_wait(ep, ev, max, ms)  -> epoll_pwait(ep, ev, max, ms, NULL, 0)
+    case K_SYS_POLL:
+    case K_SYS_SELECT:
+    case K_SYS_EPOLL_WAIT: {
+        if (nr == K_SYS_EPOLL_WAIT)
+            return k_sys(K_SYS_EPOLL_PWAIT, k_sig_arg(ucv, 0),
+                         k_sig_arg(ucv, 1), k_sig_arg(ucv, 2),
+                         k_sig_arg(ucv, 3), 0, 0);
+        if (nr == K_SYS_POLL) {
+            long ms = k_sig_arg(ucv, 2);
+            struct k_ts {
+                long sec;
+                long nsec;
+            } ts;
+            struct k_ts *tsp = 0;
+            if (ms >= 0) {
+                ts.sec = ms / 1000;
+                ts.nsec = (ms % 1000) * 1000000L;
+                tsp = &ts;
+            }
+            return k_sys(K_SYS_PPOLL, k_sig_arg(ucv, 0), k_sig_arg(ucv, 1),
+                         (long)(uintptr_t)tsp, 0, 0, 0);
+        }
+        { // select: struct timeval {sec, usec} -> struct timespec, NULL = wait
+            const long *tv = (const long *)(uintptr_t)k_sig_arg(ucv, 4);
+            struct k_ts {
+                long sec;
+                long nsec;
+            } ts;
+            struct k_ts *tsp = 0;
+            if (tv != 0) {
+                ts.sec = tv[0];
+                ts.nsec = tv[1] * 1000L;
+                tsp = &ts;
+            }
+            return k_sys(K_SYS_PSELECT6, k_sig_arg(ucv, 0), k_sig_arg(ucv, 1),
+                         k_sig_arg(ucv, 2), k_sig_arg(ucv, 3),
+                         (long)(uintptr_t)tsp, 0);
+        }
+    }
 
     case K_SYS_NEWFSTATAT: {
         long dirfd = k_sig_arg(ucv, 0);

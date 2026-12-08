@@ -10,7 +10,10 @@
 # Must-pass rows exercise the kimi_elf.c seccomp trap table:
 #   vfork/clone emulation (posix_spawn: timeout, xargs, find -exec, tar -z,
 #   gzip, time), the legacy path syscalls (mkdir, ln -s, readlink, chmod,
-#   rename/mv, unlink/rm), the /disk mount and the synthesized /proc entries.
+#   rename/mv, unlink/rm), the /disk mount and the synthesized /proc entries,
+#   and real software: python3 -c json/imports, python3 -m http.server +
+#   wget loopback, tar roundtrip + sha256sum, git --version and
+#   init/add/commit/clone, make + cc (rows are ENV when not installed).
 #
 out=/tmp/guest_compat_matrix.txt
 : > "$out"
@@ -129,6 +132,94 @@ row $? disk-stat "size=$sz"
 a=$(cat /disk/pet/active.txt 2>/dev/null)
 [ -n "$a" ]
 row $? disk-cat "$a"
+
+# ---- real software: interpreter, network, git, make (round 3) ----
+# Packages come from the host: the guest itself has no network (apk update
+# fails with "temporary error", wget to 10.0.2.2 times out). A row whose tool
+# is not installed is ENV, so this block stays green on a bare image.
+have() { [ -x "$1" ]; }
+
+if have /usr/bin/python3; then
+    timeout 120 /usr/bin/python3 -c 'import json,os,sys; print(json.dumps({"a":[1,2,3]})); print("cwd="+os.getcwd()); print(sys.version.split()[0])' > /tmp/cm_py1 2>&1
+    rc=$?
+    clean < /tmp/cm_py1 | grep -q '\[1, 2, 3\]'
+    row $? python3-json "rc=$rc $(clean < /tmp/cm_py1 | sed -n 3p)"
+    timeout 120 /usr/bin/python3 -c 'import re,os,mmap,stat; print("imports-ok")' > /tmp/cm_py2 2>&1
+    clean < /tmp/cm_py2 | grep -q 'imports-ok'
+    row $? python3-imports "$(clean < /tmp/cm_py2 | head -1)"
+else
+    echo "ENV python3 not installed" >> "$out"
+fi
+
+wget_bin=$(command -v wget 2>/dev/null)
+if have /usr/bin/python3 && [ -n "$wget_bin" ]; then
+    rm -rf /tmp/www; mkdir -p /tmp/www
+    printf 'hello-http-server\n' > /tmp/www/index.html
+    (cd /tmp/www && timeout 25 /usr/bin/python3 -m http.server 8124 > /tmp/cm_http.log 2>&1 &)
+    sleep 3
+    timeout 20 "$wget_bin" -q -O- http://127.0.0.1:8124/ > /tmp/cm_wget 2>&1
+    rc=$?
+    grep -q hello-http-server /tmp/cm_wget
+    row $? python3-httpd "rc=$rc $(clean < /tmp/cm_http.log | grep 'GET /' | tail -1)"
+    rm -rf /tmp/www
+else
+    echo "ENV python3-httpd no python3 or wget" >> "$out"
+fi
+
+# tar + sha256sum: busybox-only, and they exercise mkdir/rename/stat/read.
+rm -rf /tmp/cm_t /tmp/cm_t2; mkdir -p /tmp/cm_t/d
+echo payload > /tmp/cm_t/d/f.txt
+(cd /tmp/cm_t && tar czf t.tgz d) > /tmp/cm_t1 2>&1
+mkdir -p /tmp/cm_t2
+tar xzf /tmp/cm_t/t.tgz -C /tmp/cm_t2 > /tmp/cm_t2.log 2>&1
+[ -f /tmp/cm_t2/d/f.txt ] && cmp -s /tmp/cm_t/d/f.txt /tmp/cm_t2/d/f.txt
+row $? tar-roundtrip "$(clean < /tmp/cm_t2.log | head -1)"
+h=$(sha256sum /tmp/cm_t/t.tgz 2>/dev/null | cut -d' ' -f1)
+[ "${#h}" = 64 ]
+row $? sha256sum "$(echo "$h" | cut -c1-16)"
+
+# utime: the loader maps utime/utimes/utimensat through its magic-path page.
+# An untrapped time call resolved the guest path in the host namespace and
+# answered ENOENT, which is what made `git clone` fail after a successful copy.
+if have /usr/bin/python3; then
+    rm -rf /tmp/cm_ut; mkdir -p /tmp/cm_ut; echo t > /tmp/cm_ut/f
+    timeout 30 /usr/bin/python3 -c 'import os; os.utime("/tmp/cm_ut/f", (1000000000, 1000000100)); print(int(os.stat("/tmp/cm_ut/f").st_mtime))' > /tmp/cm_ut1 2>&1
+    rc=$?
+    grep -q 1000000100 /tmp/cm_ut1
+    row $? utime "rc=$rc $(clean < /tmp/cm_ut1 | head -1)"
+else
+    echo "ENV utime no python3" >> "$out"
+fi
+
+if have /usr/bin/git; then
+    timeout 60 /usr/bin/git --version > /tmp/cm_g0 2>&1
+    rc=$?
+    clean < /tmp/cm_g0 | grep -q 'git version'
+    row $? git-version "rc=$rc $(clean < /tmp/cm_g0 | head -1)"
+    rm -rf /tmp/cm_gw /tmp/cm_gc; mkdir -p /tmp/cm_gw
+    (cd /tmp/cm_gw && timeout 120 git init -q . && echo one > a.txt \
+        && timeout 60 git add a.txt \
+        && timeout 60 git -c user.email=a@b -c user.name=t commit -qm one \
+        && timeout 120 git clone /tmp/cm_gw /tmp/cm_gc) > /tmp/cm_g1 2>&1
+    rc=$?
+    [ -d /tmp/cm_gc/.git ] && (cd /tmp/cm_gc && git log --oneline 2>/dev/null | grep -q one)
+    row $? git-clone "rc=$rc $(clean < /tmp/cm_g1 | tail -1)"
+else
+    echo "ENV git not installed" >> "$out"
+fi
+
+if have /usr/bin/make && have /usr/bin/cc; then
+    rm -rf /tmp/cm_mw; mkdir -p /tmp/cm_mw
+    printf 'h: h.c\n\tcc -o h h.c\n' > /tmp/cm_mw/Makefile
+    printf '#include <stdio.h>\nint main(void){puts("hello-from-cc");return 0;}\n' > /tmp/cm_mw/h.c
+    (cd /tmp/cm_mw && timeout 180 make) > /tmp/cm_mk 2>&1
+    rc=$?
+    (cd /tmp/cm_mw && ./h) > /tmp/cm_mk2 2>&1
+    grep -q hello-from-cc /tmp/cm_mk2
+    row $? make-cc "rc=$rc $(clean < /tmp/cm_mk | tail -1)"
+else
+    echo "ENV make-cc no make or cc" >> "$out"
+fi
 
 # ---- rows Android's sandbox makes impossible: report, never fail ----
 echo x > /tmp/cm_h1 2>/dev/null
