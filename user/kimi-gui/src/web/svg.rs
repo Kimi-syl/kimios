@@ -39,6 +39,13 @@ use super::{GradSpec, GradStop};
 
 /// Largest raster this module will produce (matches the image store limit).
 const MAX_DIM: usize = 4096;
+/// Pixel budget for an SVG whose natural size is too big for the image store.
+/// The store holds 512K pixels for the whole page, so a document that would be
+/// rejected outright is decoded at a size that leaves room for its neighbours:
+/// the Debian home page pulls eight Inkscape pages (`width="540mm"`, 2040x1536
+/// user units) at once, and 48K px each (about 252x190) is already far more
+/// than an icon is ever shown at.
+const INTRINSIC_PX_BUDGET: usize = 48 * 1024;
 /// Gradients kept per document.
 const GRAD_CAP: usize = 16;
 /// Stops kept per gradient.
@@ -227,6 +234,11 @@ struct Ctx {
     has_stroke: bool,
     stroke_op: u8,
     width: f32,
+    /// `stroke-linecap`: 0 butt, 1 round (initial), 2 square.
+    cap: u8,
+    /// `stroke-linejoin`: 0 miter, 1 round (initial), 2 bevel. Only round and
+    /// bevel differ in output; a miter join is drawn as a bevel.
+    join: u8,
     rule: u8,
     opacity: u8,
     tol: f32,
@@ -246,6 +258,8 @@ const CTX_INIT: Ctx = Ctx {
     has_stroke: false,
     stroke_op: 255,
     width: 1.0,
+    cap: 1,
+    join: 1,
     rule: 0,
     opacity: 255,
     tol: 0.25,
@@ -1284,6 +1298,22 @@ fn apply_decl(ctx: &mut Ctx, key: &[u8], val: &[u8]) {
                 ctx.width = w;
             }
         }
+    } else if eq_ci(key, b"stroke-linecap") {
+        if eq_ci(val, b"butt") {
+            ctx.cap = 0;
+        } else if eq_ci(val, b"round") {
+            ctx.cap = 1;
+        } else if eq_ci(val, b"square") {
+            ctx.cap = 2;
+        }
+    } else if eq_ci(key, b"stroke-linejoin") {
+        if eq_ci(val, b"miter") || eq_ci(val, b"miter-clip") || eq_ci(val, b"arcs") {
+            ctx.join = 0;
+        } else if eq_ci(val, b"round") {
+            ctx.join = 1;
+        } else if eq_ci(val, b"bevel") {
+            ctx.join = 2;
+        }
     } else if eq_ci(key, b"opacity") {
         if let Some(o) = opacity_u8(val) {
             ctx.opacity = o;
@@ -1910,7 +1940,7 @@ fn stroke_circle(b: &mut Buf, tf: &Mat, cx: f32, cy: f32, r: f32) {
     }
 }
 
-fn stroke_quads(b: &mut Buf, tf: &Mat, w: f32) {
+fn stroke_quads(b: &mut Buf, tf: &Mat, w: f32, cap: u8, join: u8) {
     if w <= 0.0 {
         return;
     }
@@ -1928,11 +1958,25 @@ fn stroke_quads(b: &mut Buf, tf: &Mat, w: f32) {
             while k < segs {
                 let ia = i;
                 let ib = if i + 1 < end { i + 1 } else { start };
-                let (p0, p1) = (b.pts[ia], b.pts[ib]);
+                let mut p0 = b.pts[ia];
+                let mut p1 = b.pts[ib];
                 let dx = p1.0 - p0.0;
                 let dy = p1.1 - p0.1;
                 let len = fsqrt(dx * dx + dy * dy);
                 if len > 1.0e-6 {
+                    // Square caps extend the first and last segment of an open
+                    // subpath by half the stroke width; butt and round caps do
+                    // not change the segment, round adds a disc below.
+                    if !closed && cap == 2 {
+                        let ux = dx / len * half;
+                        let uy = dy / len * half;
+                        if k == 0 {
+                            p0 = (p0.0 - ux, p0.1 - uy);
+                        }
+                        if k + 1 == segs {
+                            p1 = (p1.0 + ux, p1.1 + uy);
+                        }
+                    }
                     let nx = -dy / len * half;
                     let ny = dx / len * half;
                     let a = (p0.0 + nx, p0.1 + ny);
@@ -1947,10 +1991,17 @@ fn stroke_quads(b: &mut Buf, tf: &Mat, w: f32) {
                 i = if i + 1 < end { i + 1 } else { start };
                 k += 1;
             }
-            // Round joins keep thick strokes connected at corners.
+            // Round joins keep thick strokes connected at corners; round caps
+            // are the same disc at the two ends of an open subpath. Butt and
+            // square caps want no disc, and miter/bevel joins are drawn as the
+            // bare quads (a bevel join) instead of a disc.
             let mut j = start;
             while j < end {
-                stroke_circle(b, tf, b.pts[j].0, b.pts[j].1, half);
+                let at_end = !closed && (j == start || j + 1 == end);
+                let want = if at_end { cap == 1 } else { join == 1 };
+                if want {
+                    stroke_circle(b, tf, b.pts[j].0, b.pts[j].1, half);
+                }
                 j += 1;
             }
         }
@@ -2274,7 +2325,7 @@ fn draw_shape(
     let stroke_missing = ctx.stroke_grad != 0 && tint.is_none() && sspec.is_none();
     if ctx.has_stroke && ctx.stroke_op > 0 && ctx.width > 0.0 && !stroke_missing {
         b.ne = 0;
-        stroke_quads(b, &ctx.tf, ctx.width);
+        stroke_quads(b, &ctx.tf, ctx.width, ctx.cap, ctx.join);
         let ne = b.ne;
         scan_fill(
             b,
@@ -2499,18 +2550,13 @@ fn parse_viewbox(v: &[u8]) -> Option<(f32, f32, f32, f32)> {
 // Public entry points.
 // ---------------------------------------------------------------------------
 
-/// Natural size of an SVG document: width/height attributes, else the viewBox
-/// size, else the CSS default 300x150.
-pub fn intrinsic_size(d: &[u8]) -> Option<(u16, u16)> {
-    let mut attrs = [ATTR_ZERO; MAX_ATTRS];
-    let mut nattr = 0usize;
-    let mut p = 0usize;
-    if !find_root(d, &mut p, &mut attrs, &mut nattr) {
-        return None;
-    }
-    let wa = attr_val(d, &attrs, nattr, b"width").and_then(length_px);
-    let ha = attr_val(d, &attrs, nattr, b"height").and_then(length_px);
-    let vb = attr_val(d, &attrs, nattr, b"viewBox").and_then(parse_viewbox);
+/// Natural size of a document in user units: the `width`/`height` attributes,
+/// else the `viewBox` size, else the CSS default 300x150. Physical units are
+/// converted at 96 dpi (Inkscape writes `width="540mm"` for an A4-ish page).
+fn natural_size(d: &[u8], attrs: &[Attr], nattr: usize) -> (f32, f32) {
+    let wa = attr_val(d, attrs, nattr, b"width").and_then(length_px);
+    let ha = attr_val(d, attrs, nattr, b"height").and_then(length_px);
+    let vb = attr_val(d, attrs, nattr, b"viewBox").and_then(parse_viewbox);
     let (mut w, mut h) = match (wa, ha, vb) {
         (Some(w), Some(h), _) => (w, h),
         (Some(w), None, Some((_, _, vw, vh))) => (w, w * vh / vw),
@@ -2520,17 +2566,50 @@ pub fn intrinsic_size(d: &[u8]) -> Option<(u16, u16)> {
         (None, Some(h), None) => (300.0, h),
         (None, None, None) => (300.0, 150.0),
     };
-    if !(w > 0.0) {
+    if !(w > 0.0) || !(w < 1.0e9) {
         w = 1.0;
     }
-    if !(h > 0.0) {
+    if !(h > 0.0) || !(h < 1.0e9) {
         h = 1.0;
     }
+    (w, h)
+}
+
+/// Natural size of an SVG document, clamped so the decoder can store it.
+///
+/// A document that fits the image store is reported at its natural size, so
+/// ordinary logos keep full resolution. One that does not fit -- Inkscape
+/// artwork is commonly a physical page (`width="540mm"`, which is 2040x1536 px)
+/// and the icons on www.debian.org are exactly that -- is reported at a reduced
+/// size with the same aspect ratio; at natural size every one of them was
+/// larger than the whole image store, so the decode was refused and the page
+/// drew empty boxes.
+pub fn intrinsic_size(d: &[u8]) -> Option<(u16, u16)> {
+    let mut attrs = [ATTR_ZERO; MAX_ATTRS];
+    let mut nattr = 0usize;
+    let mut p = 0usize;
+    if !find_root(d, &mut p, &mut attrs, &mut nattr) {
+        return None;
+    }
+    let (mut w, mut h) = natural_size(d, &attrs, nattr);
     if w > MAX_DIM as f32 {
         w = MAX_DIM as f32;
     }
     if h > MAX_DIM as f32 {
         h = MAX_DIM as f32;
+    }
+    let area = w as f64 * h as f64;
+    let store_cap = super::super::MAX_IMG_PX as f64;
+    if area > store_cap {
+        let s = fsqrt((INTRINSIC_PX_BUDGET as f64 / area) as f32);
+        w *= s;
+        h *= s;
+    }
+    if !(w >= 1.0) {
+        w = 1.0;
+    }
+    if !(h >= 1.0) {
+        h = 1.0;
     }
     let wi = (w + 0.5) as i32;
     let hi = (h + 0.5) as i32;
@@ -2570,7 +2649,15 @@ pub fn rasterize(d: &[u8], w: usize, h: usize, tint: Option<u32>, out: &mut [u32
     let par = attr_val(d, &attrs, nattr, b"preserveAspectRatio").unwrap_or(b"");
     let base = match vb {
         Some((minx, miny, vw, vh)) => view_matrix(minx, miny, vw, vh, par, w, h),
-        None => Mat::ID,
+        None => {
+            // No viewBox: the root user unit is one CSS pixel of the document's
+            // own width/height, so the drawing must be fitted to the output box
+            // the way a browser scales an <img>. Without this every Inkscape
+            // file (540mm ~= 2040 user units) drew at 1:1 into a 64 px box and
+            // only its top-left corner -- usually empty space -- survived.
+            let (nw, nh) = natural_size(d, &attrs, nattr);
+            view_matrix(0.0, 0.0, nw, nh, par, w, h)
+        }
     };
     root.tf = base;
     root.tol = 0.3 / base.scale().max(0.02);
