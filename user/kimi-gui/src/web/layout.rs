@@ -2183,6 +2183,110 @@ fn flex_align_line(
     }
 }
 
+/// Lay out a `<details>` element: the disclosure triangle plus the first
+/// `<summary>`, and the rest of the content only when the element is open.
+///
+/// The state comes from `Node.open` (filled by html.rs from the attribute), so
+/// this does not depend on the UA display of the tags. A closed element lays
+/// out nothing after its first summary. Returns the content height.
+fn layout_details(
+    dom: &Dom,
+    styles: &Styles,
+    images: &ImageStore,
+    frags: &mut FragList,
+    parent: u16,
+    x: i32,
+    y: i32,
+    width: i32,
+    depth: u8,
+    icb_w: i32,
+) -> i32 {
+    const INDENT: i32 = 14;
+    if depth > MAX_DEPTH {
+        return 0;
+    }
+    let open = dom.node(parent).open;
+    let mut cy = y;
+    let mut last_mb = 0i32;
+    let mut saw_block = false;
+    let mut seen = false;
+    let mut c = dom.node(parent).first;
+    let mut g = 0usize;
+    while c != NIL && g < 64 && (c as usize) < dom.count {
+        g += 1;
+        let cn = dom.node(c);
+        let next = cn.next;
+        let cst = styles.get(c);
+        if !cn.is_text && cst.display != Display::None {
+            let is_summary = cn.tag == Tag::Summary && !seen;
+            if !open && seen {
+                // Collapsed: everything after the first summary is hidden.
+                c = next;
+                continue;
+            }
+            if cn.tag == Tag::Summary && seen {
+                // A second summary behaves like ordinary content.
+            }
+            if is_summary {
+                seen = true;
+            }
+            let mt = cst.margin.t.max(0) as i32;
+            let mb = cst.margin.b.max(0) as i32;
+            let gap = if saw_block { last_mb.max(mt) } else { mt };
+            cy = cy.saturating_add(gap);
+            let ind = if is_summary { INDENT } else { 0 };
+            let cw = (width - ind).max(1);
+            let h = layout_block(
+                dom,
+                styles,
+                images,
+                frags,
+                c,
+                x.saturating_add(ind),
+                cy,
+                cw,
+                depth.saturating_add(1),
+                0,
+                0,
+                0,
+                icb_w,
+                CB_H_INDEFINITE,
+                FloatBox::NONE,
+            );
+            if is_summary {
+                // The triangle paints over the summary's left edge.
+                let lh = line_h(&cst);
+                let ty = cy.saturating_add((lh.saturating_sub(10) / 2).max(0));
+                frags.push(Frag {
+                    rect: Rect {
+                        x,
+                        y: ty,
+                        w: 6,
+                        h: 10,
+                    },
+                    kind: FragKind::Marker,
+                    node: c,
+                    text: Str::EMPTY,
+                    img: if open {
+                        MARKER_CHEVRON_DOWN
+                    } else {
+                        MARKER_CHEVRON_RIGHT
+                    },
+                    line_start: true,
+                });
+            }
+            cy = cy.saturating_add(h);
+            last_mb = mb;
+            saw_block = true;
+        }
+        c = next;
+    }
+    if saw_block {
+        cy = cy.saturating_add(last_mb);
+    }
+    cy.saturating_sub(y).max(0)
+}
+
 fn layout_children(
     dom: &Dom,
     styles: &Styles,
@@ -2202,6 +2306,13 @@ fn layout_children(
     }
     let pst = styles.get(parent);
     let width = width.max(1);
+    // `<details>` has its own child order rules (triangle + collapsed body), so
+    // it does not go through the normal block/inline walk.
+    if dom.node(parent).tag == Tag::Details {
+        return y.saturating_add(layout_details(
+            dom, styles, images, frags, parent, x, y, width, depth, icb_w,
+        ));
+    }
     let right = x.saturating_add(width);
     let mut flow = Flow::new(dom, styles, images, frags, x, right, y, pst.align);
     // A float from the enclosing block narrows this block's lines.
@@ -2707,7 +2818,6 @@ fn layout_children(
             last_h,
             pst.align_items,
         );
-        fitems_n = 0;
     }
     flow.finish(line_h(&pst), parent);
     let flow_y = flow.y;
