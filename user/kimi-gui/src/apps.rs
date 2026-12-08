@@ -3485,10 +3485,9 @@ fn draw_notes(screen: &Screen, notes: &mut Notes, _osk: bool) {
     let width = screen.width();
     let height = screen.height();
     screen.fill(0, 93, width, height - 93, BLACK());
-    // Caller-owned title strip: app name on the left, catalogue count on the
-    // right, like the Files/Photos headers.
+    // Caller-owned strip. The shell header already names the app, so this row
+    // carries only the catalogue count (or the editor's DEL/SAVE buttons).
     screen.fill(0, 93, width, 36, SURFACE());
-    screen.text(16, 101, "Notes", 2, TEXT());
     if notes.editing() {
         // The editor owns the strip while writing: SAVE flushes and returns,
         // DEL removes the note, both reachable above the on-screen keyboard.

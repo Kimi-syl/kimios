@@ -859,14 +859,21 @@ impl NotesApp {
                 }
                 start = end + 1;
             }
-            // Trash control.
+            // Trash control: plate plus a real can (handle, lid, rim, base,
+            // two slots cut out of the body). CTRL=40, so a 24x26 glyph fits.
             let bx = ax + aw - 8 - PAD - CTRL;
             let by = ry + (ROW_H - CTRL) / 2;
-            screen.round_rect(bx, by, CTRL, 3 * 8, 8, theme::SURFACE_HI());
-            screen.fill(bx + 12, by + 6, 16, 2, theme::RED());
-            screen.fill(bx + 18, by + 10, 4, 10, theme::MUTED());
-            screen.fill(bx + 10, by + 14, 20, 12, theme::RED());
-            screen.fill(bx + 10, by + 24, 20, 2, theme::TEXT());
+            screen.round_rect(bx, by, CTRL, CTRL, 10, theme::SURFACE_HI());
+            let gx = bx + (CTRL - 24) / 2;
+            let gy = by + (CTRL - 26) / 2;
+            let red = theme::RED();
+            screen.fill(gx + 8, gy + 1, 8, 3, red); // handle
+            screen.fill(gx + 3, gy + 5, 18, 3, red); // lid
+            screen.fill(gx + 4, gy + 9, 2, 15, red); // left rim
+            screen.fill(gx + 18, gy + 9, 2, 15, red); // right rim
+            screen.fill(gx + 6, gy + 23, 12, 2, red); // base
+            screen.fill(gx + 9, gy + 12, 2, 9, theme::SURFACE()); // slot 1
+            screen.fill(gx + 14, gy + 12, 2, 9, theme::SURFACE()); // slot 2
             if let Some((armed, _)) = self.armed {
                 if armed == i {
                     screen.text(tx, ry + ROW_H - 16, "Tap again to delete", 1, theme::RED());
