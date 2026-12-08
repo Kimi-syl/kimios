@@ -56,6 +56,7 @@ for ($i = 0; $i -lt 60; $i++) {
     }
 }
 
+try {
 # The guest ELF loader is the only way Alpine binaries run at all, and it must
 # keep building for BOTH arches: an x86_64-only loader makes the whole
 # compatibility layer emulator-only. Cheap fail-fast gate before the slow rust
@@ -80,7 +81,11 @@ $win32 = Get-ChildItem $win32dir -Filter *.c -ErrorAction SilentlyContinue | For
 # Remove the previous .so first: otherwise a failed link silently repackages the
 # old native library and the APK looks "built" while running stale code.
 if (Test-Path "$t\libkimios.so") { Remove-Item "$t\libkimios.so" -Force }
-& "$ndk\bin\x86_64-linux-android26-clang.cmd" -shared -fPIC -O2 -o "$t\libkimios.so" `
+# `-Wl,--no-undefined`: a shared library links happily with undefined symbols and
+# then dies at `dlopen` time on the device (`cannot locate symbol ...`), which is
+# how a half-edited Win32 shim once shipped an APK that crashed on launch. Make
+# the link itself the gate.
+& "$ndk\bin\x86_64-linux-android26-clang.cmd" -shared -fPIC -O2 '-Wl,--no-undefined' -o "$t\libkimios.so" `
   "$AD\jni\kimios_jni.c" "$AD\jni\kimi_elf.c" "$AD\jni\kimi_win32.c" @win32 $lib `
   -L "$ndk\sysroot\usr\lib\x86_64-linux-android\26" -landroid -llog 2>&1 | Select-String 'error' | Select-Object -First 8
 $linkRc = $LASTEXITCODE
@@ -140,3 +145,8 @@ if (-not $signed -or $signed.Length -lt 1000000) {
 }
 Remove-Item $lock -Force -ErrorAction SilentlyContinue
 "OK: $t\KimiOS-x86_64.apk ($([math]::Round($signed.Length/1KB,1)) KB)"
+} finally {
+    # Every exit path (arch gate, rust, link, sign) must drop the lock, or the
+    # next build waits fifteen minutes for it to expire.
+    Remove-Item $lock -Force -ErrorAction SilentlyContinue
+}
