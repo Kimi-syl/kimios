@@ -220,3 +220,58 @@ Nothing here is Android specific. `host_main.c` and `android/jni/kimi_win32.c`
 are the two thin entry points over the same `kimi_win32_run()` API declared in
 `android/jni/win32/win32.h`; the JNI wrapper only adds Java string and file
 handling around it.
+
+## Known issue: curl name resolution on Android
+
+`curl.exe` 8.22 loads and works for `--version`, `-I` to a literal IP, and
+`--resolve`; on the emulator an ordinary name lookup fails:
+
+```
+adb shell am start -n com.kimios.libos/.MainActivity \
+  --es w32 /data/.../files/disk/apps/curl.exe \
+  --es wargs '-sS http://example.com/' \
+  --es dest /data/.../files/disk/tmp/out.txt
+
+out.txt: curl: (6) Could not resolve host: example.com
+```
+
+The same binary resolves and fetches on the host harness
+(`tools/win32/bin/host curl.exe -sS http://example.com/` prints the page), so
+the guest code and the ws2 shim are fine; the failure is device-only.
+
+What is proven (2026-12-08 probe rounds):
+
+* Clean HEAD build: 5 consecutive launches, force-stop between them, 5/5
+  `curl: (6)`; the whole run lasts about 40 ms.
+* curl's WS2_32 import of `getaddrinfo` is bound correctly
+  (`bind key=ws2 slot=18 shim=getaddrinfo ... stub=0`), yet our
+  `shim_ws2_getaddrinfo` is never entered.
+* curl does create its resolver thread pool (`CreateThread start=0x140091300`
+  twice) and the queue items are created and appended before the workers start.
+* Instrumenting the pool take path shows the worker *does* see the queued item
+  (`thrdq_item` head non-NULL, `fn_process` = 0x14004b540, not expired,
+  `aborted` clear), and the worker sits between `thrdq_tpool_take` and the
+  callback.
+* Adding per-CS logging (probe 3) made the same run succeed and log the full
+  chain `take -> release -> getaddrinfo(node=example.com, svc=80)`, i.e. the
+  pass/fail is a timing window, not an argument or binding bug.  No crash
+  buffer entry exists on the failing runs, so nothing faults.
+* A cold start (first launch right after `adb install -r`) is a separate bug:
+  it failed with `CURLE_FAILED_INIT` (2) until the Activity waited for the
+  native side before dispatching intent work (commits `264663c`, `d5bc2b3`).
+  Warm launches return `(6)`, not `(2)`.
+
+Hypothesis: the main thread leaves its poll/teardown path before the worker has
+finished the post-take processing, so curl's multi/shutdown destroys the
+resolver pool under the worker; the worker then returns without ever calling
+`getaddrinfo` and curl reports "could not resolve" instead of a crash.
+
+Next experiment (no fix attempted yet): instrument our wait/close shims, not
+curl's queue - log `WaitForSingleObject`/`WaitForMultipleObjects` return code
+and actual elapsed time against the requested timeout, `CloseHandle` on the
+synthetic handle table (does main close the worker's thread handle while the
+worker is alive?), and `Curl_cond_signal`-style wakeups that find no waiter.
+The probe build used for the last round is kept as
+`%TEMP%\x86vrm\probe4c.apk` (not committed).  Everything else in this shim -
+sqlite3 sessions, busybox/7zr/tar/sort/curl basics, real CRT/POSIX behaviour -
+works on the emulator.
