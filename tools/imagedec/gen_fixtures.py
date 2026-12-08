@@ -763,6 +763,46 @@ def main():
 
     jpeg_case("progressive.jpg", (96, 64), mk_grad, 85, progressive=True)
 
+    # -- WebP --------------------------------------------------------------
+    # Lossless files must decode bit-exactly; the lossy VP8 key frame payload
+    # is rejected by the decoder, so it is only checked for None.
+    def webp_case(name, size, mode, make, lossless=True, quality=80):
+        im = make(size, mode)
+        buf = io.BytesIO()
+        im.save(buf, format="WEBP", lossless=lossless, quality=quality,
+                method=6)
+        data = buf.getvalue()
+        write(name, data)
+        return data
+
+    def mk_webp(size, mode):
+        w, h = size
+        out = []
+        for y in range(h):
+            for x in range(w):
+                r = ((x * 7) ^ (y * 13)) & 0xff
+                g = (x * 3 + y * 5) & 0xff
+                b = (x * y) & 0xff
+                if mode == "RGBA":
+                    a = 255 if (x // 4 + y // 4) % 3 else 96
+                    out.append((r, g, b, a))
+                else:
+                    out.append((r, g, b))
+        im = Image.new(mode, size)
+        im.putdata(out)
+        return im
+
+    for (name, size, mode) in (("lossless_rgb.webp", (64, 48), "RGB"),
+                               ("lossless_rgba.webp", (48, 40), "RGBA")):
+        data = webp_case(name, size, mode, mk_webp)
+        im2 = Image.open(io.BytesIO(data)).convert("RGBA")
+        exp = im2.tobytes()
+        write_rgba(name, exp)
+        exact.append((name, size[0], size[1], exp))
+
+    webp_case("lossy.webp", (64, 48), "RGB", mk_webp, lossless=False,
+              quality=75)
+
     # -- real-world files --------------------------------------------------
     real = []
     png_paths = []
