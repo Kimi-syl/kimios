@@ -34,7 +34,7 @@ const BIG_EM: i64 = 20;
 /// rasterised at (nearly) its drawn size instead of being upscaled from 12 px;
 /// below that, and for uncovered codepoints, the caller's face is used, then the
 /// bundled CJK fallback.
-fn resolve_glyph<'a>(
+pub(crate) fn resolve_glyph<'a>(
     ch: char,
     size: i64,
     base: &'a Font,

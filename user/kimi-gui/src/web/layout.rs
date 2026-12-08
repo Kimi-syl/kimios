@@ -479,28 +479,27 @@ impl FloatBox {
 /// arithmetic (`paint::text_px`) for list markers.
 pub fn char_px(ch: char, size: i32) -> i32 {
     let size = size.clamp(1, 512);
-    let font = crate::font_store::page_font();
-    let em = if font.em > 0 { font.em as i32 } else { 1 };
-    if let Some(g) = font.glyph_for(ch as u32) {
-        let adv = if ch == ' ' {
-            (g.advance as i32).max(em / 4)
-        } else {
-            g.advance as i32
-        };
-        return scale_advance(adv, size, em);
+    match measure_units(ch, size) {
+        Some((em, units)) => scale_advance(units, size, em),
+        // Neither face covers the character: advance by 0.4 em, as before.
+        None => ((size as i64 * 2) / 5) as i32,
     }
-    if let Some(fb) = crate::font_store::cjk() {
-        let fem = if fb.em > 0 { fb.em as i32 } else { 1 };
-        if let Some(g) = fb.glyph_for(ch as u32) {
-            let adv = if ch == ' ' {
-                (g.advance as i32).max(fem / 4)
-            } else {
-                g.advance as i32
-            };
-            return scale_advance(adv, size, fem);
-        }
-    }
-    ((size as i64 * 2) / 5) as i32
+}
+
+/// Face em and advance units for `ch`, mirroring the painter's per-glyph picker
+/// (`draw::resolve_glyph`): from 20 em px up the 24 px title atlas is preferred
+/// when it covers the character, then the page face, then the CJK fallback.
+/// The painter scales the units by `size / em`, so callers must do the same or
+/// measurement and paint disagree on wide titles.
+fn measure_units(ch: char, size: i32) -> Option<(i32, i32)> {
+    let (face, g) = crate::draw::resolve_glyph(ch, size as i64, crate::font_store::page_font())?;
+    let em = if face.em > 0 { face.em as i32 } else { 1 };
+    let adv = if ch == ' ' {
+        (g.advance as i32).max(em / 4)
+    } else {
+        g.advance as i32
+    };
+    Some((em, adv))
 }
 
 fn scale_advance(units: i32, size: i32, em: i32) -> i32 {
@@ -513,29 +512,13 @@ fn scale_advance(units: i32, size: i32, em: i32) -> i32 {
 
 /// Advance of one character in 1/64 px, mirroring `Screen::font_text`.
 fn adv_64(ch: char, size: i32) -> i64 {
-    let size = size.clamp(1, 512) as i64;
-    let font = crate::font_store::page_font();
-    let em = if font.em > 0 { font.em as i64 } else { 1 };
-    if let Some(g) = font.glyph_for(ch as u32) {
-        let adv = if ch == ' ' {
-            (g.advance as i64).max(em / 4)
-        } else {
-            g.advance as i64
-        };
-        return (adv * size * 64 + em / 2) / em;
+    let size = size.clamp(1, 512);
+    let size64 = size as i64;
+    if let Some((em, units)) = measure_units(ch, size) {
+        let em = em as i64;
+        return (units as i64 * size64 * 64 + em / 2) / em;
     }
-    if let Some(fb) = crate::font_store::cjk() {
-        let fem = if fb.em > 0 { fb.em as i64 } else { 1 };
-        if let Some(g) = fb.glyph_for(ch as u32) {
-            let adv = if ch == ' ' {
-                (g.advance as i64).max(fem / 4)
-            } else {
-                g.advance as i64
-            };
-            return (adv * size * 64 + fem / 2) / fem;
-        }
-    }
-    (size * 2 * 64) / 5
+    (size64 * 2 * 64) / 5
 }
 
 /// Exact width of one run: per-character advances are summed in 1/64 px and
