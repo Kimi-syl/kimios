@@ -960,6 +960,28 @@ pub struct Style {
     /// `vertical-align` keyword: 0 = baseline, 1 = top, 2 = middle,
     /// 3 = bottom. Lengths and `sub`/`super` keep using `valign`.
     pub valign_kw: u8,
+    /// `object-fit` for replaced content (an `<img>` inside its box):
+    /// 0 = fill, 1 = contain, 2 = cover, 3 = none, 4 = scale-down.
+    ///
+    /// The default is 1 (`contain`) rather than the CSS `fill` on purpose:
+    /// every image the browser has ever painted was fitted with the aspect
+    /// kept, and switching the default to `fill` would stretch every photo on
+    /// the web. An explicit `object-fit: fill` still gets the spec behaviour.
+    pub object_fit: u8,
+    /// `object-position` as `<x>;<y>`, each part either a percentage
+    /// (hundredths, `5000` = 50 %) or `l|r|c|t|b`; empty means center.
+    /// Split by the painter, same trick as `bg_spec`.
+    pub object_pos: Str,
+    /// `opacity` as 0..=255 (255 = fully opaque). Multiplies into the painted
+    /// alpha of the whole subtree; `0` is already handled earlier by
+    /// `css::parse_hide`.
+    pub opacity: u8,
+    /// `text-decoration-line` bits for the decorations `underline` cannot
+    /// express: 2 = overline, 4 = line-through. Bit 1 is unused here, the
+    /// underline still lives in `underline`.
+    pub deco: u8,
+    /// `text-decoration-color`; 0 means "same as the text colour".
+    pub deco_color: u32,
 }
 
 impl Style {
@@ -1043,6 +1065,11 @@ impl Style {
         border_spacing: 0,
         table_layout: 0,
         valign_kw: 0,
+        object_fit: 1,
+        object_pos: Str::EMPTY,
+        opacity: 255,
+        deco: 0,
+        deco_color: 0,
     };
 
     /// Line box height in CSS px.
@@ -1269,6 +1296,16 @@ pub enum Prop {
     /// `grid-column: <start> / <end>` line numbers -> `Style.grid_col_line(_end)`,
     /// same packing as `GridRowLines`.
     GridColLines,
+    /// `object-fit: fill|contain|cover|none|scale-down` -> `Style.object_fit`
+    /// (`Val::Kw`).
+    ObjectFit,
+    /// `object-position` -> `Style.object_pos` (`Val::Str` holding the raw
+    /// declared text, in hundredths, the painter splits it).
+    ObjectPos,
+    /// `opacity` as `Val::Px(0..=255)` -> `Style.opacity`.
+    Opacity,
+    /// `text-decoration-color` as `Val::Color` -> `Style.deco_color`.
+    DecoColor,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

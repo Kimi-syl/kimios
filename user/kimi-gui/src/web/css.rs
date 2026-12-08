@@ -101,7 +101,7 @@ fn set_rem_base(px: i32) {
 /// in the enum, so adding a variant after it must move this constant's anchor
 /// too: the `const _` check below fails the build if `ALL_PROPS` then names a
 /// property with no cascade slot.
-const NPROPS: usize = Prop::GridColLines as usize + 1;
+const NPROPS: usize = Prop::DecoColor as usize + 1;
 
 /// Every property the cascade can carry must have a slot above.
 const _: () = assert!(ALL_PROPS.len() <= NPROPS);
@@ -3225,7 +3225,7 @@ impl Cascade {
     }
 }
 
-const ALL_PROPS: [Prop; 78] = [
+const ALL_PROPS: [Prop; 82] = [
     Prop::Unknown,
     Prop::Color,
     Prop::BgColor,
@@ -3320,11 +3320,16 @@ const ALL_PROPS: [Prop; 78] = [
     Prop::BorderSpacing,
     Prop::TableLayout,
     Prop::VAlignKw,
+    // Replaced-content fitting, subtree alpha and the extra text decorations.
+    Prop::ObjectFit,
+    Prop::ObjectPos,
+    Prop::Opacity,
+    Prop::DecoColor,
 ];
 
 // Order in which winning declarations are applied. Flex factors and generated
 // content apply last; `content` only ever fires for `::before`/`::after` rules.
-const APPLY_ORDER: [Prop; 74] = [
+const APPLY_ORDER: [Prop; 78] = [
     Prop::Display,
     // `flex-direction` and `justify-content` apply after `display` so a
     // `display: flex; flex-direction: column` pair ends with `flex = 2`.
@@ -3411,6 +3416,11 @@ const APPLY_ORDER: [Prop; 74] = [
     Prop::BorderSpacing,
     Prop::TableLayout,
     Prop::VAlignKw,
+    // Replaced-content fitting, subtree alpha and the extra text decorations.
+    Prop::ObjectFit,
+    Prop::ObjectPos,
+    Prop::Opacity,
+    Prop::DecoColor,
 ];
 
 fn apply_val(dom: Option<&Dom>, s: &mut Style, prop: Prop, val: Val, base_fs: i16, vw: i32, vh: i32) {
@@ -3518,6 +3528,17 @@ fn apply_val(dom: Option<&Dom>, s: &mut Style, prop: Prop, val: Val, base_fs: i1
             _ => {}
         },
         Prop::TextDecoration => match val {
+            // Bit mask from `parse_text_decoration`: 1 underline, 2 overline,
+            // 4 line-through. `underline` keeps its own flag so nothing that
+            // reads it has to know about the mask.
+            Val::Px(m) => {
+                s.underline = (m & 1) != 0;
+                s.deco = ((m >> 1) & 3) as u8;
+            }
+            Val::None => {
+                s.underline = false;
+                s.deco = 0;
+            }
             Val::Kw(k) => {
                 if k == KW_UNDERLINE || k == KW_LINE_THROUGH {
                     s.underline = true;
@@ -4077,6 +4098,38 @@ fn apply_val(dom: Option<&Dom>, s: &mut Style, prop: Prop, val: Val, base_fs: i1
         Prop::VAlignKw => match val {
             Val::Px(v) => s.valign_kw = v.clamp(0, 3) as u8,
             Val::None => s.valign_kw = 0,
+            _ => {}
+        },
+        // `object-fit` for replaced content; `contain` is the default so an
+        // image never distorts unless the sheet asks for `fill`.
+        Prop::ObjectFit => match val {
+            Val::Px(v) => s.object_fit = v.clamp(0, 4) as u8,
+            Val::None => s.object_fit = 1,
+            _ => {}
+        },
+        // `object-position`: kept as the raw declared text (hundredths) and
+        // split by the painter, exactly like `bg_spec`.
+        Prop::ObjectPos => match val {
+            Val::None => s.object_pos = Str::EMPTY,
+            Val::Px(_) => {
+                if let Some(idx) = neg_index(val) {
+                    if let Some(t) = grid_str_at(idx) {
+                        s.object_pos = t;
+                    }
+                }
+            }
+            _ => {}
+        },
+        // `opacity` as a 0..=255 alpha multiplier for paint.
+        Prop::Opacity => match val {
+            Val::Px(v) => s.opacity = v.clamp(0, 255) as u8,
+            Val::None => s.opacity = 255,
+            _ => {}
+        },
+        // `text-decoration-color`; 0 falls back to the text colour.
+        Prop::DecoColor => match val {
+            Val::Color(c) => s.deco_color = c,
+            Val::Kw(k) if k == KW_NONE || k == KW_INITIAL => s.deco_color = 0,
             _ => {}
         },
         // Shorthands are expanded while parsing; they never reach this table.
@@ -6613,7 +6666,10 @@ fn copy_prop(dst: &mut Style, p: Prop, src: &Style) {
         Prop::FontWeight => dst.bold = src.bold,
         Prop::FontStyle => dst.italic = src.italic,
         Prop::FontFamily => dst.font_kind = src.font_kind,
-        Prop::TextDecoration => dst.underline = src.underline,
+        Prop::TextDecoration => {
+            dst.underline = src.underline;
+            dst.deco = src.deco;
+        }
         Prop::TextAlign => dst.align = src.align,
         Prop::Display => dst.display = src.display,
         Prop::Margin => {
@@ -6719,6 +6775,10 @@ fn copy_prop(dst: &mut Style, p: Prop, src: &Style) {
         Prop::BorderSpacing => dst.border_spacing = src.border_spacing,
         Prop::TableLayout => dst.table_layout = src.table_layout,
         Prop::VAlignKw => dst.valign_kw = src.valign_kw,
+        Prop::ObjectFit => dst.object_fit = src.object_fit,
+        Prop::ObjectPos => dst.object_pos = src.object_pos,
+        Prop::Opacity => dst.opacity = src.opacity,
+        Prop::DecoColor => dst.deco_color = src.deco_color,
         Prop::Position => dst.position = src.position,
         Prop::Top | Prop::Right | Prop::Bottom | Prop::Left => {
             let i = match p {
@@ -7051,6 +7111,27 @@ fn parse_declaration(
     }
     // Visibility-only declarations have no `Prop` slot: track them separately
     // and keep the rule's (specificity, order) for the real cascade.
+    //
+    // `opacity` is the exception: besides deciding invisibility it also holds
+    // the alpha multiplier the painter needs, so it is offered to the real
+    // cascade here, before `offer_hide` returns.
+    if name.eq_ignore_ascii_case(b"opacity") {
+        let t = trim_bytes(value);
+        if let Some((h, used)) = parse_num(t) {
+            let tail = trim_bytes(&t[used..]);
+            let raw = if tail == b"%" {
+                (h.saturating_mul(255)) / 10_000
+            } else {
+                (h.saturating_mul(255)) / 100
+            };
+            c.offer(
+                Prop::Opacity,
+                Val::Px(clamp_range(raw, 0, 255) as i16),
+                spec,
+                order,
+            );
+        }
+    }
     if let Some((ch, kind)) = parse_hide(name, value) {
         c.offer_hide(ch, kind, spec, order);
         return;
@@ -7886,6 +7967,59 @@ fn parse_declaration(
             };
             if let Some(k) = k {
                 c.offer(Prop::VAlignKw, Val::Px(k), spec, order);
+            }
+        }
+        // `object-fit` keywords for replaced content.
+        Prop::ObjectFit => {
+            let t = trim_bytes(value);
+            let k = if t.eq_ignore_ascii_case(b"fill") {
+                Some(0)
+            } else if t.eq_ignore_ascii_case(b"contain") {
+                Some(1)
+            } else if t.eq_ignore_ascii_case(b"cover") {
+                Some(2)
+            } else if t.eq_ignore_ascii_case(b"none") {
+                Some(3)
+            } else if t.eq_ignore_ascii_case(b"scale-down") {
+                Some(4)
+            } else {
+                None
+            };
+            if let Some(k) = k {
+                c.offer(Prop::ObjectFit, Val::Px(k), spec, order);
+            }
+        }
+        // `object-position`: raw declared text, parsed by the painter.
+        Prop::ObjectPos => {
+            if let Some(v) = raw_text_val(value, base, 0, value.len()) {
+                c.offer(Prop::ObjectPos, neg_handle(v), spec, order);
+            }
+        }
+        // `opacity` as a 0..=255 alpha multiplier.
+        Prop::Opacity => {
+            let t = trim_bytes(value);
+            if let Some((h, used)) = parse_num(t) {
+                let tail = trim_bytes(&t[used..]);
+                let raw = if tail == b"%" {
+                    (h.saturating_mul(255)) / 10_000
+                } else {
+                    (h.saturating_mul(255)) / 100
+                };
+                c.offer(
+                    Prop::Opacity,
+                    Val::Px(clamp_range(raw, 0, 255) as i16),
+                    spec,
+                    order,
+                );
+            }
+        }
+        // `text-decoration-color`; `0` means "use the text colour".
+        Prop::DecoColor => {
+            let t = trim_bytes(value);
+            if t.eq_ignore_ascii_case(b"currentcolor") {
+                c.offer(Prop::DecoColor, Val::Px(0), spec, order);
+            } else if let Some(col) = parse_color_alpha(t) {
+                c.offer(Prop::DecoColor, Val::Color(col), spec, order);
             }
         }
     }
@@ -9009,6 +9143,14 @@ fn prop_for_name(name: &[u8]) -> Prop {
         Prop::BorderSpacing
     } else if name.eq_ignore_ascii_case(b"table-layout") {
         Prop::TableLayout
+    } else if name.eq_ignore_ascii_case(b"object-fit") {
+        Prop::ObjectFit
+    } else if name.eq_ignore_ascii_case(b"object-position") {
+        Prop::ObjectPos
+    } else if name.eq_ignore_ascii_case(b"opacity") {
+        Prop::Opacity
+    } else if name.eq_ignore_ascii_case(b"text-decoration-color") {
+        Prop::DecoColor
     } else if ignored_prop(name) {
         // Parsed and deliberately dropped: paint-only or unimplemented.
         Prop::NoOp
@@ -9127,7 +9269,6 @@ fn ignored_prop(name: &[u8]) -> bool {
         b"scroll-snap-type",
         b"scroll-snap-align",
         b"text-underline-offset",
-        b"text-decoration-color",
         b"text-decoration-style",
         b"text-decoration-thickness",
         b"text-emphasis",
@@ -9161,8 +9302,6 @@ fn ignored_prop(name: &[u8]) -> bool {
         b"appearance",
         b"resize",
         b"user-select",
-        b"object-fit",
-        b"object-position",
         b"shape-outside",
         b"shape-margin",
         b"direction",
@@ -9708,19 +9847,34 @@ fn parse_font_style(v: &[u8]) -> Option<Val> {
 
 fn parse_text_decoration(v: &[u8]) -> Option<Val> {
     let mut i = 0usize;
-    let mut out: Option<u8> = None;
+    let mut bits: i16 = 0;
+    let mut seen = false;
     while let Some((s, e, next)) = next_token(v, i) {
         i = next;
         if let Some(k) = keyword_bytes(&v[s..e]) {
-            if k == KW_UNDERLINE || k == KW_LINE_THROUGH {
-                return Some(Val::Kw(k));
-            }
-            if k == KW_NONE {
-                out = Some(KW_NONE);
+            // One `text-decoration-line` may name several decorations, so
+            // collect them as bits instead of stopping at the first one:
+            // 1 = underline, 2 = overline, 4 = line-through.
+            if k == KW_UNDERLINE {
+                bits |= 1;
+                seen = true;
+            } else if k == KW_OVERLINE {
+                bits |= 2;
+                seen = true;
+            } else if k == KW_LINE_THROUGH {
+                bits |= 4;
+                seen = true;
+            } else if k == KW_NONE {
+                seen = true;
+                bits = 0;
             }
         }
     }
-    out.map(Val::Kw)
+    if seen {
+        Some(Val::Px(bits))
+    } else {
+        None
+    }
 }
 
 fn parse_single_keyword(v: &[u8]) -> Option<u8> {

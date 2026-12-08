@@ -103,6 +103,26 @@ for page in "$HERE"/pages/*.htm "$HERE"/pages/*.html; do
 done
 
 if [ "${1:-}" = "--update" ]; then
+    # An update rewrites the whole file from this run, so a page that failed to
+    # render would silently VANISH from the baseline (that is how six wiki rows
+    # disappeared during the @supports crash). Refuse instead.
+    if [ "$status" -ne 0 ]; then
+        echo "refusing to update: pages above failed to render"
+        echo "fix the render (or delete the fixture) and run again"
+        exit 1
+    fi
+    if [ -f "$BASE" ] && [ "${2:-}" != "--force" ]; then
+        old_n=$(wc -l <"$BASE")
+        new_n=$(wc -l <"$new")
+        if [ "$new_n" -lt "$old_n" ]; then
+            echo "refusing to update: baseline would shrink $old_n -> $new_n pages"
+            awk '{print $1}' "$BASE" | sort >"$tmp/old.names"
+            awk '{print $1}' "$new" | sort >"$tmp/new.names"
+            comm -23 "$tmp/old.names" "$tmp/new.names" | sed 's/^/  missing: /'
+            echo "pass --force to drop them on purpose"
+            exit 1
+        fi
+    fi
     cp "$new" "$BASE"
     echo "baselines updated ($(wc -l <"$BASE") pages)"
     exit 0
