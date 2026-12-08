@@ -1719,6 +1719,21 @@ Java_com_kimios_libos_KimiBridge_nativeOpenApp(JNIEnv *env, jclass cls, jint kin
     return 0;
 }
 
+// Frontend entry for "am start --es url https://example.com": hands the
+// address to the GUI thread, which opens it in the in-guest browser.
+extern uint64_t kimi_request_url(uint64_t, uint64_t);
+JNIEXPORT jint JNICALL
+Java_com_kimios_libos_KimiBridge_nativeOpenInBrowser(JNIEnv *env, jclass cls, jstring url) {
+    (void)cls;
+    if (url == NULL) return -1;
+    const char *text = (*env)->GetStringUTFChars(env, url, NULL);
+    if (text == NULL) return -1;
+    jsize n = (*env)->GetStringUTFLength(env, url);
+    kimi_request_url((uint64_t)(uintptr_t)text, (uint64_t)n);
+    (*env)->ReleaseStringUTFChars(env, url, text);
+    return 0;
+}
+
 // Test/bridge entry for the VRoid Hub OAuth callback capture (intent extra
 // "oauthcap"). Drives a synthetic kimios:// redirect through the WebView.
 extern uint64_t kimi_test_oauth_capture(void);

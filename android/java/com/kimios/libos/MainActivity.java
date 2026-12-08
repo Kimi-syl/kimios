@@ -93,6 +93,16 @@ public class MainActivity extends Activity
             }, "kimi-open").start();
             return;
         }
+        if (intent.getStringExtra("url") != null) {
+            final String url = intent.getStringExtra("url");
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    int r = KimiBridge.nativeOpenInBrowser(url);
+                    android.util.Log.i("KimiOS-guest", "open url start=" + r + " " + url);
+                }
+            }, "kimi-url").start();
+            return;
+        }
         if (intent.getStringExtra("oauthcap") != null) {
             new Thread(new Runnable() {
                 @Override public void run() {

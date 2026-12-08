@@ -649,6 +649,20 @@ impl Browser {
         self.status_len = n;
     }
 
+    /// Open an address the way the omnibox would. Used by the frontend intent
+    /// hook so a real page can be opened without typing it on the on-screen
+    /// keyboard (which cannot produce CJK, and is slow for long URLs).
+    pub fn open_url(&mut self, url: &str) {
+        let url = trim_ascii_space(url);
+        if url.is_empty() {
+            return;
+        }
+        self.editing = false;
+        self.field_focus = false;
+        self.set_url(url);
+        self.load_url(url, true);
+    }
+
     fn push_history(&mut self, url: &str) {
         let n = url.len().min(128);
         if self.hist_count < BROWSER_HISTORY {

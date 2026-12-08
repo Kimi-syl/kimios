@@ -54,6 +54,9 @@ public final class KimiBridge {
     /** Test hook: open an app by AppKind discriminant (0=Music..14=Monitor). */
     public static native int nativeOpenApp(int kind);
 
+    /** Open {@code url} in the in-guest browser (intent extra "url"). */
+    public static native int nativeOpenInBrowser(String url);
+
     /** Test hook: drive the VRoid Hub OAuth callback capture with a synthetic
      *  kimios:// redirect (intent extra "oauthcap"). 1 = started. */
     public static native int nativeOAuthCapture();

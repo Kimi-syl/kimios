@@ -36,6 +36,11 @@ use crate::theme::{BLACK, SURFACE, SURFACE_HI, SURFACE_MAX, OUTLINE, TEXT, MUTED
 /// the Android frontend can read them out of shared guest RAM.
 static INSTR: AtomicU64 = AtomicU64::new(0);
 static REQUEST_APP: AtomicU64 = AtomicU64::new(0);
+/// A URL handed to the GUI by the frontend (`am start --es url ...`). Held as a
+/// fixed buffer instead of a heap string because the setter runs on the JNI
+/// thread while the GUI loop is drawing.
+static mut REQUEST_URL: [u8; 512] = [0; 512];
+static REQUEST_URL_LEN: AtomicU64 = AtomicU64::new(0);
 
 fn appkind_from_u64(v: u64) -> Option<AppKind> {
     Some(match v {
@@ -858,6 +863,25 @@ fn gui_run() -> ! {
                 dirty = true;
             }
         }
+        let want = REQUEST_URL_LEN.swap(0, Ordering::Relaxed) as usize;
+        if want > 0 {
+            let mut text = [0u8; 512];
+            let n = want.min(text.len());
+            unsafe {
+                let src = core::slice::from_raw_parts(
+                    core::ptr::addr_of!(REQUEST_URL).cast::<u8>(),
+                    n,
+                );
+                text[..n].copy_from_slice(src);
+            }
+            if let Ok(url) = core::str::from_utf8(&text[..n]) {
+                if ui.scene != Scene::App(AppKind::Browser) {
+                    open_app(&screen, &mut ui, AppKind::Browser, clock);
+                }
+                ui.apps.browser.open_url(url);
+                dirty = true;
+            }
+        }
         if now.saturating_sub(ui.fps_window_ms) >= 1000 {
             ui.fps_x10 = (ui.loop_count * 10).min(9990);
             ui.loop_count = 0;
@@ -1064,6 +1088,24 @@ pub extern "C" fn kimi_gui_start() -> ! {
 #[cfg(not(target_os = "none"))]
 pub extern "C" fn kimi_request_app(kind: u64) -> u64 {
     REQUEST_APP.store(kind + 1, Ordering::Relaxed);
+    1
+}
+
+/// Frontend hook: open the browser on `url`. The bytes are copied into a static
+/// buffer; the GUI loop picks them up on its next tick.
+#[no_mangle]
+#[cfg(not(target_os = "none"))]
+pub extern "C" fn kimi_request_url(ptr: u64, len: u64) -> u64 {
+    if ptr == 0 || len == 0 {
+        return 0;
+    }
+    let n = (len as usize).min(512);
+    unsafe {
+        let src = core::slice::from_raw_parts(ptr as *const u8, n);
+        let dst = core::ptr::addr_of_mut!(REQUEST_URL).cast::<u8>();
+        core::ptr::copy_nonoverlapping(src.as_ptr(), dst, n);
+    }
+    REQUEST_URL_LEN.store(n as u64, Ordering::Relaxed);
     1
 }
 
@@ -2195,6 +2237,34 @@ pub extern "C" fn kimi_test_page_dbg() -> u64 {
 
 /// Address-bar classification: 0 = open as an address, 1 = a search whose URL
 /// was written to `out`, 2 = the encoded query did not fit.
+///
+/// Host hook: join a relative href onto a base URL, the way the page loader
+/// does. Returns the number of bytes written to `out` (0 = nothing to join).
+#[no_mangle]
+pub extern "C" fn kimi_test_resolve_url(
+    base: u64,
+    base_len: u64,
+    href: u64,
+    href_len: u64,
+    out: u64,
+    cap: u64,
+) -> u64 {
+    if base == 0 || href == 0 || out == 0 || cap == 0 {
+        return 0;
+    }
+    let b = unsafe { core::slice::from_raw_parts(base as *const u8, base_len as usize) };
+    let h = unsafe { core::slice::from_raw_parts(href as *const u8, href_len as usize) };
+    let mut buf = [0u8; 512];
+    let n = crate::web::engine::resolve_url(b, h, &mut buf);
+    let n = n.min(cap as usize).min(buf.len());
+    unsafe {
+        core::ptr::copy_nonoverlapping(buf.as_ptr(), out as *mut u8, n);
+    }
+    n as u64
+}
+
+/// Host hook: address-bar classification. `kind` 1 means the text is a search
+/// and a URL was written; 0 means it is an address and nothing was written.
 ///
 /// Returns `(written_len << 8) | kind` so a harness can check both the decision
 /// and the exact query URL in one call.
