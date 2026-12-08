@@ -2434,3 +2434,948 @@ fn bmp_decode(d: &[u8], store: &mut ImageStore) -> Option<u16> {
     }
     Some(id)
 }
+
+// ---------------------------------------------------------------------------
+// Gradients.
+//
+// CSS `linear-gradient()` / `radial-gradient()` and SVG `<linearGradient>` /
+// `<radialGradient>` all reduce to the same little structure: a colour ramp
+// sampled along a line (linear) or an ellipse (radial). The SVG parser in
+// `svg.rs` fills a `GradSpec` directly from markup; the CSS parser below turns
+// the raw `background-image` value text into one. Sampling is plain f32
+// arithmetic with hand written rounding, so the output is deterministic for
+// the host harness.
+// ---------------------------------------------------------------------------
+
+/// Maximum colour stops in one gradient.
+pub const GRAD_MAX_STOPS: usize = 8;
+
+#[derive(Clone, Copy)]
+pub struct GradStop {
+    /// Position along the ramp, 0.0..=1.0 after spreading.
+    pub off: f32,
+    /// Stop colour, 0xRRGGBBAA.
+    pub color: u32,
+}
+
+impl GradStop {
+    pub const ZERO: GradStop = GradStop { off: 0.0, color: 0 };
+}
+
+/// One gradient in device pixel space.
+#[derive(Clone, Copy)]
+pub struct GradSpec {
+    /// 0 = linear, 1 = radial.
+    pub kind: u8,
+    /// 0 = pad (clamp), 1 = reflect, 2 = repeat.
+    pub spread: u8,
+    /// Repeating-gradient period (0 = a plain single ramp).
+    pub period: f32,
+    pub n: u8,
+    /// Linear start/end points.
+    pub x1: f32,
+    pub y1: f32,
+    pub x2: f32,
+    pub y2: f32,
+    /// Radial centre and radii.
+    pub cx: f32,
+    pub cy: f32,
+    pub rx: f32,
+    pub ry: f32,
+    pub stops: [GradStop; GRAD_MAX_STOPS],
+}
+
+pub const GRAD_EMPTY: GradSpec = GradSpec {
+    kind: 0,
+    spread: 0,
+    period: 0.0,
+    n: 0,
+    x1: 0.0,
+    y1: 0.0,
+    x2: 1.0,
+    y2: 0.0,
+    cx: 0.5,
+    cy: 0.5,
+    rx: 0.5,
+    ry: 0.5,
+    stops: [GradStop::ZERO; GRAD_MAX_STOPS],
+};
+
+fn grad_abs(x: f32) -> f32 {
+    if x < 0.0 {
+        -x
+    } else {
+        x
+    }
+}
+
+fn grad_floor(x: f32) -> f32 {
+    let t = x as i64 as f32;
+    if t > x {
+        t - 1.0
+    } else {
+        t
+    }
+}
+
+fn grad_fract(x: f32) -> f32 {
+    x - grad_floor(x)
+}
+
+/// Small square root (no libm in the kernel): bit-hack seed plus Newton steps.
+fn grad_sqrt(x: f32) -> f32 {
+    if !(x > 0.0) {
+        return 0.0;
+    }
+    if !x.is_finite() {
+        return 0.0;
+    }
+    let mut y = f32::from_bits((x.to_bits() >> 1) + 0x1fc0_0000);
+    let mut i = 0;
+    while i < 3 {
+        y = 0.5 * (y + x / y);
+        i += 1;
+    }
+    y
+}
+
+const GRAD_PI: f32 = 3.14159265358979;
+
+fn grad_sin(x: f32) -> f32 {
+    let mut a = x - grad_floor(x / (2.0 * GRAD_PI)) * 2.0 * GRAD_PI;
+    if a > GRAD_PI {
+        a -= 2.0 * GRAD_PI;
+    }
+    let a2 = a * a;
+    a * (1.0 - a2 / 6.0 * (1.0 - a2 / 20.0 * (1.0 - a2 / 42.0 * (1.0 - a2 / 72.0))))
+}
+
+fn grad_cos(x: f32) -> f32 {
+    grad_sin(x + GRAD_PI * 0.5)
+}
+
+fn grad_channel(v: u32, sh: usize) -> f32 {
+    ((v >> sh) & 0xff) as f32
+}
+
+fn grad_lerp(a: u32, b: u32, u: f32) -> u32 {
+    let mut out = 0u32;
+    let mut i = 0usize;
+    while i < 4 {
+        let sh = 24 - 8 * i;
+        let ca = grad_channel(a, sh);
+        let cb = grad_channel(b, sh);
+        let v = (ca + (cb - ca) * u + 0.5) as u32;
+        out |= (v & 0xff) << sh;
+        i += 1;
+    }
+    out
+}
+
+impl GradSpec {
+    pub fn new() -> GradSpec {
+        GRAD_EMPTY
+    }
+
+    /// Append a stop; extra stops past `GRAD_MAX_STOPS` are dropped.
+    pub fn add_stop(&mut self, off: f32, color: u32) {
+        if (self.n as usize) < GRAD_MAX_STOPS {
+            self.stops[self.n as usize] = GradStop { off, color };
+            self.n += 1;
+        }
+    }
+
+    fn spread_t(&self, mut t: f32) -> f32 {
+        if self.period > 0.0 {
+            t = grad_fract(t / self.period) * self.period;
+        }
+        match self.spread {
+            1 => {
+                let mut m = grad_fract(t * 0.5) * 2.0;
+                if m > 1.0 {
+                    m = 2.0 - m;
+                }
+                m
+            }
+            2 => grad_fract(t),
+            _ => {
+                if t < 0.0 {
+                    0.0
+                } else if t > 1.0 {
+                    1.0
+                } else {
+                    t
+                }
+            }
+        }
+    }
+
+    /// Gradient parameter at a device-space point (0..1 is the ramp).
+    pub fn param(&self, x: f32, y: f32) -> f32 {
+        if self.n == 0 {
+            return 0.0;
+        }
+        if self.kind == 0 {
+            let dx = self.x2 - self.x1;
+            let dy = self.y2 - self.y1;
+            let len2 = dx * dx + dy * dy;
+            if grad_abs(len2) < 1e-7 {
+                return 0.0;
+            }
+            ((x - self.x1) * dx + (y - self.y1) * dy) / len2
+        } else {
+            let ex = if grad_abs(self.rx) < 1e-6 { 0.0 } else { (x - self.cx) / self.rx };
+            let ey = if grad_abs(self.ry) < 1e-6 { 0.0 } else { (y - self.cy) / self.ry };
+            grad_sqrt(ex * ex + ey * ey)
+        }
+    }
+
+    /// Colour at ramp position `t` (spreading applied).
+    pub fn color_at(&self, t: f32) -> u32 {
+        let n = self.n as usize;
+        if n == 0 {
+            return 0;
+        }
+        let t = self.spread_t(t);
+        if t <= self.stops[0].off {
+            return self.stops[0].color;
+        }
+        let mut i = 0usize;
+        while i + 1 < n {
+            let a = self.stops[i];
+            let b = self.stops[i + 1];
+            if t <= b.off {
+                let span = b.off - a.off;
+                let u = if span <= 1e-6 { 1.0 } else { (t - a.off) / span };
+                return grad_lerp(a.color, b.color, u);
+            }
+            i += 1;
+        }
+        self.stops[n - 1].color
+    }
+
+    pub fn sample(&self, x: f32, y: f32) -> u32 {
+        self.color_at(self.param(x, y))
+    }
+}
+
+/// Fill `w * h` pixels with a gradient (row major, 0xRRGGBBAA).
+pub fn grad_fill(spec: &GradSpec, w: usize, h: usize, out: &mut [u32]) {
+    if w == 0 || h == 0 || spec.n == 0 || out.len() < w * h {
+        return;
+    }
+    let mut y = 0usize;
+    while y < h {
+        let fy = y as f32 + 0.5;
+        let row = y * w;
+        let mut x = 0usize;
+        while x < w {
+            out[row + x] = spec.sample(x as f32 + 0.5, fy);
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+/// Rasterise a gradient straight into the image store (budget checked by
+/// `ImageStore::alloc`). Returns the image key, or `None` when the size is
+/// outside the arena budget.
+pub fn gradient_image(store: &mut ImageStore, spec: &GradSpec, w: i32, h: i32) -> Option<u16> {
+    if w <= 0 || h <= 0 || !dims_ok(w as usize, h as usize) {
+        return None;
+    }
+    let (id, off) = store.alloc(w, h)?;
+    let n = (w as usize) * (h as usize);
+    let off = off as usize;
+    if off + n > store.px.len() {
+        store.used -= n;
+        store.count -= 1;
+        return None;
+    }
+    grad_fill(spec, w as usize, h as usize, &mut store.px[off..off + n]);
+    Some(id)
+}
+
+// ---------------------------------------------------------------------------
+// CSS gradient value parsing.
+// ---------------------------------------------------------------------------
+
+fn grad_trim(s: &[u8]) -> &[u8] {
+    let mut a = 0usize;
+    let mut b = s.len();
+    while a < b {
+        let c = s[a];
+        if c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' || c == 12 {
+            a += 1;
+        } else {
+            break;
+        }
+    }
+    while b > a {
+        let c = s[b - 1];
+        if c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' || c == 12 {
+            b -= 1;
+        } else {
+            break;
+        }
+    }
+    &s[a..b]
+}
+
+fn grad_lower(c: u8) -> u8 {
+    if c >= b'A' && c <= b'Z' {
+        c + 32
+    } else {
+        c
+    }
+}
+
+fn grad_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < a.len() {
+        if grad_lower(a[i]) != grad_lower(b[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn grad_starts(a: &[u8], b: &[u8]) -> bool {
+    a.len() >= b.len() && grad_eq(&a[..b.len()], b)
+}
+
+fn grad_find(s: &[u8], c: u8) -> Option<usize> {
+    let mut i = 0usize;
+    while i < s.len() {
+        if s[i] == c {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn grad_rfind(s: &[u8], c: u8) -> Option<usize> {
+    let mut i = s.len();
+    while i > 0 {
+        i -= 1;
+        if s[i] == c {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn grad_hex_digit(c: u8) -> u8 {
+    match c {
+        b'0'..=b'9' => c - b'0',
+        b'a'..=b'f' => c - b'a' + 10,
+        b'A'..=b'F' => c - b'A' + 10,
+        _ => 255,
+    }
+}
+
+fn grad_hex_color(h: &[u8]) -> Option<u32> {
+    let n = h.len();
+    if n != 3 && n != 4 && n != 6 && n != 8 {
+        return None;
+    }
+    let mut v = [0u8; 8];
+    let mut i = 0usize;
+    while i < n {
+        let d = grad_hex_digit(h[i]);
+        if d > 15 {
+            return None;
+        }
+        v[i] = d;
+        i += 1;
+    }
+    match n {
+        3 => Some(rgba(v[0] * 17, v[1] * 17, v[2] * 17, 255)),
+        4 => Some(rgba(v[0] * 17, v[1] * 17, v[2] * 17, v[3] * 17)),
+        6 => Some(rgba(v[0] * 16 + v[1], v[2] * 16 + v[3], v[4] * 16 + v[5], 255)),
+        _ => Some(rgba(
+            v[0] * 16 + v[1],
+            v[2] * 16 + v[3],
+            v[4] * 16 + v[5],
+            v[6] * 16 + v[7],
+        )),
+    }
+}
+
+/// Parse one plain CSS number, optionally with a `%` suffix.
+fn grad_num(tok: &[u8]) -> Option<(f32, bool)> {
+    let mut i = 0usize;
+    let mut neg = false;
+    if i < tok.len() && (tok[i] == b'+' || tok[i] == b'-') {
+        neg = tok[i] == b'-';
+        i += 1;
+    }
+    let mut v = 0f32;
+    let mut any = false;
+    let mut frac = 0.1f32;
+    let mut dot = false;
+    while i < tok.len() {
+        let c = tok[i];
+        if c >= b'0' && c <= b'9' {
+            if dot {
+                v += (c - b'0') as f32 * frac;
+                frac *= 0.1;
+            } else {
+                v = v * 10.0 + (c - b'0') as f32;
+            }
+            any = true;
+            i += 1;
+        } else if c == b'.' && !dot {
+            dot = true;
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if !any {
+        return None;
+    }
+    let pct = i < tok.len() && tok[i] == b'%';
+    Some((if neg { -v } else { v }, pct))
+}
+
+fn grad_clip_u8(v: f32) -> u8 {
+    if v <= 0.0 {
+        0
+    } else if v >= 255.0 {
+        255
+    } else {
+        (v + 0.5) as u8
+    }
+}
+
+fn grad_named(s: &[u8]) -> Option<u32> {
+    const NAMES: [(&[u8], u32); 22] = [
+        (b"transparent", 0x00000000),
+        (b"black", 0x000000ff),
+        (b"white", 0xffffffff),
+        (b"red", 0xff0000ff),
+        (b"green", 0x008000ff),
+        (b"blue", 0x0000ffff),
+        (b"gray", 0x808080ff),
+        (b"grey", 0x808080ff),
+        (b"silver", 0xc0c0c0ff),
+        (b"maroon", 0x800000ff),
+        (b"olive", 0x808000ff),
+        (b"lime", 0x00ff00ff),
+        (b"aqua", 0x00ffffff),
+        (b"cyan", 0x00ffffff),
+        (b"teal", 0x008080ff),
+        (b"navy", 0x000080ff),
+        (b"fuchsia", 0xff00ffff),
+        (b"magenta", 0xff00ffff),
+        (b"purple", 0x800080ff),
+        (b"yellow", 0xffff00ff),
+        (b"orange", 0xffa500ff),
+        (b"darkgray", 0xa9a9a9ff),
+    ];
+    let mut i = 0usize;
+    while i < NAMES.len() {
+        if grad_eq(s, NAMES[i].0) {
+            return Some(NAMES[i].1);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn grad_rgb_color(s: &[u8]) -> Option<u32> {
+    let open = grad_find(s, b'(')?;
+    let close = grad_rfind(s, b')')?;
+    if close <= open {
+        return None;
+    }
+    let inner = &s[open + 1..close];
+    let mut vals = [0f32; 4];
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < inner.len() && n < 4 {
+        while i < inner.len() {
+            let c = inner[i];
+            if c == b',' || c == b' ' || c == b'\t' || c == b'/' {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        if i >= inner.len() {
+            break;
+        }
+        let start = i;
+        while i < inner.len() {
+            let c = inner[i];
+            if c == b',' || c == b' ' || c == b'\t' || c == b'/' {
+                break;
+            }
+            i += 1;
+        }
+        let tok = &inner[start..i];
+        if tok.is_empty() {
+            i += 1;
+            continue;
+        }
+        let (num, pct) = grad_num(tok)?;
+        if n < 3 {
+            vals[n] = if pct { num * 255.0 / 100.0 } else { num };
+        } else {
+            vals[n] = if pct { num / 100.0 } else { num };
+        }
+        n += 1;
+    }
+    if n < 3 {
+        return None;
+    }
+    let a = if n >= 4 {
+        if vals[3] <= 1.0 {
+            vals[3] * 255.0
+        } else {
+            vals[3]
+        }
+    } else {
+        255.0
+    };
+    Some(rgba(
+        grad_clip_u8(vals[0]),
+        grad_clip_u8(vals[1]),
+        grad_clip_u8(vals[2]),
+        grad_clip_u8(a),
+    ))
+}
+
+fn grad_color(s: &[u8]) -> Option<u32> {
+    let s = grad_trim(s);
+    if s.is_empty() {
+        return None;
+    }
+    if s[0] == b'#' {
+        return grad_hex_color(&s[1..]);
+    }
+    if grad_starts(s, b"rgb(") || grad_starts(s, b"rgba(") || grad_starts(s, b"hsl(") {
+        if grad_starts(s, b"hsl(") {
+            return None;
+        }
+        return grad_rgb_color(s);
+    }
+    grad_named(s)
+}
+
+/// Parse the first `<number>deg` / `to <side>` direction of a linear gradient.
+fn grad_linear_angle(part: &[u8]) -> Option<f32> {
+    let p = grad_trim(part);
+    if grad_starts(p, b"to") {
+        let tail = grad_trim(&p[2..]);
+        let mut horizontal = 0i32;
+        let mut vertical = 0i32;
+        let mut i = 0usize;
+        while i < tail.len() {
+            while i < tail.len() && (tail[i] == b' ' || tail[i] == b'\t') {
+                i += 1;
+            }
+            let st = i;
+            while i < tail.len() && tail[i] != b' ' && tail[i] != b'\t' {
+                i += 1;
+            }
+            let w = &tail[st..i];
+            if grad_eq(w, b"left") {
+                horizontal = -1;
+            } else if grad_eq(w, b"right") {
+                horizontal = 1;
+            } else if grad_eq(w, b"top") {
+                vertical = -1;
+            } else if grad_eq(w, b"bottom") {
+                vertical = 1;
+            } else {
+                return None;
+            }
+        }
+        // 0deg points up; CSS measures clockwise from up.
+        let mut deg = 180.0f32;
+        if horizontal == 0 && vertical < 0 {
+            deg = 0.0;
+        } else if horizontal == 0 && vertical > 0 {
+            deg = 180.0;
+        } else if horizontal > 0 && vertical == 0 {
+            deg = 90.0;
+        } else if horizontal < 0 && vertical == 0 {
+            deg = 270.0;
+        } else if horizontal > 0 && vertical < 0 {
+            deg = 45.0;
+        } else if horizontal > 0 && vertical > 0 {
+            deg = 135.0;
+        } else if horizontal < 0 && vertical > 0 {
+            deg = 225.0;
+        } else if horizontal < 0 && vertical < 0 {
+            deg = 315.0;
+        }
+        return Some(deg);
+    }
+    if p.len() >= 3 && grad_eq(&p[p.len() - 3..], b"deg") {
+        let (n, _) = grad_num(&p[..p.len() - 3])?;
+        return Some(n);
+    }
+    None
+}
+
+/// Split `args` on top-level commas, filling (start, len) pairs.
+fn grad_split_commas(args: &[u8], starts: &mut [usize], lens: &mut [usize], cap: usize) -> usize {
+    let mut n = 0usize;
+    let mut start = 0usize;
+    let mut depth = 0i32;
+    let mut i = 0usize;
+    while i <= args.len() {
+        let c = if i < args.len() { args[i] } else { b',' };
+        if c == b'(' {
+            depth += 1;
+        } else if c == b')' {
+            if depth > 0 {
+                depth -= 1;
+            }
+        } else if c == b',' && depth == 0 {
+            if n < cap {
+                starts[n] = start;
+                lens[n] = i - start;
+                n += 1;
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    n
+}
+
+/// Split a single gradient argument on top-level spaces (colour function
+/// tokens such as `rgb(1, 2, 3)` stay in one piece).
+fn grad_split_spaces(part: &[u8], starts: &mut [usize], lens: &mut [usize], cap: usize) -> usize {
+    let mut n = 0usize;
+    let mut i = 0usize;
+    let mut depth = 0i32;
+    while i < part.len() {
+        while i < part.len() {
+            let c = part[i];
+            if c == b' ' || c == b'\t' {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        if i >= part.len() {
+            break;
+        }
+        let start = i;
+        while i < part.len() {
+            let c = part[i];
+            if c == b'(' {
+                depth += 1;
+            } else if c == b')' {
+                if depth > 0 {
+                    depth -= 1;
+                }
+            } else if (c == b' ' || c == b'\t') && depth == 0 {
+                break;
+            }
+            i += 1;
+        }
+        if n < cap {
+            starts[n] = start;
+            lens[n] = i - start;
+            n += 1;
+        }
+        while i < part.len() && (part[i] == b' ' || part[i] == b'\t') {
+            i += 1;
+        }
+    }
+    n
+}
+
+/// Parse a CSS `linear-gradient()` / `radial-gradient()` value for a box of
+/// `w` x `h` pixels. Unsupported syntax (colour hints, conic gradients, hsl
+/// colours, two-position stops) makes this return false so callers can fall
+/// back to the flat background colour.
+pub fn css_gradient(text: &[u8], w: usize, h: usize, spec: &mut GradSpec) -> bool {
+    if w == 0 || h == 0 {
+        return false;
+    }
+    let t = grad_trim(text);
+    let open = match grad_find(t, b'(') {
+        Some(p) => p,
+        None => return false,
+    };
+    let name = grad_trim(&t[..open]);
+    let kind: u8;
+    let mut repeating = false;
+    if grad_eq(name, b"linear-gradient") {
+        kind = 0;
+    } else if grad_eq(name, b"repeating-linear-gradient") {
+        kind = 0;
+        repeating = true;
+    } else if grad_eq(name, b"radial-gradient") {
+        kind = 1;
+    } else if grad_eq(name, b"repeating-radial-gradient") {
+        kind = 1;
+        repeating = true;
+    } else {
+        return false;
+    }
+    // Find the matching close paren.
+    let mut depth = 0i32;
+    let mut close = t.len();
+    let mut i = open;
+    while i < t.len() {
+        if t[i] == b'(' {
+            depth += 1;
+        } else if t[i] == b')' {
+            depth -= 1;
+            if depth == 0 {
+                close = i;
+                break;
+            }
+        }
+        i += 1;
+    }
+    if close <= open + 1 {
+        return false;
+    }
+    let args = &t[open + 1..close];
+    let mut starts = [0usize; 16];
+    let mut lens = [0usize; 16];
+    let np = grad_split_commas(args, &mut starts, &mut lens, 16);
+    if np == 0 {
+        return false;
+    }
+
+    let mut out = GRAD_EMPTY;
+    let mut first_stop = 0usize;
+    let wf = w as f32;
+    let hf = h as f32;
+
+    if kind == 0 {
+        let p0 = grad_trim(&args[starts[0]..starts[0] + lens[0]]);
+        if grad_color(p0).is_none() {
+            let deg = match grad_linear_angle(p0) {
+                Some(d) => d,
+                None => return false,
+            };
+            let ang = deg * GRAD_PI / 180.0;
+            let sa = grad_sin(ang);
+            let ca = grad_cos(ang);
+            let len = grad_abs(wf * sa) + grad_abs(hf * ca);
+            let dx = sa;
+            let dy = -ca;
+            out.kind = 0;
+            out.x1 = wf * 0.5 - dx * len * 0.5;
+            out.y1 = hf * 0.5 - dy * len * 0.5;
+            out.x2 = wf * 0.5 + dx * len * 0.5;
+            out.y2 = hf * 0.5 + dy * len * 0.5;
+            first_stop = 1;
+        } else {
+            out.kind = 0;
+            out.x1 = 0.0;
+            out.y1 = hf * 0.5;
+            out.x2 = wf;
+            out.y2 = hf * 0.5;
+        }
+    } else {
+        out.kind = 1;
+        let mut cx = wf * 0.5;
+        let mut cy = hf * 0.5;
+        let mut rad: f32 = -1.0;
+        let p0 = grad_trim(&args[starts[0]..starts[0] + lens[0]]);
+        if grad_color(p0).is_none() {
+            let low = p0;
+            // Optional shape/size words before `at <position>`.
+            let at = grad_find_lower(low, b"at");
+            let head = match at {
+                Some(a) => grad_trim(&low[..a]),
+                None => low,
+            };
+            let mut hs = [0usize; 6];
+            let mut hl = [0usize; 6];
+            let hn = grad_split_spaces(head, &mut hs, &mut hl, 6);
+            let mut k = 0usize;
+            while k < hn {
+                let wd = &head[hs[k]..hs[k] + hl[k]];
+                if grad_eq(wd, b"closest-side") {
+                    let dx = if cx < wf - cx { cx } else { wf - cx };
+                    let dy = if cy < hf - cy { cy } else { hf - cy };
+                    rad = if dx < dy { dx } else { dy };
+                } else if grad_eq(wd, b"farthest-corner") {
+                    let dx = if cx < wf - cx { wf - cx } else { cx };
+                    let dy = if cy < hf - cy { hf - cy } else { cy };
+                    rad = grad_sqrt(dx * dx + dy * dy);
+                } else if grad_eq(wd, b"closest-corner") {
+                    let dx = if cx < wf - cx { cx } else { wf - cx };
+                    let dy = if cy < hf - cy { cy } else { hf - cy };
+                    rad = grad_sqrt(dx * dx + dy * dy);
+                } else if wd.len() > 0 {
+                    if let Some((n, pct)) = grad_num(wd) {
+                        rad = if pct { n * 0.01 * grad_sqrt(wf * wf + hf * hf) * 0.5 } else { n };
+                    }
+                }
+                k += 1;
+            }
+            if let Some(a) = at {
+                let pos = grad_trim(&low[a + 2..]);
+                let mut px = [0usize; 2];
+                let mut pl = [0usize; 2];
+                let pn = grad_split_spaces(pos, &mut px, &mut pl, 2);
+                if pn >= 1 {
+                    cx = grad_pos_value(&pos[px[0]..px[0] + pl[0]], wf, 0.5);
+                }
+                if pn >= 2 {
+                    cy = grad_pos_value(&pos[px[1]..px[1] + pl[1]], hf, 0.5);
+                }
+            }
+            if rad <= 0.0 {
+                let dx = if cx < wf - cx { wf - cx } else { cx };
+                let dy = if cy < hf - cy { hf - cy } else { cy };
+                rad = grad_sqrt(dx * dx + dy * dy);
+            }
+            first_stop = 1;
+        } else {
+            let half = grad_sqrt(wf * wf + hf * hf) * 0.5;
+            rad = half;
+        }
+        out.cx = cx;
+        out.cy = cy;
+        out.rx = rad;
+        out.ry = rad;
+    }
+    let ramp_len = if kind == 0 {
+        let dx = out.x2 - out.x1;
+        let dy = out.y2 - out.y1;
+        grad_sqrt(dx * dx + dy * dy)
+    } else {
+        out.rx
+    };
+    if !(ramp_len > 0.0) {
+        return false;
+    }
+
+    let mut cols = [0u32; GRAD_MAX_STOPS];
+    let mut pos = [0f32; GRAD_MAX_STOPS];
+    let mut has = [false; GRAD_MAX_STOPS];
+    let mut ns = 0usize;
+    let mut pi = first_stop;
+    while pi < np && ns < GRAD_MAX_STOPS {
+        let part = &args[starts[pi]..starts[pi] + lens[pi]];
+        let mut ts = [0usize; 4];
+        let mut tl = [0usize; 4];
+        let tn = grad_split_spaces(part, &mut ts, &mut tl, 4);
+        if tn == 0 {
+            return false;
+        }
+        let col = match grad_color(&part[ts[0]..ts[0] + tl[0]]) {
+            Some(c) => c,
+            None => return false,
+        };
+        cols[ns] = col;
+        if tn >= 2 {
+            let pv = &part[ts[1]..ts[1] + tl[1]];
+            if let Some((n, pct)) = grad_num(pv) {
+                pos[ns] = if pct { n * 0.01 } else { n / ramp_len };
+                has[ns] = true;
+            } else {
+                return false;
+            }
+        }
+        ns += 1;
+        pi += 1;
+    }
+    if ns == 0 {
+        return false;
+    }
+    if ns == 1 {
+        out.add_stop(0.0, cols[0]);
+        out.add_stop(1.0, cols[0]);
+        *spec = out;
+        return true;
+    }
+    if !has[0] {
+        pos[0] = 0.0;
+    }
+    if !has[ns - 1] {
+        pos[ns - 1] = 1.0;
+    }
+    let mut i2 = 0usize;
+    while i2 < ns {
+        if !has[i2] {
+            let mut k = i2;
+            while k < ns && !has[k] {
+                k += 1;
+            }
+            let a = if i2 == 0 { 0.0 } else { pos[i2 - 1] };
+            let b = if k < ns { pos[k] } else { 1.0 };
+            let steps = (k - i2 + 1) as f32;
+            let mut m = i2;
+            while m < k {
+                pos[m] = a + (b - a) * ((m - i2 + 1) as f32) / steps;
+                has[m] = true;
+                m += 1;
+            }
+            i2 = k;
+        } else {
+            i2 += 1;
+        }
+    }
+    let mut prev = 0.0f32;
+    let mut j = 0usize;
+    while j < ns {
+        if pos[j] < prev {
+            pos[j] = prev;
+        }
+        prev = pos[j];
+        j += 1;
+    }
+    if repeating && pos[ns - 1] > 0.01 {
+        out.period = pos[ns - 1];
+    }
+    let mut j2 = 0usize;
+    while j2 < ns {
+        out.add_stop(pos[j2], cols[j2]);
+        j2 += 1;
+    }
+    *spec = out;
+    true
+}
+
+fn grad_find_lower(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || hay.len() < needle.len() {
+        return None;
+    }
+    let mut i = 0usize;
+    while i + needle.len() <= hay.len() {
+        if grad_eq(&hay[i..i + needle.len()], needle) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Resolve one `background-position` component (`px`, `%`, or a side keyword).
+fn grad_pos_value(tok: &[u8], limit: f32, def: f32) -> f32 {
+    let t = grad_trim(tok);
+    if grad_eq(t, b"left") || grad_eq(t, b"top") {
+        return 0.0;
+    }
+    if grad_eq(t, b"right") || grad_eq(t, b"bottom") {
+        return limit;
+    }
+    if grad_eq(t, b"center") {
+        return limit * 0.5;
+    }
+    if let Some((n, pct)) = grad_num(t) {
+        return if pct { n * 0.01 * limit } else { n };
+    }
+    def
+}

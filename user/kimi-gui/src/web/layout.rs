@@ -154,9 +154,11 @@ const MAX_DEPTH: u8 = 32;
 /// Iteration cap for one child list (malformed DOM guard).
 const MAX_ITER: usize = MAX_NODES;
 /// Rows tracked for one table (the rest are ignored).
-const MAX_TROWS: usize = 64;
+const MAX_TROWS: usize = 256;
 /// Columns tracked for one table (the rest are ignored).
-const MAX_TCOLS: usize = 16;
+const MAX_TCOLS: usize = 32;
+/// Cells placed on one table's grid (the rest are ignored).
+const MAX_PLACED: usize = 4096;
 /// Cap for a measured width, so hostile markup cannot overflow the sums.
 const SIZE_CAP: i32 = 4096;
 /// The same cap in the 1/64 px units `Measure` accumulates.
@@ -970,6 +972,7 @@ impl<'a> Flow<'a> {
                     self.styles,
                     node,
                     (avail - ml - mr).max(1),
+                    false,
                     &mut cols,
                 );
                 let mut sum = 0i32;
@@ -1656,7 +1659,6 @@ impl<'a> Flow<'a> {
             return;
         }
         self.commit_word();
-        let n = self.dom.node(node);
         let st = self.styles.get(node);
         let mut avail = (self.line.right - self.line.x).max(1);
         if self.cap > 0 {
@@ -1664,101 +1666,7 @@ impl<'a> Flow<'a> {
             // container) bounds the box; `width:100%` then means this width.
             avail = avail.min(self.cap);
         }
-        // A CSS width/height wins over the width/height attributes, which win
-        // over the 200x150 placeholder. A single known axis is completed from
-        // the attribute ratio (or the 4:3 placeholder ratio when the author
-        // gave no attributes at all), so an image can never collapse to a
-        // hairline box. `max-width` then shrinks the box keeping the aspect,
-        // and the containing block is the hard limit for every image.
-        let aw = if n.width > 0 { n.width as i32 } else { 0 };
-        let ah = if n.height > 0 { n.height as i32 } else { 0 };
-        // A `width="0"`/`height="0"` next to a 1-2 px counter axis is a
-        // deliberate sizing spacer (HN uses `<img width="0" height="1">`).
-        // html.rs stores "0" as `width == 0`, which looks like a missing
-        // attribute, so the small counter axis is what identifies the case.
-        let zero_w = n.width <= 0 && n.hint_w_pct == 0 && ah > 0 && ah <= 2;
-        let zero_h = n.height <= 0 && n.hint_h_pct == 0 && aw > 0 && aw <= 2;
-        // height/width ratio in 1/1000 units.
-        let ratio = if aw > 0 && ah > 0 {
-            (((ah as i64) * 1000) / (aw as i64)) as i32
-        } else {
-            750
-        };
-        // The decoded bitmap's own size, when there is one: it is the
-        // intrinsic size an unsized image is laid out at (an avatar stays
-        // small instead of becoming a 200x150 placeholder) and its aspect is
-        // used whenever only one axis is specified.
-        let intrinsic = intrinsic_size(self.dom, self.images, node);
-        let mut iw = if st.width > 0 {
-            st.width as i32
-        } else if st.width_pct > 0 {
-            // `width="50%"` on the image box: a share of the line width.
-            (((avail as i64) * (st.width_pct.clamp(0, 100) as i64)) / 100).max(1) as i32
-        } else if aw > 0 {
-            aw
-        } else if zero_w {
-            0
-        } else if let Some((nw, _nh)) = intrinsic {
-            nw
-        } else {
-            200
-        };
-        let mut ih = if st.height > 0 {
-            st.height as i32
-        } else if ah > 0 {
-            ah
-        } else if zero_h {
-            0
-        } else if st.width > 0 || st.width_pct > 0 {
-            if let Some((nw, nh)) = intrinsic {
-                if nw > 0 {
-                    (((iw as i64) * (nh as i64)) / (nw as i64)).max(1) as i32
-                } else {
-                    (((iw as i64) * (ratio as i64)) / 1000).max(1) as i32
-                }
-            } else {
-                (((iw as i64) * (ratio as i64)) / 1000).max(1) as i32
-            }
-        } else if let Some((nw, nh)) = intrinsic {
-            let _ = nw;
-            nh
-        } else {
-            (((iw as i64) * (ratio as i64)) / 1000) as i32
-        };
-        if iw <= 0 && !zero_w {
-            iw = 200;
-        }
-        if ih <= 0 && !zero_h {
-            ih = (((iw as i64) * (ratio as i64)) / 1000).max(1) as i32;
-        }
-        if st.height > 0 && st.width <= 0 && st.width_pct <= 0 {
-            if let Some((nw, nh)) = intrinsic {
-                if nh > 0 {
-                    iw = (((ih as i64) * (nw as i64)) / (nh as i64)).max(1) as i32;
-                }
-            } else {
-                iw = (((ih as i64) * 1000) / (ratio.max(1) as i64)).max(1) as i32;
-            }
-        }
-        if st.max_width > 0 && iw > st.max_width as i32 {
-            ih = (((ih as i64) * (st.max_width as i64)) / (iw.max(1) as i64)).max(1) as i32;
-            iw = st.max_width as i32;
-        }
-        if st.max_height > 0 && ih > st.max_height as i32 {
-            iw = (((iw as i64) * (st.max_height as i64)) / (ih.max(1) as i64)).max(1) as i32;
-            ih = st.max_height as i32;
-        }
-        if st.max_width_pct > 0 {
-            let cap = ((avail.saturating_mul(st.max_width_pct.min(100) as i32)) / 100).max(1);
-            if iw > cap {
-                ih = (((ih as i64) * (cap as i64)) / (iw.max(1) as i64)).max(1) as i32;
-                iw = cap;
-            }
-        }
-        if iw > avail {
-            ih = ((ih as i64 * avail as i64) / iw as i64).max(1) as i32;
-            iw = avail;
-        }
+        let (iw, ih) = image_size(self.dom, self.styles, self.images, node, avail);
         self.line.last_space = false;
         self.word.n = 0;
         self.word.w = iw;
@@ -2668,7 +2576,16 @@ fn layout_block(
     // what the engine does everywhere and the flag is a no-op); author CSS that
     // asks for `content-box` therefore gets a slightly narrower box than a
     // browser rather than every page growing by its own padding.
-    let mut used_w = if st.width > 0 {
+    // A table cell's border-box width was already resolved by the column
+    // solver (`table_columns`), which also consumed the declared `width` and
+    // `width: <pct>`; applying them again would shrink the cell inside its own
+    // column (a `width: 30%` cell came out at 30% of 30%).
+    let cell_box = dom.node(node).tag == Tag::Td
+        || dom.node(node).tag == Tag::Th
+        || st.display == Display::TableCell;
+    let mut used_w = if cell_box {
+        avail
+    } else if st.width > 0 {
         st.width as i32
     } else if st.width_pct > 0 {
         (((avail as i64) * (st.width_pct.clamp(0, 100) as i64)) / 100) as i32
@@ -2690,10 +2607,10 @@ fn layout_block(
     // spanning the container. A percentage width is kept as it is.
     let auto_w = st.width <= 0 && st.width_pct <= 0;
     if auto_w && dom.node(node).tag == Tag::Table {
-        let sp = table_spacing(dom, node);
+        let sp = table_spacing(dom, styles, node);
         let inner = (used_w - bl - brw - pl - pr - shift).max(1);
         let mut cols = [0i32; MAX_TCOLS];
-        let n = table_columns(dom, styles, node, inner, &mut cols);
+        let n = table_columns(dom, styles, node, inner, false, &mut cols);
         if n > 0 {
             let mut sum = 0i32;
             let mut i = 0usize;
@@ -2786,7 +2703,10 @@ fn layout_block(
     // Background and border boxes go first (children paint on top); their
     // height is patched once the content height is known.
     let mut bg_at = usize::MAX;
-    if st.bg_alpha != 0 || st.radius > 0 {
+    // A clipping box needs a rect even without a background: the painter uses
+    // the `Bg` fragment of every `overflow: hidden/auto/scroll` box to scissor
+    // its subtree.
+    if st.bg_alpha != 0 || st.radius > 0 || st.overflow_x != 0 || st.overflow_y != 0 {
         let idx = frags.count;
         frags.push(Frag {
             rect: Rect {
@@ -2878,7 +2798,33 @@ fn layout_block(
     }
 
     let first_child = frags.count;
-    let body = if dom.node(node).tag == Tag::Table {
+    let body = if dom.node(node).tag == Tag::Img {
+        // An image laid out as a block (or as a flex/grid item, or as a float)
+        // has no inline flow to carry its fragment, so it is emitted here. The
+        // painter scales the decoded bitmap into this rect; `img: 0` still
+        // means "the engine fills in the store key".
+        let (iw, ih) = image_size(dom, styles, images, node, content_w);
+        let w = iw.clamp(1, content_w);
+        let h = if iw > 0 && w < iw {
+            (((ih as i64) * (w as i64)) / (iw as i64)).max(1) as i32
+        } else {
+            ih.max(1)
+        };
+        frags.push(Frag {
+            rect: Rect {
+                x: content_x,
+                y: content_y,
+                w,
+                h,
+            },
+            kind: FragKind::Image,
+            node,
+            text: Str::EMPTY,
+            img: 0,
+            line_start: true,
+        });
+        content_y.saturating_add(h)
+    } else if dom.node(node).tag == Tag::Table {
         content_y.saturating_add(layout_table(
             dom,
             styles,
@@ -2940,6 +2886,18 @@ fn layout_block(
         )
     };
     let mut content_h = (body - content_y).max(0);
+    // `vertical-align: middle|bottom` inside a table cell: the cell box keeps
+    // its height and the content moves down inside it. `top` and the default
+    // baseline leave the content where the flow put it.
+    if cell_box && st.valign_kw >= 2 && st.height > 0 {
+        let natural = (body - content_y).max(0);
+        let inner = (st.height as i32).max(natural);
+        let slack = inner - natural;
+        if slack > 0 {
+            let dy = if st.valign_kw == 3 { slack } else { slack / 2 };
+            shift_frags(frags, first_child, dy);
+        }
+    }
     // A flex container with a definite height places its content on the cross
     // axis according to `align-items` (start/stretch/baseline = top today,
     // centre and end shift the whole row).
@@ -2978,11 +2936,13 @@ fn layout_block(
             trim_to_box(frags, styles, first_child, y, max_h);
         }
     }
-    // Out-of-flow boxes and flex containers take an explicit `height` as the
-    // EXACT border-box height (a browser clips their content to the box, and
-    // `height` includes padding and border); other in-flow boxes keep treating
-    // it as a minimum so the flow maths of existing pages does not move.
-    let h = if (is_out_of_flow(&st) || st.flex != 0) && (st.height > 0 || pct_h > 0) {
+    // Out-of-flow boxes, flex containers and clipping boxes take an explicit
+    // `height` as the EXACT border-box height (a browser clips their content to
+    // the box, and `height` includes padding and border); other in-flow boxes
+    // keep treating it as a minimum so the flow maths of existing pages does
+    // not move.
+    let clips_v = st.overflow_y != 0 || st.overflow_x != 0;
+    let h = if (is_out_of_flow(&st) || st.flex != 0 || clips_v) && (st.height > 0 || pct_h > 0) {
         let box_h = if st.height > 0 { st.height as i32 } else { pct_h }.max(1);
         // Clip what the children emitted to the box, so an overflowing line
         // cannot paint outside it.
@@ -3125,6 +3085,117 @@ fn px_from_64(v: i64) -> i32 {
 
 /// Size reserved for an `<img>` box, mirroring `Flow::push_image` before the
 /// containing block clamps it to the available width.
+/// Size an `<img>` box.
+///
+/// A CSS `width`/`height` wins over the `width`/`height` attributes, which win
+/// over the intrinsic bitmap size, which wins over the 200x150 placeholder. A
+/// single known axis is completed from the ratio (attributes, then intrinsic
+/// bitmap, then 4:3), so an image can never collapse to a hairline box.
+/// `max-width`/`max-height` shrink the box keeping the aspect, and `avail` is
+/// the hard limit for every image. Shared by images in the inline flow and by
+/// images laid out as blocks (`layout_block`), so a block image cannot end up
+/// unsized. Returns CSS px.
+fn image_size(
+    dom: &Dom,
+    styles: &Styles,
+    images: &ImageStore,
+    node: u16,
+    avail: i32,
+) -> (i32, i32) {
+    let n = *dom.node(node);
+    let st = styles.get(node);
+    let avail = avail.max(1);
+    let aw = if n.width > 0 { n.width as i32 } else { 0 };
+    let ah = if n.height > 0 { n.height as i32 } else { 0 };
+    // A `width="0"`/`height="0"` next to a 1-2 px counter axis is a
+    // deliberate sizing spacer (HN uses `<img width="0" height="1">`).
+    // html.rs stores "0" as `width == 0`, which looks like a missing
+    // attribute, so the small counter axis is what identifies the case.
+    let zero_w = n.width <= 0 && n.hint_w_pct == 0 && ah > 0 && ah <= 2;
+    let zero_h = n.height <= 0 && n.hint_h_pct == 0 && aw > 0 && aw <= 2;
+    // height/width ratio in 1/1000 units.
+    let ratio = if aw > 0 && ah > 0 {
+        (((ah as i64) * 1000) / (aw as i64)) as i32
+    } else {
+        750
+    };
+    // The decoded bitmap's own size, when there is one: it is the intrinsic
+    // size an unsized image is laid out at (an avatar stays small instead of
+    // becoming a 200x150 placeholder) and its aspect is used whenever only one
+    // axis is specified.
+    let intrinsic = intrinsic_size(dom, images, node);
+    let mut iw = if st.width > 0 {
+        st.width as i32
+    } else if st.width_pct > 0 {
+        // `width="50%"` on the image box: a share of the containing width.
+        (((avail as i64) * (st.width_pct.clamp(0, 100) as i64)) / 100).max(1) as i32
+    } else if aw > 0 {
+        aw
+    } else if zero_w {
+        0
+    } else if let Some((nw, _nh)) = intrinsic {
+        nw
+    } else {
+        200
+    };
+    let mut ih = if st.height > 0 {
+        st.height as i32
+    } else if ah > 0 {
+        ah
+    } else if zero_h {
+        0
+    } else if st.width > 0 || st.width_pct > 0 || aw > 0 {
+        if let Some((nw, nh)) = intrinsic {
+            if nw > 0 {
+                (((iw as i64) * (nh as i64)) / (nw as i64)).max(1) as i32
+            } else {
+                (((iw as i64) * (ratio as i64)) / 1000).max(1) as i32
+            }
+        } else {
+            (((iw as i64) * (ratio as i64)) / 1000).max(1) as i32
+        }
+    } else if let Some((_nw, nh)) = intrinsic {
+        nh
+    } else {
+        (((iw as i64) * (ratio as i64)) / 1000) as i32
+    };
+    if iw <= 0 && !zero_w {
+        iw = 200;
+    }
+    if ih <= 0 && !zero_h {
+        ih = (((iw as i64) * (ratio as i64)) / 1000).max(1) as i32;
+    }
+    if (st.height > 0 || ah > 0) && st.width <= 0 && st.width_pct <= 0 && aw <= 0 {
+        if let Some((nw, nh)) = intrinsic {
+            if nh > 0 {
+                iw = (((ih as i64) * (nw as i64)) / (nh as i64)).max(1) as i32;
+            }
+        } else {
+            iw = (((ih as i64) * 1000) / (ratio.max(1) as i64)).max(1) as i32;
+        }
+    }
+    if st.max_width > 0 && iw > st.max_width as i32 {
+        ih = (((ih as i64) * (st.max_width as i64)) / (iw.max(1) as i64)).max(1) as i32;
+        iw = st.max_width as i32;
+    }
+    if st.max_height > 0 && ih > st.max_height as i32 {
+        iw = (((iw as i64) * (st.max_height as i64)) / (ih.max(1) as i64)).max(1) as i32;
+        ih = st.max_height as i32;
+    }
+    if st.max_width_pct > 0 {
+        let cap = ((avail.saturating_mul(st.max_width_pct.min(100) as i32)) / 100).max(1);
+        if iw > cap {
+            ih = (((ih as i64) * (cap as i64)) / (iw.max(1) as i64)).max(1) as i32;
+            iw = cap;
+        }
+    }
+    if iw > avail {
+        ih = ((ih as i64 * avail as i64) / iw as i64).max(1) as i32;
+        iw = avail;
+    }
+    (iw.clamp(0, SIZE_CAP), ih.clamp(0, SIZE_CAP))
+}
+
 fn image_box_size(dom: &Dom, styles: &Styles, node: u16) -> (i32, i32) {
     let n = *dom.node(node);
     let st = styles.get(node);
@@ -3367,102 +3438,168 @@ fn measure_box(
     }
 }
 
-/// True when a cell has no content at all (only whitespace and `<br>`), which
-/// is how `<td colspan="2"></td>` placeholders look in the tree.
-fn cell_is_empty(dom: &Dom, cell: u16) -> bool {
-    let mut child = dom.node(cell).first;
-    let mut guard = 0usize;
-    while child != NIL && guard < MAX_ITER {
-        guard += 1;
-        let c = dom.node(child);
-        let next = c.next;
-        if c.is_text {
-            let bytes = dom.bytes(c.text);
-            let mut i = 0usize;
-            while i < bytes.len() {
-                let b = bytes[i];
-                if !matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0x0c) {
-                    return false;
-                }
-                i += 1;
-            }
-        } else if c.is_element() && c.tag != Tag::Br {
-            return false;
-        }
-        child = next;
-    }
-    true
+/// One cell placed on the table's row/column grid.
+#[derive(Clone, Copy)]
+struct Place {
+    node: u16,
+    row: u16,
+    col: u8,
+    /// Columns claimed (`colspan`, 1 when absent).
+    span: u8,
+    /// Rows claimed (`rowspan`, 1 when absent).
+    rspan: u8,
 }
 
-/// Number of cells in a row (bounded by the column cap).
-fn row_cell_count(dom: &Dom, row: u16) -> usize {
-    let mut n = 0usize;
-    let mut cell = dom.node(row).first;
-    let mut guard = 0usize;
-    while cell != NIL && n < MAX_TCOLS && guard < MAX_ITER {
-        guard += 1;
-        let cn = dom.node(cell);
-        let next = cn.next;
-        if !cn.is_text && is_cell_tag(cn.tag) {
-            n += 1;
-        }
-        cell = next;
-    }
-    n
+const PLACE_EMPTY: Place = Place {
+    node: NIL,
+    row: 0,
+    col: 0,
+    span: 1,
+    rspan: 1,
+};
+
+/// Placed cells of the table currently being laid out. Like the out-of-flow
+/// stack this is process-wide (the GUI is single threaded): a nested table
+/// starts its own region above the outer table's and truncates back to it, so
+/// the outer placement survives.
+static mut PLACE: [Place; MAX_PLACED] = [PLACE_EMPTY; MAX_PLACED];
+static mut PLACE_N: usize = 0;
+
+/// Columns a cell claims: `colspan`, clamped to the table's column cap.
+fn cell_span(dom: &Dom, cell: u16) -> usize {
+    (dom.node(cell).colspan.max(1) as usize).min(MAX_TCOLS)
 }
 
-/// Index (0 based, counting cells only) of the cell that absorbs the columns a
-/// short row is missing.
+/// Rows a cell claims: `rowspan`, clamped to the table's row cap.
+fn cell_rspan(dom: &Dom, cell: u16) -> usize {
+    (dom.node(cell).rowspan.max(1) as usize).min(MAX_TROWS)
+}
+
+/// Place every cell of the table on the grid, honouring `colspan` and
+/// `rowspan`, and return the column count.
 ///
-/// The DOM does not keep the `colspan` attribute, so a row with fewer cells
-/// than the table has columns hands the missing columns to one cell: the first
-/// empty cell when there is one (the usual `<td colspan="2"></td>` placeholder
-/// of real pages), otherwise the first cell.
-fn span_owner(dom: &Dom, row: u16, ncells: usize) -> usize {
-    if ncells == 0 {
+/// Cells are placed in document order (row by row, then left to right) into the
+/// first free slot of their row: slots taken by a `rowspan` from an earlier row
+/// are skipped, exactly like the fixed table layout algorithm. A cell whose
+/// span does not fit the remaining columns is degraded to span 1 instead of
+/// being dropped, so no content ever disappears.
+///
+/// The result lands in the shared `PLACE` stack from `mark`; callers restore
+/// `PLACE_N` to `mark` when they are done with it.
+fn place_cells(dom: &Dom, rows: &[u16; MAX_TROWS], nrows: usize, mark: usize) -> usize {
+    // Column count: the widest row after expanding `colspan`s (a `rowspan`
+    // never adds a column).
+    let mut ncols = 1usize;
+    let mut r = 0usize;
+    while r < nrows {
+        let mut n = 0usize;
+        let mut cell = dom.node(rows[r]).first;
+        let mut guard = 0usize;
+        while cell != NIL && guard < MAX_ITER {
+            guard += 1;
+            let cn = dom.node(cell);
+            let next = cn.next;
+            if !cn.is_text && is_cell_tag(cn.tag) {
+                n = n.saturating_add(cell_span(dom, cell));
+                if n >= MAX_TCOLS {
+                    n = MAX_TCOLS;
+                    break;
+                }
+            }
+            cell = next;
+        }
+        if n > ncols {
+            ncols = n;
+        }
+        r += 1;
+    }
+    let ncols = ncols.min(MAX_TCOLS);
+    // Occupancy of every slot: bit `c` of `occ[r]` is taken.
+    let mut occ = [0u32; MAX_TROWS];
+    let mut pn = mark;
+    let mut r = 0usize;
+    while r < nrows && pn < MAX_PLACED {
+        let row = rows[r];
+        let mut col = 0usize;
+        let mut cell = dom.node(row).first;
+        let mut guard = 0usize;
+        while cell != NIL && pn < MAX_PLACED && guard < MAX_ITER {
+            guard += 1;
+            let cn = dom.node(cell);
+            let next = cn.next;
+            if !cn.is_text && is_cell_tag(cn.tag) {
+                // Skip slots a rowspan from an earlier row already owns.
+                while col < ncols && occ[r] & (1u32 << col) != 0 {
+                    col += 1;
+                }
+                if col >= ncols {
+                    break;
+                }
+                let mut span = cell_span(dom, cell);
+                if col + span > ncols {
+                    span = 1;
+                }
+                let mut rspan = cell_rspan(dom, cell);
+                if r + rspan > MAX_TROWS {
+                    rspan = MAX_TROWS - r;
+                }
+                let mut i = 0usize;
+                while i < span {
+                    let mut rr = r;
+                    while rr < r + rspan && rr < MAX_TROWS {
+                        occ[rr] |= 1u32 << (col + i);
+                        rr += 1;
+                    }
+                    i += 1;
+                }
+                unsafe {
+                    PLACE[pn] = Place {
+                        node: cell,
+                        row: r as u16,
+                        col: col as u8,
+                        span: span as u8,
+                        rspan: rspan as u8,
+                    };
+                    PLACE_N = pn + 1;
+                }
+                pn += 1;
+                col += span;
+            }
+            cell = next;
+        }
+        r += 1;
+    }
+    ncols
+}
+
+/// Read one placed cell from the shared placement stack.
+fn place_at(idx: usize) -> Place {
+    if idx >= MAX_PLACED {
+        return PLACE_EMPTY;
+    }
+    unsafe { PLACE[idx] }
+}
+
+/// Space between table cells.
+///
+/// `border-collapse: collapse` (the user agent default, carried as
+/// [`super::css::BORDER_COLLAPSE_BIT`] in `Style.inset_pct`) leaves no gap at
+/// all; `separate` uses the author `border-spacing` (px, the two values were
+/// collapsed to the larger one by the cascade), then the legacy `cellspacing`
+/// attribute, then the two pixel browser default.
+fn table_spacing(dom: &Dom, styles: &Styles, node: u16) -> i32 {
+    let st = styles.get(node);
+    if st.inset_pct & super::css::BORDER_COLLAPSE_BIT != 0 {
         return 0;
     }
-    let mut idx = 0usize;
-    let mut cell = dom.node(row).first;
-    let mut guard = 0usize;
-    while cell != NIL && idx < ncells && guard < MAX_ITER {
-        guard += 1;
-        let cn = dom.node(cell);
-        let next = cn.next;
-        if !cn.is_text && is_cell_tag(cn.tag) {
-            if cell_is_empty(dom, cell) {
-                return idx;
-            }
-            idx += 1;
-        }
-        cell = next;
+    if st.border_spacing > 0 {
+        return (st.border_spacing as i32).clamp(0, 32);
     }
-    0
-}
-
-/// Columns a cell occupies, shared by the measuring and the placing passes: a
-/// short row gives its missing columns to the cell picked by `span_owner`.
-fn row_span(dom: &Dom, row: u16, cell_index: usize, ncols: usize, slot: usize) -> usize {
-    let ncells = row_cell_count(dom, row);
-    if ncells >= ncols || ncols == 0 {
-        return 1;
-    }
-    let deficit = ncols - ncells;
-    if cell_index != span_owner(dom, row, ncells) {
-        return 1;
-    }
-    (1 + deficit).min(MAX_TCOLS.saturating_sub(slot)).max(1)
-}
-
-/// Space between table cells: the `cellspacing` attribute when the parser kept
-/// it, otherwise the browser default of two pixels.
-fn table_spacing(dom: &Dom, node: u16) -> i32 {
     let n = dom.node(node);
     if n.flags & crate::web::HINT_SPACE != 0 {
-        (n.hint_space as i32).clamp(0, 32)
-    } else {
-        2
+        return (n.hint_space as i32).clamp(0, 32);
     }
+    2
 }
 
 /// Column widths for a table: per column the max-content width (widest
@@ -3475,82 +3612,28 @@ fn table_spacing(dom: &Dom, node: u16) -> i32 {
 /// columns shrink proportionally (never below 1 px). An author width on a cell
 /// is honoured as a floor for its column. Returns the column count (0 when
 /// there are no cells).
-fn table_columns(
-    dom: &Dom,
-    styles: &Styles,
-    node: u16,
+/// Resolve column widths from the per-column max-content (`desired`),
+/// min-content (`min_w`), author px (`explicit`) and author percentage (`pct`)
+/// demands against `avail` pixels.
+///
+/// Percentage columns take their share of the table width up front, an author
+/// px width is a floor, min-content widths are the hard floor, and the total
+/// never exceeds `avail` unless one column's floor alone is wider. Shared by
+/// the real `<table>` path and by the anonymous `table-cell` row path so
+/// `table-layout: fixed` behaves the same in both shapes.
+#[allow(clippy::too_many_arguments)]
+fn solve_columns(
+    ncols: usize,
     avail: i32,
+    desired: &[i32; MAX_TCOLS],
+    min_w: &[i32; MAX_TCOLS],
+    explicit: &[i32; MAX_TCOLS],
+    pct: &[i16; MAX_TCOLS],
     col_w: &mut [i32; MAX_TCOLS],
-) -> usize {
-    let mut rows = [NIL; MAX_TROWS];
-    let nrows = table_rows(dom, node, &mut rows);
-    if nrows == 0 {
-        return 0;
-    }
-    let mut ncols = 0usize;
-    let mut r = 0usize;
-    while r < nrows {
-        let n = row_cell_count(dom, rows[r]);
-        if n > ncols {
-            ncols = n;
-        }
-        r += 1;
-    }
-    // Cell spacing costs room around and between the columns, so the columns
-    // have to fit into what is left of the table content width.
-    let sp = table_spacing(dom, node);
-    let avail = (avail - sp.saturating_mul(ncols as i32 + 1)).max(1);
-    let mut desired = [0i32; MAX_TCOLS];
-    let mut min_w = [0i32; MAX_TCOLS];
-    let mut explicit = [0i32; MAX_TCOLS];
-    let mut r = 0usize;
-    while r < nrows {
-        let row = rows[r];
-        let mut slot = 0usize;
-        let mut idx = 0usize;
-        let mut cell = dom.node(row).first;
-        let mut guard = 0usize;
-        while cell != NIL && slot < MAX_TCOLS && guard < MAX_ITER {
-            guard += 1;
-            let cn = dom.node(cell);
-            let next = cn.next;
-            if !cn.is_text && is_cell_tag(cn.tag) {
-                let span = row_span(dom, row, idx, ncols, slot);
-                let (w, mw) = cell_widths(dom, styles, cell);
-                if span <= 1 {
-                    if w > desired[slot] {
-                        desired[slot] = w;
-                    }
-                    if mw > min_w[slot] {
-                        min_w[slot] = mw;
-                    }
-                } else {
-                    // A spanning cell shares its width over the columns it
-                    // covers, so a wide line cannot inflate a single column.
-                    let ds = (w + span as i32 - 1) / span as i32;
-                    let ms = (mw + span as i32 - 1) / span as i32;
-                    let mut i = 0usize;
-                    while i < span {
-                        if ds > desired[slot + i] {
-                            desired[slot + i] = ds;
-                        }
-                        if ms > min_w[slot + i] {
-                            min_w[slot + i] = ms;
-                        }
-                        i += 1;
-                    }
-                }
-                let ex = cell_explicit_w(styles, cell);
-                if ex > explicit[slot] {
-                    explicit[slot] = ex;
-                }
-                slot += span;
-                idx += 1;
-            }
-            cell = next;
-        }
-        r += 1;
-    }
+) {
+    let avail = avail.max(1);
+    let mut des = [0i32; MAX_TCOLS];
+    let mut mins = [0i32; MAX_TCOLS];
     let mut total = 0i32;
     let mut total_min = 0i32;
     let mut c = 0usize;
@@ -3567,14 +3650,25 @@ fn table_columns(
                 mn = explicit[c].min(d);
             }
         }
+        if pct[c] > 0 {
+            let w = (((avail as i64) * (pct[c].clamp(1, 100) as i64)) / 100) as i32;
+            let w = w.clamp(8, avail);
+            if w > d {
+                d = w;
+            }
+            if w > mn {
+                mn = w.min(d);
+            }
+        }
+        des[c] = d;
+        mins[c] = mn.min(d);
         col_w[c] = d;
-        min_w[c] = mn;
         total = total.saturating_add(d);
-        total_min = total_min.saturating_add(mn);
+        total_min = total_min.saturating_add(mins[c]);
         c += 1;
     }
     if total <= avail {
-        return ncols;
+        return;
     }
     if total_min >= avail {
         // Not even the longest words fit: proportional shrink of the minima,
@@ -3582,34 +3676,33 @@ fn table_columns(
         let mut used = 0i32;
         let mut c = 0usize;
         while c < ncols {
-            let w = ((min_w[c] as i64 * avail as i64) / total_min.max(1) as i64) as i32;
+            let w = ((mins[c] as i64 * avail as i64) / total_min.max(1) as i64) as i32;
             let left = (avail - used).max(1);
-            let w = w.clamp(1, left);
-            col_w[c] = w;
-            used = used.saturating_add(w);
+            col_w[c] = w.clamp(1, left);
+            used = used.saturating_add(col_w[c]);
             c += 1;
         }
-        return ncols;
+        return;
     }
     // Give every column its min-content width, then share what is left in
     // proportion to how much that column still wants.
     let mut wanted = 0i32;
     let mut c = 0usize;
     while c < ncols {
-        wanted = wanted.saturating_add((col_w[c] - min_w[c]).max(0));
+        wanted = wanted.saturating_add((des[c] - mins[c]).max(0));
         c += 1;
     }
     let room = (avail - total_min).max(0);
     let mut used = 0i32;
     let mut c = 0usize;
     while c < ncols {
-        let want = (col_w[c] - min_w[c]).max(0);
+        let want = (des[c] - mins[c]).max(0);
         let share = if wanted > 0 {
             ((want as i64 * room as i64) / wanted as i64) as i32
         } else {
             0
         };
-        col_w[c] = min_w[c].saturating_add(share);
+        col_w[c] = mins[c].saturating_add(share);
         used = used.saturating_add(col_w[c]);
         c += 1;
     }
@@ -3620,20 +3713,190 @@ fn table_columns(
         if c >= ncols {
             c = 0;
         }
-        if col_w[c] < desired[c] {
+        if col_w[c] < des[c] {
             col_w[c] = col_w[c].saturating_add(1);
             used = used.saturating_add(1);
         }
         c += 1;
         round += 1;
     }
+}
+
+/// Give the leftover space to the last column when the table has an explicit
+/// width. Without this a `width: 400px` table whose columns only want 278 px
+/// would leave a gap on the right instead of filling its box.
+fn fill_columns(col_w: &mut [i32; MAX_TCOLS], ncols: usize, avail: i32, fill: bool) {
+    if !fill || ncols == 0 {
+        return;
+    }
+    let mut sum = 0i32;
+    let mut c = 0usize;
+    while c < ncols {
+        sum = sum.saturating_add(col_w[c]);
+        c += 1;
+    }
+    if sum < avail {
+        col_w[ncols - 1] = col_w[ncols - 1].saturating_add(avail - sum);
+    }
+}
+
+/// Column widths for a table, using the `colspan`/`rowspan` grid.
+///
+/// In `table-layout: auto` the columns are sized from the cells' max-content
+/// widths with their min-content widths as floors, shrunk proportionally when
+/// the table would overflow. `table-layout: fixed` uses only the first row's
+/// declared widths and gives every undeclared column an equal share of what is
+/// left. A table with an explicit width also fills that width (`fill`), which
+/// a browser does by stretching the last column over the leftover. Returns the
+/// column count (0 when the table has no cells).
+fn table_columns(
+    dom: &Dom,
+    styles: &Styles,
+    node: u16,
+    avail: i32,
+    fill: bool,
+    col_w: &mut [i32; MAX_TCOLS],
+) -> usize {
+    let mut rows = [NIL; MAX_TROWS];
+    let nrows = table_rows(dom, node, &mut rows);
+    if nrows == 0 {
+        return 0;
+    }
+    let mark = unsafe { PLACE_N };
+    let ncols = place_cells(dom, &rows, nrows, mark);
+    let end = unsafe { PLACE_N };
+    if ncols == 0 {
+        unsafe {
+            PLACE_N = mark;
+        }
+        return 0;
+    }
+    let sp = table_spacing(dom, styles, node);
+    // Cell spacing costs room around and between the columns, so the columns
+    // have to fit into what is left of the table content width.
+    let inner = (avail - sp.saturating_mul(ncols as i32 + 1)).max(1);
+    let mut desired = [0i32; MAX_TCOLS];
+    let mut min_w = [0i32; MAX_TCOLS];
+    let mut explicit = [0i32; MAX_TCOLS];
+    // `width: <n>%` on a cell sizes the whole column (percent of the table's
+    // content width), so the percentages are gathered per column.
+    let mut pct = [0i16; MAX_TCOLS];
+    let fixed = styles.get(node).table_layout == 1;
+    let mut i = mark;
+    while i < end {
+        let p = place_at(i);
+        i += 1;
+        if (p.node as usize) >= dom.count {
+            continue;
+        }
+        let span = (p.span.max(1) as usize).min(MAX_TCOLS);
+        let col = (p.col as usize).min(MAX_TCOLS - 1);
+        let cst = styles.get(p.node);
+        if fixed && p.row != 0 {
+            // Fixed layout: later rows do not influence the columns.
+            continue;
+        }
+        let ex = cell_explicit_w(styles, p.node);
+        let pc = cst.width_pct;
+        if fixed {
+            let mut k = 0usize;
+            while k < span && col + k < MAX_TCOLS {
+                if pc > 0 {
+                    let w = (((inner as i64) * (pc.clamp(1, 100) as i64)) / 100) as i32;
+                    let w = w.clamp(8, inner);
+                    if w > explicit[col + k] {
+                        explicit[col + k] = w;
+                    }
+                } else if ex > explicit[col + k] {
+                    explicit[col + k] = ex;
+                }
+                k += 1;
+            }
+            continue;
+        }
+        let (w, mw) = cell_widths(dom, styles, p.node);
+        if span <= 1 {
+            if w > desired[col] {
+                desired[col] = w;
+            }
+            if mw > min_w[col] {
+                min_w[col] = mw;
+            }
+        } else {
+            // A spanning cell shares its width over the columns it covers, so a
+            // wide line cannot inflate a single column.
+            let ds = (w + span as i32 - 1) / span as i32;
+            let ms = (mw + span as i32 - 1) / span as i32;
+            let mut k = 0usize;
+            while k < span && col + k < MAX_TCOLS {
+                if ds > desired[col + k] {
+                    desired[col + k] = ds;
+                }
+                if ms > min_w[col + k] {
+                    min_w[col + k] = ms;
+                }
+                k += 1;
+            }
+        }
+        if ex > explicit[col] {
+            explicit[col] = ex;
+        }
+        if pc > 0 && span == 1 && pc > pct[col] {
+            pct[col] = pc;
+        }
+    }
+    if fixed {
+        let mut sum = 0i32;
+        let mut undeclared = 0usize;
+        let mut c = 0usize;
+        while c < ncols {
+            if explicit[c] > 0 {
+                sum = sum.saturating_add(explicit[c]);
+            } else {
+                undeclared += 1;
+            }
+            c += 1;
+        }
+        let each = if undeclared > 0 {
+            ((inner - sum).max(0) / undeclared as i32).max(8)
+        } else {
+            0
+        };
+        let zero = [0i16; MAX_TCOLS];
+        let mut c = 0usize;
+        while c < ncols {
+            let w = if explicit[c] > 0 {
+                explicit[c]
+            } else {
+                each.max(8)
+            };
+            desired[c] = w;
+            min_w[c] = w;
+            c += 1;
+        }
+        solve_columns(ncols, inner, &desired, &min_w, &explicit, &zero, col_w);
+        fill_columns(col_w, ncols, inner, fill);
+        unsafe {
+            PLACE_N = mark;
+        }
+        return ncols;
+    }
+    solve_columns(ncols, inner, &desired, &min_w, &explicit, &pct, col_w);
+    fill_columns(col_w, ncols, inner, fill);
+    unsafe {
+        PLACE_N = mark;
+    }
     ncols
 }
 
-/// Table layout: one box per `<tr>`, cells side by side in columns sized by
-/// content (max-content when it fits, otherwise min-content plus a share of
-/// the leftover), every cell box stretched to the row height. Returns the
-/// content height.
+/// Table layout: one box per `<tr>`, cells side by side on the column grid.
+///
+/// Cells are placed by `place_cells` (colspan/rowspan aware), laid out at their
+/// own origin, and then their background/border boxes are stretched to the row
+/// height: a `rowspan` cell stretches over all the rows it covers and grows
+/// the last of them when its content needs more room than they provide. Cell
+/// content stays top-aligned, which is what every real page expects from a
+/// table without an explicit `vertical-align`. Returns the content height.
 #[allow(clippy::too_many_arguments)]
 fn layout_table(
     dom: &Dom,
@@ -3657,96 +3920,273 @@ fn layout_table(
         return 0;
     }
     let mut col_w = [0i32; MAX_TCOLS];
-    let ncols = table_columns(dom, styles, node, avail, &mut col_w);
+    let tst = styles.get(node);
+    let ncols = table_columns(dom, styles, node, avail, tst.width > 0 || tst.width_pct > 0, &mut col_w);
     if ncols == 0 {
         return 0;
     }
 
-    // Lay the cells out row by row, then stretch each cell's background and
-    // border boxes to the final row height.
-    let sp = table_spacing(dom, node);
-    let mut cy = y.saturating_add(sp);
-    let mut r = 0usize;
-    while r < nrows {
-        let row = rows[r];
-        if (row as usize) >= dom.count {
-            r += 1;
-            continue;
+    let sp = table_spacing(dom, styles, node);
+    // A `<caption>` is a block above the rows (caption-side: bottom is not
+    // supported, matching how rare it is). It shares the table's content box so
+    // its text wraps to the table width.
+    let mut cy = y;
+    let mut cap = dom.node(node).first;
+    let mut cap_guard = 0usize;
+    while cap != NIL && cap_guard < MAX_ITER {
+        cap_guard += 1;
+        let ccn = dom.node(cap);
+        let next = ccn.next;
+        if !ccn.is_text
+            && ccn.tag == Tag::Caption
+            && styles.get(cap).display != Display::None
+            && depth < MAX_DEPTH
+        {
+            let h = layout_block(
+                dom,
+                styles,
+                images,
+                frags,
+                cap,
+                x.saturating_add(sp),
+                cy,
+                (avail - sp.saturating_mul(2)).max(1),
+                depth.saturating_add(1),
+                0,
+                0,
+                0,
+                icb_w,
+                CB_H_INDEFINITE,
+                FloatBox::NONE,
+            );
+            cy = cy.saturating_add(h);
         }
-        let mut cells = [NIL; MAX_TCOLS];
-        let mut starts = [0usize; MAX_TCOLS];
-        let mut ends = [0usize; MAX_TCOLS];
-        let mut ncells = 0usize;
-        let mut slot = 0usize;
+        cap = next;
+    }
+    cy = cy.saturating_add(sp);
+
+    // Column x offsets for the interior of the table.
+    let mut col_x = [0i32; MAX_TCOLS];
+    let mut cx0 = x.saturating_add(sp);
+    let mut c = 0usize;
+    while c < ncols {
+        col_x[c] = cx0;
+        cx0 = cx0.saturating_add(col_w[c].max(1)).saturating_add(sp);
+        c += 1;
+    }
+
+    // Place the cells on the grid once and walk the placements row by row.
+    let mark = unsafe { PLACE_N };
+    let _ = place_cells(dom, &rows, nrows, mark);
+    let placed = unsafe { PLACE_N.saturating_sub(mark) };
+    if placed == 0 {
+        unsafe {
+            PLACE_N = mark;
+        }
+        return 0;
+    }
+    let place_end = mark.saturating_add(placed);
+    // Cells that span rows and still need a final height, one per column.
+    let mut spans = [SpanCell::EMPTY; MAX_TCOLS];
+    let mut next = mark;
+    let mut ri = 0i32;
+    let mut row_bottom = cy;
+    while ri < nrows as i32 {
+        let row_y = row_bottom;
         let mut row_h = 0i32;
-        let mut cx = x.saturating_add(sp);
-        let mut cell = dom.node(row).first;
-        let mut guard = 0usize;
-        while cell != NIL && ncells < MAX_TCOLS && slot < ncols && guard < MAX_ITER {
-            guard += 1;
-            let cn = dom.node(cell);
-            let next = cn.next;
-            if !cn.is_text && is_cell_tag(cn.tag) {
-                let span = row_span(dom, row, ncells, ncols, slot);
-                // A spanning cell owns the summed width of its columns.
-                let mut cw = 0i32;
-                let mut i = 0usize;
-                while i < span && slot + i < ncols {
-                    cw = cw.saturating_add(col_w[slot + i].max(1));
-                    i += 1;
-                }
-                if cw < 1 {
-                    cw = 1;
-                }
-                let start = frags.count;
-                let h = layout_block(
-                    dom,
-                    styles,
-                    images,
-                    frags,
-                    cell,
-                    cx,
-                    cy,
-                    cw,
-                    depth + 1,
-                    0,
-                    0,
-                    0,
-                    icb_w,
-                    CB_H_INDEFINITE,
-                    FloatBox::NONE,
-                );
+        // Cells that start in this row and end in it (stretched to `row_h`).
+        let mut own = [SpanCell::EMPTY; MAX_TCOLS];
+        let mut nown = 0usize;
+        while next < place_end {
+            let p = place_at(next);
+            if p.row as i32 != ri {
+                break;
+            }
+            next += 1;
+            if (p.node as usize) >= dom.count {
+                continue;
+            }
+            let span = (p.span.max(1) as usize).min(MAX_TCOLS);
+            let col = (p.col as usize).min(MAX_TCOLS - 1);
+            let rs = (p.rspan.max(1) as i32).min(nrows as i32 - ri);
+            let mut cw = 0i32;
+            let mut i = col;
+            while i < col + span && i < ncols {
+                cw = cw.saturating_add(col_w[i].max(1));
+                i += 1;
+            }
+            if cw < 1 {
+                cw = 1;
+            }
+            let start = frags.count;
+            let h = layout_block(
+                dom,
+                styles,
+                images,
+                frags,
+                p.node,
+                col_x[col],
+                row_y,
+                cw,
+                depth.saturating_add(1),
+                0,
+                0,
+                0,
+                icb_w,
+                CB_H_INDEFINITE,
+                FloatBox::NONE,
+            );
+            let end = frags.count;
+            let cell = SpanCell {
+                active: true,
+                node: p.node,
+                r0: ri,
+                rs,
+                y0: row_y,
+                h,
+                start,
+                end,
+            };
+            if rs <= 1 {
                 if h > row_h {
                     row_h = h;
                 }
-                cells[ncells] = cell;
-                starts[ncells] = start;
-                ends[ncells] = frags.count;
-                ncells += 1;
-                slot += span;
-                cx = cx.saturating_add(cw).saturating_add(sp);
-            }
-            cell = next;
-        }
-        // Stretch the cell boxes to the row height (shorter cells first).
-        let mut k = 0usize;
-        while k < ncells {
-            let target = cells[k];
-            let end = ends[k].min(frags.count);
-            let mut i = starts[k];
-            while i < end {
-                let f = &mut frags.items[i];
-                if f.node == target && (f.kind == FragKind::Bg || f.kind == FragKind::Border) {
-                    f.rect.h = row_h;
+                if nown < MAX_TCOLS {
+                    own[nown] = cell;
+                    nown += 1;
                 }
-                i += 1;
+            } else {
+                let mut s = 0usize;
+                while s < MAX_TCOLS && spans[s].active {
+                    s += 1;
+                }
+                if s < MAX_TCOLS {
+                    spans[s] = cell;
+                }
             }
+        }
+        // Grow this row so every span that ends here fits, then patch the
+        // boxes of all the cells of the row.
+        let mut changed = true;
+        while changed {
+            changed = false;
+            let mut s = 0usize;
+            while s < MAX_TCOLS {
+                if spans[s].active && ri >= spans[s].ends_row() {
+                    let extent = row_bottom.saturating_add(row_h).saturating_sub(spans[s].y0);
+                    if spans[s].h > extent {
+                        row_h = row_h.saturating_add(spans[s].h - extent);
+                        changed = true;
+                    }
+                }
+                s += 1;
+            }
+        }
+        // With row_h final, stretch the boxes.
+        let mut k = 0usize;
+        while k < nown {
+            stretch_cell(frags, own[k].node, own[k].start, own[k].end, row_h);
             k += 1;
         }
-        cy = cy.saturating_add(row_h).saturating_add(sp);
-        r += 1;
+        let mut s = 0usize;
+        while s < MAX_TCOLS {
+            if spans[s].active && ri >= spans[s].ends_row() {
+                let extent = row_bottom.saturating_add(row_h).saturating_sub(spans[s].y0);
+                stretch_cell(frags, spans[s].node, spans[s].start, spans[s].end, extent);
+                align_cell(
+                    frags,
+                    styles,
+                    spans[s].node,
+                    spans[s].start,
+                    spans[s].end,
+                    extent.saturating_sub(spans[s].h),
+                );
+                spans[s].active = false;
+            }
+            s += 1;
+        }
+        row_bottom = row_bottom.saturating_add(row_h.max(1)).saturating_add(sp);
+        ri += 1;
     }
-    (cy - y).max(0)
+    unsafe {
+        PLACE_N = mark;
+    }
+    (row_bottom - y).max(0)
+}
+
+/// One laid-out table cell, used while the rows are being sized.
+#[derive(Clone, Copy)]
+struct SpanCell {
+    active: bool,
+    node: u16,
+    r0: i32,
+    rs: i32,
+    y0: i32,
+    h: i32,
+    start: usize,
+    end: usize,
+}
+
+impl SpanCell {
+    const EMPTY: SpanCell = SpanCell {
+        active: false,
+        node: NIL,
+        r0: 0,
+        rs: 0,
+        y0: 0,
+        h: 0,
+        start: 0,
+        end: 0,
+    };
+
+    /// Last row (0-based) covered by this span.
+    fn ends_row(&self) -> i32 {
+        self.r0.saturating_add(self.rs.max(1)).saturating_sub(1)
+    }
+}
+
+/// Stretch the background and border boxes of `node` inside the fragment range
+/// `[start, end)` to `height`, leaving its content where it is.
+fn stretch_cell(frags: &mut FragList, node: u16, start: usize, end: usize, height: i32) {
+    let end = end.min(frags.count);
+    let mut i = start;
+    while i < end {
+        let f = &mut frags.items[i];
+        if f.node == node && (f.kind == FragKind::Bg || f.kind == FragKind::Border) {
+            f.rect.h = height.max(1);
+        }
+        i += 1;
+    }
+}
+
+/// `vertical-align: middle|bottom` on a table cell: shift the cell's content
+/// fragments down inside the row. The cell's own background and border boxes
+/// keep the full row height, so only the content moves. `extra` is the free
+/// space below the content (row height minus the cell's laid-out height).
+fn align_cell(frags: &mut FragList, styles: &Styles, node: u16, start: usize, end: usize, extra: i32) {
+    if extra <= 0 {
+        return;
+    }
+    let dy = match styles.get(node).valign_kw {
+        2 => extra / 2,
+        3 => extra,
+        _ => return,
+    };
+    let end = end.min(frags.count);
+    let mut i = start;
+    // Skip the cell's own Bg/Border: those are already stretched to the row.
+    while i < end {
+        let f = frags.items[i];
+        if f.node == node && (f.kind == FragKind::Bg || f.kind == FragKind::Border) {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    while i < end {
+        frags.items[i].rect.y = frags.items[i].rect.y.saturating_add(dy);
+        i += 1;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3812,49 +4252,23 @@ fn layout_cells(
         return 0;
     }
     let avail = width.max(1);
-    // Column widths: max-content, shrunk proportionally when the row does not
-    // fit, never narrower than min-content.
+    // Column widths through the same solver the real `<table>` path uses, so
+    // `table-layout: fixed` and min/max-content behave identically in both
+    // shapes (anonymous `table-cell` rows and real `<tr>`s).
     let mut want = [0i32; MAX_TCOLS];
     let mut floor = [0i32; MAX_TCOLS];
-    let mut total_w = 0i32;
-    let mut total_f = 0i32;
+    let mut explicit = [0i32; MAX_TCOLS];
     let mut k = 0usize;
     while k < ncells {
         let (hi, lo) = cell_widths(dom, styles, cells[k]);
-        let explicit = cell_explicit_w(styles, cells[k]);
-        let cw = if explicit > 0 { explicit } else { hi }
-            .max(lo)
-            .clamp(8, 4096);
-        want[k] = cw;
-        floor[k] = lo.clamp(8, cw);
-        total_w = total_w.saturating_add(cw);
-        total_f = total_f.saturating_add(floor[k]);
+        want[k] = hi.clamp(8, 4096);
+        floor[k] = lo.clamp(8, want[k]);
+        explicit[k] = cell_explicit_w(styles, cells[k]);
         k += 1;
     }
     let mut col_w = [0i32; MAX_TCOLS];
-    if total_w <= avail {
-        k = 0;
-        while k < ncells {
-            col_w[k] = want[k];
-            k += 1;
-        }
-    } else if total_f >= avail {
-        k = 0;
-        while k < ncells {
-            let w = ((floor[k] as i64 * avail as i64) / total_f.max(1) as i64) as i32;
-            col_w[k] = w.max(1);
-            k += 1;
-        }
-    } else {
-        let room = avail.saturating_sub(total_f);
-        let extra = total_w.saturating_sub(total_f).max(1);
-        k = 0;
-        while k < ncells {
-            let share = ((want[k].saturating_sub(floor[k]) as i64 * room as i64) / extra as i64) as i32;
-            col_w[k] = floor[k].saturating_add(share).max(1);
-            k += 1;
-        }
-    }
+    let zero = [0i16; MAX_TCOLS];
+    solve_columns(ncells, avail, &want, &floor, &explicit, &zero, &mut col_w);
     // Lay the cells out, then stretch every cell box to the row height.
     let mut starts = [0usize; MAX_TCOLS];
     let mut ends = [0usize; MAX_TCOLS];

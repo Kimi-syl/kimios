@@ -35,6 +35,14 @@ use super::{Dom, Frag, FragKind, FragList, Image, ImageStore, Rect, Styles};
 const MAX_PAINT_FRAGS: usize = 8192;
 /// 64-bit words needed for `MAX_PAINT_FRAGS` (2 bits per fragment).
 const PAINT_WORDS: usize = MAX_PAINT_FRAGS / 32;
+/// Nested clipping boxes (`overflow: hidden/auto/scroll`) tracked per paint.
+const MAX_CLIP_BOXES: usize = 64;
+/// Distinct `z-index` levels the positioned phase can paint through.
+const MAX_Z_LEVELS: usize = 32;
+/// Shadows painted per `box-shadow` value.
+const MAX_SHADOWS: usize = 8;
+/// Alpha layers used to approximate a shadow blur.
+const MAX_SHADOW_LAYERS: i64 = 6;
 
 /// Paint class of a fragment, from the nearest out-of-flow ancestor.
 ///
@@ -112,8 +120,72 @@ pub fn draw(
         }
         k += 1;
     }
+    // Clipping boxes: a box with `overflow: hidden/auto/scroll` scissors the
+    // fragments of its subtree. Layout emits the box's `Bg` fragment even when
+    // it has no background, so the rect is always known; the border widths
+    // reduce it to the padding box, which is the edge CSS clips at.
+    let mut clip_nodes = [super::NIL; MAX_CLIP_BOXES];
+    let mut clip_rects = [[0i32; 4]; MAX_CLIP_BOXES];
+    let mut clip_radii = [0i32; MAX_CLIP_BOXES];
+    let mut clip_n = 0usize;
+    // `z-index` levels present among the positioned fragments. `auto` and
+    // `z-index: 0` share level 0, negatives paint before it and positives
+    // after; the list is sorted ascending so the positioned phase paints one
+    // level per pass (stable inside a level: fragments stay in document order).
+    let mut levels = [0i16; MAX_Z_LEVELS];
+    let mut level_n = 1usize;
+    let mut k2 = 0usize;
+    while k2 < n_frags {
+        let frag = frags.items[k2];
+        let st = styles.get(frag.node);
+        if frag.kind == FragKind::Bg && (st.overflow_x != 0 || st.overflow_y != 0) {
+            if clip_n < MAX_CLIP_BOXES {
+                clip_nodes[clip_n] = frag.node;
+                clip_rects[clip_n] = [
+                    frag.rect.x.saturating_add(st.border.l.max(0) as i32),
+                    frag.rect.y.saturating_add(st.border.t.max(0) as i32),
+                    frag.rect.right().saturating_sub(st.border.r.max(0) as i32),
+                    frag.rect.bottom().saturating_sub(st.border.b.max(0) as i32),
+                ];
+                clip_radii[clip_n] = st.radius.max(0) as i32;
+                clip_n += 1;
+            }
+        }
+        let bits = paint_bits[k2 / 32] >> ((k2 % 32) * 2);
+        if bits & 1 != 0 {
+            let z = frag_z(dom, styles, frag.node);
+            let mut seen = false;
+            let mut j = 0usize;
+            while j < level_n {
+                if levels[j] == z {
+                    seen = true;
+                    break;
+                }
+                j += 1;
+            }
+            if !seen && level_n < MAX_Z_LEVELS {
+                levels[level_n] = z;
+                level_n += 1;
+            }
+        }
+        k2 += 1;
+    }
+    // Insertion sort of the (at most `MAX_Z_LEVELS`) distinct levels.
+    let mut a = 1usize;
+    while a < level_n {
+        let v = levels[a];
+        let mut b = a;
+        while b > 0 && levels[b - 1] > v {
+            levels[b] = levels[b - 1];
+            b -= 1;
+        }
+        levels[b] = v;
+        a += 1;
+    }
     let mut phase = 0u8;
+    let mut zi = 0usize;
     while phase < 2 {
+        let zlevel = levels[zi];
         let mut i = 0usize;
         while i < frags.count && i < frags.items.len() {
             let frag = frags.items[i];
@@ -131,16 +203,47 @@ pub fn draw(
             if positioned != (phase == 1) {
                 continue;
             }
+            // Positioned fragments paint level by level: negative z-index
+            // first, then ascending (item 4).
+            if phase == 1 && level_n > 1 && frag_z(dom, styles, frag.node) != zlevel {
+                continue;
+            }
             let st = styles.get(frag.node);
             // `fixed` and `sticky` boxes are laid out in viewport coordinates,
             // so they must ignore the scroll offset - and so must everything
             // inside them, because the whole subtree moves with the box.
             let oy = if pinned { content.y as i64 } else { oy };
+            // Intersect the content rect with every clipping ancestor, so the
+            // fragment is scissored to the innermost `overflow` box it lives in
+            // (item 1). With no clipping boxes this is the content rect.
+            let (fx0, fy0, fx1, fy1) = bounds(&frag, ox, oy);
+            let clip = frag_clip(
+                dom,
+                &clip_nodes,
+                &clip_rects,
+                &clip_radii,
+                clip_n,
+                frag.node,
+                ox,
+                oy,
+                fx0,
+                fy0,
+                fx1,
+                fy1,
+                &clip,
+            );
+            if clip[0] >= clip[2] || clip[1] >= clip[3] {
+                continue;
+            }
         match frag.kind {
             FragKind::Bg => {
                 let (x0, y0, x1, y1) = bounds(&frag, ox, oy);
                 if culled(x0, y0, x1, y1, &clip) {
                     continue;
+                }
+                // Outer `box-shadow` paints behind the box (item 3).
+                if st.box_shadow.len > 0 {
+                    paint_shadows(screen, dom, &st, x0, y0, x1, y1, &clip, false);
                 }
                 let bg_key = frag.img & super::engine::BMAP_KEY_MASK;
                 if bg_key != 0 {
@@ -168,11 +271,17 @@ pub fn draw(
                         }
                     }
                     if let Some(img) = resolve_image(images, bg_key) {
-                        let dw_box = x1 - x0;
-                        let dh_box = y1 - y0;
-                        let (dx, dy, dw, dh) =
-                            fit_rect(img.w as i64, img.h as i64, x0, y0, dw_box, dh_box);
-                        draw_image(screen, images, img, dx, dy, dw, dh, clip);
+                        if is_mask {
+                            // A mask is an alpha stencil for the box itself.
+                            let (dx, dy, dw, dh) =
+                                fit_rect(img.w as i64, img.h as i64, x0, y0, x1 - x0, y1 - y0);
+                            draw_image(screen, images, img, dx, dy, dw, dh, clip);
+                        } else {
+                            // Rasterised gradients and background pictures use
+                            // background-size / -position / -repeat.
+                            let spec = parse_bg_spec(crate::web::css::grid_text(dom, st.bg_spec));
+                            draw_bg_image(screen, images, img, x0, y0, x1, y1, clip, &spec);
+                        }
                     }
                     continue;
                 }
@@ -197,6 +306,10 @@ pub fn draw(
                     }
                 } else {
                     fill_rect(screen, x0, y0, x1 - x0, y1 - y0, clip, st.bg, st.bg_alpha as u32);
+                }
+                // Inset shadows paint on top of the background.
+                if st.box_shadow.len > 0 {
+                    paint_shadows(screen, dom, &st, x0, y0, x1, y1, &clip, true);
                 }
             }
             FragKind::Border => {
@@ -277,17 +390,41 @@ pub fn draw(
                 if x >= clip[2] {
                     continue;
                 }
-                let run = if x + frag.rect.w as i64 > clip[2] {
-                    clip_text(text, x, size, clip[2])
+                let over = x + frag.rect.w as i64 > clip[2];
+                let mut ell = "";
+                let run = if over {
+                    if st.text_overflow != 0 && st.white == super::WhiteSpace::NoWrap {
+                        // `text-overflow: ellipsis` - reserve the width of "..."
+                        // and end the visible text with it (item 2). A run that
+                        // is clipped vertically is handled by the cull above,
+                        // so only horizontal overflow reaches here.
+                        let ew = run_width("...", size);
+                        let limit = clip[2] - ew;
+                        if limit <= x {
+                            continue;
+                        }
+                        ell = "...";
+                        clip_text(text, x, size, limit)
+                    } else {
+                        clip_text(text, x, size, clip[2])
+                    }
                 } else {
                     text
                 };
-                if run.is_empty() {
+                if run.is_empty() && ell.is_empty() {
                     continue;
                 }
                 draw_run(screen, x, y, run, size, st.color, font);
+                let mut vis_w = run_width(run, size);
+                if !ell.is_empty() {
+                    draw_run(screen, x + vis_w, y, ell, size, st.color, font);
+                    vis_w += run_width(ell, size);
+                }
                 if st.bold {
                     draw_run(screen, x + 1, y, run, size, st.color, font);
+                    if !ell.is_empty() {
+                        draw_run(screen, x + 1 + run_width(run, size), y, ell, size, st.color, font);
+                    }
                 }
                 if st.underline {
                     let em = if font.em > 0 { font.em as i64 } else { 1 };
@@ -296,7 +433,7 @@ pub fn draw(
                     // large run in a short line must not reach the next line.
                     let bot = (line_top + line_span - 1).max(y);
                     let uy = want.min(bot).max(y);
-                    let uw = (frag.rect.w as i64).min(clip[2] - x).max(1);
+                    let uw = vis_w.min(clip[2] - x).max(1);
                     fill_rect(screen, x, uy, uw, 1, clip, st.color, 255);
                 }
             }
@@ -366,7 +503,376 @@ pub fn draw(
             }
         }
         }
+        // Next z-index level of the positioned phase, if the page has more
+        // than the shared level 0.
+        if phase == 1 {
+            zi += 1;
+            if zi < level_n {
+                continue;
+            }
+        }
         phase += 1;
+    }
+}
+
+/// `z-index` level a fragment paints at.
+///
+/// A fragment belongs to the nearest positioned ancestor it lives in (the
+/// whole subtree moves with that box), and `auto`/`z-index: 0` share level 0.
+/// Values are clamped to +-8 so a page cannot create unbounded paint passes.
+fn frag_z(dom: &Dom, styles: &Styles, node: u16) -> i16 {
+    let mut cur = node;
+    let mut guard = 0u32;
+    while cur != crate::web::NIL && guard < 256 {
+        let s = styles.get(cur);
+        if s.position != 0 {
+            return s.z_index.clamp(-8, 8);
+        }
+        if cur == dom.root {
+            break;
+        }
+        cur = dom.node(cur).parent;
+        guard += 1;
+    }
+    0
+}
+
+/// True when a rectangle falls entirely inside the cut-away part of a rounded
+/// corner: the rectangle sits inside the corner square (`in_x`/`in_y` say so)
+/// and its point farthest from the arc centre is outside the arc of radius
+/// `r`. Rectangles that only partly overlap a corner are kept, so this only
+/// removes content a browser would not show either.
+fn corner_away(cx: i64, cy: i64, r: i64, px: i64, py: i64, in_x: bool, in_y: bool) -> bool {
+    if !in_x || !in_y || r <= 0 {
+        return false;
+    }
+    let dx = (cx - px).abs();
+    let dy = (cy - py).abs();
+    dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy)) > r.saturating_mul(r)
+}
+
+/// Intersect the content clip with every clipping ancestor's padding box.
+///
+/// `clip_nodes`/`clip_rects` hold the boxes that declared `overflow:
+/// hidden/auto/scroll`. A box is not clipped by its own overflow, so the walk
+/// starts at the fragment's parent. With no clipping boxes the content clip is
+/// returned unchanged, which keeps the common page as cheap as before. A
+/// clipping box with a `border-radius` also culls a fragment that lies wholly
+/// in the cut-away corner (`[0, 0, 0, 0]` is returned, which the caller treats
+/// as "nothing to paint").
+#[allow(clippy::too_many_arguments)]
+fn frag_clip(
+    dom: &Dom,
+    clip_nodes: &[u16; MAX_CLIP_BOXES],
+    clip_rects: &[[i32; 4]; MAX_CLIP_BOXES],
+    clip_radii: &[i32; MAX_CLIP_BOXES],
+    clip_n: usize,
+    node: u16,
+    ox: i64,
+    oy: i64,
+    fx0: i64,
+    fy0: i64,
+    fx1: i64,
+    fy1: i64,
+    base: &[i64; 4],
+) -> [i64; 4] {
+    let mut clip = *base;
+    if clip_n == 0 || node == crate::web::NIL {
+        return clip;
+    }
+    let mut cur = dom.node(node).parent;
+    let mut guard = 0u32;
+    while cur != crate::web::NIL && guard < 256 {
+        let mut j = 0usize;
+        while j < clip_n {
+            if clip_nodes[j] == cur {
+                let r = clip_rects[j];
+                let x0 = ox.saturating_add(r[0] as i64);
+                let y0 = oy.saturating_add(r[1] as i64);
+                let x1 = ox.saturating_add(r[2] as i64);
+                let y1 = oy.saturating_add(r[3] as i64);
+                let rad = clip_radii[j].max(0) as i64;
+                if rad > 0 {
+                    let cx = x0 + rad;
+                    let cy = y0 + rad;
+                    let ex1 = x1 - rad;
+                    let ey1 = y1 - rad;
+                    if corner_away(cx, cy, rad, fx0, fy0, fx1 <= cx, fy1 <= cy)
+                        || corner_away(ex1, cy, rad, fx1, fy0, fx0 >= ex1, fy1 <= cy)
+                        || corner_away(cx, ey1, rad, fx0, fy1, fx1 <= cx, fy0 >= ey1)
+                        || corner_away(ex1, ey1, rad, fx1, fy1, fx0 >= ex1, fy0 >= ey1)
+                    {
+                        return [0, 0, 0, 0];
+                    }
+                }
+                if x0 > clip[0] {
+                    clip[0] = x0;
+                }
+                if y0 > clip[1] {
+                    clip[1] = y0;
+                }
+                if x1 < clip[2] {
+                    clip[2] = x1;
+                }
+                if y1 < clip[3] {
+                    clip[3] = y1;
+                }
+                break;
+            }
+            j += 1;
+        }
+        if cur == dom.root {
+            break;
+        }
+        cur = dom.node(cur).parent;
+        guard += 1;
+    }
+    clip
+}
+
+/// Paint the `box-shadow` of a box: outer shadows behind it (the caller draws
+/// them before the background), inset ones on top of the background.
+fn paint_shadows(
+    screen: &crate::draw::Screen,
+    dom: &Dom,
+    st: &super::Style,
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+    clip: &[i64; 4],
+    inset: bool,
+) {
+    // The cascade may store a compute-time pool slice for values assembled
+    // during `var()` / inline expansion, so read through `css::grid_text`
+    // (the arena/pool aware accessor) instead of `dom.bytes`.
+    let bytes = crate::web::css::grid_text(dom, st.box_shadow);
+    if bytes.is_empty() {
+        return;
+    }
+    let mut i = 0usize;
+    let mut n = 0usize;
+    while i < bytes.len() && n < MAX_SHADOWS {
+        let end = shadow_end(bytes, i);
+        if let Some(part) = bytes.get(i..end) {
+            paint_shadow(screen, part, x0, y0, x1, y1, clip, inset);
+        }
+        i = end.saturating_add(1);
+        n += 1;
+    }
+}
+
+/// End of one comma-separated shadow value (commas inside `rgb()` are kept).
+fn shadow_end(b: &[u8], from: usize) -> usize {
+    let mut j = from;
+    let mut depth = 0i32;
+    while j < b.len() {
+        match b[j] {
+            b'(' => depth = depth.saturating_add(1),
+            b')' => depth = (depth - 1).max(0),
+            b',' if depth == 0 => return j,
+            _ => {}
+        }
+        j += 1;
+    }
+    b.len()
+}
+
+/// End of the next whitespace-delimited token, keeping parenthesised parts.
+fn token_end(b: &[u8], from: usize) -> usize {
+    let mut j = from;
+    let mut depth = 0i32;
+    while j < b.len() {
+        let c = b[j];
+        if c == b'(' {
+            depth = depth.saturating_add(1);
+        } else if c == b')' {
+            depth = (depth - 1).max(0);
+        } else if depth == 0 && (c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' || c == b',') {
+            break;
+        }
+        j += 1;
+    }
+    j
+}
+
+fn starts_ci(b: &[u8], want: &[u8]) -> bool {
+    if b.len() < want.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < want.len() {
+        if !b[i].eq_ignore_ascii_case(&want[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn eq_ci(b: &[u8], want: &[u8]) -> bool {
+    b.len() == want.len() && starts_ci(b, want)
+}
+
+/// Parse a shadow length in px (`12`, `-4`, `0.5em` approximated as px).
+fn shadow_len(tok: &[u8]) -> i32 {
+    let mut i = 0usize;
+    let mut neg = false;
+    if let Some(&c) = tok.first() {
+        if c == b'-' || c == b'+' {
+            neg = c == b'-';
+            i = 1;
+        }
+    }
+    let mut v: i64 = 0;
+    let mut any = false;
+    while i < tok.len() && tok[i].is_ascii_digit() {
+        v = v * 10 + (tok[i] - b'0') as i64;
+        i += 1;
+        any = true;
+    }
+    if !any {
+        return 0;
+    }
+    let v = v.min(4096) as i32;
+    if neg {
+        -v
+    } else {
+        v
+    }
+}
+
+/// Parse a shadow colour token; returns `(0xRRGGBB, alpha)`.
+fn shadow_color(tok: &[u8]) -> Option<(u32, u32)> {
+    let text = core::str::from_utf8(tok).ok()?;
+    let t = text.trim();
+    let b = t.as_bytes();
+    if starts_ci(b, b"rgba(") || starts_ci(b, b"rgb(") {
+        let close = b.len().checked_sub(1)?;
+        if b.get(close) != Some(&b')') {
+            return None;
+        }
+        let inner = t.get(5..close)?;
+        let mut it = inner.split(',');
+        let r = it.next()?.trim().parse::<u32>().ok()?.min(255);
+        let g = it.next()?.trim().parse::<u32>().ok()?.min(255);
+        let bl = it.next()?.trim().parse::<u32>().ok()?.min(255);
+        let alpha = match it.next() {
+            Some(a) => {
+                let a = a.trim();
+                let v = if a.contains('.') {
+                    (a.parse::<f32>().ok()? * 255.0) as u32
+                } else {
+                    a.parse::<u32>().ok()?
+                };
+                v.min(255)
+            }
+            None => 255,
+        };
+        return Some(((r << 16) | (g << 8) | bl, alpha));
+    }
+    if let Some(c) = super::parse_color(t) {
+        return Some((c, 255));
+    }
+    super::named_color(t).map(|c| (c, 255))
+}
+
+/// Draw one shadow: `dx dy blur [spread] color`, `2`/`3` lengths also accepted
+/// (`dx dy color` = offset shadow without blur).
+fn paint_shadow(
+    screen: &crate::draw::Screen,
+    text: &[u8],
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+    clip: &[i64; 4],
+    want_inset: bool,
+) {
+    let mut i = 0usize;
+    let mut is_inset = false;
+    let mut lens = [0i32; 4];
+    let mut nlen = 0usize;
+    let mut color = 0x0000_0000u32;
+    let mut alpha = 51u32;
+    let mut none = false;
+    while i < text.len() {
+        while i < text.len() {
+            let c = text[i];
+            if c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' || c == b',' {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        if i >= text.len() {
+            break;
+        }
+        let end = token_end(text, i);
+        if let Some(tok) = text.get(i..end) {
+            if eq_ci(tok, b"none") {
+                none = true;
+            } else if eq_ci(tok, b"inset") {
+                is_inset = true;
+            } else if let Some((c, a)) = shadow_color(tok) {
+                color = c;
+                alpha = a;
+            } else if nlen < 4 {
+                lens[nlen] = shadow_len(tok);
+                nlen += 1;
+            }
+        }
+        i = end.max(i + 1);
+    }
+    if none || nlen == 0 || is_inset != want_inset || alpha == 0 {
+        return;
+    }
+    let dx = lens[0] as i64;
+    let dy = if nlen > 1 { lens[1] as i64 } else { 0 };
+    let blur = if nlen > 2 { (lens[2] as i64).max(0) } else { 0 };
+    let spread = if nlen > 3 { lens[3] as i64 } else { 0 };
+    if want_inset {
+        // Four fading strips just inside the box edges.
+        let t = ((blur + spread.abs() + 2) / 2).clamp(1, 16);
+        let bx0 = x0.max(clip[0]);
+        let by0 = y0.max(clip[1]);
+        let bx1 = x1.min(clip[2]);
+        let by1 = y1.min(clip[3]);
+        if bx1 <= bx0 || by1 <= by0 {
+            return;
+        }
+        let a = alpha.max(24);
+        fill_rect(screen, bx0, by0, bx1 - bx0, t, *clip, color, a);
+        fill_rect(screen, bx0, (by1 - t).max(by0), bx1 - bx0, t, *clip, color, a);
+        fill_rect(screen, bx0, by0, t, by1 - by0, *clip, color, a);
+        fill_rect(screen, (bx1 - t).max(bx0), by0, t, by1 - by0, *clip, color, a);
+        return;
+    }
+    // Outer shadow: a few expanding layers, largest first, so the area next to
+    // the box accumulates the most alpha and the blur fades outwards. With no
+    // blur there is a single opaque layer (a `0 0 0 3px` ring must not be
+    // translucent), so the layer alpha is the declared alpha there.
+    let layers = ((blur / 3) + 1).clamp(1, MAX_SHADOW_LAYERS);
+    let solid = blur == 0;
+    let mut step = layers;
+    while step > 0 {
+        step -= 1;
+        let grow = spread + blur * step / layers;
+        let a = if solid {
+            alpha
+        } else {
+            (alpha as i64 / (layers + 1)).max(1) as u32
+        };
+        fill_rect(
+            screen,
+            x0 - grow + dx,
+            y0 - grow + dy,
+            (x1 - x0) + 2 * grow,
+            (y1 - y0) + 2 * grow,
+            *clip,
+            color,
+            a,
+        );
     }
 }
 
@@ -907,6 +1413,409 @@ fn draw_image(
         img.h as i64,
         clip,
     );
+}
+
+/// `background-size` / `background-position` / `background-repeat` parsed from
+/// `Style.bg_spec`, which the cascade stores as "<size>;<position>;<repeat>"
+/// with an empty part when the property is unset.
+struct BgSpec {
+    /// 0 = intrinsic size, 1 = cover, 2 = contain, 3 = explicit lengths.
+    size: u8,
+    w: i64,
+    h: i64,
+    w_pct: bool,
+    h_pct: bool,
+    w_auto: bool,
+    h_auto: bool,
+    /// True when an explicit position was given.
+    pos: bool,
+    x: i64,
+    y: i64,
+    x_pct: bool,
+    y_pct: bool,
+    /// 0 = repeat both, 1 = no-repeat, 2 = repeat-x, 3 = repeat-y.
+    repeat: u8,
+}
+
+fn bg_trim(v: &[u8]) -> &[u8] {
+    let mut a = 0usize;
+    let mut b = v.len();
+    while a < b && (v[a] == b' ' || v[a] == b'\t' || v[a] == b'\n' || v[a] == b'\r') {
+        a += 1;
+    }
+    while b > a && (v[b - 1] == b' ' || v[b - 1] == b'\t' || v[b - 1] == b'\n' || v[b - 1] == b'\r') {
+        b -= 1;
+    }
+    &v[a..b]
+}
+
+fn bg_kw(v: &[u8], kw: &[u8]) -> bool {
+    if v.len() != kw.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < v.len() {
+        let a = v[i];
+        let b = kw[i];
+        let al = if a >= b'A' && a <= b'Z' { a + 32 } else { a };
+        if al != b {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// A length token: numbers in px (suffix optional) or percentages.
+fn bg_len(v: &[u8]) -> Option<(i64, bool)> {
+    let v = bg_trim(v);
+    if v.is_empty() {
+        return None;
+    }
+    let mut i = 0usize;
+    let mut neg = false;
+    if v[i] == b'-' || v[i] == b'+' {
+        neg = v[i] == b'-';
+        i += 1;
+    }
+    let mut value = 0i64;
+    let mut digits = false;
+    while i < v.len() && v[i] >= b'0' && v[i] <= b'9' {
+        value = value.saturating_mul(10).saturating_add((v[i] - b'0') as i64);
+        digits = true;
+        i += 1;
+    }
+    if !digits {
+        return None;
+    }
+    // Fractions on a concrete pixel length are not worth keeping; truncate.
+    if i < v.len() && v[i] == b'.' {
+        i += 1;
+        while i < v.len() && v[i] >= b'0' && v[i] <= b'9' {
+            i += 1;
+        }
+    }
+    let rest = bg_trim(&v[i..]);
+    let pct = if bg_kw(rest, b"%") {
+        true
+    } else if rest.is_empty() || bg_kw(rest, b"px") {
+        false
+    } else {
+        return None;
+    };
+    if neg {
+        value = -value;
+    }
+    Some((value, pct))
+}
+
+/// Split on a single separator, whitespace trimmed; returns the count.
+fn bg_split<'a>(s: &'a [u8], sep: u8, out: &mut [&'a [u8]; 4]) -> usize {
+    let mut n = 0usize;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < s.len() {
+        if s[i] == sep && n < out.len() {
+            out[n] = bg_trim(&s[start..i]);
+            n += 1;
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if n < out.len() {
+        out[n] = bg_trim(&s[start..]);
+        n += 1;
+    }
+    n
+}
+
+/// Split on whitespace into at most two tokens.
+fn bg_words<'a>(s: &'a [u8], out: &mut [&'a [u8]; 2]) -> usize {
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < s.len() {
+        while i < s.len() && (s[i] == b' ' || s[i] == b'\t' || s[i] == b'\n' || s[i] == b'\r') {
+            i += 1;
+        }
+        if i >= s.len() {
+            break;
+        }
+        let start = i;
+        while i < s.len() && !(s[i] == b' ' || s[i] == b'\t' || s[i] == b'\n' || s[i] == b'\r') {
+            i += 1;
+        }
+        if n < out.len() {
+            out[n] = &s[start..i];
+            n += 1;
+        }
+    }
+    n
+}
+
+fn parse_bg_spec(s: &[u8]) -> BgSpec {
+    let mut spec = BgSpec {
+        size: 0,
+        w: 0,
+        h: 0,
+        w_pct: false,
+        h_pct: false,
+        w_auto: true,
+        h_auto: true,
+        pos: false,
+        x: 0,
+        y: 0,
+        x_pct: false,
+        y_pct: false,
+        repeat: 0,
+    };
+    let mut parts = [&[][..]; 4];
+    let np = bg_split(s, b';', &mut parts);
+    if np >= 1 && !parts[0].is_empty() {
+        let mut kw = [&[][..]; 2];
+        let nk = bg_words(parts[0], &mut kw);
+        if nk == 1 && bg_kw(kw[0], b"cover") {
+            spec.size = 1;
+        } else if nk == 1 && bg_kw(kw[0], b"contain") {
+            spec.size = 2;
+        } else {
+            spec.size = 3;
+            let mut first = true;
+            let mut k = 0usize;
+            while k < nk {
+                let tok = kw[k];
+                let (val, pct, auto) = if bg_kw(tok, b"auto") {
+                    (0i64, false, true)
+                } else if let Some((v, p)) = bg_len(tok) {
+                    (v, p, false)
+                } else {
+                    (0i64, false, true)
+                };
+                if first {
+                    spec.w = val;
+                    spec.w_pct = pct;
+                    spec.w_auto = auto;
+                    first = false;
+                } else {
+                    spec.h = val;
+                    spec.h_pct = pct;
+                    spec.h_auto = auto;
+                }
+                k += 1;
+            }
+        }
+    }
+    if np >= 2 && !parts[1].is_empty() {
+        let mut kw = [&[][..]; 2];
+        let nk = bg_words(parts[1], &mut kw);
+        spec.pos = true;
+        let mut have_x = false;
+        let mut have_y = false;
+        let mut k = 0usize;
+        while k < nk {
+            let tok = kw[k];
+            if bg_kw(tok, b"left") {
+                spec.x = 0;
+                spec.x_pct = true;
+                have_x = true;
+            } else if bg_kw(tok, b"right") {
+                spec.x = 100;
+                spec.x_pct = true;
+                have_x = true;
+            } else if bg_kw(tok, b"center") {
+                if !have_x {
+                    spec.x = 50;
+                    spec.x_pct = true;
+                    have_x = true;
+                } else if !have_y {
+                    spec.y = 50;
+                    spec.y_pct = true;
+                    have_y = true;
+                }
+            } else if bg_kw(tok, b"top") {
+                spec.y = 0;
+                spec.y_pct = true;
+                have_y = true;
+            } else if bg_kw(tok, b"bottom") {
+                spec.y = 100;
+                spec.y_pct = true;
+                have_y = true;
+            } else if let Some((v, p)) = bg_len(tok) {
+                if !have_x {
+                    spec.x = v;
+                    spec.x_pct = p;
+                    have_x = true;
+                } else if !have_y {
+                    spec.y = v;
+                    spec.y_pct = p;
+                    have_y = true;
+                }
+            }
+            k += 1;
+        }
+        if !have_x {
+            spec.x = 50;
+            spec.x_pct = true;
+        }
+        if !have_y {
+            spec.y = 50;
+            spec.y_pct = true;
+        }
+    }
+    if np >= 3 && !parts[2].is_empty() {
+        let r = parts[2];
+        spec.repeat = if bg_kw(r, b"no-repeat") {
+            1
+        } else if bg_kw(r, b"repeat-x") {
+            2
+        } else if bg_kw(r, b"repeat-y") {
+            3
+        } else {
+            0
+        };
+    }
+    spec
+}
+
+/// Draw a background image into its box honouring size, position and repeat.
+/// The default CSS behaviour is the intrinsic size at the top-left corner,
+/// tiled; `cover`/`contain`/explicit lengths and all repeat keywords are
+/// supported, `space`/`round` fall back to plain repeat.
+fn draw_bg_image(
+    screen: &crate::draw::Screen,
+    images: &ImageStore,
+    img: &Image,
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+    clip: [i64; 4],
+    spec: &BgSpec,
+) {
+    let bw = x1 - x0;
+    let bh = y1 - y0;
+    if bw <= 0 || bh <= 0 || img.w <= 0 || img.h <= 0 {
+        return;
+    }
+    let sw = img.w as i64;
+    let sh = img.h as i64;
+    let (mut dw, mut dh) = match spec.size {
+        1 => {
+            if bw * sh >= bh * sw {
+                (bw, (sh * bw + sw / 2) / sw)
+            } else {
+                ((sw * bh + sh / 2) / sh, bh)
+            }
+        }
+        2 => {
+            if bw * sh <= bh * sw {
+                (bw, (sh * bw + sw / 2) / sw)
+            } else {
+                ((sw * bh + sh / 2) / sh, bh)
+            }
+        }
+        3 => {
+            let mut w = if spec.w_auto {
+                0
+            } else if spec.w_pct {
+                bw * spec.w / 100
+            } else {
+                spec.w
+            };
+            let mut h = if spec.h_auto {
+                0
+            } else if spec.h_pct {
+                bh * spec.h / 100
+            } else {
+                spec.h
+            };
+            if w <= 0 && h <= 0 {
+                w = sw;
+                h = sh;
+            } else if w <= 0 {
+                w = (sw * h + sh / 2) / sh;
+            } else if h <= 0 {
+                h = (sh * w + sw / 2) / sw;
+            }
+            (w, h)
+        }
+        _ => (sw, sh),
+    };
+    dw = dw.max(1);
+    dh = dh.max(1);
+    let mut dx = x0;
+    let mut dy = y0;
+    if spec.pos {
+        dx = if spec.x_pct {
+            x0 + (bw - dw) * spec.x / 100
+        } else {
+            x0 + spec.x
+        };
+        dy = if spec.y_pct {
+            y0 + (bh - dh) * spec.y / 100
+        } else {
+            y0 + spec.y
+        };
+    }
+    let area = [
+        x0.max(clip[0]),
+        y0.max(clip[1]),
+        x1.min(clip[2]),
+        y1.min(clip[3]),
+    ];
+    if area[0] >= area[2] || area[1] >= area[3] {
+        return;
+    }
+    let rep_x = spec.repeat == 0 || spec.repeat == 2;
+    let rep_y = spec.repeat == 0 || spec.repeat == 3;
+    if !rep_x && !rep_y {
+        draw_image(screen, images, img, dx, dy, dw, dh, area);
+        return;
+    }
+    let mut sx = dx;
+    let mut sy = dy;
+    if rep_x {
+        let mut g = 0usize;
+        while sx > area[0] && g < 512 {
+            sx -= dw;
+            g += 1;
+        }
+        while sx + dw <= area[0] && g < 1024 {
+            sx += dw;
+            g += 1;
+        }
+    }
+    if rep_y {
+        let mut g = 0usize;
+        while sy > area[1] && g < 512 {
+            sy -= dh;
+            g += 1;
+        }
+        while sy + dh <= area[1] && g < 1024 {
+            sy += dh;
+            g += 1;
+        }
+    }
+    let mut ty = sy;
+    let mut ny = 0usize;
+    while ty < area[3] && ny < 256 {
+        let mut tx = sx;
+        let mut nx = 0usize;
+        while tx < area[2] && nx < 256 {
+            if tx + dw > area[0] && ty + dh > area[1] {
+                draw_image(screen, images, img, tx, ty, dw, dh, area);
+            }
+            if !rep_x {
+                break;
+            }
+            tx += dw;
+            nx += 1;
+        }
+        if !rep_y {
+            break;
+        }
+        ty += dh;
+        ny += 1;
+    }
 }
 
 /// Draw a decoded image clipped to a rounded box, which is what a browser

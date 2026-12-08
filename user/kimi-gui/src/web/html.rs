@@ -938,6 +938,27 @@ impl<'a> Parser<'a> {
                         n.hint_h_pct = parse_pct(&src[vs..ve]);
                     }
                 }
+                A_COLSPAN | A_ROWSPAN => {
+                    // Table geometry, not style: clamp into 1..=64 and treat
+                    // `0` (or a missing value) as one cell. `rowspan="0"` is
+                    // the HTML "span to the end of the section" idiom.
+                    let mut v = 0u16;
+                    let mut k = vs;
+                    while k < ve && (src[k] == b' ' || src[k] == b'\t' || src[k] == b'+') {
+                        k += 1;
+                    }
+                    while k < ve && src[k].is_ascii_digit() {
+                        v = v.saturating_mul(10).saturating_add((src[k] - b'0') as u16);
+                        k += 1;
+                    }
+                    let n = &mut self.dom.nodes[id as usize];
+                    let cell = if v == 0 || v > 64 { 1u8 } else { v as u8 };
+                    if bit == A_COLSPAN {
+                        n.colspan = cell;
+                    } else {
+                        n.rowspan = cell;
+                    }
+                }
                 A_CHECKED => {
                     // Presence counts for checkboxes, radios and `option`s;
                     // the attribute value (`checked="false"`) is ignored.
@@ -1284,7 +1305,7 @@ impl<'a> Parser<'a> {
                 j += 1;
                 continue;
             }
-            // Raw UTF-8 (a page's own curly quotes, non-breaking spaces, …)
+            // Raw UTF-8 (a page's own curly quotes, non-breaking spaces, ...)
             // goes through the same policy as character references: keep what
             // the fonts can draw, otherwise approximate in ASCII. Without this
             // a typographic apostrophe is drawn from the CJK fallback and its
@@ -1486,6 +1507,9 @@ const A_ARIA_HIDDEN: u32 = 1 << 23;
 /// `srcset`: the parser picks a candidate for the 440 px content viewport and
 /// stores it in `Node.src`, exactly like a plain `src` attribute.
 const A_SRCSET: u32 = 1 << 24;
+/// `<td colspan>` / `<td rowspan>`: table geometry only, never a Style value.
+const A_COLSPAN: u32 = 1 << 25;
+const A_ROWSPAN: u32 = 1 << 26;
 
 /// Set in `Node.flags` when `Node.src` came from `srcset` rather than `src`,
 /// so a later `src` attribute still wins (source order independent).
@@ -1730,6 +1754,10 @@ fn attr_bit(name: &[u8]) -> u32 {
                 A_CHECKED
             } else if name.eq_ignore_ascii_case(b"bgcolor") {
                 A_BGCOLOR
+            } else if name.eq_ignore_ascii_case(b"colspan") {
+                A_COLSPAN
+            } else if name.eq_ignore_ascii_case(b"rowspan") {
+                A_ROWSPAN
             } else {
                 0
             }
@@ -2107,7 +2135,7 @@ fn decode_entity(raw: &[u8], amp: usize, out: &mut [u8; 8]) -> Option<(usize, us
         b"para" => 0xb6,
         b"micro" => 0xb5,
         // Latin-1 letters: the ASCII atlas has no accented glyphs, so push_cp
-        // strips the accent ("café" renders as "cafe").
+        // strips the accent ("cafe" renders as "cafe").
         b"Agrave" => 0xc0,
         b"Aacute" => 0xc1,
         b"Acirc" => 0xc2,
@@ -2286,7 +2314,7 @@ fn push_cp(cp: u32, out: &mut [u8; 8]) -> usize {
 }
 
 /// Latin-1 / Latin Extended-A fallback: strip the accent instead of printing
-/// `?`, so "café" stays readable as "cafe" on an ASCII atlas.
+/// `?`, so "cafe" stays readable as "cafe" on an ASCII atlas.
 fn fold_latin(cp: u32) -> Option<&'static [u8]> {
     let r: &'static [u8] = match cp {
         0xc0..=0xc5 | 0xe0..=0xe5 => b"a",

@@ -437,6 +437,7 @@ fn run() -> bool {
     expect_none(&mut st, &mut store2, &tiny, "image rejected past MAX_IMAGES");
 
     svg_tests(&mut st);
+    grad_tests(&mut st);
 
     println!();
     println!(
@@ -848,6 +849,87 @@ fn svg_tests(st: &mut Stats) {
     } else {
         println!("  skip wordmark (run tools/host/snapshot_icons.py first)");
     }
+
+    // <defs><linearGradient> reached through fill="url(#g)": the rasteriser
+    // must expand the stops into a real ramp, first stop on the left.
+    let grad_doc = r##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="8">
+      <defs>
+        <linearGradient id="g" x1="0" y1="0" x2="1" y2="0">
+          <stop offset="0" stop-color="#ff0000"/>
+          <stop offset="1" stop-color="#0000ff"/>
+        </linearGradient>
+      </defs>
+      <rect x="0" y="0" width="32" height="8" fill="url(#g)"/>
+    </svg>"##;
+    let red = |p: u32| (p >> 24) & 0xff;
+    let blue = |p: u32| (p >> 8) & 0xff;
+    match svg_shot(grad_doc) {
+        Some(s) => {
+            let l = s.at(1, 4);
+            let r = s.at(30, 4);
+            st.expect(l | r >= 1 && (l & 0xff) > 128 && (r & 0xff) > 128,
+                      "svg linear gradient painted", "gradient rect not painted");
+            st.expect(red(l) > red(r), "svg linear gradient red end", "left end lost the first stop");
+            st.expect(blue(r) > blue(l), "svg linear gradient blue end", "right end lost the last stop");
+        }
+        None => st.bad("svg linear gradient painted", "gradient document failed to decode"),
+    }
+
+    // Radial gradient whose last stop is transparent: centre opaque, corner clear.
+    let rad_doc = r##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32">
+      <defs>
+        <radialGradient id="rg">
+          <stop offset="0" stop-color="#00ff00"/>
+          <stop offset="1" stop-color="#00ff00" stop-opacity="0"/>
+        </radialGradient>
+      </defs>
+      <rect x="0" y="0" width="32" height="32" fill="url(#rg)"/>
+    </svg>"##;
+    match svg_shot(rad_doc) {
+        Some(s) => {
+            let c = s.at(16, 16) & 0xff;
+            let e = s.at(31, 31) & 0xff;
+            st.expect(c > 200, "svg radial gradient centre", "gradient centre is not opaque");
+            st.expect(e < 40, "svg radial gradient fade", "gradient corner is not transparent");
+        }
+        None => st.bad("svg radial gradient centre", "radial gradient document failed to decode"),
+    }
+
+    // A reference to an unknown id must paint nothing instead of falling back
+    // to black (SVG paints nothing when the paint server is missing).
+    let missing_doc = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">
+      <defs>
+        <linearGradient id="a"><stop offset="0" stop-color="#000000"/><stop offset="1" stop-color="#ffffff"/></linearGradient>
+      </defs>
+      <rect x="0" y="0" width="16" height="16" fill="url(#nope)"/>
+    </svg>"##;
+    match svg_shot(missing_doc) {
+        Some(s) => st.expect(s.lit() == 0, "svg gradient unknown id",
+                             "shape painted even though its gradient is missing"),
+        None => st.bad("svg gradient unknown id", "document failed to decode"),
+    }
+
+    // Gradient stroke: fill:none, stroke:url(#g) across the same horizontal ramp.
+    let stroke_doc = r##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20">
+      <defs>
+        <linearGradient id="sg" x1="0" y1="0" x2="1" y2="0">
+          <stop offset="0" stop-color="#ff0000"/>
+          <stop offset="1" stop-color="#0000ff"/>
+        </linearGradient>
+      </defs>
+      <rect x="2" y="2" width="16" height="16" fill="none" stroke="url(#sg)" stroke-width="4"/>
+    </svg>"##;
+    match svg_shot(stroke_doc) {
+        Some(s) => {
+            let l = s.at(2, 10);
+            let r = s.at(17, 10);
+            st.expect((l & 0xff) > 128 && (r & 0xff) > 128, "svg gradient stroke painted",
+                      "stroke band missing");
+            st.expect(red(l) > red(r), "svg gradient stroke direction",
+                      "stroke gradient lost its direction");
+        }
+        None => st.bad("svg gradient stroke painted", "stroke gradient document failed to decode"),
+    }
 }
 
 /// `imagedec dump <image> <out.rgba>`: write the decoded pixels as raw RGBA
@@ -944,6 +1026,146 @@ fn ink(paths: &[String]) -> bool {
     ok
 }
 
+fn grad_tests(st: &mut Stats) {
+    println!();
+    println!("== gradients ==");
+
+    // Two-stop horizontal ramp, sampled at three x positions.
+    let mut spec = web::image::GradSpec::new();
+    let ok = web::image::css_gradient(
+        b"linear-gradient(to right, #000000 0%, #ffffff 100%)",
+        3,
+        1,
+        &mut spec,
+    );
+    st.expect(ok, "css linear gradient parses", "parser rejected a plain 2-stop ramp");
+    st.expect(
+        spec.n == 2 && spec.kind == 0,
+        "css linear gradient stops",
+        "wrong stop count or kind",
+    );
+    let red = |c: u32| (c >> 24) & 0xff;
+    let pl = spec.sample(0.5, 0.5);
+    let pm = spec.sample(1.5, 0.5);
+    let pr = spec.sample(2.5, 0.5);
+    st.expect(red(pl) < 70, "css gradient left dark", "left end is not dark");
+    st.expect(red(pr) > 185, "css gradient right light", "right end is not light");
+    st.expect(
+        red(pl) < red(pm) && red(pm) < red(pr),
+        "css gradient monotonic",
+        "ramp is not monotonic",
+    );
+
+    // Radial ramp with a transparent end stop: centre opaque, corner clear.
+    let mut rs = web::image::GradSpec::new();
+    let ok = web::image::css_gradient(
+        b"radial-gradient(circle at 50% 50%, rgba(255,0,0,1) 0%, rgba(255,0,0,0) 100%)",
+        32,
+        32,
+        &mut rs,
+    );
+    st.expect(ok, "css radial gradient parses", "parser rejected a radial ramp");
+    st.expect(rs.kind == 1, "css radial gradient kind", "wrong kind");
+    let centre = rs.sample(16.0, 16.0);
+    let corner = rs.sample(0.5, 0.5);
+    st.expect((centre & 0xff) > 200, "radial gradient centre opaque", "centre is not opaque");
+    st.expect((corner & 0xff) < 30, "radial gradient edge transparent", "edge is not transparent");
+    st.expect(
+        ((centre >> 24) & 0xff) > 200,
+        "radial gradient centre colour",
+        "centre lost its colour",
+    );
+
+    // Allocate through the image store: an 8x8 vertical ramp.
+    let mut gs = web::ImageStore::new();
+    let mut v = web::image::GradSpec::new();
+    let _ = web::image::css_gradient(b"linear-gradient(#000000, #ffffff)", 8, 8, &mut v);
+    let key = web::image::gradient_image(&mut gs, &v, 8, 8);
+    st.expect(key.is_some(), "gradient image allocates", "gradient_image returned None");
+    if let Some(k) = key {
+        if let Some(im) = gs.get(k) {
+            let off = im.off as usize;
+            let top = gs.px[off];
+            let bottom = gs.px[off + 7 * 8 + 7];
+            st.expect(
+                red(top) < red(bottom),
+                "gradient image ramps down",
+                "stored gradient does not ramp",
+            );
+            st.expect(
+                (top & 0xff) == 255 && (bottom & 0xff) == 255,
+                "gradient image opaque",
+                "stored gradient lost its alpha",
+            );
+        } else {
+            st.bad("gradient image key resolves", "store lost the gradient");
+        }
+    }
+
+    // Rejected sizes must not consume the arena budget.
+    let used = gs.used;
+    st.expect(
+        web::image::gradient_image(&mut gs, &v, 5000, 10).is_none(),
+        "gradient rejects oversized width",
+        "5000 px wide gradient was accepted",
+    );
+    st.expect(
+        web::image::gradient_image(&mut gs, &v, 1024, 513).is_none(),
+        "gradient rejects over-budget area",
+        "1024x513 gradient exceeded the pixel budget",
+    );
+    st.expect(
+        gs.used == used,
+        "gradient oversize keeps budget",
+        "a rejected gradient consumed arena pixels",
+    );
+
+    // Deterministic output: two fills of the same spec are byte identical.
+    let mut a = [0u32; 16];
+    let mut b2 = [0u32; 16];
+    web::image::grad_fill(&v, 4, 4, &mut a);
+    web::image::grad_fill(&v, 4, 4, &mut b2);
+    st.expect(a == b2, "gradient output deterministic", "two fills differ");
+}
+
+/// `cssgrad <gradient-text-with-underscores-for-spaces> <w> <h>`:
+/// parse a CSS gradient with the image decoder's own parser and print the
+/// stops plus a few sampled colours. Used to check gradient parsing without
+/// the css cascade in the loop.
+fn cssgrad(text: &str, w: &str, h: &str) -> bool {
+    let (w, h): (usize, usize) = match (w.parse(), h.parse()) {
+        (Ok(a), Ok(b)) => (a, b),
+        _ => return false,
+    };
+    let bytes: Vec<u8> = text
+        .bytes()
+        .map(|c| if c == b'_' { b' ' } else { c })
+        .collect();
+    let mut spec = web::image::GRAD_EMPTY;
+    let ok = web::image::css_gradient(&bytes, w, h, &mut spec);
+    println!(
+        "cssgrad {:?} {}x{} ok={} kind={} stops={}",
+        text, w, h, ok, spec.kind, spec.n
+    );
+    if !ok {
+        return false;
+    }
+    let mut i = 0;
+    while i < spec.n as usize {
+        let s = spec.stops[i];
+        println!("  stop {} off={:.3} color={:#010x}", i, s.off, s.color);
+        i += 1;
+    }
+    let mut out = vec![0u32; w * h];
+    web::image::grad_fill(&spec, w, h, &mut out);
+    for frac in [0usize, 1, 2, 4] {
+        let x = (w * frac / 8).min(w - 1);
+        let y = h / 2;
+        println!("  sample x={} -> {:#010x}", x, out[y * w + x]);
+    }
+    true
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     // The faithful fixed-size ImageStore is 2 MiB; give the test thread room.
@@ -954,6 +1176,8 @@ fn main() -> ExitCode {
                 dump(&args[2], &args[3])
             } else if args.len() >= 3 && args[1] == "ink" {
                 ink(&args[2..])
+            } else if args.len() == 5 && args[1] == "cssgrad" {
+                cssgrad(&args[2], &args[3], &args[4])
             } else {
                 run()
             }

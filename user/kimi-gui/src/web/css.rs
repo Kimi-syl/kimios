@@ -69,7 +69,7 @@ fn set_rem_base(px: i32) {
 }
 
 /// Number of slots in the per-property cascade (all `Prop` variants fit).
-const NPROPS: usize = 62;
+const NPROPS: usize = 71;
 
 /// Declarations buffered per selector before they are split into rules. A
 /// single CSS block can hold many longhands once shorthands are expanded
@@ -117,17 +117,27 @@ static mut RAW_COUNT: usize = 0;
 /// shared entry table, `next` pointing at the inherited set.
 const MAX_ENV_ENTRIES: usize = 4096;
 
+/// One custom-property declaration that matched an element. `spec`/`ord`/
+/// `important` let a lookup pick the cascaded winner among duplicates instead
+/// of relying on insertion order: a theme sheet can define the same name in
+/// many rules (base, media, dark mode) and the highest-priority one must win.
 #[derive(Clone, Copy)]
 struct EnvEntry {
     name: Str,
     value: Str,
     next: u16,
+    spec: u16,
+    ord: u32,
+    important: bool,
 }
 
 const ENV_ENTRY_EMPTY: EnvEntry = EnvEntry {
     name: Str::EMPTY,
     value: Str::EMPTY,
     next: NIL,
+    spec: 0,
+    ord: 0,
+    important: false,
 };
 
 static mut ENV_ENTRIES: [EnvEntry; MAX_ENV_ENTRIES] = [ENV_ENTRY_EMPTY; MAX_ENV_ENTRIES];
@@ -135,6 +145,12 @@ static mut ENV_COUNT: usize = 0;
 
 /// Head of each node's custom-property chain, indexed by node id.
 static mut ENV_HEAD: [u16; MAX_NODES] = [NIL; MAX_NODES];
+
+/// Which generated boxes (`::before` = 1, `::after` = 2) exist for each node.
+/// Filled while the cascade walks the rules; layout asks [`generated`] before
+/// calling [`pseudo_style`] so the per-node `Style` array stays one entry per
+/// element.
+static mut GEN_MASK: [u8; MAX_NODES] = [0; MAX_NODES];
 
 fn raw_decl(idx: usize) -> Option<RawDecl> {
     if idx >= MAX_RAW_DECLS {
@@ -163,19 +179,33 @@ fn push_raw_decl(name: Str, value: Str, important: bool) -> Option<usize> {
     Some(idx)
 }
 
-fn push_env(name: Str, value: Str, next: u16) -> u16 {
+fn push_env(name: Str, value: Str, next: u16, spec: u16, ord: u32, important: bool) -> u16 {
     let idx = unsafe { ENV_COUNT };
     if idx >= MAX_ENV_ENTRIES {
         return next;
     }
     unsafe {
-        ENV_ENTRIES[idx] = EnvEntry { name, value, next };
+        ENV_ENTRIES[idx] = EnvEntry {
+            name,
+            value,
+            next,
+            spec,
+            ord,
+            important,
+        };
         ENV_COUNT = idx + 1;
     }
     idx as u16
 }
 
+/// Cascaded value of `name` for the element whose chain starts at `head`.
+///
+/// Every matching declaration is kept in the chain, so the lookup walks the
+/// whole chain and returns the winner by (important, specificity, order); the
+/// chain length stays small because entries only exist for elements that
+/// match a rule declaring custom properties.
 fn env_lookup(dom: &Dom, mut head: u16, name: &[u8]) -> Option<Str> {
+    let mut best: Option<(bool, u16, u32, Str)> = None;
     let mut steps = 0usize;
     while head != NIL && steps < MAX_ENV_ENTRIES {
         let idx = head as usize;
@@ -184,12 +214,20 @@ fn env_lookup(dom: &Dom, mut head: u16, name: &[u8]) -> Option<Str> {
         }
         let e = unsafe { ENV_ENTRIES[idx] };
         if eq_bytes(dom.bytes(e.name), name) {
-            return Some(e.value);
+            let better = match best {
+                None => true,
+                Some((bi, bs, bo, _)) => {
+                    (e.important, e.spec, e.ord) > (bi, bs, bo)
+                }
+            };
+            if better {
+                best = Some((e.important, e.spec, e.ord, e.value));
+            }
         }
         head = e.next;
         steps += 1;
     }
-    None
+    best.map(|(_, _, _, v)| v)
 }
 
 fn eq_bytes(a: &[u8], b: &[u8]) -> bool {
@@ -328,58 +366,6 @@ fn subst_vars(
     true
 }
 
-/// One custom-property declaration competing for the element's environment.
-#[derive(Clone, Copy)]
-struct CustomWin {
-    name: Str,
-    value: Str,
-    spec: u16,
-    ord: u32,
-    important: bool,
-}
-
-const CUSTOM_WIN_EMPTY: CustomWin = CustomWin {
-    name: Str::EMPTY,
-    value: Str::EMPTY,
-    spec: 0,
-    ord: 0,
-    important: false,
-};
-
-/// How many distinct custom-property winners one element can hold before
-/// `var()` lookups start missing. Theme sheets routinely declare a dozen or
-/// more on `:root` (MDN's layout block declares 13), so the list must be
-/// comfortably larger than a handful; entries are copied into the env chain
-/// afterwards, which is the real budget.
-const MAX_CUSTOM_WINS: usize = 64;
-
-/// Insert a custom declaration into the winner list, CSS cascade order.
-fn add_custom(dom: &Dom, wins: &mut [CustomWin; MAX_CUSTOM_WINS], n: &mut usize, c: CustomWin) {
-    let name = dom.bytes(c.name);
-    let mut k = 0usize;
-    while k < *n {
-        let old = wins[k];
-        if eq_bytes(dom.bytes(old.name), name) {
-            if c.important != old.important {
-                if c.important {
-                    wins[k] = c;
-                }
-                return;
-            }
-            if c.spec > old.spec || (c.spec == old.spec && c.ord >= old.ord) {
-                wins[k] = c;
-            }
-            return;
-        }
-        k += 1;
-    }
-    if *n >= MAX_CUSTOM_WINS {
-        return;
-    }
-    wins[*n] = c;
-    *n += 1;
-}
-
 /// Index into [`RAW_DECLS`] when `decl` is a deferred (custom property or
 /// `var()`) declaration, both encoded as a negative `Val::Px`.
 fn raw_index(decl: Decl) -> Option<usize> {
@@ -490,6 +476,99 @@ fn grid_str_at(idx: usize) -> Option<Str> {
     Some(unsafe { GRID_STRS[idx] })
 }
 
+/// Encode a slice of a declaration value as raw text carried by the cascade:
+/// on the stylesheet path the arena already holds it, so only an offset/length
+/// is stored; on the inline/`var()` path the bytes live in a scratch buffer and
+/// are copied into the text pool. The `Val::Px` index is only a handle into
+/// [`GRID_STRS`], never a length.
+fn raw_text_val(value: &[u8], base: u32, a: usize, b: usize) -> Option<Val> {
+    if b <= a || b > value.len() {
+        return None;
+    }
+    let s = if base == NO_BASE {
+        push_grid_text(&value[a..b])?
+    } else {
+        Str {
+            off: base + a as u32,
+            len: (b - a) as u32,
+        }
+    };
+    let idx = push_grid_str(s)?;
+    Some(Val::Px(idx as i16))
+}
+
+/// Flip a raw-text handle to the NEGATIVE convention the apply side decodes.
+/// Positive `Val::Px` is reserved for the packed image-URL index, so raw text
+/// must never share that space.
+fn neg_handle(v: Val) -> Val {
+    match v {
+        Val::Px(i) if i >= 0 => Val::Px(-i - 1),
+        other => other,
+    }
+}
+
+/// Index inside [`GRID_STRS`] encoded in a negative handle.
+fn neg_index(v: Val) -> Option<usize> {
+    match v {
+        Val::Px(i) if i < 0 => Some((-i - 1) as usize),
+        _ => None,
+    }
+}
+
+/// Range of a `linear-gradient(...)` / `radial-gradient(...)` /
+/// `repeating-*-gradient(...)` / `conic-gradient(...)` function inside a value,
+/// or `None` when the value is not a gradient.
+fn gradient_range(value: &[u8]) -> Option<(usize, usize)> {
+    let (a, b) = trim_range(value, 0, value.len());
+    let text = &value[a..b];
+    let mut at = 0usize;
+    let mut found = false;
+    for name in [
+        &b"linear-gradient"[..],
+        &b"radial-gradient"[..],
+        &b"repeating-linear-gradient"[..],
+        &b"repeating-radial-gradient"[..],
+        &b"conic-gradient"[..],
+        &b"repeating-conic-gradient"[..],
+    ] {
+        if starts_ci(text, name) {
+            at = name.len();
+            found = true;
+            break;
+        }
+    }
+    if !found {
+        return None;
+    }
+    if at >= text.len() || text[at] != b'(' {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut q = 0u8;
+    let mut i = at;
+    while i < text.len() {
+        let c = text[i];
+        if q != 0 {
+            if c == q {
+                q = 0;
+            }
+        } else if c == b'"' || c == b'\'' {
+            q = c;
+        } else if c == b'(' {
+            depth += 1;
+        } else if c == b')' {
+            depth -= 1;
+            if depth == 0 {
+                let start = a;
+                let end = a + i + 1;
+                return Some(trim_range(value, start, end));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Text pool for `grid-template-columns` values that had to be assembled at
 /// compute time (`var()` substitution). The DOM text arena is immutable while
 /// computing, so such values live here and are marked with a high `Str.off`
@@ -540,6 +619,88 @@ pub fn grid_text<'a>(dom: &'a Dom, s: Str) -> &'a [u8] {
         return &[];
     }
     dom.bytes(s)
+}
+
+/// Bytes of a raw text value when the caller may not hold the DOM (the public
+/// [`inline_style_vp`] entry point): pool-backed values are readable without
+/// it, arena-backed ones fall back to empty.
+fn bg_text<'a>(dom: Option<&'a Dom>, s: Str) -> &'a [u8] {
+    match dom {
+        Some(d) => grid_text(d, s),
+        None => {
+            if s.off >= GRID_TEXT_MAGIC && s.len > 0 {
+                let start = (s.off - GRID_TEXT_MAGIC) as usize;
+                let len = s.len as usize;
+                if start <= GRID_TEXT_CAP && start.saturating_add(len) <= GRID_TEXT_CAP {
+                    // SAFETY: bounds-checked above against the static pool;
+                    // the pool is only appended to, never moved or freed.
+                    return unsafe { &GRID_TEXT[start..start + len] };
+                }
+            }
+            &[]
+        }
+    }
+}
+
+/// Replace one part of the `Style::bg_spec` value (`<size>;<position>;<repeat>`,
+/// `slot` 0/1/2) and return the rebuilt string. Parts are kept as raw declared
+/// text; web-image parses them. Missing parts stay empty, matching the
+/// documented `cover;;` / `;50% 50%;no-repeat` shape.
+fn bg_spec_set(dom: Option<&Dom>, cur: Str, slot: usize, part: &[u8]) -> Option<Str> {
+    let cur_bytes: &[u8] = if cur.is_empty() {
+        &[]
+    } else {
+        bg_text(dom, cur)
+    };
+    // Split the existing value into at most three `;`-separated parts. The
+    // source borrow is only read to fill `buf` below, before the pool grows.
+    let mut buf = [0u8; 512];
+    let mut o = 0usize;
+    let mut j = 0usize;
+    while j < 3 {
+        if j > 0 {
+            if o >= buf.len() {
+                return None;
+            }
+            buf[o] = b';';
+            o += 1;
+        }
+        if j == slot.min(2) {
+            for &b in part {
+                if o >= buf.len() {
+                    return None;
+                }
+                buf[o] = b;
+                o += 1;
+            }
+        } else {
+            // Copy the j-th existing part.
+            let mut start = 0usize;
+            let mut k = 0usize;
+            let mut seen = 0usize;
+            while k <= cur_bytes.len() {
+                if k == cur_bytes.len() || cur_bytes[k] == b';' {
+                    if seen == j {
+                        let mut p = start;
+                        while p < k {
+                            if o >= buf.len() {
+                                return None;
+                            }
+                            buf[o] = cur_bytes[p];
+                            o += 1;
+                            p += 1;
+                        }
+                        break;
+                    }
+                    seen += 1;
+                    start = k + 1;
+                }
+                k += 1;
+            }
+        }
+        j += 1;
+    }
+    push_grid_text(&buf[..o])
 }
 
 /// Extract the URL from a `url(...)` function at `at` (index of `u`), returning
@@ -609,8 +770,11 @@ fn build_env(
     sheet: &Sheet,
     media_ok: &[bool; MAX_RULES],
 ) -> u16 {
-    let mut wins = [CUSTOM_WIN_EMPTY; MAX_CUSTOM_WINS];
-    let mut n = 0usize;
+    // Every matching custom declaration is pushed (the chain is the budget),
+    // not just the winners: the lookup compares (important, specificity,
+    // order) so a base `:root` value and a later dark-mode override can both
+    // live in the chain and the right one wins.
+    let mut head = parent_env;
     let mut r = 0usize;
     while r < sheet.count && r < MAX_RULES {
         if !media_ok[r] {
@@ -618,6 +782,12 @@ fn build_env(
             continue;
         }
         let rule = &sheet.rules[r];
+        if rule.sel.pseudo != 0 {
+            // Custom properties declared inside `::before`/`::after` rules
+            // belong to the generated box, not to the element.
+            r += 1;
+            continue;
+        }
         if match_selector(dom, id, &rule.sel) {
             let nd = (rule.ndecl as usize).min(RULE_DECLS);
             let mut d = 0usize;
@@ -625,17 +795,13 @@ fn build_env(
                 if let Some(idx) = raw_index(rule.decls[d]) {
                     if let Some(raw) = raw_decl(idx) {
                         if is_custom_name(dom.bytes(raw.name)) {
-                            add_custom(
-                                dom,
-                                &mut wins,
-                                &mut n,
-                                CustomWin {
-                                    name: raw.name,
-                                    value: raw.value,
-                                    spec: rule.sel.specificity,
-                                    ord: ((rule.order as u32) << 3) | (d as u32),
-                                    important: raw.important,
-                                },
+                            head = push_env(
+                                raw.name,
+                                raw.value,
+                                head,
+                                rule.sel.specificity,
+                                ((rule.order as u32) << 3) | (d as u32),
+                                raw.important,
                             );
                         }
                     }
@@ -646,20 +812,15 @@ fn build_env(
         r += 1;
     }
     if !node.style.is_empty() {
-        scan_inline_custom(dom, node.style, &mut wins, &mut n);
-    }
-    let mut head = parent_env;
-    let mut k = 0usize;
-    while k < n {
-        head = push_env(wins[k].name, wins[k].value, head);
-        k += 1;
+        head = scan_inline_custom(dom, node.style, head);
     }
     head
 }
 
-/// Add the `--*` declarations of an inline `style="..."` text to the winner
-/// list. Values stay raw: `var()` inside them is resolved on lookup.
-fn scan_inline_custom(dom: &Dom, style: Str, wins: &mut [CustomWin; MAX_CUSTOM_WINS], n: &mut usize) {
+/// Push the `--*` declarations of an inline `style="..."` text onto the chain.
+/// Inline declarations use `u16::MAX` specificity so they beat author rules,
+/// while `!important` still ranks by importance first.
+fn scan_inline_custom(dom: &Dom, style: Str, mut head: u16) -> u16 {
     let src = dom.bytes(style);
     let base = style.off;
     let mut i = 0usize;
@@ -719,26 +880,23 @@ fn scan_inline_custom(dom: &Dom, style: Str, wins: &mut [CustomWin; MAX_CUSTOM_W
         }
         let (vs, ve) = trim_range(src, ci + 1, pe);
         let (vs2, ve2) = strip_important(src, vs, ve);
-        add_custom(
-            dom,
-            wins,
-            n,
-            CustomWin {
-                name: Str {
-                    off: base + a as u32,
-                    len: (b - a) as u32,
-                },
-                value: Str {
-                    off: base + vs2 as u32,
-                    len: (ve2 - vs2) as u32,
-                },
-                spec: u16::MAX,
-                ord,
-                important: ve2 != ve,
+        head = push_env(
+            Str {
+                off: base + a as u32,
+                len: (b - a) as u32,
             },
+            Str {
+                off: base + vs2 as u32,
+                len: (ve2 - vs2) as u32,
+            },
+            head,
+            u16::MAX,
+            ord,
+            ve2 != ve,
         );
         ord += 1;
     }
+    head
 }
 
 /// Reset the per-[`compute_ctx`] custom-property tables.
@@ -748,6 +906,7 @@ fn reset_env(dom: &Dom) {
         let mut k = 0usize;
         while k < dom.count && k < MAX_NODES {
             ENV_HEAD[k] = NIL;
+            GEN_MASK[k] = 0;
             k += 1;
         }
     }
@@ -1063,7 +1222,7 @@ pub fn inline_style_vp(src: &str, out: &mut Style, vw: i32, vh: i32) -> bool {
     // No parent style is available through this entry point, so `inherit`
     // resolves against the style the node already has.
     let cur = *out;
-    inline_apply(src, out, &cur, &cur, vw, vh, NO_BASE)
+    inline_apply(src, None, out, &cur, &cur, vw, vh, NO_BASE)
 }
 
 /// Apply a node's inline `style=""` declarations on top of the rule cascade.
@@ -1071,6 +1230,7 @@ pub fn inline_style_vp(src: &str, out: &mut Style, vw: i32, vh: i32) -> bool {
 /// always outrank the rules because their cascade is applied afterwards.
 fn inline_apply(
     src: &str,
+    dom: Option<&Dom>,
     s: &mut Style,
     parent: &Style,
     base: &Style,
@@ -1084,7 +1244,7 @@ fn inline_apply(
         return false;
     }
     let base_fs = s.font_size.max(1);
-    casc.apply(s, base_fs, vw, vh);
+    casc.apply(dom, s, base_fs, vw, vh);
     apply_keywords(s, &casc, parent, base);
     true
 }
@@ -1329,6 +1489,157 @@ pub fn compute_window(dom: &Dom, sheet: &Sheet, styles: &mut Styles, w: i32, h: 
     compute_ctx(dom, sheet, styles, w, h);
 }
 
+/// Generated boxes that exist for `node`: bit 1 = `::before`, bit 2 =
+/// `::after`. Layout calls this first and only then asks [`pseudo_style`].
+pub fn generated(node: u16) -> u8 {
+    if (node as usize) >= MAX_NODES {
+        return 0;
+    }
+    unsafe { GEN_MASK[node as usize] }
+}
+
+/// Computed style for the `::before` (`which == 1`) or `::after` (`which == 2`)
+/// box of `node`, or `None` when no content is generated.
+///
+/// The box is layered on top of the element's own computed style (a pseudo
+/// box inherits from its originating element) and only the pseudo rules for
+/// the requested side are replayed, so the cost stays proportional to the
+/// rules that name a pseudo-element.
+pub fn pseudo_style(
+    dom: &Dom,
+    sheet: &Sheet,
+    styles: &Styles,
+    node: u16,
+    which: u8,
+) -> Option<Style> {
+    let parent = styles.get(node);
+    pseudo_box(dom, sheet, parent, node, which, styles.window_w, styles.window_h)
+}
+
+/// Same as [`pseudo_style`], but layered on an explicitly supplied element
+/// style. The cascade uses this while computing a node (before its own entry
+/// exists in `Styles`) for diagnostics.
+fn pseudo_box(
+    dom: &Dom,
+    sheet: &Sheet,
+    parent: Style,
+    node: u16,
+    which: u8,
+    window_w: i32,
+    window_h: i32,
+) -> Option<Style> {
+    if which != 1 && which != 2 {
+        return None;
+    }
+    let bit = if which == 2 { 2u8 } else { 1u8 };
+    if generated(node) & bit == 0 || (node as usize) >= dom.count {
+        return None;
+    }
+    let mut s = default_style(Tag::Span, parent);
+    s.display = Display::InlineBlock;
+    s.link = parent.link;
+    let vw = window_w.max(1);
+    let vh = window_h.max(1);
+    let mut media_ok = [false; MAX_RULES];
+    let mut mr = 0usize;
+    while mr < sheet.count && mr < MAX_RULES {
+        let rule = &sheet.rules[mr];
+        media_ok[mr] = rule.media.len == 0 || media_matches(dom.bytes(rule.media), vw, vh);
+        mr += 1;
+    }
+    let mut casc = Cascade::new();
+    let mut r = 0usize;
+    while r < sheet.count && r < MAX_RULES {
+        let rule = &sheet.rules[r];
+        if rule.sel.pseudo != which || !media_ok[r] || !match_selector(dom, node, &rule.sel) {
+            r += 1;
+            continue;
+        }
+        let nd = (rule.ndecl as usize).min(RULE_DECLS);
+        let mut d = 0usize;
+        while d < nd {
+            let decl = rule.decls[d];
+            if decl.prop == Prop::Unknown {
+                // Raw declarations (custom properties and `var()` values) are
+                // not part of a pseudo box unless they resolve here.
+                if let Some(idx) = raw_index(decl) {
+                    if let Some(raw) = raw_decl(idx) {
+                        if !is_custom_name(dom.bytes(raw.name)) {
+                            let env = unsafe { ENV_HEAD[node as usize] };
+                            let mut buf = [0u8; 512];
+                            let mut o = 0usize;
+                            if subst_vars(dom, dom.bytes(raw.value), env, 0, &mut buf, &mut o) {
+                                parse_declaration(
+                                    dom.bytes(raw.name),
+                                    &buf[..o],
+                                    rule.sel.specificity,
+                                    rule.order,
+                                    raw.important,
+                                    NO_BASE,
+                                    &mut casc,
+                                );
+                            }
+                        }
+                    }
+                }
+            } else {
+                casc.important = decl.important;
+                casc.offer(decl.prop, decl.val, rule.sel.specificity, rule.order);
+            }
+            d += 1;
+        }
+        r += 1;
+    }
+    // `content` decides whether the box exists at all: missing or `none`
+    // means no box (the element simply has no generated child).
+    let cidx = Prop::Content as usize;
+    if !casc.has(cidx) {
+        return None;
+    }
+    casc.apply(Some(dom), &mut s, parent.font_size.max(1), vw, vh);
+    if s.display == Display::None {
+        return None;
+    }
+    // `attr(x)` is carried as byte 0x01 followed by the attribute name.
+    if let Some(text) = grid_str_at(neg_index(casc.vals[cidx]).unwrap_or(usize::MAX)) {
+        let bytes = grid_text(dom, text);
+        if !bytes.is_empty() && bytes[0] == 0x01 {
+            s.content = node_attr_text(dom, node, &bytes[1..]);
+        }
+    }
+    Some(s)
+}
+
+/// Text of one of the node's stored attributes (empty when absent), used for
+/// `content: attr(...)`.
+fn node_attr_text(dom: &Dom, node: u16, name: &[u8]) -> Str {
+    if (node as usize) >= dom.count {
+        return Str::EMPTY;
+    }
+    let n = dom.node(node);
+    if name.eq_ignore_ascii_case(b"href") {
+        n.href
+    } else if name.eq_ignore_ascii_case(b"src") {
+        n.src
+    } else if name.eq_ignore_ascii_case(b"alt") {
+        n.alt
+    } else if name.eq_ignore_ascii_case(b"title") {
+        n.alt
+    } else if name.eq_ignore_ascii_case(b"value") {
+        n.value
+    } else if name.eq_ignore_ascii_case(b"name") {
+        n.name
+    } else if name.eq_ignore_ascii_case(b"id") {
+        n.id
+    } else if name.eq_ignore_ascii_case(b"class") {
+        n.class
+    } else if name.eq_ignore_ascii_case(b"type") {
+        n.kind
+    } else {
+        Str::EMPTY
+    }
+}
+
 /// Fold the legacy presentational attributes (`bgcolor`, `align`, `border`,
 /// `cellpadding`, percentage sizes ??see [`crate::web::Node`]) into a style.
 ///
@@ -1487,6 +1798,17 @@ pub fn compute_ctx(dom: &Dom, sheet: &Sheet, styles: &mut Styles, vw: i32, vh: i
                     continue;
                 }
                 if match_selector(dom, id, &rule.sel) {
+                    if rule.sel.pseudo != 0 {
+                        // The rule styles a `::before`/`::after` box generated
+                        // for this element, not the element itself. Record which
+                        // boxes exist so layout can ask `pseudo_style` for them.
+                        let bit = if rule.sel.pseudo == 2 { 2u8 } else { 1u8 };
+                        unsafe {
+                            GEN_MASK[id as usize] |= bit;
+                        }
+                        r += 1;
+                        continue;
+                    }
                     let nd = (rule.ndecl as usize).min(RULE_DECLS);
                     let mut d = 0usize;
                     while d < nd {
@@ -1558,7 +1880,7 @@ pub fn compute_ctx(dom: &Dom, sheet: &Sheet, styles: &mut Styles, vw: i32, vh: i
                 }
                 r += 1;
             }
-            casc.apply(&mut s, parent_style.font_size.max(1), vw, vh);
+            casc.apply(Some(dom), &mut s, parent_style.font_size.max(1), vw, vh);
             // `inherit` / `initial` need the parent's computed style, which is
             // final by now because the walk is top-down.
             apply_keywords(&mut s, &casc, &parent_style, &ua_base);
@@ -1575,13 +1897,14 @@ pub fn compute_ctx(dom: &Dom, sheet: &Sheet, styles: &mut Styles, vw: i32, vh: i
                     if let Ok(s2) = core::str::from_utf8(&buf[..o]) {
                         // The scratch buffer has no arena offset, so image URLs
                         // inside substituted inline styles are not interned.
-                        inline_apply(s2, &mut s, &parent_style, &ua_base, vw, vh, NO_BASE);
+                        inline_apply(s2, Some(dom), &mut s, &parent_style, &ua_base, vw, vh, NO_BASE);
                         applied = true;
                     }
                 }
                 if !applied {
                     inline_apply(
                         dom.str(node.style),
+                        Some(dom),
                         &mut s,
                         &parent_style,
                         &ua_base,
@@ -2102,17 +2425,17 @@ impl Cascade {
         prop < NPROPS && self.has[prop]
     }
 
-    fn apply(&self, s: &mut Style, base_fs: i16, vw: i32, vh: i32) {
+    fn apply(&self, dom: Option<&Dom>, s: &mut Style, base_fs: i16, vw: i32, vh: i32) {
         for &prop in APPLY_ORDER.iter() {
             let k = prop as usize;
             if k < NPROPS && self.has[k] {
-                apply_val(s, prop, self.vals[k], base_fs, vw, vh);
+                apply_val(dom, s, prop, self.vals[k], base_fs, vw, vh);
             }
         }
     }
 }
 
-const ALL_PROPS: [Prop; 61] = [
+const ALL_PROPS: [Prop; 71] = [
     Prop::Unknown,
     Prop::Color,
     Prop::BgColor,
@@ -2185,9 +2508,25 @@ const ALL_PROPS: [Prop; 61] = [
     Prop::AlignItems,
     Prop::WordBreak,
     Prop::NoOp,
+    // Paint-only hints: stacking order, text overflow and the raw shadow text
+    // (web-image parses the shadow). Accepted rather than ignored so sheets
+    // using them are not reported as unsupported.
+    Prop::ZIndex,
+    Prop::TextOverflow,
+    Prop::BoxShadow,
+    Prop::FlexGrow,
+    Prop::FlexShrink,
+    Prop::FlexBasis,
+    Prop::Content,
+    // Table geometry channels read by web-layout's table builder.
+    Prop::BorderSpacing,
+    Prop::TableLayout,
+    Prop::VAlignKw,
 ];
 
-const APPLY_ORDER: [Prop; 54] = [
+// Order in which winning declarations are applied. Flex factors and generated
+// content apply last; `content` only ever fires for `::before`/`::after` rules.
+const APPLY_ORDER: [Prop; 64] = [
     Prop::Display,
     // `flex-direction` and `justify-content` apply after `display` so a
     // `display: flex; flex-direction: column` pair ends with `flex = 2`.
@@ -2247,9 +2586,22 @@ const APPLY_ORDER: [Prop; 54] = [
     Prop::Clear,
     Prop::AlignItems,
     Prop::WordBreak,
+    // Paint-only hints last: they never feed back into layout.
+    Prop::TextOverflow,
+    Prop::BoxShadow,
+    Prop::ZIndex,
+    // Flex factors and generated content: layout and paint read them last.
+    Prop::FlexGrow,
+    Prop::FlexShrink,
+    Prop::FlexBasis,
+    Prop::Content,
+    // Table geometry channels sit last: layout reads them after the cascade.
+    Prop::BorderSpacing,
+    Prop::TableLayout,
+    Prop::VAlignKw,
 ];
 
-fn apply_val(s: &mut Style, prop: Prop, val: Val, base_fs: i16, vw: i32, vh: i32) {
+fn apply_val(dom: Option<&Dom>, s: &mut Style, prop: Prop, val: Val, base_fs: i16, vw: i32, vh: i32) {
     // Relative lengths (em/ex/ch) use the element's own font size; the
     // font-size property itself uses the parent size passed in `base_fs`.
     let fs = s.font_size.max(1);
@@ -2584,6 +2936,14 @@ fn apply_val(s: &mut Style, prop: Prop, val: Val, base_fs: i16, vw: i32, vh: i32
                 s.bg_img = Str::EMPTY;
                 s.mask_flags &= !MASK_FLAG_DATA;
             }
+            // Negative index: a gradient (or any non-`url()`) background kept
+            // as raw text for web-image to rasterise.
+            Val::Px(p) if p < 0 => {
+                if let Some(t) = grid_str_at((-p - 1) as usize) {
+                    s.bg_img = t;
+                    s.mask_flags &= !MASK_FLAG_DATA;
+                }
+            }
             Val::Px(p) => {
                 let (idx, flags) = decode_img(p);
                 if let Some(u) = img_url_at(idx) {
@@ -2601,6 +2961,13 @@ fn apply_val(s: &mut Style, prop: Prop, val: Val, base_fs: i16, vw: i32, vh: i32
             Val::None => {
                 s.mask_img = Str::EMPTY;
                 s.mask_flags &= !(MASK_FLAG_SET | MASK_FLAG_DATA);
+            }
+            // Negative index: raw mask text (gradient) for web-image.
+            Val::Px(p) if p < 0 => {
+                if let Some(t) = grid_str_at((-p - 1) as usize) {
+                    s.mask_img = t;
+                    s.mask_flags |= MASK_FLAG_SET;
+                }
             }
             Val::Px(p) => {
                 let (idx, flags) = decode_img(p);
@@ -2655,22 +3022,78 @@ fn apply_val(s: &mut Style, prop: Prop, val: Val, base_fs: i16, vw: i32, vh: i32
                 s.order = v.clamp(-1000, 1000);
             }
         }
-        // Painting-only properties: parsed so the audit sees them known, but
-        // no layout or paint pass consumes the values yet.
-        Prop::BgRepeat | Prop::BgPos | Prop::BgSize => {}
+        // Painting-only background sub-values: kept as one raw string
+        // `<size>;<position>;<repeat>` (empty part = unset) so web-image can
+        // parse whichever parts the sheet declared.
+        Prop::BgSize => {
+            if let Val::None = val {
+                s.bg_spec = Str::EMPTY;
+            } else if let Some(idx) = neg_index(val) {
+                if let Some(t) = grid_str_at(idx) {
+                    if let Some(j) = bg_spec_set(dom, s.bg_spec, 0, bg_text(dom, t)) {
+                        s.bg_spec = j;
+                    }
+                }
+            }
+        }
+        Prop::BgPos => {
+            if let Val::None = val {
+                s.bg_spec = Str::EMPTY;
+            } else if let Some(idx) = neg_index(val) {
+                if let Some(t) = grid_str_at(idx) {
+                    if let Some(j) = bg_spec_set(dom, s.bg_spec, 1, bg_text(dom, t)) {
+                        s.bg_spec = j;
+                    }
+                }
+            }
+        }
+        Prop::BgRepeat => {
+            if let Val::None = val {
+                s.bg_spec = Str::EMPTY;
+            } else if let Some(idx) = neg_index(val) {
+                if let Some(t) = grid_str_at(idx) {
+                    if let Some(j) = bg_spec_set(dom, s.bg_spec, 2, bg_text(dom, t)) {
+                        s.bg_spec = j;
+                    }
+                }
+            }
+        }
+        // `text-overflow: ellipsis` (1) or clip (0).
+        Prop::TextOverflow => match val {
+            Val::Px(v) => s.text_overflow = v.clamp(0, 1) as u8,
+            Val::None => s.text_overflow = 0,
+            _ => {}
+        },
+        // `box-shadow`: raw text for web-image; `none` clears it.
+        Prop::BoxShadow => match val {
+            Val::None => s.box_shadow = Str::EMPTY,
+            Val::Px(_) => {
+                if let Some(idx) = neg_index(val) {
+                    if let Some(t) = grid_str_at(idx) {
+                        s.box_shadow = t;
+                    }
+                }
+            }
+            _ => {}
+        },
+        // `z-index` (auto is ignored).
+        Prop::ZIndex => {
+            if let Val::Px(v) = val {
+                s.z_index = v;
+            }
+        }
         // Accepted-but-unconsumed properties: the audit counts them as known,
         // no style state is created for them.
         Prop::NoOp => {}
         // Grid tracks are kept as raw text; layout parses them.
         Prop::GridCols => match val {
             Val::None => s.grid_cols = Str::EMPTY,
-            Val::Px(v) => {
-                if v >= 0 {
-                    if let Some(g) = grid_str_at(v as usize) {
+            // Raw track text travels as a negative handle into `GRID_STRS`.
+            Val::Px(_) => {
+                if let Some(idx) = neg_index(val) {
+                    if let Some(g) = grid_str_at(idx) {
                         s.grid_cols = g;
                     }
-                } else {
-                    s.grid_cols = Str::EMPTY;
                 }
             }
             _ => {}
@@ -2695,6 +3118,59 @@ fn apply_val(s: &mut Style, prop: Prop, val: Val, base_fs: i16, vw: i32, vh: i32
                 s.word_break = v.clamp(0, 2) as u8;
             }
         }
+        Prop::FlexGrow => {
+            if let Val::Px(v) = val {
+                s.flex_grow = v.clamp(0, 255) as u8;
+            }
+        }
+        Prop::FlexShrink => {
+            if let Val::Px(v) = val {
+                s.flex_shrink = v.clamp(0, 255) as u8;
+            }
+        }
+        Prop::FlexBasis => match val {
+            Val::Px(v) => s.flex_basis = v.clamp(0, 4096),
+            Val::Em(v) => s.flex_basis = (fs as i32 * v as i32 / 100).clamp(0, 4096) as i16,
+            // Percentages and `auto` keep the item at its own content size.
+            _ => s.flex_basis = 0,
+        },
+        // Literal generated text, or an empty box for `content: ""`. Layout and
+        // paint read it back through `css::grid_text`.
+        Prop::Content => match val {
+            Val::None => s.content = Str::EMPTY,
+            Val::Px(_) => {
+                if let Some(idx) = neg_index(val) {
+                    if let Some(g) = grid_str_at(idx) {
+                        s.content = g;
+                    }
+                }
+            }
+            _ => {}
+        },
+        // `border-spacing`: the larger of the two lengths, in px; web-layout
+        // adds it between cells of a `border-collapse: separate` table.
+        Prop::BorderSpacing => match val {
+            Val::None => s.border_spacing = 0,
+            _ => {
+                if let Some(v) = len_px(val, fs, vw, vh) {
+                    s.border_spacing = clamp_range(v, 0, 65_535) as i16;
+                }
+            }
+        },
+        // `table-layout: fixed` makes the first row decide the columns.
+        Prop::TableLayout => match val {
+            Val::Px(v) => s.table_layout = (v != 0) as u8,
+            Val::Kw(k) => s.table_layout = (k == KW_FIXED) as u8,
+            Val::None => s.table_layout = 0,
+            _ => {}
+        },
+        // `vertical-align` keyword: baseline/top/middle/bottom. Lengths and
+        // `sub`/`super` still go through `Style.valign`.
+        Prop::VAlignKw => match val {
+            Val::Px(v) => s.valign_kw = v.clamp(0, 3) as u8,
+            Val::None => s.valign_kw = 0,
+            _ => {}
+        },
         // Shorthands are expanded while parsing; they never reach this table.
         Prop::Margin | Prop::Padding | Prop::Unknown => {}
     }
@@ -4965,13 +5441,23 @@ fn copy_prop(dst: &mut Style, p: Prop, src: &Style) {
             dst.mask_img = src.mask_img;
             dst.mask_flags = src.mask_flags;
         }
-        Prop::BgRepeat | Prop::BgPos | Prop::BgSize => {}
+        Prop::BgRepeat | Prop::BgPos | Prop::BgSize => dst.bg_spec = src.bg_spec,
+        Prop::TextOverflow => dst.text_overflow = src.text_overflow,
+        Prop::BoxShadow => dst.box_shadow = src.box_shadow,
+        Prop::ZIndex => dst.z_index = src.z_index,
         Prop::NoOp => {}
         Prop::GridCols => dst.grid_cols = src.grid_cols,
         Prop::BoxSizing => dst.box_sizing = src.box_sizing,
         Prop::Clear => dst.clear = src.clear,
         Prop::AlignItems => dst.align_items = src.align_items,
         Prop::WordBreak => dst.word_break = src.word_break,
+        Prop::FlexGrow => dst.flex_grow = src.flex_grow,
+        Prop::FlexShrink => dst.flex_shrink = src.flex_shrink,
+        Prop::FlexBasis => dst.flex_basis = src.flex_basis,
+        Prop::Content => dst.content = src.content,
+        Prop::BorderSpacing => dst.border_spacing = src.border_spacing,
+        Prop::TableLayout => dst.table_layout = src.table_layout,
+        Prop::VAlignKw => dst.valign_kw = src.valign_kw,
         Prop::Position => dst.position = src.position,
         Prop::Top | Prop::Right | Prop::Bottom | Prop::Left => {
             let i = match p {
@@ -5262,7 +5748,22 @@ fn parse_declaration(
     // `vertical-align` has a `Style` slot (`Style::valign`) but no `Prop`
     // variant: `sup`/`sub` need a baseline shift that layout applies.
     if name.eq_ignore_ascii_case(b"vertical-align") {
-        if let Some(v) = valign_value(vt) {
+        // Keywords map to `Style.valign_kw`; lengths and `sub`/`super` keep
+        // using the baseline-shift channel (`Style.valign`).
+        let kw = if vt.eq_ignore_ascii_case(b"top") {
+            Some(1u8)
+        } else if vt.eq_ignore_ascii_case(b"middle") {
+            Some(2)
+        } else if vt.eq_ignore_ascii_case(b"bottom") {
+            Some(3)
+        } else if vt.eq_ignore_ascii_case(b"baseline") {
+            Some(0)
+        } else {
+            None
+        };
+        if let Some(k) = kw {
+            c.offer(Prop::VAlignKw, Val::Px(k as i16), spec, order);
+        } else if let Some(v) = valign_value(vt) {
             c.offer_valign(v, spec, order, important);
         }
         return;
@@ -5555,11 +6056,18 @@ fn parse_declaration(
         }
         // `background-image: url(...)` (also `none`). The URL is interned and
         // carried as a packed table index; a `data:` source is flagged so the
-        // engine can decode it without a fetch.
+        // engine can decode it without a fetch. Gradients are not urls: the
+        // raw function text is kept for web-image to rasterise.
         Prop::BgImage => {
             let t = trim_bytes(value);
             if t.eq_ignore_ascii_case(b"none") {
                 c.offer(Prop::BgImage, Val::None, spec, order);
+                return;
+            }
+            if let Some((a, b)) = gradient_range(value) {
+                if let Some(v) = raw_text_val(value, vbase, a, b) {
+                    c.offer(Prop::BgImage, neg_handle(v), spec, order);
+                }
                 return;
             }
             if let Some(at) = find_url(value, 0) {
@@ -5574,6 +6082,12 @@ fn parse_declaration(
             let t = trim_bytes(value);
             if t.eq_ignore_ascii_case(b"none") {
                 c.offer(Prop::MaskImage, Val::None, spec, order);
+                return;
+            }
+            if let Some((a, b)) = gradient_range(value) {
+                if let Some(v) = raw_text_val(value, vbase, a, b) {
+                    c.offer(Prop::MaskImage, neg_handle(v), spec, order);
+                }
                 return;
             }
             if let Some(at) = find_url(value, 0) {
@@ -5690,7 +6204,7 @@ fn parse_declaration(
                 };
                 if let Some(text) = text {
                     if let Some(idx) = push_grid_str(text) {
-                        c.offer(Prop::GridCols, Val::Px(idx as i16), spec, order);
+                        c.offer(Prop::GridCols, Val::Px(-(idx as i16) - 1), spec, order);
                     }
                 }
             }
@@ -5746,10 +6260,257 @@ fn parse_declaration(
         // Accepted-but-unconsumed: values are dropped on purpose, the name is
         // merely no longer reported as an unsupported property.
         Prop::NoOp => {}
-        // Accepted for the coverage audit; the values are painting concerns
-        // (`background-repeat` / `-position` / `-size`, mask tiling) that no
-        // layout pass consumes yet, so nothing is stored.
-        Prop::BgRepeat | Prop::BgPos | Prop::BgSize => {}
+        // Background tiling sub-values: the raw text is kept for web-image,
+        // which assembles them into `Style::bg_spec` (`size;position;repeat`).
+        Prop::BgRepeat | Prop::BgPos | Prop::BgSize => {
+            let t = trim_bytes(value);
+            if t.eq_ignore_ascii_case(b"none") || t.is_empty() {
+                c.offer(prop, Val::None, spec, order);
+                return;
+            }
+            if let Some(v) = raw_text_val(value, vbase, 0, value.len()) {
+                c.offer(prop, neg_handle(v), spec, order);
+            }
+        }
+        // `text-overflow`: only the ellipsis idiom matters (`clip` is the
+        // default and stays 0).
+        Prop::TextOverflow => {
+            let t = trim_bytes(value);
+            let v: i16 = if t.eq_ignore_ascii_case(b"ellipsis") || t.eq_ignore_ascii_case(b"\"...\"")
+            {
+                1
+            } else {
+                0
+            };
+            c.offer(Prop::TextOverflow, Val::Px(v), spec, order);
+        }
+        // `box-shadow`: raw text for web-image (it rasterises the shadow);
+        // `none` clears.
+        Prop::BoxShadow => {
+            let t = trim_bytes(value);
+            if t.eq_ignore_ascii_case(b"none") {
+                c.offer(Prop::BoxShadow, Val::None, spec, order);
+                return;
+            }
+            if let Some(v) = raw_text_val(value, vbase, 0, value.len()) {
+                c.offer(Prop::BoxShadow, neg_handle(v), spec, order);
+            }
+        }
+        // `z-index`: signed stacking order; `auto` is ignored (paint treats
+        // it as 0 among positioned fragments).
+        Prop::ZIndex => {
+            let t = trim_bytes(value);
+            if t.eq_ignore_ascii_case(b"auto") {
+                return;
+            }
+            if let Some((h, _)) = parse_num(t) {
+                c.offer(
+                    Prop::ZIndex,
+                    Val::Px(clamp_range(h / 100, -32_768, 32_767)),
+                    spec,
+                    order,
+                );
+            }
+        }
+        // `flex` shorthand: `<grow> [<shrink> [<basis>]]`, or one of the
+        // keywords `none` (0 0 auto), `auto` (1 1 auto) and `initial`.
+        Prop::FlexGrow | Prop::FlexShrink | Prop::FlexBasis => parse_flex(prop, value, spec, order, c),
+        // `content` for a generated box: a literal string is kept verbatim,
+        // `""` becomes an empty box, `none`/`normal` means "no box", and
+        // `attr(x)` keeps a marker (byte 0x01 then the attribute name) so
+        // `pseudo_style` can resolve it against the element.
+        Prop::Content => {
+            let t = trim_bytes(value);
+            if t.eq_ignore_ascii_case(b"none") {
+                c.offer(Prop::Content, Val::None, spec, order);
+                return;
+            }
+            if t.eq_ignore_ascii_case(b"normal")
+                || t.eq_ignore_ascii_case(b"initial")
+                || t.eq_ignore_ascii_case(b"inherit")
+                || starts_ci(t, b"url(")
+                || starts_ci(t, b"counter(")
+                || starts_ci(t, b"counters(")
+            {
+                return;
+            }
+            if let Some((s, e, _)) = next_token(t, 0) {
+                let tok = trim_bytes(&t[s..e]);
+                // A quoted string is the whole value: spaces inside it are
+                // content text, not token separators, so check the full
+                // trimmed value instead of the first token.
+                let whole = t;
+                if whole.len() >= 2
+                    && (whole[0] == b'"' || whole[0] == b'\'')
+                    && whole[whole.len() - 1] == whole[0]
+                {
+                    let inner = &whole[1..whole.len() - 1];
+                    if inner.is_empty() {
+                        // `content: ""` still generates an (empty) inline box.
+                        if let Some(idx) = push_grid_str(Str::EMPTY) {
+                            c.offer(Prop::Content, Val::Px(-(idx as i16) - 1), spec, order);
+                        }
+                    } else {
+                        // Copy the literal into the generated-text pool. A
+                        // direct arena `Str` would have to account for the
+                        // value's position inside the sheet buffer and for
+                        // `var()` rewrites; copying keeps one code path.
+                        if let Some(text) = push_grid_text(inner) {
+                            if let Some(idx) = push_grid_str(text) {
+                                c.offer(Prop::Content, Val::Px(-(idx as i16) - 1), spec, order);
+                            }
+                        }
+                    }
+                    return;
+                }
+                if starts_ci(tok, b"attr(") {
+                    let at = 5usize; // skip `attr(`
+                    let mut end = tok.len();
+                    while end > at && tok[end - 1] != b')' {
+                        end -= 1;
+                    }
+                    let name = trim_bytes(&tok[at..end.saturating_sub(1)]);
+                    let mut buf = [0u8; 96];
+                    buf[0] = 0x01;
+                    let mut n = 1usize;
+                    let mut k = 0usize;
+                    while k < name.len() && n < buf.len() {
+                        buf[n] = name[k];
+                        n += 1;
+                        k += 1;
+                    }
+                    if let Some(text) = push_grid_text(&buf[..n]) {
+                        if let Some(idx) = push_grid_str(text) {
+                            c.offer(Prop::Content, Val::Px(-(idx as i16) - 1), spec, order);
+                        }
+                    }
+                }
+            }
+        }
+        // `border-spacing: <length> <length>?`: the larger value wins, in px.
+        Prop::BorderSpacing => {
+            let t = trim_bytes(value);
+            if t.eq_ignore_ascii_case(b"normal") {
+                c.offer(Prop::BorderSpacing, Val::None, spec, order);
+                return;
+            }
+            let mut big: i32 = 0;
+            let mut i = 0usize;
+            while let Some((a, b, next)) = next_token(t, i) {
+                i = next;
+                if let Some(v) = parse_len(&t[a..b]) {
+                    if let Some(px) = len_px(v, 16, MEDIA_VW, MEDIA_VH) {
+                        if px.abs() > big.abs() {
+                            big = px;
+                        }
+                    }
+                }
+            }
+            c.offer(Prop::BorderSpacing, Val::Px(big.clamp(0, 65_535) as i16), spec, order);
+        }
+        // `table-layout: fixed` lets the first row fix the column widths.
+        Prop::TableLayout => {
+            let t = trim_bytes(value);
+            if t.eq_ignore_ascii_case(b"fixed") {
+                c.offer(Prop::TableLayout, Val::Px(1), spec, order);
+            } else if t.eq_ignore_ascii_case(b"auto") {
+                c.offer(Prop::TableLayout, Val::Px(0), spec, order);
+            }
+        }
+        // `vertical-align` keywords; reached only through the direct offer in
+        // the name-based branch above, kept for symmetry.
+        Prop::VAlignKw => {
+            let t = trim_bytes(value);
+            let k = if t.eq_ignore_ascii_case(b"top") {
+                Some(1)
+            } else if t.eq_ignore_ascii_case(b"middle") {
+                Some(2)
+            } else if t.eq_ignore_ascii_case(b"bottom") {
+                Some(3)
+            } else if t.eq_ignore_ascii_case(b"baseline") {
+                Some(0)
+            } else {
+                None
+            };
+            if let Some(k) = k {
+                c.offer(Prop::VAlignKw, Val::Px(k), spec, order);
+            }
+        }
+    }
+}
+
+/// Parse the `flex` shorthand and its longhands into `Prop::FlexGrow` etc.
+/// Factors are stored times 100 so layout can do integer math.
+fn parse_flex(prop: Prop, value: &[u8], spec: u16, order: u16, c: &mut Cascade) {
+    let t = trim_bytes(value);
+    if t.eq_ignore_ascii_case(b"none") {
+        c.offer(Prop::FlexGrow, Val::Px(0), spec, order);
+        c.offer(Prop::FlexShrink, Val::Px(0), spec, order);
+        c.offer(Prop::FlexBasis, Val::Px(0), spec, order);
+        return;
+    }
+    if t.eq_ignore_ascii_case(b"auto") || t.eq_ignore_ascii_case(b"initial") {
+        c.offer(Prop::FlexGrow, Val::Px(100), spec, order);
+        c.offer(Prop::FlexShrink, Val::Px(100), spec, order);
+        c.offer(Prop::FlexBasis, Val::Px(0), spec, order);
+        return;
+    }
+    if prop == Prop::FlexBasis {
+        match t {
+            b"auto" | b"content" => c.offer(Prop::FlexBasis, Val::Px(0), spec, order),
+            _ => {
+                if let Some(v) = parse_len(t) {
+                    c.offer(Prop::FlexBasis, v, spec, order);
+                }
+            }
+        }
+        return;
+    }
+    if prop == Prop::FlexGrow || prop == Prop::FlexShrink {
+        if let Some((h, _)) = parse_num(t) {
+            c.offer(prop, Val::Px(clamp_range(h, 0, 25_500)), spec, order);
+        }
+        return;
+    }
+    // Shorthand: `<grow> [<shrink>] [<basis>]` in any combination.
+    let mut grow = false;
+    let mut shrink = false;
+    let mut basis = false;
+    let mut pos = 0usize;
+    while let Some((s, e, next)) = next_token(t, pos) {
+        let tok = trim_bytes(&t[s..e]);
+        if tok.is_empty() {
+            pos = next;
+            continue;
+        }
+        if !grow {
+            if let Some((h, _)) = parse_num(tok) {
+                c.offer(Prop::FlexGrow, Val::Px(clamp_range(h, 0, 25_500)), spec, order);
+                grow = true;
+                pos = next;
+                continue;
+            }
+        }
+        if !shrink && !basis {
+            if let Some((h, _)) = parse_num(tok) {
+                c.offer(Prop::FlexShrink, Val::Px(clamp_range(h, 0, 25_500)), spec, order);
+                shrink = true;
+                pos = next;
+                continue;
+            }
+        }
+        if !basis {
+            match tok {
+                b"auto" | b"content" => c.offer(Prop::FlexBasis, Val::Px(0), spec, order),
+                _ => {
+                    if let Some(v) = parse_len(tok) {
+                        c.offer(Prop::FlexBasis, v, spec, order);
+                    }
+                }
+            }
+            basis = true;
+        }
+        pos = next;
     }
 }
 
@@ -6224,6 +6985,24 @@ fn prop_for_name(name: &[u8]) -> Prop {
         Prop::Top
     } else if name.eq_ignore_ascii_case(b"inset-block-end") {
         Prop::Bottom
+    } else if name.eq_ignore_ascii_case(b"z-index") {
+        Prop::ZIndex
+    } else if name.eq_ignore_ascii_case(b"text-overflow") {
+        Prop::TextOverflow
+    } else if name.eq_ignore_ascii_case(b"box-shadow") {
+        Prop::BoxShadow
+    } else if name.eq_ignore_ascii_case(b"flex-grow") {
+        Prop::FlexGrow
+    } else if name.eq_ignore_ascii_case(b"flex-shrink") {
+        Prop::FlexShrink
+    } else if name.eq_ignore_ascii_case(b"flex-basis") {
+        Prop::FlexBasis
+    } else if name.eq_ignore_ascii_case(b"content") {
+        Prop::Content
+    } else if name.eq_ignore_ascii_case(b"border-spacing") {
+        Prop::BorderSpacing
+    } else if name.eq_ignore_ascii_case(b"table-layout") {
+        Prop::TableLayout
     } else if ignored_prop(name) {
         // Parsed and deliberately dropped: paint-only or unimplemented.
         Prop::NoOp
@@ -6277,8 +7056,6 @@ fn ignored_prop(name: &[u8]) -> bool {
         b"outline-color",
         b"outline-style",
         b"outline-width",
-        b"z-index",
-        b"box-shadow",
         b"text-shadow",
         b"filter",
         b"backdrop-filter",
@@ -6344,7 +7121,6 @@ fn ignored_prop(name: &[u8]) -> bool {
         b"scroll-behavior",
         b"scroll-snap-type",
         b"scroll-snap-align",
-        b"text-overflow",
         b"text-underline-offset",
         b"text-decoration-color",
         b"text-decoration-style",
@@ -6730,6 +7506,10 @@ struct Compound {
     id: Str,
     classes: [Str; 6],
     nclass: u8,
+    /// `::before` (1) / `::after` (2) suffix found on this compound, else 0.
+    /// `Selector` carries the same bit; rules with a pseudo element style the
+    /// generated box, not the element itself.
+    pseudo: u8,
 }
 
 fn parse_selector(src: &[u8], base: u32, s0: usize, e0: usize) -> Option<Selector> {
@@ -6851,7 +7631,24 @@ fn parse_selector(src: &[u8], base: u32, s0: usize, e0: usize) -> Option<Selecto
     if ncomp > 4 {
         return None;
     }
+    // Pseudo elements only make sense on the subject compound. A `::before` on
+    // an ancestor would have to match a generated box as an ancestor, which the
+    // chain table cannot express, so skip those rules.
+    let mut kp = 0usize;
+    while kp + 1 < ncomp {
+        let (pa, pb) = comps[kp];
+        if parse_compound(src, base, pa, pb)?.pseudo != 0 {
+            return None;
+        }
+        kp += 1;
+    }
     if ncomp >= 3 {
+        // The chain table stores plain compounds only; a pseudo-element suffix
+        // on the subject is skipped rather than truncated.
+        let (sa, sb) = comps[ncomp - 1];
+        if parse_compound(src, base, sa, sb)?.pseudo != 0 {
+            return None;
+        }
         // Temporary investigation gate: when disabled, three/four-compound
         // selectors are skipped exactly like before the chain table existed.
         if !CHAIN_ENABLED {
@@ -6867,9 +7664,13 @@ fn parse_selector(src: &[u8], base: u32, s0: usize, e0: usize) -> Option<Selecto
     sel.id = subject.id;
     sel.classes = subject.classes;
     sel.nclass = subject.nclass;
+    sel.pseudo = subject.pseudo;
     if subject_idx > 0 {
         let (as_, ae) = comps[subject_idx - 1];
         let anc = parse_compound(src, base, as_, ae)?;
+        if anc.pseudo != 0 {
+            return None;
+        }
         sel.has_parent = true;
         sel.descendant = combs[subject_idx] != 2;
         sel.anc_tag = anc.tag;
@@ -7001,6 +7802,7 @@ fn parse_compound(src: &[u8], base: u32, s: usize, e: usize) -> Option<Compound>
         id: Str::EMPTY,
         classes: [Str::EMPTY; 6],
         nclass: 0,
+        pseudo: 0,
     };
     let mut i = s;
     let mut something = false;
@@ -7022,6 +7824,10 @@ fn parse_compound(src: &[u8], base: u32, s: usize, e: usize) -> Option<Compound>
     while i < e {
         let ch = src[i];
         if ch == b'#' {
+            if c.pseudo != 0 {
+                // A pseudo-element must end the compound.
+                return None;
+            }
             i += 1;
             let st = i;
             while i < e && is_ident_char(src[i]) {
@@ -7035,6 +7841,10 @@ fn parse_compound(src: &[u8], base: u32, s: usize, e: usize) -> Option<Compound>
             }
             something = true;
         } else if ch == b'.' {
+            if c.pseudo != 0 {
+                // A pseudo-element must end the compound.
+                return None;
+            }
             i += 1;
             let st = i;
             while i < e && is_ident_char(src[i]) {
@@ -7059,9 +7869,9 @@ fn parse_compound(src: &[u8], base: u32, s: usize, e: usize) -> Option<Compound>
             // so the matcher can tell them apart from real class names.
             let tok_start = i;
             i += 1;
-            if i < e && src[i] == b':' {
-                // Pseudo elements are never rendered by this engine.
-                return None;
+            let dbl = i < e && src[i] == b':';
+            if dbl {
+                i += 1;
             }
             let st = i;
             while i < e && is_ident_char(src[i]) {
@@ -7071,9 +7881,29 @@ fn parse_compound(src: &[u8], base: u32, s: usize, e: usize) -> Option<Compound>
                 return None;
             }
             let pname = &src[st..i];
-            if pname.eq_ignore_ascii_case(b"before")
-                || pname.eq_ignore_ascii_case(b"after")
-                || pname.eq_ignore_ascii_case(b"first-line")
+            // `::before` / `::after` (and their single-colon spellings) select a
+            // box generated before/after the element's children. The rule is
+            // kept with `Selector.pseudo` set, and `pseudo_style` recomputes the
+            // box on demand; other pseudo elements have no generated box here.
+            let mut pseudo = 0u8;
+            if pname.eq_ignore_ascii_case(b"before") {
+                pseudo = 1;
+            } else if pname.eq_ignore_ascii_case(b"after") {
+                pseudo = 2;
+            } else if dbl {
+                return None;
+            }
+            if pseudo != 0 {
+                if c.pseudo != 0 {
+                    // Only one generated box per element: `a::before::after`
+                    // is not a shape we model.
+                    return None;
+                }
+                c.pseudo = pseudo;
+                something = true;
+                continue;
+            }
+            if pname.eq_ignore_ascii_case(b"first-line")
                 || pname.eq_ignore_ascii_case(b"first-letter")
             {
                 // Pseudo elements do not exist in this engine; the rule cannot
@@ -7706,3 +8536,6 @@ fn strip_important(src: &[u8], vs: usize, ve: usize) -> (usize, usize) {
     }
     trim_range(src, vs, e)
 }
+
+
+

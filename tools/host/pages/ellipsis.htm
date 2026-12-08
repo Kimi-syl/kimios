@@ -1,0 +1,16 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>text-overflow ellipsis</title>
+<style>
+body{margin:10px;font-size:16px;background:#ffffff}
+.t1{width:120px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;background:#e8e8ff;margin-bottom:10px}
+.t2{width:120px;overflow:hidden;white-space:nowrap;background:#ffe8e8;margin-bottom:10px}
+.t3{width:120px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;background:#e8ffe8}
+table{border-collapse:collapse;margin-top:14px}
+td{width:120px;max-width:120px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;border:1px solid #888888}
+</style></head>
+<body>
+<div class="t1">This text is far too long for the box</div>
+<div class="t2">This text is far too long for the box</div>
+<div class="t3">Short text</div>
+<table><tr><td>a very long cell value that cannot fit</td><td>ok</td></tr></table>
+</body></html>

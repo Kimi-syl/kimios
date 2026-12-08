@@ -38,6 +38,11 @@ pub struct Engine {
     pub status_len: usize,
     /// Counters for the host harness (image pipeline diagnostics).
     pub dbg: [u32; 8],
+    /// Resolved paths of the first few images that failed to load or decode,
+    /// |-separated, for /disk/tmp/web_dbg.txt. Device-only diagnosis:
+    /// the host harness reports counts, but "which picture" needs the path.
+    pub dbg_fail: [u8; 192],
+    pub dbg_fail_len: usize,
     /// Form control that owns the keyboard, `NIL` when nothing is focused.
     pub focus: u16,
 }
@@ -64,6 +69,8 @@ impl Engine {
         status: [0u8; 96],
         status_len: 0,
         dbg: [0; 8],
+        dbg_fail: [0; 192],
+        dbg_fail_len: 0,
         focus: NIL,
     };
 
@@ -159,6 +166,7 @@ impl Engine {
         }
         imap_apply(&mut self.frags);
         bmap_apply(&mut self.frags);
+        apply_bg_grads(&mut self.frags, &self.dom, &self.styles, &mut self.images);
         self.clamp_scroll();
     }
 
@@ -183,6 +191,7 @@ impl Engine {
         // ones the map remembers instead of downloading everything again.
         imap_apply(&mut self.frags);
         bmap_apply(&mut self.frags);
+        apply_bg_grads(&mut self.frags, &self.dom, &self.styles, &mut self.images);
         self.clamp_scroll();
     }
 
@@ -843,6 +852,7 @@ impl Engine {
         self.images.clear();
         imap_reset();
         bmap_reset();
+        ggrad_reset();
     }
 
     /// Fetch and decode the images referenced by the document.
@@ -885,6 +895,7 @@ impl Engine {
                     // where a site's logo belongs.
                     if has_suffix_ci(target, ".webp") {
                         self.dbg[5] += 1;
+                        self.note_fail(target.as_bytes());
                         mark_hidden(&mut self.frags, node);
                         node = self.dom.next_in_tree(node);
                         continue;
@@ -902,7 +913,11 @@ impl Engine {
                                 imap_add(node, key);
                                 set_relayout_dirty(true);
                                 self.dbg[0] += 1;
+                            } else {
+                                self.note_fail(target.as_bytes());
                             }
+                        } else {
+                            self.note_fail(target.as_bytes());
                         }
                     } else if (queue_len() as usize) < IMG_Q_MAX && queue_push(node) {
                         // queued for step_images()
@@ -911,7 +926,8 @@ impl Engine {
             }
             node = self.dom.next_in_tree(node);
         }
-        self.dbg[7] = self.dbg[0];
+        self.dbg[7] = self.images.count as u32; /* DIAG */
+        self.dbg[6] = self.frags.count as u32; /* DIAG */
         // CSS background-image / mask-image references: icons, logos and
         // sprite masks.  These run after the <img> list so article pictures
         // keep priority in the image budget.
@@ -927,7 +943,13 @@ impl Engine {
                         continue;
                     }
                     let tint = style_tint(&st, kind);
-                    let bytes = self.dom.text.bytes(src);
+                    // Gradient text is not a URL: `apply_bg_grads` rasterises
+                    // it straight into the image store.
+                    let bytes = crate::web::css::grid_text(&self.dom, src);
+                    if is_gradient(bytes) {
+                        kind += 1;
+                        continue;
+                    }
                     if bytes.len() > 5 && bytes[..5].eq_ignore_ascii_case(b"data:") {
                         if let Some(key) = image::decode_tinted(bytes, &mut self.images, tint) {
                             bmap_add(snode, key, if kind == 2 { 1 } else { 0 });
@@ -991,7 +1013,7 @@ impl Engine {
         if n == 0 && on[0] == 0 {
             return;
         }
-        let mut buf = [b' '; 768];
+        let mut buf = [b' '; 1024];
         let mut at = 0usize;
         let labels: [&[u8]; 8] = [
             b"decoded=",
@@ -1016,6 +1038,25 @@ impl Engine {
             at += 1;
             i += 1;
         }
+        if self.dbg_fail_len > 0 && at + 8 < buf.len() {
+            let head = b"fail=";
+            let mut j = 0usize;
+            while j < head.len() && at < buf.len() {
+                buf[at] = head[j];
+                at += 1;
+                j += 1;
+            }
+            let mut k2 = 0usize;
+            while k2 < self.dbg_fail_len && at < buf.len() {
+                buf[at] = self.dbg_fail[k2];
+                at += 1;
+                k2 += 1;
+            }
+            if at < buf.len() {
+                buf[at] = b' ';
+                at += 1;
+            }
+        }
         let mut tail: [(&[u8], u64); 2] = [
             (b"qlen=", queue_len() as u64),
             (b"bmap=", bmap_len() as u64),
@@ -1039,6 +1080,23 @@ impl Engine {
         if let Some(wh) = k::create("/disk/tmp/web_dbg.txt") {
             k::write_file(wh, 0, &buf[..at]);
             k::close(wh);
+        }
+    }
+
+    /// Remember the path of an image that failed, for the debug dump.
+    fn note_fail(&mut self, path: &[u8]) {
+        if self.dbg_fail_len >= self.dbg_fail.len() {
+            return;
+        }
+        let mut i = 0usize;
+        while i < path.len() && self.dbg_fail_len < self.dbg_fail.len() {
+            self.dbg_fail[self.dbg_fail_len] = path[i];
+            self.dbg_fail_len += 1;
+            i += 1;
+        }
+        if self.dbg_fail_len < self.dbg_fail.len() {
+            self.dbg_fail[self.dbg_fail_len] = b'|';
+            self.dbg_fail_len += 1;
         }
     }
 
@@ -1335,6 +1393,189 @@ fn bmap_apply(frags: &mut FragList) {
             }
             i += 1;
         }
+    }
+}
+
+/// Gradients used as `background-image` (CSS gradients interned as raw text by
+/// the cascade). Each Bg fragment gets a ramp image sized to its own box; the
+/// ramps are cached by (text hash, width, height) so settle passes reuse them.
+const GGRAD_MAX: usize = 6;
+static mut GGRAD: [(u32, u16, u16, u16); GGRAD_MAX] = [(0, 0, 0, 0); GGRAD_MAX];
+
+fn ggrad_reset() {
+    unsafe {
+        let tab = core::ptr::addr_of_mut!(GGRAD);
+        let mut i = 0usize;
+        while i < GGRAD_MAX {
+            (*tab)[i] = (0, 0, 0, 0);
+            i += 1;
+        }
+    }
+}
+
+/// True when a `background-image` value is a CSS gradient function rather than
+/// a `url(...)` reference.
+fn is_gradient(s: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < s.len() && (s[i] == b' ' || s[i] == b'\t' || s[i] == b'\n' || s[i] == b'\r') {
+        i += 1;
+    }
+    let v = &s[i..];
+    let pre: [&[u8]; 5] = [
+        b"linear-gradient(",
+        b"radial-gradient(",
+        b"repeating-linear-gradient(",
+        b"repeating-radial-gradient(",
+        b"-webkit-linear-gradient(",
+    ];
+    let mut p = 0usize;
+    while p < pre.len() {
+        let w = pre[p];
+        if v.len() >= w.len() {
+            let mut k = 0usize;
+            let mut ok = true;
+            while k < w.len() {
+                let a = v[k];
+                let b = w[k];
+                let al = if a >= b'A' && a <= b'Z' { a + 32 } else { a };
+                if al != b {
+                    ok = false;
+                    break;
+                }
+                k += 1;
+            }
+            if ok {
+                return true;
+            }
+        }
+        p += 1;
+    }
+    false
+}
+
+fn ggrad_hash(s: &[u8]) -> u32 {
+    let mut h = 2166136261u32;
+    let mut i = 0usize;
+    while i < s.len() {
+        h ^= s[i] as u32;
+        h = h.wrapping_mul(16777619);
+        i += 1;
+    }
+    if h == 0 {
+        1
+    } else {
+        h
+    }
+}
+
+/// Rasterise a CSS gradient for a w x h box and return its image store key.
+fn ggrad_image(store: &mut ImageStore, text: &[u8], w: i32, h: i32) -> Option<u16> {
+    if w <= 0 || h <= 0 || text.is_empty() {
+        return None;
+    }
+    let mut gw = w as usize;
+    let mut gh = h as usize;
+    // Keep the arena cost bounded: large ramps are rasterised smaller and the
+    // painter scales them back up (linear ramps scale without visible loss).
+    const AREA_MAX: usize = 96 * 1024;
+    let mut guard = 0usize;
+    while gw.saturating_mul(gh) > AREA_MAX && guard < 64 {
+        if gw >= gh {
+            gw = (gw * 3 / 4).max(1);
+        } else {
+            gh = (gh * 3 / 4).max(1);
+        }
+        guard += 1;
+    }
+    let mut spec = image::GradSpec::new();
+    if !image::css_gradient(text, gw, gh, &mut spec) {
+        return None;
+    }
+    let hsh = ggrad_hash(text) ^ ((gw as u32) << 12) ^ (gh as u32) | 1;
+    unsafe {
+        let tab = core::ptr::addr_of!(GGRAD);
+        let mut i = 0usize;
+        while i < GGRAD_MAX {
+            if (*tab)[i].3 != 0
+                && (*tab)[i].0 == hsh
+                && (*tab)[i].1 as usize == gw
+                && (*tab)[i].2 as usize == gh
+            {
+                return Some((*tab)[i].3 - 1);
+            }
+            i += 1;
+        }
+    }
+    let mut slot = GGRAD_MAX;
+    unsafe {
+        let tab = core::ptr::addr_of!(GGRAD);
+        let mut i = 0usize;
+        while i < GGRAD_MAX {
+            if (*tab)[i].3 == 0 {
+                slot = i;
+                break;
+            }
+            i += 1;
+        }
+    }
+    if slot == GGRAD_MAX {
+        return None;
+    }
+    let key = unsafe { (*core::ptr::addr_of!(GGRAD))[slot].3 };
+    let (id, off) = if key == 0 {
+        match store.alloc(gw as i32, gh as i32) {
+            Some((id, off)) => {
+                unsafe {
+                    let tab = core::ptr::addr_of_mut!(GGRAD);
+                    (*tab)[slot] = (hsh, gw as u16, gh as u16, id + 1);
+                }
+                (id, off)
+            }
+            None => return None,
+        }
+    } else {
+        let id = key - 1;
+        let (iw, ih, o) = match store.get(id) {
+            Some(im) => (im.w as usize, im.h as usize, im.off),
+            None => return None,
+        };
+        if iw != gw || ih != gh {
+            return None;
+        }
+        (id, o)
+    };
+    let off = off as usize;
+    let n = gw * gh;
+    if off + n > store.px.len() {
+        return None;
+    }
+    image::grad_fill(&spec, gw, gh, &mut store.px[off..off + n]);
+    Some(id)
+}
+
+/// Attach rasterised gradients to Bg fragments whose style uses one.
+fn apply_bg_grads(frags: &mut FragList, dom: &Dom, styles: &Styles, images: &mut ImageStore) {
+    let mut i = 0usize;
+    while i < frags.count && i < frags.items.len() {
+        let frag = frags.items[i];
+        if frag.kind != FragKind::Bg || (frag.img & BMAP_KEY_MASK) != 0 {
+            i += 1;
+            continue;
+        }
+        let st = styles.get(frag.node);
+        if st.bg_img.is_empty() {
+            i += 1;
+            continue;
+        }
+        let text = crate::web::css::grid_text(dom, st.bg_img);
+        if !is_gradient(text) {
+            i += 1;
+            continue;
+        }
+        if let Some(key) = ggrad_image(images, text, frag.rect.w, frag.rect.h) {
+            frags.items[i].img = (key.saturating_add(1)) & BMAP_KEY_MASK;
+        }
+        i += 1;
     }
 }
 
@@ -1896,5 +2137,3 @@ pub static mut ENGINE: Engine = Engine::EMPTY;
 pub fn engine() -> &'static mut Engine {
     unsafe { &mut *core::ptr::addr_of_mut!(ENGINE) }
 }
-
-

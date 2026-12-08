@@ -457,6 +457,12 @@ pub struct Node {
     pub ctl: u8,
     /// `<form method>`: 0 = GET, 1 = POST. `href` holds the form action.
     pub method: u8,
+    /// `<td colspan>` / `<th colspan>`, already clamped to `1..=64`
+    /// (`0` means "absent", treated as `1`).
+    pub colspan: u8,
+    /// `<td rowspan>` / `<th rowspan>`, already clamped to `1..=64`
+    /// (`0` means "absent", treated as `1`; `rowspan=0` is normalised to `1`).
+    pub rowspan: u8,
 }
 
 /// `Node::flags`: `bgcolor` / `<font color>` / `border` were present.
@@ -499,6 +505,8 @@ impl Node {
         hint_border: 0,
         ctl: 0,
         method: 0,
+        colspan: 0,
+        rowspan: 0,
     };
 
     pub fn is_element(&self) -> bool {
@@ -841,6 +849,12 @@ pub struct Style {
     pub flex_wrap: u8,
     /// `order` (advisory; only the row flex path consults it).
     pub order: i16,
+    /// `flex-grow` as a factor times 100 (0 = never grows, 100 = grow 1).
+    pub flex_grow: u8,
+    /// `flex-shrink` as a factor times 100 (default 100 = shrink 1).
+    pub flex_shrink: u8,
+    /// `flex-basis` in px; 0 means `auto` (use the item's own width).
+    pub flex_basis: i16,
     /// `background-image: url(...)` and mask sources, as arena strings.
     /// `mask_flags` bit0 = a mask image is set, bit1 = paint it tinted with
     /// the node's `bg` colour (the `mask-image` + `background-color` icon
@@ -862,6 +876,34 @@ pub struct Style {
     /// `overflow-wrap`/`word-break`: 0 normal, 1 break-all,
     /// 2 break-word/anywhere.
     pub word_break: u8,
+    /// `text-overflow`: 0 clip, 1 ellipsis. Only meaningful together with
+    /// `white-space: nowrap` and a clipping `overflow`.
+    pub text_overflow: u8,
+    /// `box-shadow` declared value text (several comma-separated shadows,
+    /// `inset` and colour included), kept as an arena string because the
+    /// painter parses it; empty = no shadow.
+    pub box_shadow: Str,
+    /// `z-index`: 0 for `auto` and `z-index: 0` (the two paint in the same
+    /// order), negative paints before the zero level, positive after it.
+    pub z_index: i16,
+    /// `background-size` / `background-position` / `background-repeat`, joined
+    /// as `<size>;<position>;<repeat>` with an empty part meaning "unset".
+    /// One string instead of three fields keeps the cascade slot count down;
+    /// the painter splits it on `;`.
+    pub bg_spec: Str,
+    /// `content` for a generated `::before`/`::after` box, resolved as text
+    /// by `css::pseudo_style` (never stored on the element itself). Empty
+    /// means no generated box.
+    pub content: Str,
+    /// `border-spacing` in px, collapsed to the larger of the two values
+    /// (0 = none); only meaningful for `border-collapse: separate` tables.
+    pub border_spacing: i16,
+    /// `table-layout`: 0 = auto, 1 = fixed (use the first row's declared
+    /// cell widths, then split the remainder equally).
+    pub table_layout: u8,
+    /// `vertical-align` keyword: 0 = baseline, 1 = top, 2 = middle,
+    /// 3 = bottom. Lengths and `sub`/`super` keep using `valign`.
+    pub valign_kw: u8,
 }
 
 impl Style {
@@ -914,6 +956,9 @@ impl Style {
         overflow_y: 0,
         flex_wrap: 0,
         order: 0,
+        flex_grow: 0,
+        flex_shrink: 100,
+        flex_basis: 0,
         bg_img: Str::EMPTY,
         mask_img: Str::EMPTY,
         mask_flags: 0,
@@ -922,6 +967,14 @@ impl Style {
         clear: 0,
         align_items: 0,
         word_break: 0,
+        text_overflow: 0,
+        box_shadow: Str::EMPTY,
+        z_index: 0,
+        bg_spec: Str::EMPTY,
+        content: Str::EMPTY,
+        border_spacing: 0,
+        table_layout: 0,
+        valign_kw: 0,
     };
 
     /// Line box height in CSS px.
@@ -1102,6 +1155,29 @@ pub enum Prop {
     /// or unimplemented properties); keeps them out of the "unknown" audit
     /// bucket without inventing cascade state.
     NoOp,
+    /// `z-index` as a signed stacking hint (paint order only).
+    ZIndex,
+    /// `text-overflow` (1 = ellipsis, 0 = clip/none).
+    TextOverflow,
+    /// `box-shadow`: raw declared text, index into css.rs' text table.
+    BoxShadow,
+    /// `flex-grow` as a factor times 100 (1 = grow 1).
+    FlexGrow,
+    /// `flex-shrink` as a factor times 100 (100 = shrink 1).
+    FlexShrink,
+    /// `flex-basis` in px for the main-axis base size (0 = auto).
+    FlexBasis,
+    /// `content` for a `::before`/`::after` box: index into css.rs' text
+    /// table holding the literal string (empty for `content: ""`).
+    Content,
+    /// `border-spacing`: the larger of the two lengths in px (`0` = none).
+    /// web-layout adds it between cells of a `separate` table.
+    BorderSpacing,
+    /// `table-layout: auto|fixed` -> `Style.table_layout`.
+    TableLayout,
+    /// `vertical-align` keyword -> `Style.valign_kw`; lengths and
+    /// `sub`/`super` still use `Style.valign`.
+    VAlignKw,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1172,6 +1248,12 @@ pub struct Selector {
     /// table so they can be matched exactly instead of being truncated to a
     /// broader selector. Long chains are skipped, never shortened.
     pub chain: u16,
+    /// Generated-content selector suffix: 0 = none, 1 = `::before`,
+    /// 2 = `::after`. A rule with one of these does not style the element
+    /// itself, it styles the box generated before/after its children; the
+    /// cascade only records which pseudo elements exist, and `css::pseudo_style`
+    /// recomputes the one requested so `Styles` stays one entry per node.
+    pub pseudo: u8,
 }
 
 impl Selector {
@@ -1188,6 +1270,7 @@ impl Selector {
         anc_nclass: 0,
         specificity: 0,
         chain: 0,
+        pseudo: 0,
     };
 }
 

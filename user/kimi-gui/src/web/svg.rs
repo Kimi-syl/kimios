@@ -16,19 +16,33 @@
 //! `<use href="#id">` is resolved for ids in the same document (shapes and one
 //! level of `<g>` wrappers), which is how MediaWiki builds the spinner.
 //!
-//! Not supported (ignored, not errors): gradients, patterns, filters, clip
-//! paths, masks, markers, text, CSS stylesheets, dashed strokes and
-//! `background-image` inside SVG. `currentColor` resolves to the colour
-//! property, which callers leave at black. Pathological documents are
-//! rejected rather than rendered badly.
+//! Paint servers: `linearGradient`/`radialGradient` (plus their `repeating-`
+//! forms via `spreadMethod`) are collected from anywhere in the document and
+//! reached through `fill="url(#id)"` / `stroke="url(#id)"`. Stops honour
+//! `offset`, `stop-color` and `stop-opacity` (attribute or inline style), and
+//! gradients inherit through `xlink:href`/`href`. `gradientUnits`
+//! `objectBoundingBox` (default) and `userSpaceOnUse` are both mapped; percent
+//! coordinates are accepted. A reference to an unknown id paints nothing, as
+//! SVG requires.
+//!
+//! Not supported (ignored, not errors): patterns, filters, clip paths, masks,
+//! markers, text, CSS stylesheets and dashed strokes. `currentColor` resolves
+//! to the colour property, which callers leave at black. Pathological
+//! documents are rejected rather than rendered badly.
 //!
 //! Everything lives in fixed static buffers: this module never allocates and
 //! is safe to call from the no_std browser crate.
 
 use core::cell::UnsafeCell;
 
+use super::{GradSpec, GradStop};
+
 /// Largest raster this module will produce (matches the image store limit).
 const MAX_DIM: usize = 4096;
+/// Gradients kept per document.
+const GRAD_CAP: usize = 16;
+/// Stops kept per gradient.
+const GSTOP_CAP: usize = 8;
 /// Maximum number of edges in one fill or stroke pass.
 const EDGE_CAP: usize = 12288;
 /// Maximum number of polyline points in one shape.
@@ -66,6 +80,56 @@ struct Edge {
 const EDGE_ZERO: Edge = Edge { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0, ymin: 0.0, ymax: 0.0 };
 
 /// Scratch buffers used by one rasterisation pass.
+/// One gradient colour stop.
+#[derive(Clone, Copy)]
+struct GStop {
+    off: f32,
+    color: u32,
+}
+
+const GSTOP_ZERO: GStop = GStop { off: 0.0, color: 0 };
+
+/// One paint-server definition collected from the document.
+#[derive(Clone, Copy)]
+struct GDef {
+    exists: bool,
+    hash: u32,
+    /// 0 linear, 1 radial.
+    kind: u8,
+    /// 0 objectBoundingBox, 1 userSpaceOnUse.
+    units: u8,
+    /// 0 pad, 1 reflect, 2 repeat.
+    spread: u8,
+    x1: f32,
+    y1: f32,
+    x2: f32,
+    y2: f32,
+    cx: f32,
+    cy: f32,
+    rx: f32,
+    ry: f32,
+    n: u8,
+    stops: [GStop; GSTOP_CAP],
+}
+
+const GDEF_NEW: GDef = GDef {
+    exists: false,
+    hash: 0,
+    kind: 0,
+    units: 0,
+    spread: 0,
+    x1: 0.0,
+    y1: 0.0,
+    x2: 1.0,
+    y2: 0.0,
+    cx: 0.5,
+    cy: 0.5,
+    rx: 0.5,
+    ry: 0.5,
+    n: 0,
+    stops: [GSTOP_ZERO; GSTOP_CAP],
+};
+
 struct Buf {
     edges: [Edge; EDGE_CAP],
     ne: usize,
@@ -77,6 +141,12 @@ struct Buf {
     cov: [u32; MAX_DIM],
     ix: [f32; IX_CAP],
     idir: [i8; IX_CAP],
+    grads: [GDef; GRAD_CAP],
+    ngrad: usize,
+    /// Index of the gradient whose `<stop>` children are being collected.
+    open_grad: i16,
+    /// Whether the open gradient has produced a stop of its own yet.
+    open_own: bool,
 }
 
 const BUF_INIT: Buf = Buf {
@@ -90,6 +160,10 @@ const BUF_INIT: Buf = Buf {
     cov: [0; MAX_DIM],
     ix: [0.0; IX_CAP],
     idir: [0; IX_CAP],
+    grads: [GDEF_NEW; GRAD_CAP],
+    ngrad: 0,
+    open_grad: -1,
+    open_own: false,
 };
 
 struct BufCell(UnsafeCell<Buf>);
@@ -157,6 +231,10 @@ struct Ctx {
     opacity: u8,
     tol: f32,
     color: u32,
+    /// Hash of a `url(#id)` fill paint server, 0 for a plain colour fill.
+    fill_grad: u32,
+    /// Hash of a `url(#id)` stroke paint server, 0 for a plain colour stroke.
+    stroke_grad: u32,
 }
 
 const CTX_INIT: Ctx = Ctx {
@@ -172,6 +250,8 @@ const CTX_INIT: Ctx = Ctx {
     opacity: 255,
     tol: 0.25,
     color: 0x000000ff,
+    fill_grad: 0,
+    stroke_grad: 0,
 };
 
 /// Path building state (current point in user space).
@@ -816,14 +896,361 @@ fn parse_transform(v: &[u8], parent: &Mat) -> Mat {
     acc
 }
 
+// ---------------------------------------------------------------------------
+// Gradient paint servers.
+// ---------------------------------------------------------------------------
+
+/// FNV-1a hash of an element id. Zero is reserved for "no paint server".
+fn grad_hash(id: &[u8]) -> u32 {
+    let mut h = 2166136261u32;
+    let mut i = 0usize;
+    while i < id.len() {
+        h ^= id[i] as u32;
+        h = h.wrapping_mul(16777619);
+        i += 1;
+    }
+    if h == 0 {
+        1
+    } else {
+        h
+    }
+}
+
+/// Parse a `url(#id)` paint value and return the referenced id hash.
+fn grad_ref_id(v: &[u8]) -> Option<u32> {
+    let v = trim(v);
+    if v.len() < 6 {
+        return None;
+    }
+    if !(v[0] == b'u' || v[0] == b'U')
+        || !(v[1] == b'r' || v[1] == b'R')
+        || !(v[2] == b'l' || v[2] == b'L')
+        || v[3] != b'('
+    {
+        return None;
+    }
+    let mut i = 4usize;
+    while i < v.len() && v[i] != b'#' {
+        if v[i] == b')' {
+            return None;
+        }
+        i += 1;
+    }
+    if i >= v.len() {
+        return None;
+    }
+    i += 1;
+    let s = i;
+    while i < v.len() && v[i] != b')' && v[i] != b'"' && v[i] != b'\'' && !is_ws(v[i]) {
+        i += 1;
+    }
+    if i == s {
+        return None;
+    }
+    Some(grad_hash(&v[s..i]))
+}
+
+/// Gradient coordinate: a plain number, or a percentage as a 0..1 fraction.
+fn grad_num(v: &[u8]) -> Option<f32> {
+    let v = trim(v);
+    let mut p = 0usize;
+    let n = num(v, &mut p)?;
+    skip_ws(v, &mut p);
+    if p < v.len() && v[p] == b'%' {
+        return Some(n / 100.0);
+    }
+    Some(n)
+}
+
+/// Stop offset: a number or a percentage in 0..1.
+fn grad_offset(v: &[u8]) -> Option<f32> {
+    let mut n = grad_num(v)?;
+    if n < 0.0 {
+        n = 0.0;
+    }
+    if n > 1.0 {
+        n = 1.0;
+    }
+    Some(n)
+}
+
+/// Apply `stop-color`/`stop-opacity` found in an inline style attribute.
+fn grad_stop_style(sty: &[u8], color: &mut u32, op: &mut u8) {
+    let mut p = 0usize;
+    let n = sty.len();
+    while p < n {
+        while p < n && (is_ws(sty[p]) || sty[p] == b';') {
+            p += 1;
+        }
+        let k0 = p;
+        while p < n && sty[p] != b':' && sty[p] != b';' {
+            p += 1;
+        }
+        let k1 = p;
+        if p < n && sty[p] == b':' {
+            p += 1;
+            let v0 = p;
+            while p < n && sty[p] != b';' {
+                p += 1;
+            }
+            let key = trim(&sty[k0..k1]);
+            let val = trim(&sty[v0..p]);
+            if eq_ci(key, b"stop-color") {
+                if let Some(c) = color_value(val, *color) {
+                    *color = c;
+                }
+            } else if eq_ci(key, b"stop-opacity") {
+                if let Some(o) = opacity_u8(val) {
+                    *op = o;
+                }
+            }
+        } else {
+            p += 1;
+        }
+    }
+}
+
+/// Walk the document once and collect every gradient definition and its stops.
+///
+/// Definitions are looked up by the FNV hash of their `id`, which keeps the
+/// `Ctx` copyable without borrowing the document. Duplicate ids keep the first
+/// definition, as SVG does.
+fn grad_collect(b: &mut Buf, d: &[u8], start: usize) {
+    b.ngrad = 0;
+    b.open_grad = -1;
+    b.open_own = false;
+    let mut attrs = [ATTR_ZERO; MAX_ATTRS];
+    let mut p = start;
+    let mut guard = 0usize;
+    loop {
+        let t = match read_tag(d, &mut p, &mut attrs) {
+            Some(t) => t,
+            None => break,
+        };
+        guard += 1;
+        if guard > MAX_TAGS {
+            break;
+        }
+        let name = &d[t.name0..t.name1];
+        let linear = eq_ci(name, b"lineargradient");
+        let radial = eq_ci(name, b"radialgradient");
+        if t.end {
+            if b.open_grad >= 0 && (linear || radial) {
+                b.open_grad = -1;
+                b.open_own = false;
+            }
+            continue;
+        }
+        if eq_ci(name, b"stop") {
+            if b.open_grad >= 0 {
+                let gi = b.open_grad as usize;
+                if gi < GRAD_CAP && (b.grads[gi].n as usize) < GSTOP_CAP {
+                    if !b.open_own {
+                        b.grads[gi].n = 0;
+                        b.open_own = true;
+                    }
+                    let mut off = attr_val(d, &attrs, t.nattr, b"offset")
+                        .and_then(grad_offset)
+                        .unwrap_or(0.0);
+                    let mut c = attr_val(d, &attrs, t.nattr, b"stop-color")
+                        .and_then(|v| color_value(v, 0x000000ff))
+                        .unwrap_or(0x000000ff);
+                    let mut op = attr_val(d, &attrs, t.nattr, b"stop-opacity")
+                        .and_then(opacity_u8)
+                        .unwrap_or(255);
+                    if let Some(sty) = attr_val(d, &attrs, t.nattr, b"style") {
+                        grad_stop_style(sty, &mut c, &mut op);
+                    }
+                    let a = (c & 0xff) * (op as u32) / 255;
+                    c = (c & 0xffffff00) | a;
+                    let n = b.grads[gi].n as usize;
+                    if n > 0 && off < b.grads[gi].stops[n - 1].off {
+                        off = b.grads[gi].stops[n - 1].off;
+                    }
+                    b.grads[gi].stops[n] = GStop { off, color: c };
+                    b.grads[gi].n += 1;
+                }
+            }
+            continue;
+        }
+        if !linear && !radial {
+            continue;
+        }
+        if b.ngrad >= GRAD_CAP || b.open_grad >= 0 {
+            continue;
+        }
+        let mut gd = GDEF_NEW;
+        gd.exists = true;
+        gd.kind = if radial { 1 } else { 0 };
+        if let Some(idv) = attr_val(d, &attrs, t.nattr, b"id") {
+            gd.hash = grad_hash(idv);
+        }
+        let self_hash = gd.hash;
+        // Stops and coordinates inherit through href before local attributes
+        // override them (MediaWiki and most icon sets rely on this).
+        if let Some(hv) = attr_val(d, &attrs, t.nattr, b"xlink:href")
+            .or_else(|| attr_val(d, &attrs, t.nattr, b"href"))
+        {
+            if hv.len() > 1 && hv[0] == b'#' {
+                let h = grad_hash(&hv[1..]);
+                let mut k = 0usize;
+                while k < b.ngrad {
+                    if b.grads[k].exists && b.grads[k].hash == h {
+                        gd = b.grads[k];
+                        gd.hash = self_hash;
+                        gd.exists = self_hash != 0;
+                        gd.kind = if radial { 1 } else { 0 };
+                        break;
+                    }
+                    k += 1;
+                }
+            }
+        }
+        if let Some(v) = attr_val(d, &attrs, t.nattr, b"gradientUnits") {
+            gd.units = if eq_ci(trim(v), b"userspaceonuse") { 1 } else { 0 };
+        }
+        if let Some(v) = attr_val(d, &attrs, t.nattr, b"spreadMethod") {
+            let v = trim(v);
+            gd.spread = if eq_ci(v, b"reflect") {
+                1
+            } else if eq_ci(v, b"repeat") {
+                2
+            } else {
+                0
+            };
+        }
+        if linear {
+            if let Some(v) = attr_val(d, &attrs, t.nattr, b"x1").and_then(grad_num) {
+                gd.x1 = v;
+            }
+            if let Some(v) = attr_val(d, &attrs, t.nattr, b"y1").and_then(grad_num) {
+                gd.y1 = v;
+            }
+            if let Some(v) = attr_val(d, &attrs, t.nattr, b"x2").and_then(grad_num) {
+                gd.x2 = v;
+            }
+            if let Some(v) = attr_val(d, &attrs, t.nattr, b"y2").and_then(grad_num) {
+                gd.y2 = v;
+            }
+        } else {
+            if let Some(v) = attr_val(d, &attrs, t.nattr, b"cx").and_then(grad_num) {
+                gd.cx = v;
+            }
+            if let Some(v) = attr_val(d, &attrs, t.nattr, b"cy").and_then(grad_num) {
+                gd.cy = v;
+            }
+            if let Some(v) = attr_val(d, &attrs, t.nattr, b"r").and_then(grad_num) {
+                gd.rx = v;
+                gd.ry = v;
+            }
+            if let Some(v) = attr_val(d, &attrs, t.nattr, b"rx").and_then(grad_num) {
+                gd.rx = v;
+            }
+            if let Some(v) = attr_val(d, &attrs, t.nattr, b"ry").and_then(grad_num) {
+                gd.ry = v;
+            }
+        }
+        let idx = b.ngrad;
+        if !t.self_close {
+            b.open_grad = idx as i16;
+            b.open_own = false;
+        }
+        b.grads[idx] = gd;
+        b.ngrad += 1;
+    }
+}
+
+/// Build the device-space ramp for a paint reference, or None when the
+/// reference does not resolve to a usable gradient (SVG paints nothing then).
+fn grad_build(
+    b: &Buf,
+    hash: u32,
+    bx0: f32,
+    by0: f32,
+    bx1: f32,
+    by1: f32,
+    tf: &Mat,
+) -> Option<GradSpec> {
+    if hash == 0 {
+        return None;
+    }
+    let mut i = 0usize;
+    let mut found = false;
+    let mut g = GDEF_NEW;
+    while i < b.ngrad {
+        if b.grads[i].exists && b.grads[i].hash == hash {
+            g = b.grads[i];
+            found = true;
+            break;
+        }
+        i += 1;
+    }
+    if !found || g.n < 2 {
+        return None;
+    }
+    let mut s = GradSpec::new();
+    s.kind = g.kind;
+    s.spread = g.spread;
+    let bw = bx1 - bx0;
+    let bh = by1 - by0;
+    if g.kind == 0 {
+        let (x1, y1, x2, y2) = if g.units == 1 {
+            let (a, c) = tf.apply(g.x1, g.y1);
+            let (d, e) = tf.apply(g.x2, g.y2);
+            (a, c, d, e)
+        } else {
+            (bx0 + g.x1 * bw, by0 + g.y1 * bh, bx0 + g.x2 * bw, by0 + g.y2 * bh)
+        };
+        s.x1 = x1;
+        s.y1 = y1;
+        s.x2 = x2;
+        s.y2 = y2;
+        if g.spread == 2 {
+            let dx = x2 - x1;
+            let dy = y2 - y1;
+            s.period = fsqrt(dx * dx + dy * dy);
+            if s.period <= 0.0 {
+                s.period = 1.0;
+            }
+        }
+    } else {
+        let sc = tf.scale();
+        let (cx, cy, rx, ry) = if g.units == 1 {
+            let (a, c) = tf.apply(g.cx, g.cy);
+            (a, c, g.rx * sc, g.ry * sc)
+        } else {
+            (bx0 + g.cx * bw, by0 + g.cy * bh, g.rx * bw, g.ry * bh)
+        };
+        s.cx = cx;
+        s.cy = cy;
+        s.rx = rx;
+        s.ry = ry;
+        if g.spread == 2 {
+            s.period = 1.0;
+        }
+    }
+    let mut k = 0usize;
+    while k < g.n as usize {
+        s.stops[k] = GradStop { off: g.stops[k].off, color: g.stops[k].color };
+        k += 1;
+    }
+    s.n = g.n;
+    Some(s)
+}
+
 fn apply_decl(ctx: &mut Ctx, key: &[u8], val: &[u8]) {
     let val = trim(val);
     if eq_ci(key, b"fill") {
         if eq_ci(val, b"none") {
             ctx.has_fill = false;
+            ctx.fill_grad = 0;
+        } else if let Some(h) = grad_ref_id(val) {
+            ctx.fill_grad = h;
+            ctx.has_fill = true;
         } else if let Some(c) = color_value(val, ctx.color) {
             ctx.fill = c;
             ctx.has_fill = true;
+            ctx.fill_grad = 0;
         }
     } else if eq_ci(key, b"fill-opacity") {
         if let Some(o) = opacity_u8(val) {
@@ -838,9 +1265,14 @@ fn apply_decl(ctx: &mut Ctx, key: &[u8], val: &[u8]) {
     } else if eq_ci(key, b"stroke") {
         if eq_ci(val, b"none") {
             ctx.has_stroke = false;
+            ctx.stroke_grad = 0;
+        } else if let Some(h) = grad_ref_id(val) {
+            ctx.stroke_grad = h;
+            ctx.has_stroke = true;
         } else if let Some(c) = color_value(val, ctx.color) {
             ctx.stroke = c;
             ctx.has_stroke = true;
+            ctx.stroke_grad = 0;
         }
     } else if eq_ci(key, b"stroke-opacity") {
         if let Some(o) = opacity_u8(val) {
@@ -1599,6 +2031,7 @@ fn scan_fill(
     alpha: u8,
     opacity: u8,
     tint: Option<u32>,
+    grad: Option<&GradSpec>,
 ) {
     if ne == 0 || alpha == 0 || opacity == 0 {
         return;
@@ -1685,7 +2118,26 @@ fn scan_fill(
                         a = 255;
                     }
                     if a > 0 {
-                        blend_px(&mut out[row + x2], cr, cg, cb, a);
+                        match grad {
+                            Some(gs) => {
+                                let gc = gs.sample(x2 as f32 + 0.5, y as f32 + 0.5);
+                                let ga = gc & 0xff;
+                                let mut aa = a * ga / 255;
+                                if aa > 255 {
+                                    aa = 255;
+                                }
+                                if aa > 0 {
+                                    blend_px(
+                                        &mut out[row + x2],
+                                        ((gc >> 24) & 0xff) as u8,
+                                        ((gc >> 16) & 0xff) as u8,
+                                        ((gc >> 8) & 0xff) as u8,
+                                        aa,
+                                    );
+                                }
+                            }
+                            None => blend_px(&mut out[row + x2], cr, cg, cb, a),
+                        }
                     }
                 }
                 x2 += 1;
@@ -1762,17 +2214,81 @@ fn draw_shape(
     if b.nsp == 0 {
         return;
     }
-    if ctx.has_fill && ctx.fill_op > 0 {
+    // Path bounds in device space: objectBoundingBox gradients are relative
+    // to the shape's user-space box, so the transform is applied after.
+    let mut bx0 = 3.0e38f32;
+    let mut by0 = 3.0e38f32;
+    let mut bx1 = -3.0e38f32;
+    let mut by1 = -3.0e38f32;
+    let mut pi = 0usize;
+    while pi < b.np {
+        let q = b.pts[pi];
+        let (qx, qy) = ctx.tf.apply(q.0, q.1);
+        if qx < bx0 {
+            bx0 = qx;
+        }
+        if qx > bx1 {
+            bx1 = qx;
+        }
+        if qy < by0 {
+            by0 = qy;
+        }
+        if qy > by1 {
+            by1 = qy;
+        }
+        pi += 1;
+    }
+    if !(bx0 <= bx1 && by0 <= by1) {
+        bx0 = 0.0;
+        by0 = 0.0;
+        bx1 = 0.0;
+        by1 = 0.0;
+    }
+    let mut fspec: Option<GradSpec> = None;
+    if ctx.fill_grad != 0 && tint.is_none() {
+        fspec = grad_build(b, ctx.fill_grad, bx0, by0, bx1, by1, &ctx.tf);
+    }
+    let fill_missing = ctx.fill_grad != 0 && tint.is_none() && fspec.is_none();
+    if ctx.has_fill && ctx.fill_op > 0 && !fill_missing {
         b.ne = 0;
         fill_edges(b, &ctx.tf);
         let ne = b.ne;
-        scan_fill(b, out, w, h, ne, ctx.rule, ctx.fill, ctx.fill_op, ctx.opacity, tint);
+        scan_fill(
+            b,
+            out,
+            w,
+            h,
+            ne,
+            ctx.rule,
+            ctx.fill,
+            ctx.fill_op,
+            ctx.opacity,
+            tint,
+            fspec.as_ref(),
+        );
     }
-    if ctx.has_stroke && ctx.stroke_op > 0 && ctx.width > 0.0 {
+    let mut sspec: Option<GradSpec> = None;
+    if ctx.stroke_grad != 0 && tint.is_none() {
+        sspec = grad_build(b, ctx.stroke_grad, bx0, by0, bx1, by1, &ctx.tf);
+    }
+    let stroke_missing = ctx.stroke_grad != 0 && tint.is_none() && sspec.is_none();
+    if ctx.has_stroke && ctx.stroke_op > 0 && ctx.width > 0.0 && !stroke_missing {
         b.ne = 0;
         stroke_quads(b, &ctx.tf, ctx.width);
         let ne = b.ne;
-        scan_fill(b, out, w, h, ne, 0, ctx.stroke, ctx.stroke_op, ctx.opacity, tint);
+        scan_fill(
+            b,
+            out,
+            w,
+            h,
+            ne,
+            0,
+            ctx.stroke,
+            ctx.stroke_op,
+            ctx.opacity,
+            tint,
+            sspec.as_ref(),
+        );
     }
     b.ne = 0;
 }
@@ -2064,6 +2580,11 @@ pub fn rasterize(d: &[u8], w: usize, h: usize, tint: Option<u32>, out: &mut [u32
     if root.tol > 4.0 {
         root.tol = 4.0;
     }
+    // Collect the paint servers first: `Ctx` holds only id hashes, so the
+    // gradient table must be complete before any shape is drawn.
+    let draw_start = p;
+    grad_collect(b, d, draw_start);
+    p = draw_start;
     let mut ctx = root;
     let mut stack = [CTX_INIT; MAX_DEPTH];
     let mut depth = 0usize;
