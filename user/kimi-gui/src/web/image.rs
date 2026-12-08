@@ -145,6 +145,7 @@ pub fn decode_tinted(data: &[u8], store: &mut ImageStore, tint: Option<u32>) -> 
         Format::Gif => gif_decode(data, store),
         Format::Jpeg => jpeg_decode(data, store),
         Format::Bmp => bmp_decode(data, store),
+        Format::Webp => webp_decode(data, store),
         Format::Svg => svg_decode(data, store, tint),
         _ => None,
     };
@@ -2695,6 +2696,1074 @@ pub fn gradient_image(store: &mut ImageStore, spec: &GradSpec, w: i32, h: i32) -
     grad_fill(spec, w as usize, h as usize, &mut store.px[off..off + n]);
     Some(id)
 }
+
+// ---------------------------------------------------------------------------
+// WebP: RIFF container plus the VP8L (lossless) bitstream. The lossy VP8 key
+// frame payload is detected and rejected with None instead of being decoded;
+// animated files (ANIM/ANMF) are rejected as well. Alpha is decoded because it
+// lives inside VP8L, so `<img>` alpha and CSS masks work.
+// ---------------------------------------------------------------------------
+
+/// Largest transform or entropy map: one entry per 4x4 block.
+const VP8L_MAP_MAX: usize = 32768;
+/// Prefix code groups per image (spatially variant entropy codes).
+const VP8L_GROUP_MAX: usize = 8;
+/// Largest prefix code alphabet (green code incl. colour cache).
+const VL_SYM_MAX: usize = 2400;
+/// Color cache entries.
+const VP8L_CACHE_MAX: usize = 2048;
+
+/// Debug tracing for the WebP decoder: only compiled into host builds, so the
+/// shipped no_std image never carries a print path.
+macro_rules! wtrace {
+    ($($arg:tt)*) => {
+        #[cfg(all(target_os = "windows", feature = "wtrace"))]
+        {
+            eprintln!($($arg)*);
+        }
+    };
+}
+
+/// LSB-first bit reader used by the VP8L bitstream.
+struct VBit<'a> {
+    d: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> VBit<'a> {
+    fn new(d: &'a [u8]) -> VBit<'a> {
+        VBit { d, pos: 0 }
+    }
+
+    fn bit(&mut self) -> Option<u32> {
+        let byte = self.pos >> 3;
+        if byte >= self.d.len() {
+            return None;
+        }
+        let v = (self.d[byte] >> (self.pos & 7)) & 1;
+        self.pos += 1;
+        Some(v as u32)
+    }
+
+    fn bits(&mut self, n: u32) -> Option<u32> {
+        if n == 0 {
+            return Some(0);
+        }
+        if n > 24 {
+            return None;
+        }
+        let mut v = 0u32;
+        let mut i = 0u32;
+        while i < n {
+            v |= self.bit()? << i;
+            i += 1;
+        }
+        Some(v)
+    }
+}
+
+/// Canonical prefix code, decoded most significant bit first (the bitstream
+/// stores the shortest codes first, so a plain bit-by-bit walk is enough).
+#[derive(Clone, Copy)]
+struct VHuff {
+    count: [u16; 16],
+    first: [u16; 16],
+    valptr: [u16; 16],
+    sym: [u16; VL_SYM_MAX],
+    ok: bool,
+    single: i32,
+}
+
+const VHUFF_NEW: VHuff = VHuff {
+    count: [0; 16],
+    first: [0; 16],
+    valptr: [0; 16],
+    sym: [0; VL_SYM_MAX],
+    ok: false,
+    single: -1,
+};
+
+fn vh_build(counts: &[u8], h: &mut VHuff) {
+    *h = VHUFF_NEW;
+    let mut total = 0usize;
+    let mut single = -1i32;
+    let mut i = 0usize;
+    while i < counts.len() && i < VL_SYM_MAX {
+        let c = counts[i] as usize;
+        if c > 15 {
+            return;
+        }
+        if c > 0 {
+            h.count[c] += 1;
+            total += 1;
+            single = i as i32;
+        }
+        i += 1;
+    }
+    if total == 0 {
+        return;
+    }
+    if total == 1 {
+        // A single leaf consumes no bits at all.
+        h.ok = true;
+        h.single = single;
+        return;
+    }
+    let mut code = 0u32;
+    let mut l = 1usize;
+    while l < 16 {
+        code = (code + h.count[l - 1] as u32) << 1;
+        h.first[l] = code as u16;
+        if code > 0xffff {
+            return;
+        }
+        l += 1;
+    }
+    let mut vp = 0u16;
+    let mut l = 1usize;
+    while l < 16 {
+        h.valptr[l] = vp;
+        vp += h.count[l];
+        l += 1;
+    }
+    let mut idx = [0u16; 16];
+    l = 1;
+    while l < 16 {
+        idx[l] = h.valptr[l];
+        l += 1;
+    }
+    i = 0;
+    while i < counts.len() && i < VL_SYM_MAX {
+        let c = counts[i] as usize;
+        if c > 0 {
+            h.sym[idx[c] as usize] = i as u16;
+            idx[c] += 1;
+        }
+        i += 1;
+    }
+    h.ok = true;
+}
+
+fn vh_read(h: &VHuff, b: &mut VBit) -> Option<u16> {
+    if h.single >= 0 {
+        return Some(h.single as u16);
+    }
+    if !h.ok {
+        return None;
+    }
+    let mut code = 0u32;
+    let mut l = 1usize;
+    while l < 16 {
+        code = (code << 1) | b.bit()?;
+        let first = h.first[l] as u32;
+        let cnt = h.count[l] as u32;
+        if cnt != 0 && code >= first && code < first + cnt {
+            let i = h.valptr[l] as u32 + (code - first);
+            return h.sym.get(i as usize).copied();
+        }
+        l += 1;
+    }
+    None
+}
+
+/// One prefix code group: green/length/cache, red, blue, alpha, distance.
+#[derive(Clone, Copy)]
+struct VGroup {
+    g: VHuff,
+    r: VHuff,
+    bl: VHuff,
+    a: VHuff,
+    d: VHuff,
+}
+
+const VGROUP_NEW: VGroup = VGroup {
+    g: VHUFF_NEW,
+    r: VHUFF_NEW,
+    bl: VHUFF_NEW,
+    a: VHUFF_NEW,
+    d: VHUFF_NEW,
+};
+
+/// One transform read from the bitstream header.
+#[derive(Clone, Copy)]
+struct VTr {
+    kind: u8,
+    bits: u32,
+    cw: usize,
+    ch: usize,
+    after: usize,
+    wbits: u32,
+}
+
+const VTR_NEW: VTr = VTr {
+    kind: 0,
+    bits: 0,
+    cw: 0,
+    ch: 0,
+    after: 0,
+    wbits: 0,
+};
+
+static mut VP8L_GROUPS: [VGroup; VP8L_GROUP_MAX] = [VGROUP_NEW; VP8L_GROUP_MAX];
+static mut VP8L_PRED: [u8; VP8L_MAP_MAX] = [0; VP8L_MAP_MAX];
+static mut VP8L_ENT: [u8; VP8L_MAP_MAX] = [0; VP8L_MAP_MAX];
+static mut VP8L_CROSS: [u32; VP8L_MAP_MAX] = [0; VP8L_MAP_MAX];
+static mut VP8L_SCRATCH: [u32; VP8L_MAP_MAX] = [0; VP8L_MAP_MAX];
+static mut VP8L_CACHE: [u32; VP8L_CACHE_MAX] = [0; VP8L_CACHE_MAX];
+static mut VP8L_PAL: [u32; 256] = [0; 256];
+
+fn vl_groups() -> &'static mut [VGroup; VP8L_GROUP_MAX] {
+    unsafe { &mut *core::ptr::addr_of_mut!(VP8L_GROUPS) }
+}
+
+fn vl_pred() -> &'static mut [u8; VP8L_MAP_MAX] {
+    unsafe { &mut *core::ptr::addr_of_mut!(VP8L_PRED) }
+}
+
+fn vl_ent() -> &'static mut [u8; VP8L_MAP_MAX] {
+    unsafe { &mut *core::ptr::addr_of_mut!(VP8L_ENT) }
+}
+
+fn vl_cross() -> &'static mut [u32; VP8L_MAP_MAX] {
+    unsafe { &mut *core::ptr::addr_of_mut!(VP8L_CROSS) }
+}
+
+fn vl_scratch() -> &'static mut [u32; VP8L_MAP_MAX] {
+    unsafe { &mut *core::ptr::addr_of_mut!(VP8L_SCRATCH) }
+}
+
+fn vl_cache() -> &'static mut [u32; VP8L_CACHE_MAX] {
+    unsafe { &mut *core::ptr::addr_of_mut!(VP8L_CACHE) }
+}
+
+fn vl_pal() -> &'static mut [u32; 256] {
+    unsafe { &mut *core::ptr::addr_of_mut!(VP8L_PAL) }
+}
+
+/// Value from a length or distance prefix code (RFC 9649, 3.6.2.2).
+fn vl_prefix(b: &mut VBit, code: usize) -> Option<usize> {
+    if code < 4 {
+        return Some(code + 1);
+    }
+    let extra = (code - 2) >> 1;
+    let off = (2 + (code & 1)) << extra;
+    let v = b.bits(extra as u32)? as usize;
+    Some(off + v + 1)
+}
+
+/// Distance code to pixel distance. Codes 1..120 address a fixed neighbourhood,
+/// larger codes are scan-order distances offset by 120.
+fn vl_distance(b: &mut VBit, w: usize, code: usize) -> Option<usize> {
+    let v = vl_prefix(b, code)?;
+    if v > 120 {
+        return Some(v - 120);
+    }
+    let k = v - 1;
+    if k >= 120 {
+        return None;
+    }
+    let d = VL_DXI[k] + VL_DYI[k] * w as i32;
+    if d < 1 {
+        Some(1)
+    } else {
+        Some(d as usize)
+    }
+}
+
+fn vl_cache_put(cache: &mut [u32], bits: u32, color: u32) {
+    if bits == 0 {
+        return;
+    }
+    let idx = (0x1e35a7bdu32.wrapping_mul(color) >> (32 - bits)) as usize;
+    if idx < cache.len() {
+        cache[idx] = color;
+    }
+}
+
+/// Read one prefix code (simple or normal code length code).
+fn vl_read_code(b: &mut VBit, alphabet: usize, h: &mut VHuff) -> bool {
+    wtrace!("[webp]   code alphabet={} pos={}", alphabet, b.pos);
+    let simple = match b.bit() {
+        Some(v) => v == 1,
+        None => return false,
+    };
+    if simple {
+        let nsym = match b.bits(1) {
+            Some(v) => v as usize + 1,
+            None => return false,
+        };
+        let first8 = match b.bits(1) {
+            Some(v) => v as u32,
+            None => return false,
+        };
+        let s0 = match b.bits(1 + 7 * first8) {
+            Some(v) => v as usize,
+            None => return false,
+        };
+        let mut counts = [0u8; VL_SYM_MAX];
+        if s0 >= alphabet || s0 >= VL_SYM_MAX {
+            return false;
+        }
+        counts[s0] = 1;
+        if nsym == 2 {
+            let s1 = match b.bits(8) {
+                Some(v) => v as usize,
+                None => return false,
+            };
+            if s1 >= alphabet || s1 >= VL_SYM_MAX || s1 == s0 {
+                return false;
+            }
+            counts[s1] = 1;
+        }
+        vh_build(&counts[..alphabet.min(VL_SYM_MAX)], h);
+        return h.ok;
+    }
+    let ncl = match b.bits(4) {
+        Some(v) => 4 + v as usize,
+        None => return false,
+    };
+    const CL_ORDER: [usize; 19] = [
+        17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+    ];
+    let mut cl = [0u8; 19];
+    let mut i = 0usize;
+    while i < ncl && i < 19 {
+        let v = match b.bits(3) {
+            Some(v) => v as u8,
+            None => return false,
+        };
+        cl[CL_ORDER[i]] = v;
+        i += 1;
+    }
+    wtrace!("[webp]   cl ncl={} lens={:?} pos={}", ncl, &cl[..], b.pos);
+    let mut clh = VHUFF_NEW;
+    vh_build(&cl, &mut clh);
+    if !clh.ok {
+        return false;
+    }
+    let max_symbol = if b.bit() == Some(0) {
+        alphabet
+    } else {
+        let nbits = match b.bits(3) {
+            Some(v) => 2 + 2 * v,
+            None => return false,
+        };
+        match b.bits(nbits) {
+            Some(v) => 2 + v as usize,
+            None => return false,
+        }
+    };
+    if max_symbol > alphabet || max_symbol > VL_SYM_MAX {
+        return false;
+    }
+    wtrace!("[webp]   max_symbol={} alphabet={} pos={}", max_symbol, alphabet, b.pos);
+    // `max_symbol` limits the number of code-length *symbols read* from the
+    // code-length code, not the number of lengths written into the table: a
+    // repeat code (16/17/18) counts as one symbol even though it emits
+    // several lengths. The reference decoder keeps reading until that budget
+    // is spent, so a repeat may carry the written index past `max_symbol`
+    // while the remaining budget still consumes bits. Treating `max_symbol`
+    // as the length count instead stops early and misaligns the next code.
+    let mut counts = [0u8; VL_SYM_MAX];
+    let mut prev = 8u8;
+    let total = alphabet.min(VL_SYM_MAX);
+    i = 0;
+    let mut nread = 0usize;
+    while i < total && nread < max_symbol {
+        nread += 1;
+        let sym = match vh_read(&clh, b) {
+            Some(v) => v,
+            None => return false,
+        };
+        let rep = if sym < 16 {
+            wtrace!("[webp] cl i={} sym={} pos={}", i, sym, b.pos);
+            if sym != 0 {
+                prev = sym as u8;
+            }
+            counts[i] = sym as u8;
+            1usize
+        } else if sym == 16 {
+            wtrace!("[webp] cl i={} sym=16 pos={}", i, b.pos);
+            match b.bits(2) {
+                Some(v) => 3 + v as usize,
+                None => return false,
+            }
+        } else if sym == 17 {
+            wtrace!("[webp] cl i={} sym=17 pos={}", i, b.pos);
+            match b.bits(3) {
+                Some(v) => 3 + v as usize,
+                None => return false,
+            }
+        } else {
+            wtrace!("[webp] cl i={} sym=18 pos={}", i, b.pos);
+            match b.bits(7) {
+                Some(v) => 11 + v as usize,
+                None => return false,
+            }
+        };
+        if sym < 16 {
+            i += rep;
+            continue;
+        }
+        // A repeat must fit inside the alphabet; an overshoot is a bitstream
+        // error in the reference decoder. A repeat of 16 before any explicit
+        // length repeats the initial code length 8.
+        if i + rep > total {
+            wtrace!("[webp] bad repeat i={} rep={} total={}", i, rep, total);
+            return false;
+        }
+        let val = if sym == 16 { prev } else { 0 };
+        let mut k = 0usize;
+        while k < rep {
+            counts[i + k] = val;
+            k += 1;
+        }
+        i += rep;
+    }
+    vh_build(&counts[..alphabet.min(VL_SYM_MAX)], h);
+    wtrace!("[webp]   built ok={} pos={}", h.ok, b.pos);
+    h.ok
+}
+
+/// Read the five prefix codes of one group.
+fn vl_read_group(b: &mut VBit, cache_bits: u32, g: &mut VGroup) -> bool {
+    wtrace!("[webp]   group start pos={} cache={}", b.pos, cache_bits);
+    let mut alph = 256 + 24;
+    if cache_bits > 0 {
+        alph += 1 << cache_bits;
+    }
+    if !vl_read_code(b, alph, &mut g.g) {
+        return false;
+    }
+    if !vl_read_code(b, 256, &mut g.r) {
+        return false;
+    }
+    if !vl_read_code(b, 256, &mut g.bl) {
+        return false;
+    }
+    if !vl_read_code(b, 256, &mut g.a) {
+        return false;
+    }
+    vl_read_code(b, 40, &mut g.d)
+}
+
+/// Decode entropy-coded pixels (one prefix code group, optional colour cache).
+fn vl_data(
+    b: &mut VBit,
+    w: usize,
+    h: usize,
+    out: &mut [u32],
+    groups: &[VGroup],
+    cache_bits: u32,
+    ent: Option<(&[u8], usize, u32)>,
+) -> bool {
+    let n = match w.checked_mul(h) {
+        Some(v) => v,
+        None => return false,
+    };
+    if out.len() < n {
+        return false;
+    }
+    let cache = vl_cache();
+    let csize = if cache_bits > 0 {
+        1usize << cache_bits
+    } else {
+        0
+    };
+    let mut i = 0usize;
+    wtrace!("[webp] data n={} x={} cache={} groups={}", n, w, cache_bits, groups.len());
+    while i < n {
+        if i % 256 == 0 { wtrace!("[webp]   at {} pos={}", i, b.pos); }
+        let mut gi = 0usize;
+        if let Some((em, mw, pb)) = ent {
+            let x = i % w;
+            let y = i / w;
+            let idx = (y >> pb) * mw + (x >> pb);
+            if idx >= em.len() {
+                return false;
+            }
+            gi = em[idx] as usize;
+            if gi >= groups.len() {
+                return false;
+            }
+        }
+        let g = &groups[gi];
+        let sym = match vh_read(&g.g, b) {
+            Some(v) => v as usize,
+            None => { wtrace!("[webp] data fail sym at i={} pos={}", i, b.pos); return false; }
+        };
+        if i < 12 { wtrace!("[webp] p{} sym={} pos={}", i, sym, b.pos); }
+        if sym < 256 {
+            let r = match vh_read(&g.r, b) {
+                Some(v) => v as u32,
+                None => return false,
+            };
+            let bl = match vh_read(&g.bl, b) {
+                Some(v) => v as u32,
+                None => return false,
+            };
+            let a = match vh_read(&g.a, b) {
+                Some(v) => v as u32,
+                None => return false,
+            };
+            let color = (a << 24) | (r << 16) | ((sym as u32) << 8) | bl;
+            out[i] = color;
+            vl_cache_put(cache, cache_bits, color);
+            i += 1;
+        } else if sym < 256 + 24 {
+            let len = match vl_prefix(b, sym - 256) {
+                Some(v) => v,
+                None => { wtrace!("[webp] data fail prefix at i={} sym={} pos={}", i, sym, b.pos); return false; }
+            };
+            let dsym = match vh_read(&g.d, b) {
+                Some(v) => v as usize,
+                None => return false,
+            };
+            let mut dist = match vl_distance(b, w, dsym) {
+                Some(v) => v,
+                None => { wtrace!("[webp] data fail distance dsym={} pos={}", dsym, b.pos); return false; }
+            };
+            if dist > i {
+                dist = i;
+            }
+            if i < 600 { wtrace!("[webp] len i={} len={} dsym={} dist={} pos={}", i, len, dsym, dist, b.pos); }
+            if dist == 0 || i + len > n {
+                wtrace!("[webp] data fail copy at i={} len={} dist={} n={}", i, len, dist, n);
+                return false;
+            }
+            let mut k = 0usize;
+            while k < len {
+                let c = out[i + k - dist];
+                out[i + k] = c;
+                vl_cache_put(cache, cache_bits, c);
+                k += 1;
+            }
+            i += len;
+        } else {
+            let ci = sym - 280;
+            if ci >= csize {
+                return false;
+            }
+            let c = cache[ci];
+            out[i] = c;
+            vl_cache_put(cache, cache_bits, c);
+            i += 1;
+        }
+    }
+    wtrace!("[webp] data done n={} pos={}", n, b.pos);
+    true
+}
+
+/// Decode a self-contained entropy-coded image (colour cache info, then data).
+fn vl_decode_plain(b: &mut VBit, w: usize, h: usize, out: &mut [u32]) -> bool {
+    let cache_bits = match b.bit() {
+        Some(0) => 0u32,
+        Some(_) => match b.bits(4) {
+            Some(v) if v >= 1 && v <= 11 => v,
+            _ => return false,
+        },
+        None => return false,
+    };
+    let mut g = VGROUP_NEW;
+    if !vl_read_group(b, cache_bits, &mut g) {
+        wtrace!("[webp] main group failed pos={}", b.pos);
+        return false;
+    }
+    wtrace!("[webp]   plain {}x{} group ok pos={}", w, h, b.pos);
+    let ok = vl_data(b, w, h, out, &[g], cache_bits, None);
+    ok
+}
+
+/// Channel helpers for the predictor transform.
+fn ch(p: u32, sh: u32) -> i32 {
+    ((p >> sh) & 0xff) as i32
+}
+
+fn pack_ch(a: i32, r: i32, g: i32, b: i32) -> u32 {
+    (((a & 0xff) as u32) << 24)
+        | (((r & 0xff) as u32) << 16)
+        | (((g & 0xff) as u32) << 8)
+        | ((b & 0xff) as u32)
+}
+
+fn vclamp(v: i32) -> i32 {
+    if v < 0 {
+        0
+    } else if v > 255 {
+        255
+    } else {
+        v
+    }
+}
+
+/// Per-channel average, truncating like the reference decoder.
+fn vavg(a: u32, b: u32) -> u32 {
+    pack_ch(
+        (ch(a, 24) + ch(b, 24)) >> 1,
+        (ch(a, 16) + ch(b, 16)) >> 1,
+        (ch(a, 8) + ch(b, 8)) >> 1,
+        (ch(a, 0) + ch(b, 0)) >> 1,
+    )
+}
+
+/// Per-channel prediction for one of the 14 modes.
+fn vpredict(mode: u8, l: u32, t: u32, tr: u32, tl: u32) -> u32 {
+    match mode {
+        0 => 0xff00_0000,
+        1 => l,
+        2 => t,
+        3 => tr,
+        4 => tl,
+        5 => vavg(vavg(l, tr), t),
+        6 => vavg(l, tl),
+        7 => vavg(l, t),
+        8 => vavg(tl, t),
+        9 => vavg(t, tr),
+        10 => vavg(vavg(l, tl), vavg(t, tr)),
+        11 => {
+            let pa = ch(l, 24) + ch(t, 24) - ch(tl, 24);
+            let pr = ch(l, 16) + ch(t, 16) - ch(tl, 16);
+            let pg = ch(l, 8) + ch(t, 8) - ch(tl, 8);
+            let pb = ch(l, 0) + ch(t, 0) - ch(tl, 0);
+            let pl = (pa - ch(l, 24)).abs()
+                + (pr - ch(l, 16)).abs()
+                + (pg - ch(l, 8)).abs()
+                + (pb - ch(l, 0)).abs();
+            let pt = (pa - ch(t, 24)).abs()
+                + (pr - ch(t, 16)).abs()
+                + (pg - ch(t, 8)).abs()
+                + (pb - ch(t, 0)).abs();
+            if pl < pt {
+                l
+            } else {
+                t
+            }
+        }
+        12 => pack_ch(
+            vclamp(ch(l, 24) + ch(t, 24) - ch(tl, 24)),
+            vclamp(ch(l, 16) + ch(t, 16) - ch(tl, 16)),
+            vclamp(ch(l, 8) + ch(t, 8) - ch(tl, 8)),
+            vclamp(ch(l, 0) + ch(t, 0) - ch(tl, 0)),
+        ),
+        _ => {
+            let a = vavg(l, t);
+            pack_ch(
+                vclamp(ch(a, 24) + (ch(a, 24) - ch(tl, 24)) / 2),
+                vclamp(ch(a, 16) + (ch(a, 16) - ch(tl, 16)) / 2),
+                vclamp(ch(a, 8) + (ch(a, 8) - ch(tl, 8)) / 2),
+                vclamp(ch(a, 0) + (ch(a, 0) - ch(tl, 0)) / 2),
+            )
+        }
+    }
+}
+
+/// Inverse predictor transform, in place.
+fn vl_inv_pred(px: &mut [u32], w: usize, h: usize, map: &[u8], mw: usize, bits: u32) {
+    if w == 0 || h == 0 || mw == 0 {
+        return;
+    }
+    let mut y = 0usize;
+    while y < h {
+        let by = y >> bits;
+        let mut x = 0usize;
+        while x < w {
+            let bi = by * mw + (x >> bits);
+            if bi >= map.len() {
+                return;
+            }
+            let mode = map[bi] % 14;
+            let i = y * w + x;
+            let mut pred;
+            if y == 0 {
+                if x == 0 {
+                    pred = 0xff00_0000;
+                } else {
+                    pred = px[i - 1];
+                }
+            } else if x == 0 {
+                pred = px[i - w];
+            } else {
+                let l = px[i - 1];
+                let t = px[i - w];
+                let tl = px[i - w - 1];
+                let tr = if x + 1 < w {
+                    px[i - w + 1]
+                } else {
+                    px[i - x]
+                };
+                pred = vpredict(mode, l, t, tr, tl);
+            }
+            if mode == 0 && y == 0 && x == 0 {
+                pred = 0xff00_0000;
+            }
+            let r = px[i];
+            px[i] = pack_ch(
+                ch(r, 24) + ch(pred, 24),
+                ch(r, 16) + ch(pred, 16),
+                ch(r, 8) + ch(pred, 8),
+                ch(r, 0) + ch(pred, 0),
+            );
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+/// Signed 8-bit multiply used by the colour transform, 3.5 fixed point.
+fn cdelta(t: u32, c: u32) -> i32 {
+    let t = (t & 0xff) as u8 as i8 as i32;
+    let c = (c & 0xff) as u8 as i8 as i32;
+    (t * c) >> 5
+}
+
+/// Inverse colour (cross-channel) transform, in place.
+fn vl_inv_cross(px: &mut [u32], w: usize, h: usize, map: &[u32], mw: usize, bits: u32) {
+    if w == 0 || h == 0 || mw == 0 {
+        return;
+    }
+    let mut y = 0usize;
+    while y < h {
+        let by = y >> bits;
+        let mut x = 0usize;
+        while x < w {
+            let bi = by * mw + (x >> bits);
+            if bi >= map.len() {
+                return;
+            }
+            let cte = map[bi];
+            let g2b = cte >> 8;
+            let r2b = cte >> 16;
+            let g2r = cte & 0xff;
+            let i = y * w + x;
+            let p = px[i];
+            let g = (p >> 8) & 0xff;
+            let mut r = ((p >> 16) & 0xff) as i32 + cdelta(g2r, g);
+            r &= 0xff;
+            let mut bl = (p & 0xff) as i32 + cdelta(g2b, g);
+            bl += cdelta(r2b, r as u32);
+            bl &= 0xff;
+            px[i] = (p & 0xff00_ff00) | ((r as u32) << 16) | (bl as u32);
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+/// Inverse "add green to red and blue" transform, in place.
+fn vl_inv_subgreen(px: &mut [u32], n: usize) {
+    let mut i = 0usize;
+    while i < n {
+        let p = px[i];
+        let g = (p >> 8) & 0xff;
+        let r = ((p >> 16) & 0xff).wrapping_add(g) & 0xff;
+        let bl = (p & 0xff).wrapping_add(g) & 0xff;
+        px[i] = (p & 0xff00_ff00) | (r << 16) | bl;
+        i += 1;
+    }
+}
+
+/// Inverse colour-index transform: expand packed palette indices in place.
+/// `in_w` is the subsampled width, `w` the original width, `bits` the bundling.
+fn vl_inv_pal(px: &mut [u32], w: usize, in_w: usize, h: usize, bits: u32, pal_n: usize) {
+    if bits == 0 {
+        let pal = vl_pal();
+        let n = in_w * h;
+        let mut i = 0usize;
+        while i < n {
+            let gi = ((px[i] >> 8) & 0xff) as usize;
+            px[i] = if gi < pal_n { pal[gi] } else { 0 };
+            i += 1;
+        }
+        return;
+    }
+    let per = 8u32 >> bits;
+    let mask = (1u32 << per) - 1;
+    let pal = vl_pal();
+    let n = in_w * h;
+    let mut i = n;
+    while i > 0 {
+        i -= 1;
+        let v = (px[i] >> 8) & 0xff;
+        let base = i << bits;
+        let mut k = 0u32;
+        while k < (1u32 << bits) {
+            let idx = ((v >> (k * per)) & mask) as usize;
+            let o = base + k as usize;
+            if o < w * h {
+                px[o] = if idx < pal_n { pal[idx] } else { 0 };
+            }
+            k += 1;
+        }
+    }
+}
+
+/// Pick the VP8L payload out of a RIFF container. Lossy VP8 and animations are
+/// rejected; unknown chunks are skipped.
+fn webp_payload(d: &[u8]) -> Option<&[u8]> {
+    if d.len() < 12 || &d[..4] != b"RIFF" || &d[8..12] != b"WEBP" {
+        return None;
+    }
+    let mut p = 12usize;
+    while p + 8 <= d.len() {
+        let four = &d[p..p + 4];
+        let size = le32(d, p + 4) as usize;
+        let start = p + 8;
+        let end = match start.checked_add(size) {
+            Some(v) => v,
+            None => return None,
+        };
+        if end > d.len() {
+            return None;
+        }
+        if four == b"VP8L" {
+            return Some(&d[start..end]);
+        }
+        if four == b"VP8 " || four == b"ANIM" || four == b"ANMF" {
+            return None;
+        }
+        p = end + (size & 1);
+    }
+    None
+}
+
+/// Decode a lossless WebP image.
+fn webp_decode(d: &[u8], store: &mut ImageStore) -> Option<u16> {
+    let payload = webp_payload(d)?;
+    let mut b = VBit::new(payload);
+    if b.bits(8)? != 0x2f {
+        return None;
+    }
+    let w = b.bits(14)? as usize + 1;
+    let h = b.bits(14)? as usize + 1;
+    let _alpha_used = b.bit()?;
+    if b.bits(3)? != 0 {
+        return None;
+    }
+    if !dims_ok(w, h) {
+        return None;
+    }
+    let mut trs = [VTR_NEW; 8];
+    let mut ntr = 0usize;
+    let mut cw = w;
+    let mut ch = h;
+    loop {
+        match b.bit()? {
+            0 => break,
+            _ => {}
+        }
+        if ntr >= trs.len() {
+            return None;
+        }
+        let kind = b.bits(2)? as u8;
+        wtrace!("[webp] tr kind={} pos={} cw={} ch={}", kind, b.pos, cw, ch);
+        let mut tr = VTR_NEW;
+        tr.kind = kind;
+        tr.cw = cw;
+        tr.ch = ch;
+        match kind {
+            0 | 1 => {
+                let bits = b.bits(3)? + 2;
+                let mw = (cw + (1 << bits) - 1) >> bits;
+                let mh = (ch + (1 << bits) - 1) >> bits;
+                if mw == 0 || mh == 0 || mw * mh > VP8L_MAP_MAX {
+                    return None;
+                }
+                let scr = vl_scratch();
+                if !vl_decode_plain(&mut b, mw, mh, &mut scr[..mw * mh]) {
+                    return None;
+                }
+                if kind == 0 {
+                wtrace!("[webp] tr{} map decoded mw={} mh={} pos={}", kind, mw, mh, b.pos);
+                    let pred = vl_pred();
+                    let mut k = 0usize;
+                    while k < mw * mh {
+                        pred[k] = ((scr[k] >> 8) & 0xff) as u8;
+                        k += 1;
+                    }
+                } else {
+                    let cross = vl_cross();
+                    let mut k = 0usize;
+                    while k < mw * mh {
+                        cross[k] = scr[k];
+                        k += 1;
+                    }
+                }
+                tr.bits = bits;
+            }
+            2 => {}
+            _ => {
+                let n = b.bits(8)? as usize + 1;
+                let scr = vl_scratch();
+                if !vl_decode_plain(&mut b, n, 1, &mut scr[..n]) {
+                    return None;
+                }
+                let pal = vl_pal();
+                let mut prev = 0u32;
+                let mut k = 0usize;
+                while k < n {
+                    let dv = scr[k];
+                    let a = ((prev >> 24) + (dv >> 24)) & 0xff;
+                    let r = (((prev >> 16) & 0xff) + ((dv >> 16) & 0xff)) & 0xff;
+                    let g = (((prev >> 8) & 0xff) + ((dv >> 8) & 0xff)) & 0xff;
+                    let bl = ((prev & 0xff) + (dv & 0xff)) & 0xff;
+                    prev = (a << 24) | (r << 16) | (g << 8) | bl;
+                    pal[k] = prev;
+                    k += 1;
+                }
+                let wbits = if n <= 2 {                wtrace!("[webp] palette n={} pos={}", n, b.pos);
+
+                    3
+                } else if n <= 4 {
+                    2
+                } else if n <= 16 {
+                    1
+                } else {
+                    0
+                };
+                tr.wbits = wbits;
+                cw = (cw + (1 << wbits) - 1) >> wbits;
+            }
+        }
+        tr.after = cw;
+        trs[ntr] = tr;
+        ntr += 1;
+    }
+    wtrace!("[webp] transforms done ntr={} pos={}", ntr, b.pos);
+    let cache_bits = match b.bit()? {
+        0 => 0u32,
+        _ => match b.bits(4)? {
+            v if v >= 1 && v <= 11 => v,
+            _ => return None,
+        },
+    };
+    wtrace!("[webp] hdr cache={} pos={}", cache_bits, b.pos);
+    let mut ngroups = 1usize;
+    let mut pb = 0u32;
+    let mut mw = 0usize;
+    let mut use_ent = false;
+    if b.bit()? == 1 {
+        pb = b.bits(3)? + 2;
+        mw = (cw + (1 << pb) - 1) >> pb;
+        let mh = (ch + (1 << pb) - 1) >> pb;
+        if mw == 0 || mh == 0 || mw * mh > VP8L_MAP_MAX {
+            return None;
+        }
+        wtrace!("[webp] ent pb={} mw={} mh={} pos={}", pb, mw, mh, b.pos);
+        let scr = vl_scratch();
+        if !vl_decode_plain(&mut b, mw, mh, &mut scr[..mw * mh]) {
+            return None;
+        }
+        let mut maxg = 0usize;
+        let mut k = 0usize;
+        while k < mw * mh {
+            let gi = ((scr[k] >> 8) & 0xffff) as usize;
+            if gi > maxg {
+                maxg = gi;
+            }
+            k += 1;
+        }
+        ngroups = maxg + 1;
+        wtrace!("[webp] entropy groups={} mw={} mh={} pos={}", ngroups, mw, mh, b.pos);
+        if ngroups > VP8L_GROUP_MAX {
+            return None;
+        }
+        let ent = vl_ent();
+        let mut k = 0usize;
+        while k < mw * mh {
+            ent[k] = ((scr[k] >> 8) & 0xffff) as u8;
+            k += 1;
+        }
+        use_ent = true;
+    }
+    wtrace!("[webp] after entropy pos={} ngroups={}", b.pos, ngroups);
+    let groups = vl_groups();
+    let mut gi = 0usize;
+    while gi < ngroups {
+        if !vl_read_group(&mut b, cache_bits, &mut groups[gi]) {
+            return None;
+        }
+        gi += 1;
+    }
+    let (id, off) = store.alloc(w as i32, h as i32)?;
+    let n = w * h;
+    let off = off as usize;
+    if off + n > store.px.len() {
+        return None;
+    }
+    let px = &mut store.px[off..off + n];
+    let cnt = cw * ch;
+    {
+        let mh = (ch + (1usize << pb) - 1) >> pb;
+        let ent_opt = if use_ent {
+            Some((&vl_ent()[..mw * mh], mw, pb))
+        } else {
+            None
+        };
+        let groups_slice = &vl_groups()[..ngroups];
+        if !vl_data(&mut b, cw, ch, &mut px[..cnt], groups_slice, cache_bits, ent_opt) {
+            return None;
+        }
+    }
+    let mut t = ntr;
+    while t > 0 {
+        t -= 1;
+        let tr = trs[t];
+        match tr.kind {
+            0 => {
+                let bits = tr.bits;
+                let mw = (tr.cw + (1 << bits) - 1) >> bits;
+                vl_inv_pred(px, tr.cw, tr.ch, &vl_pred()[..], mw, bits);
+            }
+            1 => {
+                let bits = tr.bits;
+                let mw = (tr.cw + (1 << bits) - 1) >> bits;
+                vl_inv_cross(px, tr.cw, tr.ch, &vl_cross()[..], mw, bits);
+            }
+            2 => vl_inv_subgreen(px, tr.cw * tr.ch),
+            _ => {
+                // Palette: `tr.cw` is the width before subsampling, `tr.after`
+                // the width after it.
+                vl_inv_pal(px, tr.cw, tr.after, tr.ch, tr.wbits, 256);
+            }
+        }
+    }
+    // The transforms work in the spec's ARGB word order (0xAARRGGBB), but the
+    // image store keeps pixels as 0xRRGGBBAA, so rotate every word left by 8
+    // bits (BBAA -> RGBA byte order).
+    let mut k = 0usize;
+    while k < n {
+        px[k] = px[k].rotate_left(8);
+        k += 1;
+    }
+    Some(id)
+}
+
+/// Distance code neighbourhood mapping from RFC 9649, Figure 20.
+const VL_DXI: [i32; 120] = [
+    0, 1, 1, -1, 0, 2, 1, -1, 2, -2, 2, -2,
+    0, 3, 1, -1, 3, -3, 2, -2, 3, -3, 0, 4,
+    1, -1, 4, -4, 3, -3, 2, -2, 4, -4, 0, 3,
+    -3, 4, -4, 5, 1, -1, 5, -5, 2, -2, 5, -5,
+    4, -4, 3, -3, 5, -5, 0, 6, 1, -1, 6, -6,
+    2, -2, 6, -6, 4, -4, 5, -5, 3, -3, 6, -6,
+    0, 7, 1, -1, 5, -5, 7, -7, 4, -4, 6, -6,
+    2, -2, 7, -7, 3, -3, 7, -7, 5, -5, 6, -6,
+    8, 4, -4, 7, -7, 8, 8, 6, -6, 8, 5, -5,
+    7, -7, 8, 6, -6, 7, -7, 8, 7, -7, 8, 8,
+];
+const VL_DYI: [i32; 120] = [
+    1, 0, 1, 1, 2, 0, 2, 2, 1, 1, 2, 2,
+    3, 0, 3, 3, 1, 1, 3, 3, 2, 2, 4, 0,
+    4, 4, 1, 1, 3, 3, 4, 4, 2, 2, 5, 4,
+    4, 3, 3, 0, 5, 5, 1, 1, 5, 5, 2, 2,
+    4, 4, 5, 5, 3, 3, 6, 0, 6, 6, 1, 1,
+    6, 6, 2, 2, 5, 5, 4, 4, 6, 6, 3, 3,
+    7, 0, 7, 7, 5, 5, 1, 1, 6, 6, 4, 4,
+    7, 7, 2, 2, 7, 7, 3, 3, 6, 6, 5, 5,
+    0, 7, 7, 4, 4, 1, 2, 6, 6, 3, 7, 7,
+    5, 5, 4, 7, 7, 6, 6, 5, 7, 7, 6, 7,
+];
+
 
 // ---------------------------------------------------------------------------
 // CSS gradient value parsing.

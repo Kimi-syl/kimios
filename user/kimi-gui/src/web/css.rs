@@ -606,6 +606,87 @@ fn push_grid_text(bytes: &[u8]) -> Option<Str> {
     })
 }
 
+/// Decode a CSS string body into the generated-text pool. Handles `\XXXXXX`
+/// code-point escapes, escaped newlines and escaped literals, and maps every
+/// code point through `html::push_cp` so generated content uses the same
+/// font-aware encoding as HTML entities (no silent `?` for CJK text).
+fn push_content_text(src: &[u8]) -> Option<Str> {
+    let mut buf = [0u8; 256];
+    let mut o = 0usize;
+    let mut i = 0usize;
+    while i < src.len() {
+        let b = src[i];
+        if b != b'\\' {
+            let adv = utf8_seq_len(b);
+            let end = (i + adv).min(src.len());
+            if o + (end - i) > buf.len() {
+                return None;
+            }
+            buf[o..o + (end - i)].copy_from_slice(&src[i..end]);
+            o += end - i;
+            i = end;
+            continue;
+        }
+        i += 1;
+        if i >= src.len() {
+            break;
+        }
+        let c = src[i];
+        if c == b'\n' || c == b'\r' {
+            // Escaped newline: the line break is removed.
+            i += 1;
+            continue;
+        }
+        if c.is_ascii_hexdigit() {
+            let mut cp: u32 = 0;
+            let mut n = 0usize;
+            while i < src.len() && n < 6 && src[i].is_ascii_hexdigit() {
+                cp = cp.saturating_mul(16).saturating_add(hex_nibble(src[i]));
+                i += 1;
+                n += 1;
+            }
+            if i < src.len() && is_space_byte(src[i]) {
+                i += 1;
+            }
+            let mut tmp = [0u8; 8];
+            let m = crate::web::html::push_cp(cp, &mut tmp);
+            if o + m > buf.len() {
+                return None;
+            }
+            buf[o..o + m].copy_from_slice(&tmp[..m]);
+            o += m;
+            continue;
+        }
+        if o >= buf.len() {
+            return None;
+        }
+        buf[o] = c;
+        o += 1;
+        i += 1;
+    }
+    push_grid_text(&buf[..o])
+}
+
+fn utf8_seq_len(b: u8) -> usize {
+    if b < 0xc0 {
+        1
+    } else if b < 0xe0 {
+        2
+    } else if b < 0xf0 {
+        3
+    } else {
+        4
+    }
+}
+
+fn hex_nibble(b: u8) -> u32 {
+    match b {
+        b'0'..=b'9' => (b - b'0') as u32,
+        b'a'..=b'f' => (b - b'a') as u32 + 10,
+        _ => (b - b'A') as u32 + 10,
+    }
+}
+
 /// Bytes of a `Style::grid_cols` value: arena text or the compute-time pool.
 pub fn grid_text<'a>(dom: &'a Dom, s: Str) -> &'a [u8] {
     if s.off >= GRID_TEXT_MAGIC && s.len > 0 {
@@ -700,7 +781,68 @@ fn bg_spec_set(dom: Option<&Dom>, cur: Str, slot: usize, part: &[u8]) -> Option<
         }
         j += 1;
     }
-    push_grid_text(&buf[..o])
+    push_grid_text_dedup(&buf[..o])
+}
+
+/// Like [`push_grid_text`] but reuses an identical copy that is already in the
+/// pool. The cascade rebuilds the same `<size>;<position>;<repeat>` string for
+/// every element sharing a rule, so without deduplication a page with many
+/// background boxes would fill the fixed pool and silently lose the values of
+/// the later ones.
+fn push_grid_text_dedup(bytes: &[u8]) -> Option<Str> {
+    let len = bytes.len();
+    if len == 0 {
+        return None;
+    }
+    let n = unsafe { GRID_TEXT_N };
+    let mut start = 0usize;
+    while start.saturating_add(len) <= n {
+        let mut k = 0usize;
+        let mut same = true;
+        while k < len {
+            let b = unsafe { GRID_TEXT[start + k] };
+            if b != bytes[k] {
+                same = false;
+                break;
+            }
+            k += 1;
+        }
+        if same {
+            return Some(Str {
+                off: GRID_TEXT_MAGIC + start as u32,
+                len: len as u32,
+            });
+        }
+        start += 1;
+    }
+    push_grid_text(bytes)
+}
+
+/// `true` when a `bg_spec` value carries no part at all (`""` or only `;`
+/// separators), which is the same as "nothing declared".
+fn bg_spec_all_empty(dom: Option<&Dom>, s: Str) -> bool {
+    let b = bg_text(dom, s);
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] != b';' {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Clear one part of `bg_spec` (slot 0 size, 1 position, 2 repeat) while
+/// keeping the others: `background-size: initial` must not wipe an explicit
+/// position that a different rule declared.
+fn bg_spec_clear(dom: Option<&Dom>, cur: Str, slot: usize) -> Str {
+    if cur.is_empty() {
+        return Str::EMPTY;
+    }
+    match bg_spec_set(dom, cur, slot, &[]) {
+        Some(j) if !bg_spec_all_empty(dom, j) => j,
+        _ => Str::EMPTY,
+    }
 }
 
 /// Extract the URL from a `url(...)` function at `at` (index of `u`), returning
@@ -949,6 +1091,24 @@ const HIDE_BASE: i16 = 1000;
 /// `list-style-position` verdict (kind 0 = outside, 1 = inside). Kept far from
 /// [`HIDE_BASE`] so the two decoders cannot overlap.
 const LISTPOS_BASE: i16 = 2000;
+
+/// Carrier bases for cascade channels that have no `Prop` slot yet must
+/// survive into rule declarations (inline styles go through the cascade
+/// directly and never need them): `pointer-events`, `cursor`,
+/// `border-collapse` and length `vertical-align` values.
+const POINTER_BASE: i16 = 3200;
+const CURSOR_BASE: i16 = 3300;
+const COLLAPSE_BASE: i16 = 3400;
+/// `vertical-align` baseline shifts keep their original [`Val`] shape. Each
+/// shape gets a base plus an offset so signed values stay positive.
+const VALIGN_EM_BASE: i16 = 3500;
+const VALIGN_EM_OFF: i16 = 512;
+const VALIGN_PX_BASE: i16 = 4600;
+const VALIGN_PX_OFF: i16 = 2048;
+const VALIGN_PCT_BASE: i16 = 8700;
+const VALIGN_PCT_OFF: i16 = 1000;
+const VALIGN_REM_BASE: i16 = 10800;
+const VALIGN_REM_OFF: i16 = 512;
 
 /// Hide verdicts.
 const HIDE_OFF: u8 = 0;
@@ -1255,7 +1415,10 @@ pub fn default_style(tag: Tag, parent: Style) -> Style {
     let mut s = Style::EMPTY;
     s.display = tag.default_display();
     s.font_size = parent.font_size.max(1);
-    s.color = if parent.color == 0 {
+    // `color_auto` — not the value — says whether a colour was ever chosen:
+    // a declared `#000` is 0 just like the empty style, and comparing the
+    // value would silently replace inherited black with the light default.
+    s.color = if parent.color_auto {
         0x00e8_e8ec
     } else {
         parent.color
@@ -1278,9 +1441,11 @@ pub fn default_style(tag: Tag, parent: Style) -> Style {
     s.border = Edges::ZERO;
     s.link = NIL;
     match tag {
-        Tag::Document | Tag::Html => {}
+        Tag::Document | Tag::Html => {
+            s.color = 0x0000_0000;
+        }
         Tag::Body => {
-            s.color = 0x00e8_e8ec;
+            s.color = 0x0000_0000;
         }
         Tag::H1 => {
             s.font_size = 24;
@@ -1403,8 +1568,30 @@ pub fn default_style(tag: Tag, parent: Style) -> Style {
                 l: 0,
             };
         }
+        Tag::Details => {
+            // Disclosure container. Layout collapses everything after the
+            // first <summary> unless Node.open is set, and paints the
+            // chevron itself.
+            s.display = Display::Block;
+            s.margin = Edges {
+                t: 8,
+                r: 0,
+                b: 8,
+                l: 0,
+            };
+        }
+        Tag::Summary => {
+            // Always-visible summary line of a <details>.
+            s.display = Display::Block;
+            s.bold = true;
+        }
         Tag::A => {
-            s.color = 0x006c_9cd8;
+            // UA link colours (a:link). Visited links use the same colour
+            // until a history check exists; `LINK_VISITED_COLOR` is ready
+            // for it. `color_auto` is cleared so the adaptive text fallback
+            // does not turn links black on light pages.
+            s.color = LINK_COLOR;
+            s.color_auto = false;
             s.underline = true;
         }
         Tag::Strong | Tag::B => s.bold = true,
@@ -1856,6 +2043,48 @@ pub fn compute_ctx(dom: &Dom, sheet: &Sheet, styles: &mut Styles, vw: i32, vh: i
                                     d += 1;
                                     continue;
                                 }
+                                if let Some(v) = valign_decl(code) {
+                                    casc.offer_valign(
+                                        v,
+                                        rule.sel.specificity,
+                                        rule.order,
+                                        decl.important,
+                                    );
+                                    d += 1;
+                                    continue;
+                                }
+                                if code >= COLLAPSE_BASE {
+                                    casc.offer_collapse(
+                                        (code - COLLAPSE_BASE) as u8,
+                                        rule.sel.specificity,
+                                        rule.order,
+                                        decl.important,
+                                    );
+                                    d += 1;
+                                    continue;
+                                }
+                                if code >= CURSOR_BASE {
+                                    casc.offer_key(
+                                        0,
+                                        (code - CURSOR_BASE) as u8,
+                                        rule.sel.specificity,
+                                        rule.order,
+                                        decl.important,
+                                    );
+                                    d += 1;
+                                    continue;
+                                }
+                                if code >= POINTER_BASE {
+                                    casc.offer_key(
+                                        1,
+                                        (code - POINTER_BASE) as u8,
+                                        rule.sel.specificity,
+                                        rule.order,
+                                        decl.important,
+                                    );
+                                    d += 1;
+                                    continue;
+                                }
                                 if code >= LISTPOS_BASE {
                                     casc.offer_key(
                                         2,
@@ -1999,7 +2228,156 @@ pub fn compute_ctx(dom: &Dom, sheet: &Sheet, styles: &mut Styles, vw: i32, vh: i
         styles.set(id, s);
         i += 1;
     }
+    pick_default_canvas(dom, styles);
     adaptive_text(dom, styles);
+}
+
+// ---------------------------------------------------------------------------
+// TEMP PROBE (host harness only, removed before hand-off)
+//
+// The host harness renders the page through `kimi_test_render_page`, which
+// leaves the engine holding the loaded document. These exports read the
+// cascade result back so a property can be asserted without a screenshot.
+// ---------------------------------------------------------------------------
+
+/// Number of nodes in the page the engine currently holds.
+#[no_mangle]
+pub extern "C" fn kimi_test_node_count() -> u32 {
+    crate::web::engine::engine().dom.count as u32
+}
+
+/// `Tag` discriminant of node `idx` (`0xffff_ffff` when out of range).
+#[no_mangle]
+pub extern "C" fn kimi_test_node_tag(idx: u32) -> u32 {
+    let e = crate::web::engine::engine();
+    if (idx as usize) < e.dom.count {
+        e.dom.node(idx as u16).tag as u32
+    } else {
+        0xffff_ffff
+    }
+}
+
+/// Copy the lowercase tag name of node `idx` into `out`; returns the byte
+/// count (0 when the node is a text run or out of range).
+#[no_mangle]
+pub extern "C" fn kimi_test_node_tag_name(idx: u32, out: *mut u8, cap: u32) -> u32 {
+    let e = crate::web::engine::engine();
+    if out.is_null() || (idx as usize) >= e.dom.count {
+        return 0;
+    }
+    let node = e.dom.node(idx as u16);
+    if node.is_text {
+        return 0;
+    }
+    let Some(name) = node.tag.name() else {
+        return 0;
+    };
+    let b = name.as_bytes();
+    let n = if b.len() < cap as usize {
+        b.len()
+    } else {
+        cap as usize
+    };
+    unsafe {
+        core::ptr::copy_nonoverlapping(b.as_ptr(), out, n);
+    }
+    n as u32
+}
+
+/// One computed style field of node `idx` (`0x7fff_ffff` when out of range):
+/// 0..3 = `padding_pct[t/r/b/l]`, 4 = display, 5 = list, 6 = border_spacing,
+/// 7 = 1 when the border-collapse bit is set, 8 = background colour,
+/// 9 = background alpha, 10 = text colour, 11 = font size, 12 = `Node.open`.
+#[no_mangle]
+pub extern "C" fn kimi_test_style_word(idx: u32, field: u32) -> i32 {
+    let e = crate::web::engine::engine();
+    if (idx as usize) >= e.dom.count {
+        return 0x7fff_ffff;
+    }
+    let s = e.styles.get(idx as u16);
+    match field {
+        0 => s.padding_pct[0] as i32,
+        1 => s.padding_pct[1] as i32,
+        2 => s.padding_pct[2] as i32,
+        3 => s.padding_pct[3] as i32,
+        4 => s.display as i32,
+        5 => s.list as i32,
+        6 => s.border_spacing as i32,
+        7 => i32::from((s.inset_pct & BORDER_COLLAPSE_BIT) != 0),
+        8 => s.bg as i32,
+        9 => s.bg_alpha as i32,
+        10 => s.color as i32,
+        11 => s.font_size as i32,
+        12 => i32::from(e.dom.node(idx as u16).open),
+        _ => 0x7fff_ffff,
+    }
+}
+
+/// Copy the text bytes of node `idx` into `out`; returns the byte count.
+#[no_mangle]
+pub extern "C" fn kimi_test_node_text(idx: u32, out: *mut u8, cap: u32) -> u32 {
+    if out.is_null() {
+        return 0;
+    }
+    let e = crate::web::engine::engine();
+    if (idx as usize) >= e.dom.count {
+        return 0;
+    }
+    let b = e.dom.bytes(e.dom.node(idx as u16).text);
+    let n = b.len().min(cap as usize);
+    let mut k = 0usize;
+    while k < n {
+        unsafe {
+            *out.add(k) = b[k];
+        }
+        k += 1;
+    }
+    n as u32
+}
+
+/// Copy the `bg_spec` bytes of node `idx` into `out`; returns the byte count
+/// (0 when empty, out of range or `cap` too small).
+#[no_mangle]
+pub extern "C" fn kimi_test_bg_spec(idx: u32, out: *mut u8, cap: u32) -> u32 {
+    if out.is_null() {
+        return 0;
+    }
+    let e = crate::web::engine::engine();
+    if (idx as usize) >= e.dom.count {
+        return 0;
+    }
+    let b = grid_text(&e.dom, e.styles.get(idx as u16).bg_spec);
+    let n = b.len().min(cap as usize);
+    let mut k = 0usize;
+    while k < n {
+        unsafe {
+            *out.add(k) = b[k];
+        }
+        k += 1;
+    }
+    n as u32
+}
+
+/// Copy the `bg_img` bytes of node `idx` into `out`; returns the byte count.
+#[no_mangle]
+pub extern "C" fn kimi_test_bg_img(idx: u32, out: *mut u8, cap: u32) -> u32 {
+    if out.is_null() {
+        return 0;
+    }
+    let e = crate::web::engine::engine();
+    if (idx as usize) >= e.dom.count {
+        return 0;
+    }
+    let b = grid_text(&e.dom, e.styles.get(idx as u16).bg_img);
+    let n = b.len().min(cap as usize);
+    let mut k = 0usize;
+    while k < n {
+        unsafe {
+            *out.add(k) = b[k];
+        }
+        k += 1;
+    }
+    n as u32
 }
 
 impl Styles {
@@ -2037,9 +2415,21 @@ fn inline_hide(dom: &Dom, id: u16, node: &Node) -> u8 {
     INLINE_VISIBLE
 }
 
-/// Default page canvas when nothing opaque covers it: the engine's dark
-/// surface (`engine.rs` fills the page with this colour).
-pub const PAGE_BG: u32 = 0x0010_1114;
+/// Default page canvas when nothing opaque covers it: white, like a browser's
+/// initial canvas (`engine.rs` fills the page with this colour).
+pub const PAGE_BG: u32 = 0x00ff_ffff;
+
+/// Dark canvas kept for pages that declare a light text colour but no
+/// background of their own (see [`pick_default_canvas`]).
+pub const PAGE_BG_DARK: u32 = 0x0010_1114;
+
+/// UA link colour (`a:link`). Real browsers no longer distinguish visited
+/// links by colour here; the constant still exists so a future history check
+/// can pass [`LINK_VISITED_COLOR`] instead.
+pub const LINK_COLOR: u32 = 0x0000_00ee;
+
+/// UA visited-link colour (`a:visited`).
+pub const LINK_VISITED_COLOR: u32 = 0x0055_1a8b;
 
 /// Relative luminance, 0..255.
 fn luminance(c: u32) -> i32 {
@@ -2047,6 +2437,37 @@ fn luminance(c: u32) -> i32 {
     let g = ((c >> 8) & 0xff) as i32;
     let b = (c & 0xff) as i32;
     (299 * r + 587 * g + 114 * b) / 1000
+}
+
+/// Pick the page canvas when neither `<body>` nor `<html>` paints one.
+///
+/// The canvas is white (a browser's initial canvas), EXCEPT when the page
+/// declares its default text colour light, which only makes sense against a
+/// dark canvas of its own: `<body style="background:#111; color:#eee">` paints
+/// the background itself, but `<body style="color:#eee">` does not. Only the
+/// body/html text colour decides; text colours set on descendants are not
+/// evidence of a dark page, and text whose colour nobody set is settled by
+/// [`adaptive_text`] against the final canvas, so neither branch can produce
+/// white-on-white.
+fn pick_default_canvas(dom: &Dom, styles: &mut Styles) {
+    let mut id = dom.find(dom.root, Tag::Body);
+    if id == NIL {
+        id = dom.find(dom.root, Tag::Html);
+    }
+    if id == NIL {
+        return;
+    }
+    let mut body = styles.get(id);
+    // Explicit page background: the engine paints it, nothing to decide.
+    if body.bg_alpha == 255 {
+        return;
+    }
+    if body.color_auto || luminance(body.color) < 170 {
+        return;
+    }
+    body.bg = PAGE_BG_DARK;
+    body.bg_alpha = 255;
+    styles.set(id, body);
 }
 
 /// Give text whose colour nobody set a readable colour for the background it
@@ -2526,7 +2947,7 @@ const ALL_PROPS: [Prop; 71] = [
 
 // Order in which winning declarations are applied. Flex factors and generated
 // content apply last; `content` only ever fires for `::before`/`::after` rules.
-const APPLY_ORDER: [Prop; 64] = [
+const APPLY_ORDER: [Prop; 67] = [
     Prop::Display,
     // `flex-direction` and `justify-content` apply after `display` so a
     // `display: flex; flex-direction: column` pair ends with `flex = 2`.
@@ -2580,6 +3001,13 @@ const APPLY_ORDER: [Prop; 64] = [
     Prop::OverflowY,
     Prop::FlexWrap,
     Prop::Order,
+    // Tiling sub-values build `Style::bg_spec` one part at a time, so they
+    // must be applied at all (and after the image itself, which must not
+    // touch the spec). Order inside the group only matters when one part is
+    // cleared: the later parts preserve earlier ones.
+    Prop::BgSize,
+    Prop::BgPos,
+    Prop::BgRepeat,
     // Box model, floats and line breaking: harmless at the end of the list.
     Prop::GridCols,
     Prop::BoxSizing,
@@ -2732,10 +3160,10 @@ fn apply_val(dom: Option<&Dom>, s: &mut Style, prop: Prop, val: Val, base_fs: i1
         Prop::MarginRight => margin_right(s, val, fs, vw, vh),
         Prop::MarginBottom => s.margin.b = edge_px(val, -2048, fs, vw, vh),
         Prop::MarginLeft => margin_left(s, val, fs, vw, vh),
-        Prop::PaddingTop => s.padding.t = pad_px(val, fs, vw, vh),
-        Prop::PaddingRight => s.padding.r = pad_px(val, fs, vw, vh),
-        Prop::PaddingBottom => s.padding.b = pad_px(val, fs, vw, vh),
-        Prop::PaddingLeft => s.padding.l = pad_px(val, fs, vw, vh),
+        Prop::PaddingTop => padding_side(s, 0, val, fs, vw, vh),
+        Prop::PaddingRight => padding_side(s, 1, val, fs, vw, vh),
+        Prop::PaddingBottom => padding_side(s, 2, val, fs, vw, vh),
+        Prop::PaddingLeft => padding_side(s, 3, val, fs, vw, vh),
         Prop::Border => match val {
             Val::Px(v) => s.border = Edges::all(clamp_border(v as i32)),
             Val::None => s.border = Edges::ZERO,
@@ -2821,10 +3249,17 @@ fn apply_val(dom: Option<&Dom>, s: &mut Style, prop: Prop, val: Val, base_fs: i1
             _ => {}
         },
         Prop::ListStyle => match val {
+            // 0 none, 1 disc, 2 decimal, 3 circle, 4 square, 5 lower-roman,
+            // 6 upper-roman, 7 lower-alpha, 8 upper-alpha.
+            Val::Px(code) => s.list = code.clamp(0, 8) as u8,
             Val::Kw(k) => {
                 if k == KW_DECIMAL {
                     s.list = 2;
-                } else if k == KW_DISC || k == KW_CIRCLE || k == KW_SQUARE {
+                } else if k == KW_CIRCLE {
+                    s.list = 3;
+                } else if k == KW_SQUARE {
+                    s.list = 4;
+                } else if k == KW_DISC {
                     s.list = 1;
                 } else if k == KW_NONE || k == KW_INITIAL {
                     s.list = 0;
@@ -3027,7 +3462,7 @@ fn apply_val(dom: Option<&Dom>, s: &mut Style, prop: Prop, val: Val, base_fs: i1
         // parse whichever parts the sheet declared.
         Prop::BgSize => {
             if let Val::None = val {
-                s.bg_spec = Str::EMPTY;
+                s.bg_spec = bg_spec_clear(dom, s.bg_spec, 0);
             } else if let Some(idx) = neg_index(val) {
                 if let Some(t) = grid_str_at(idx) {
                     if let Some(j) = bg_spec_set(dom, s.bg_spec, 0, bg_text(dom, t)) {
@@ -3038,7 +3473,7 @@ fn apply_val(dom: Option<&Dom>, s: &mut Style, prop: Prop, val: Val, base_fs: i1
         }
         Prop::BgPos => {
             if let Val::None = val {
-                s.bg_spec = Str::EMPTY;
+                s.bg_spec = bg_spec_clear(dom, s.bg_spec, 1);
             } else if let Some(idx) = neg_index(val) {
                 if let Some(t) = grid_str_at(idx) {
                     if let Some(j) = bg_spec_set(dom, s.bg_spec, 1, bg_text(dom, t)) {
@@ -3049,7 +3484,7 @@ fn apply_val(dom: Option<&Dom>, s: &mut Style, prop: Prop, val: Val, base_fs: i1
         }
         Prop::BgRepeat => {
             if let Val::None = val {
-                s.bg_spec = Str::EMPTY;
+                s.bg_spec = bg_spec_clear(dom, s.bg_spec, 2);
             } else if let Some(idx) = neg_index(val) {
                 if let Some(t) = grid_str_at(idx) {
                     if let Some(j) = bg_spec_set(dom, s.bg_spec, 2, bg_text(dom, t)) {
@@ -3262,6 +3697,61 @@ fn pad_px(val: Val, fs: i16, vw: i32, vh: i32) -> i16 {
     }
 }
 
+/// Percentage padding, in hundredths of a percent, encoded as a negative
+/// `Val::Px` (`56.25%` -> `-5626`). Layout is the only place that knows the
+/// containing block width, so the cascade must not resolve it; positive px
+/// stays untouched and `padding_side` routes the two apart.
+const PAD_PCT_MAX: i32 = 30_000;
+
+fn pad_len(tok: &[u8]) -> Option<Val> {
+    let t = trim_bytes(tok);
+    if t.is_empty() {
+        return None;
+    }
+    if t[t.len() - 1] == b'%' {
+        let (bp, used) = parse_num(&t[..t.len() - 1])?;
+        if used != t.len() - 1 || bp < 0 {
+            return None;
+        }
+        return Some(Val::Px(-((bp.min(PAD_PCT_MAX)) as i16) - 1));
+    }
+    match parse_len(t) {
+        // Padding cannot be negative; clamp instead of treating `-5px` as a
+        // percentage sentinel.
+        Some(Val::Px(v)) if v < 0 => Some(Val::Px(0)),
+        other => other,
+    }
+}
+
+/// Apply one padding side: percentages fill `Style.padding_pct` and leave the
+/// px edge at 0, px lengths fill the edge and clear the percentage slot.
+fn padding_side(s: &mut Style, side: usize, val: Val, fs: i16, vw: i32, vh: i32) {
+    if side >= 4 {
+        return;
+    }
+    if let Val::Px(v) = val {
+        if v <= -1 {
+            let bp = (-(v as i32) - 1).clamp(0, PAD_PCT_MAX);
+            s.padding_pct[side] = bp as i16;
+            match side {
+                0 => s.padding.t = 0,
+                1 => s.padding.r = 0,
+                2 => s.padding.b = 0,
+                _ => s.padding.l = 0,
+            }
+            return;
+        }
+    }
+    s.padding_pct[side] = 0;
+    let px = pad_px(val, fs, vw, vh);
+    match side {
+        0 => s.padding.t = px,
+        1 => s.padding.r = px,
+        2 => s.padding.b = px,
+        _ => s.padding.l = px,
+    }
+}
+
 fn kw_border(k: u8) -> i16 {
     match k {
         KW_THIN => 1,
@@ -3303,7 +3793,7 @@ fn clamp_border(v: i32) -> i16 {
 
 fn base_style() -> Style {
     let mut s = Style::EMPTY;
-    s.color = 0x00e8_e8ec;
+    s.color = 0x0000_0000;
     s.font_size = 16;
     s.display = Display::None;
     s
@@ -4804,6 +5294,39 @@ fn parse_decls(
                     };
                     n += 1;
                 }
+                // Same treatment for the channels without a `Prop` slot.
+                if tmp.pointer.set && n < MAX_DECLS {
+                    decls[n] = Decl {
+                        prop: Prop::Unknown,
+                        val: Val::Px(POINTER_BASE + tmp.pointer.kind as i16),
+                        important,
+                    };
+                    n += 1;
+                }
+                if tmp.cursor.set && n < MAX_DECLS {
+                    decls[n] = Decl {
+                        prop: Prop::Unknown,
+                        val: Val::Px(CURSOR_BASE + tmp.cursor.kind as i16),
+                        important,
+                    };
+                    n += 1;
+                }
+                if tmp.collapse.set && n < MAX_DECLS {
+                    decls[n] = Decl {
+                        prop: Prop::Unknown,
+                        val: Val::Px(COLLAPSE_BASE + tmp.collapse.kind as i16),
+                        important,
+                    };
+                    n += 1;
+                }
+                if tmp.valign.set && n < MAX_DECLS {
+                    decls[n] = Decl {
+                        prop: Prop::Unknown,
+                        val: Val::Px(valign_carrier(tmp.valign.val)),
+                        important,
+                    };
+                    n += 1;
+                }
             }
         }
         i = j;
@@ -5207,6 +5730,39 @@ fn hide_decl(val: Val) -> Option<(usize, u8)> {
         return None;
     }
     Some(((rel / 4) as usize, (rel % 4) as u8))
+}
+
+/// Encode a `vertical-align` baseline shift as a rule declaration value.
+/// `Em` is the common shape (`sub`/`super`); px, percent and rem keep their
+/// own base so [`valign_decl`] can rebuild the exact [`Val`].
+fn valign_carrier(v: Val) -> i16 {
+    match v {
+        Val::Em(e) => VALIGN_EM_BASE + VALIGN_EM_OFF + e.clamp(-VALIGN_EM_OFF, VALIGN_EM_OFF - 1),
+        Val::Px(px) => {
+            VALIGN_PX_BASE + VALIGN_PX_OFF + px.clamp(-VALIGN_PX_OFF, VALIGN_PX_OFF - 1)
+        }
+        Val::Pct(p) => {
+            VALIGN_PCT_BASE + VALIGN_PCT_OFF + p.clamp(-VALIGN_PCT_OFF, VALIGN_PCT_OFF - 1)
+        }
+        Val::Rem(r) => VALIGN_REM_BASE + VALIGN_REM_OFF + r.clamp(-VALIGN_REM_OFF, VALIGN_REM_OFF - 1),
+        _ => VALIGN_EM_BASE + VALIGN_EM_OFF,
+    }
+}
+
+/// Rebuild the original `Val` from [`valign_carrier`], or `None` when the code
+/// is not a baseline-shift carrier.
+fn valign_decl(code: i16) -> Option<Val> {
+    if code >= VALIGN_REM_BASE {
+        Some(Val::Rem(code - VALIGN_REM_BASE - VALIGN_REM_OFF))
+    } else if code >= VALIGN_PCT_BASE {
+        Some(Val::Pct(code - VALIGN_PCT_BASE - VALIGN_PCT_OFF))
+    } else if code >= VALIGN_PX_BASE {
+        Some(Val::Px(code - VALIGN_PX_BASE - VALIGN_PX_OFF))
+    } else if code >= VALIGN_EM_BASE {
+        Some(Val::Em(code - VALIGN_EM_BASE - VALIGN_EM_OFF))
+    } else {
+        None
+    }
 }
 
 /// Does the winning kind of `ch` hide this node?
@@ -5814,33 +6370,9 @@ fn parse_declaration(
             }
         }
         Prop::BgColor => {
-            // `background` shorthand: a url() source also fills `bg_img`, the
-            // first recognisable colour wins, gradients are ignored.
-            if let Some(at) = find_url(value, 0) {
-                if let Some((a, b, _)) = url_inner(value, at) {
-                    offer_image(c, Prop::BgImage, &value[a..b], vbase, a, spec, order);
-                }
-            }
-            let mut i = 0usize;
-            while let Some((s, e, next)) = next_token(value, i) {
-                i = next;
-                let tok = &value[s..e];
-                if tok.eq_ignore_ascii_case(b"transparent") {
-                    c.offer(Prop::BgColor, Val::Kw(KW_TRANSPARENT), spec, order);
-                    return;
-                }
-                if tok.eq_ignore_ascii_case(b"none") {
-                    c.offer(Prop::BgColor, Val::Kw(KW_NONE), spec, order);
-                    return;
-                }
-                if starts_ci(tok, b"url(") || starts_ci(tok, b"linear-gradient(") {
-                    continue;
-                }
-                if let Some(col) = parse_color_bytes(tok) {
-                    c.offer(Prop::BgColor, Val::Color(col), spec, order);
-                    return;
-                }
-            }
+            // `background` shorthand: full grammar (colour, image, position,
+            // `/<size>`, repeat, attachment ignored, comma-separated layers).
+            parse_background(value, vbase, c, spec, order);
         }
         Prop::Color => {
             let t = trim_bytes(value);
@@ -5913,11 +6445,11 @@ fn parse_declaration(
                     continue;
                 }
                 if typ.is_none() {
-                    typ = list_type_kw(tok);
+                    typ = list_type_code(tok);
                 }
             }
             if let Some(v) = typ {
-                c.offer(Prop::ListStyle, Val::Kw(v), spec, order);
+                c.offer(Prop::ListStyle, Val::Px(v as i16), spec, order);
             }
             if pos_seen {
                 c.offer_key(2, u8::from(inside), spec, order, important);
@@ -6050,7 +6582,7 @@ fn parse_declaration(
                 c.offer(prop, Val::Kw(KW_AUTO), spec, order);
                 return;
             }
-            if let Some(v) = parse_len(t) {
+            if let Some(v) = if margin { parse_len(t) } else { pad_len(t) } {
                 c.offer(prop, v, spec, order);
             }
         }
@@ -6355,7 +6887,7 @@ fn parse_declaration(
                         // direct arena `Str` would have to account for the
                         // value's position inside the sheet buffer and for
                         // `var()` rewrites; copying keeps one code path.
-                        if let Some(text) = push_grid_text(inner) {
+                        if let Some(text) = push_content_text(inner) {
                             if let Some(idx) = push_grid_str(text) {
                                 c.offer(Prop::Content, Val::Px(-(idx as i16) - 1), spec, order);
                             }
@@ -6539,6 +7071,234 @@ fn offer_image(
     }
 }
 
+/// `true` for a `background-repeat` keyword.
+fn is_bg_repeat_word(tok: &[u8]) -> bool {
+    tok.eq_ignore_ascii_case(b"no-repeat")
+        || tok.eq_ignore_ascii_case(b"repeat")
+        || tok.eq_ignore_ascii_case(b"repeat-x")
+        || tok.eq_ignore_ascii_case(b"repeat-y")
+        || tok.eq_ignore_ascii_case(b"space")
+        || tok.eq_ignore_ascii_case(b"round")
+}
+
+/// Keywords the `background` shorthand consumes without a Style field:
+/// attachment, origin/clip boxes and resets.
+fn is_bg_ignored_word(tok: &[u8]) -> bool {
+    tok.eq_ignore_ascii_case(b"scroll")
+        || tok.eq_ignore_ascii_case(b"fixed")
+        || tok.eq_ignore_ascii_case(b"local")
+        || tok.eq_ignore_ascii_case(b"border-box")
+        || tok.eq_ignore_ascii_case(b"padding-box")
+        || tok.eq_ignore_ascii_case(b"content-box")
+        || tok.eq_ignore_ascii_case(b"text")
+        || tok.eq_ignore_ascii_case(b"none")
+        || tok.eq_ignore_ascii_case(b"inherit")
+        || tok.eq_ignore_ascii_case(b"initial")
+        || tok.eq_ignore_ascii_case(b"unset")
+        || tok.eq_ignore_ascii_case(b"repeat-x")
+}
+
+/// End of the current comma-separated background layer (paren/quote aware).
+fn bg_layer_end(value: &[u8], from: usize) -> usize {
+    let mut i = from;
+    let mut q = 0u8;
+    let mut depth = 0i32;
+    while i < value.len() {
+        let b = value[i];
+        if q != 0 {
+            if b == q {
+                q = 0;
+            }
+        } else if b == b'"' || b == b'\'' {
+            q = b;
+        } else if b == b'(' {
+            depth += 1;
+        } else if b == b')' {
+            if depth > 0 {
+                depth -= 1;
+            }
+        } else if b == b',' && depth == 0 {
+            return i;
+        }
+        i += 1;
+    }
+    value.len()
+}
+
+/// `true` when the token contains a gradient function (vendor prefixes too).
+fn is_gradient_token(tok: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i + 9 <= tok.len() {
+        if starts_ci(&tok[i..], b"gradient(") {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Parse the full `background` shorthand: colour, `url()`/gradient image,
+/// 1-2 position values, `/<size>`, repeat keyword, attachment (ignored) and
+/// comma-separated layers. Only one image and one geometry tuple are stored,
+/// so the first (top-most) layer supplies them and the last layer supplies the
+/// colour, matching what the painter can represent.
+fn parse_background(value: &[u8], base: u32, c: &mut Cascade, spec: u16, order: u16) {
+    // A shorthand resets every longhand it covers.
+    c.offer(Prop::BgImage, Val::None, spec, order);
+    c.offer(Prop::BgColor, Val::None, spec, order);
+    c.offer(Prop::BgPos, Val::None, spec, order);
+    c.offer(Prop::BgSize, Val::None, spec, order);
+    c.offer(Prop::BgRepeat, Val::None, spec, order);
+    let mut i = 0usize;
+    let mut layer = 0usize;
+    let mut have_image = false;
+    while i < value.len() {
+        let end = bg_layer_end(value, i);
+        if end > i {
+            let mut t = i;
+            let mut pos: (usize, usize) = (0, 0);
+            let mut size: (usize, usize) = (0, 0);
+            let mut rep: (usize, usize) = (0, 0);
+            let mut after_slash = false;
+            while t < end {
+                while t < end && is_space_byte(value[t]) {
+                    t += 1;
+                }
+                if t >= end {
+                    break;
+                }
+                let ts = t;
+                let mut slash = usize::MAX;
+                let mut q = 0u8;
+                let mut depth = 0i32;
+                while t < end {
+                    let b = value[t];
+                    if q != 0 {
+                        if b == q {
+                            q = 0;
+                        }
+                    } else if b == b'"' || b == b'\'' {
+                        q = b;
+                    } else if b == b'(' {
+                        depth += 1;
+                    } else if b == b')' {
+                        if depth > 0 {
+                            depth -= 1;
+                        }
+                    } else if b == b'/' && depth == 0 {
+                        if slash == usize::MAX {
+                            slash = t;
+                        }
+                    } else if is_space_byte(b) && depth == 0 {
+                        break;
+                    }
+                    t += 1;
+                }
+                let te = t;
+                if te <= ts {
+                    continue;
+                }
+                let tok = &value[ts..te];
+                if starts_ci(tok, b"url(") {
+                    if !have_image {
+                        if let Some((a, b, _)) = url_inner(value, ts) {
+                            offer_image(c, Prop::BgImage, &value[a..b], base, a, spec, order);
+                            have_image = true;
+                        }
+                    }
+                    continue;
+                }
+                if let Some((a, b)) = gradient_range(tok) {
+                    if !have_image {
+                        if let Some(v) = raw_text_val(value, base, ts + a, ts + b) {
+                            c.offer(Prop::BgImage, neg_handle(v), spec, order);
+                            have_image = true;
+                        }
+                    }
+                    continue;
+                }
+                if is_gradient_token(tok) {
+                    if !have_image {
+                        if let Some(v) = raw_text_val(value, base, ts, te) {
+                            c.offer(Prop::BgImage, neg_handle(v), spec, order);
+                            have_image = true;
+                        }
+                    }
+                    continue;
+                }
+                if is_bg_repeat_word(tok) {
+                    if layer == 0 {
+                        if rep.1 <= rep.0 {
+                            rep = (ts, te);
+                        } else {
+                            rep.1 = te;
+                        }
+                    }
+                    continue;
+                }
+                if is_bg_ignored_word(tok) {
+                    continue;
+                }
+                if tok.eq_ignore_ascii_case(b"transparent") {
+                    // The colour covers the whole element; the last layer wins.
+                    c.offer(Prop::BgColor, Val::Kw(KW_TRANSPARENT), spec, order);
+                    continue;
+                }
+                if let Some(col) = parse_color_bytes(tok) {
+                    c.offer(Prop::BgColor, Val::Color(col), spec, order);
+                    continue;
+                }
+                // Position, `/<size>`, or a bare size token after the slash.
+                if slash != usize::MAX && slash < te {
+                    if slash > ts && layer == 0 && pos.1 <= pos.0 {
+                        pos = (ts, slash);
+                    }
+                    if slash + 1 < te && layer == 0 && size.1 <= size.0 {
+                        size = (slash + 1, te);
+                    }
+                    after_slash = true;
+                } else if after_slash {
+                    if layer == 0 {
+                        if size.1 <= size.0 {
+                            size = (ts, te);
+                        } else {
+                            size.1 = te;
+                        }
+                    }
+                } else if layer == 0 {
+                    if pos.1 <= pos.0 {
+                        pos = (ts, te);
+                    } else {
+                        pos.1 = te;
+                    }
+                }
+            }
+            if layer == 0 {
+                if pos.1 > pos.0 {
+                    if let Some(v) = raw_text_val(value, base, pos.0, pos.1) {
+                        c.offer(Prop::BgPos, neg_handle(v), spec, order);
+                    }
+                }
+                if size.1 > size.0 {
+                    if let Some(v) = raw_text_val(value, base, size.0, size.1) {
+                        c.offer(Prop::BgSize, neg_handle(v), spec, order);
+                    }
+                }
+                if rep.1 > rep.0 {
+                    if let Some(v) = raw_text_val(value, base, rep.0, rep.1) {
+                        c.offer(Prop::BgRepeat, neg_handle(v), spec, order);
+                    }
+                }
+            }
+        }
+        layer += 1;
+        if end >= value.len() {
+            break;
+        }
+        i = end + 1;
+    }
+}
+
 fn parse_edges(name: &[u8], value: &[u8], spec: u16, order: u16, c: &mut Cascade) {
     let margin = name.eq_ignore_ascii_case(b"margin");
     let props: [Prop; 4] = if margin {
@@ -6574,7 +7334,8 @@ fn parse_edges(name: &[u8], value: &[u8], spec: u16, order: u16, c: &mut Cascade
             cnt += 1;
             continue;
         }
-        match parse_len(tok) {
+        let parsed = if margin { parse_len(tok) } else { pad_len(tok) };
+        match parsed {
             Some(v) => {
                 vals[cnt] = v;
                 cnt += 1;
@@ -6597,31 +7358,37 @@ fn parse_edges(name: &[u8], value: &[u8], spec: u16, order: u16, c: &mut Cascade
     c.offer(props[3], l, spec, order);
 }
 
-/// Maps a `list-style` / `list-style-type` token to the cascade keyword. Both
-/// the bullet kinds and the numbered kinds collapse onto the two shapes the
-/// layout can paint; `inside` / `outside` and unknown tokens return `None`.
-fn list_type_kw(tok: &[u8]) -> Option<u8> {
+/// Maps a `list-style` / `list-style-type` token to the shared `Style.list`
+/// encoding: 0 none, 1 disc, 2 decimal, 3 circle, 4 square, 5 lower-roman,
+/// 6 upper-roman, 7 lower-alpha, 8 upper-alpha. `inside` / `outside` and
+/// unknown tokens return `None`; unimplemented counter styles stay decimal.
+fn list_type_code(tok: &[u8]) -> Option<u8> {
+    let t = trim_bytes(tok);
     if let Some(k) = keyword_bytes(tok) {
         match k {
-            KW_NONE => return Some(KW_NONE),
-            KW_DISC | KW_CIRCLE | KW_SQUARE => return Some(KW_DISC),
-            KW_DECIMAL => return Some(KW_DECIMAL),
+            KW_NONE => return Some(0),
+            KW_DISC => return Some(1),
+            KW_DECIMAL => return Some(2),
+            KW_CIRCLE => return Some(3),
+            KW_SQUARE => return Some(4),
             _ => {}
         }
     }
-    let t = trim_bytes(tok);
-    if t.eq_ignore_ascii_case(b"decimal-leading-zero")
-        || t.eq_ignore_ascii_case(b"lower-alpha")
-        || t.eq_ignore_ascii_case(b"upper-alpha")
-        || t.eq_ignore_ascii_case(b"lower-latin")
-        || t.eq_ignore_ascii_case(b"upper-latin")
-        || t.eq_ignore_ascii_case(b"lower-roman")
-        || t.eq_ignore_ascii_case(b"upper-roman")
-        || t.eq_ignore_ascii_case(b"lower-greek")
-    {
-        return Some(KW_DECIMAL);
+    if t.eq_ignore_ascii_case(b"decimal-leading-zero") {
+        Some(2)
+    } else if t.eq_ignore_ascii_case(b"lower-roman") {
+        Some(5)
+    } else if t.eq_ignore_ascii_case(b"upper-roman") {
+        Some(6)
+    } else if t.eq_ignore_ascii_case(b"lower-alpha") || t.eq_ignore_ascii_case(b"lower-latin") {
+        Some(7)
+    } else if t.eq_ignore_ascii_case(b"upper-alpha") || t.eq_ignore_ascii_case(b"upper-latin") {
+        Some(8)
+    } else if t.eq_ignore_ascii_case(b"lower-greek") {
+        Some(2)
+    } else {
+        None
     }
-    None
 }
 
 fn parse_border(value: &[u8], spec: u16, order: u16, c: &mut Cascade) {

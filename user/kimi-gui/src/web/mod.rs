@@ -211,6 +211,8 @@ pub enum Tag {
     Iframe,
     Canvas,
     Svg,
+    Details,
+    Summary,
     Other,
 }
 
@@ -294,6 +296,8 @@ impl Tag {
             Tag::Iframe => "iframe",
             Tag::Canvas => "canvas",
             Tag::Svg => "svg",
+            Tag::Details => "details",
+            Tag::Summary => "summary",
             Tag::Other => return None,
         })
     }
@@ -391,6 +395,8 @@ impl Tag {
             b"iframe" => Tag::Iframe,
             b"canvas" => Tag::Canvas,
             b"svg" => Tag::Svg,
+            b"details" => Tag::Details,
+            b"summary" => Tag::Summary,
             _ => Tag::Other,
         }
     }

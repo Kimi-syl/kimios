@@ -964,6 +964,15 @@ impl<'a> Parser<'a> {
                     // the attribute value (`checked="false"`) is ignored.
                     self.dom.nodes[id as usize].checked = true;
                 }
+                A_OPEN => {
+                    // `<details open>`: presence only (`open=""`, `open="open"`
+                    // or a bare attribute all count). `closed` is the default
+                    // and never spells itself out, so absence means closed.
+                    // Layout collapses a closed details down to its summary.
+                    if self.dom.nodes[id as usize].tag == Tag::Details {
+                        self.dom.nodes[id as usize].open = true;
+                    }
+                }
                 A_SELECTED => {
                     if self.dom.nodes[id as usize].tag == Tag::Option {
                         self.dom.nodes[id as usize].checked = true;
@@ -1510,6 +1519,8 @@ const A_SRCSET: u32 = 1 << 24;
 /// `<td colspan>` / `<td rowspan>`: table geometry only, never a Style value.
 const A_COLSPAN: u32 = 1 << 25;
 const A_ROWSPAN: u32 = 1 << 26;
+/// `<details open>`: presence only, layout collapses closed details.
+const A_OPEN: u32 = 1 << 27;
 
 /// Set in `Node.flags` when `Node.src` came from `srcset` rather than `src`,
 /// so a later `src` attribute still wins (source order independent).
@@ -1711,6 +1722,8 @@ fn attr_bit(name: &[u8]) -> u32 {
                 A_NAME
             } else if name.eq_ignore_ascii_case(b"type") {
                 A_TYPE
+            } else if name.eq_ignore_ascii_case(b"open") {
+                A_OPEN
             } else {
                 0
             }
@@ -2235,16 +2248,31 @@ fn decode_entity(raw: &[u8], amp: usize, out: &mut [u8; 8]) -> Option<(usize, us
 
 /// Encode `cp` for the text arena, approximating anything the fonts cannot
 /// draw. Returns how many bytes were written to `out`.
-fn push_cp(cp: u32, out: &mut [u8; 8]) -> usize {
+/// `true` when any live font can draw `cp` (the UI font or the CJK fallback).
+fn has_glyph(cp: u32) -> bool {
+    if crate::theme::ui_font().glyph_for(cp).is_some() {
+        return true;
+    }
+    match crate::font_store::cjk() {
+        Some(f) => f.glyph_for(cp).is_some(),
+        None => false,
+    }
+}
+
+/// Encode `cp` into `out`, falling back to a visible ASCII approximation only
+/// when no live font has a glyph for it. Shared with `css::push_content_text`.
+pub(crate) fn push_cp(cp: u32, out: &mut [u8; 8]) -> usize {
     if cp < 0x80 {
         out[0] = cp as u8;
         return 1;
     }
-    // Keep anything the active UI font has a glyph for. Codepoints in the
-    // CJK / fullwidth ranges are also kept: layout/paint fall back to the
-    // bundled CJK atlas. Codepoints above it (emoji, rare symbols) have no
-    // glyph anywhere, so they take the visible approximation below instead.
-    if (0x2e80..=0xffef).contains(&cp) || crate::theme::ui_font().glyph_for(cp).is_some() {
+    // Keep anything a live font can draw: the active UI font first, then the
+    // bundled CJK fallback atlas (paint already falls back per character).
+    // Codepoints in the CJK / typographic ranges are also kept without a glyph
+    // probe: the atlas covers ideographs, kana and fullwidth forms, and losing
+    // real text is far worse than a missing glyph. Codepoints no font has
+    // (emoji, rare symbols) take the visible approximation below instead.
+    if has_glyph(cp) || (0x3000..=0xffef).contains(&cp) {
         let mut tmp = [0u8; 4];
         let m = utf8_encode(cp, &mut tmp);
         out[..m].copy_from_slice(&tmp[..m]);

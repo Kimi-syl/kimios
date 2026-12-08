@@ -13,3 +13,8 @@ crate-type = ["staticlib"]
 
 [dependencies]
 libkimi = { path = "../libkimi" }
+
+[features]
+# Off by default: the shipped no_std WebP decoder must never carry a print path.
+# `cargo run --features wtrace` in tools/imagedec turns the decoder's tracing on.
+wtrace = []

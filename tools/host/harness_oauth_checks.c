@@ -18,6 +18,16 @@ uint64_t kimi_test_vroid_dl(void);
 uint64_t kimi_test_font(void);
 uint64_t kimi_test_kpkg(void);
 
+/* libkimi routes hosted syscalls through these; the pure-logic checks need no
+ * real I/O, so they answer "unavailable". Without them the link fails with
+ * `undefined reference to kimi_host_syscall`. */
+uint64_t kimi_host_cntpct(void) { return 0; }
+uint64_t kimi_host_syscall(uint64_t number, uint64_t a0, uint64_t a1,
+                           uint64_t a2, uint64_t a3) {
+    (void)number; (void)a0; (void)a1; (void)a2; (void)a3;
+    return (uint64_t)-1;
+}
+
 int main(void) {
     uint64_t pkce = kimi_test_pkce();
     uint64_t oauth = kimi_test_oauth();

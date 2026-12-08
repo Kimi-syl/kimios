@@ -52,6 +52,15 @@ if (Test-Path "$t\libkimios.so") { Remove-Item "$t\libkimios.so" -Force }
   -L "$ndk\sysroot\usr\lib\x86_64-linux-android\26" -landroid -llog 2>&1 | Select-String 'error' | Select-Object -First 8
 $linkRc = $LASTEXITCODE
 if ($linkRc -ne 0 -or -not (Test-Path "$t\libkimios.so")) { Write-Host "NATIVE LINK FAILED (clang exit $linkRc)"; exit 1 }
+# The linked library carries the Rust staticlib's debug info (the APK was 34 MB,
+# 33 MB of it this .so). Strip it: JNI entry points live in .dynsym and survive.
+$strip = "$ndk\bin\llvm-strip.exe"
+if (Test-Path $strip) {
+    $before = (Get-Item "$t\libkimios.so").Length
+    & $strip --strip-all "$t\libkimios.so" 2>&1 | Out-Null
+    $after = (Get-Item "$t\libkimios.so").Length
+    Write-Host ("  stripped libkimios.so: {0:N0} -> {1:N0} bytes" -f $before, $after)
+}
 
 Write-Host "[3/6] javac + d8"
 if (Test-Path "$out\classes") { Remove-Item "$out\classes" -Recurse -Force }

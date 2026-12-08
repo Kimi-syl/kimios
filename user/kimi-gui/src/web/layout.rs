@@ -159,8 +159,35 @@ const MAX_TROWS: usize = 256;
 const MAX_TCOLS: usize = 32;
 /// Cells placed on one table's grid (the rest are ignored).
 const MAX_PLACED: usize = 4096;
+/// Sticky boxes recorded for the painter (`position: sticky` is rare, but a
+/// page can have a sticky header per section).
+const MAX_STICKY: usize = 32;
 /// Cap for a measured width, so hostile markup cannot overflow the sums.
 const SIZE_CAP: i32 = 4096;
+// `FragKind::Marker` carries its kind in the high nibble of `Frag.img`; the low
+// byte holds the item number for the ordered kinds. A plain disc/number marker
+// keeps the old encoding (`0` = disc, `n` = decimal), so the painter reads it
+// the same way it always did.
+/// Mask of the marker kind bits in `Frag.img`.
+pub const MARKER_SHAPE_MASK: u16 = 0x0f00;
+/// Hollow circle (`list-style-type: circle`).
+pub const MARKER_CIRCLE: u16 = 0x0700;
+/// Filled square (`list-style-type: square`).
+pub const MARKER_SQUARE: u16 = 0x0800;
+/// `list-style-type: lower-roman`.
+pub const MARKER_LOWER_ROMAN: u16 = 0x0100;
+/// `list-style-type: upper-roman`.
+pub const MARKER_UPPER_ROMAN: u16 = 0x0200;
+/// `list-style-type: lower-alpha`.
+pub const MARKER_LOWER_ALPHA: u16 = 0x0300;
+/// `list-style-type: upper-alpha`.
+pub const MARKER_UPPER_ALPHA: u16 = 0x0400;
+/// `<details>` disclosure arrow pointing right (collapsed).
+pub const MARKER_CHEVRON_RIGHT: u16 = 0x0500;
+/// `<details>` disclosure arrow pointing down (open).
+pub const MARKER_CHEVRON_DOWN: u16 = 0x0600;
+/// Part of `Frag.img` that holds the marker number (low byte).
+pub const MARKER_NUM_MASK: u16 = 0x00ff;
 /// The same cap in the 1/64 px units `Measure` accumulates.
 const MEASURE_CAP: i64 = SIZE_CAP as i64 * 64;
 /// Nested blocks the column sizing looks into before falling back to a share
@@ -208,6 +235,66 @@ impl OutBox {
 /// `OUT_N` is the top, `build` resets it).
 static mut OUT: [OutBox; MAX_OUT] = [OutBox::EMPTY; MAX_OUT];
 static mut OUT_N: usize = 0;
+
+/// Node whose border-box width was already decided by a flex row
+/// (`place_box` passes it as the available width). `layout_block` then uses
+/// that width verbatim instead of applying the element's own `width` or
+/// `width: <pct>` again, which would resolve the percentage against the
+/// item's own (already reduced) width.
+static mut WIDTH_FIXED: u16 = NIL;
+
+/// A `position: sticky` box the painter needs viewport arithmetic for: the
+/// inset its top edge sticks at and the document y of its border box. The
+/// painter computes the per-frame offset from the scroll position and from
+/// the containing block's bottom (the nearest ancestor background it finds
+/// in the fragment list), so layout stays scroll independent.
+#[derive(Clone, Copy)]
+pub struct StickyBox {
+    pub node: u16,
+    pub y: i32,
+    pub top: i32,
+}
+
+/// Empty sticky entry (`node == NIL`).
+pub const STICKY_EMPTY: StickyBox = StickyBox {
+    node: NIL,
+    y: 0,
+    top: 0,
+};
+
+/// Sticky boxes of the last layout pass (a stack sized by `MAX_STICKY`;
+/// `build` resets it).
+static mut STICKY: [StickyBox; MAX_STICKY] = [STICKY_EMPTY; MAX_STICKY];
+static mut STICKY_N: usize = 0;
+
+/// Number of sticky boxes recorded by the last `build` call.
+pub fn sticky_count() -> usize {
+    // SAFETY: single-threaded GUI; read after `build` finished.
+    unsafe { STICKY_N }
+}
+
+/// Sticky box `idx` of the last layout pass.
+pub fn sticky_at(idx: usize) -> StickyBox {
+    // SAFETY: single-threaded GUI; the index is bounds checked here.
+    unsafe {
+        if idx < STICKY_N && idx < MAX_STICKY {
+            STICKY[idx]
+        } else {
+            STICKY_EMPTY
+        }
+    }
+}
+
+/// Record a sticky box for the painter.
+fn sticky_push(node: u16, y: i32, top: i32) {
+    // SAFETY: single-threaded GUI; bounds checked here.
+    unsafe {
+        if STICKY_N < MAX_STICKY {
+            STICKY[STICKY_N] = StickyBox { node, y, top };
+            STICKY_N += 1;
+        }
+    }
+}
 
 /// Push a deferred out-of-flow child on the shared stack.
 fn out_push(
@@ -1103,6 +1190,13 @@ impl<'a> Flow<'a> {
             w: self.float_w,
             bottom: self.float_bottom,
         };
+        // SAFETY: single-threaded GUI; the flag is set and cleared around one
+        // synchronous call.
+        if forced_w > 0 {
+            unsafe {
+                WIDTH_FIXED = node;
+            }
+        }
         let bh = layout_block(
             dom,
             styles,
@@ -1120,6 +1214,9 @@ impl<'a> Flow<'a> {
             cb_h,
             fbox,
         );
+        unsafe {
+            WIDTH_FIXED = NIL;
+        }
         self.line.pen = bx.saturating_add(box_w).saturating_add(mr);
         self.line.last = self.line.pen;
         self.line.any = true;
@@ -1135,6 +1232,23 @@ impl<'a> Flow<'a> {
     }
 
     fn text_frag(&mut self, rect: Rect, node: u16, text: Str, line_start: bool) {
+        // A committed run never ends in layout whitespace: a raw `\n` kept by
+        // the parser (or a tab) would otherwise count as a glyph in the painter
+        // and in the ellipsis math. Spaces are committed as their own runs, so
+        // trimming these four bytes can never join two words.
+        let mut text = text;
+        while text.len > 0 {
+            let bytes = self.dom.bytes(text);
+            if bytes.is_empty() {
+                break;
+            }
+            let last = bytes[text.len as usize - 1];
+            if last == b'\n' || last == b'\r' || last == b'\t' || last == 0x0c {
+                text.len -= 1;
+            } else {
+                break;
+            }
+        }
         self.push(Frag {
             rect,
             kind: FragKind::Text,
@@ -1996,6 +2110,79 @@ impl<'a> Flow<'a> {
 
 /// Lay out the children of `parent` inside `(x, y, width)` and return the
 /// content bottom (the last box bottom, plus the last bottom margin).
+/// Align the items of one wrapped flex line vertically.
+///
+/// `items` holds `(node, first, end)` fragment ranges, `line_top`/`line_h` the
+/// line box. `align` is `Style.align_items`: 0 stretch (the item's own
+/// background/border grows to the line height), 1 start / 4 baseline (no
+/// movement), 2 centre, 3 end. A wrapped row's items are laid out as inline
+/// boxes, so moving them means shifting their fragments inside the line.
+fn flex_align_line(
+    frags: &mut FragList,
+    items: &[(u16, usize, usize)],
+    n: usize,
+    line_top: i32,
+    line_h: i32,
+    align: u8,
+) {
+    if line_h <= 0 {
+        return;
+    }
+    let mut k = 0usize;
+    while k < n {
+        let (node, first, end) = items[k];
+        let mut top = i32::MAX;
+        let mut bottom = i32::MIN;
+        let mut j = first;
+        while j < end && j < frags.count {
+            let r = frags.items[j].rect;
+            if r.h > 0 {
+                top = top.min(r.y);
+                bottom = bottom.max(r.y.saturating_add(r.h));
+            }
+            j += 1;
+        }
+        if top != i32::MAX {
+            let item_h = (bottom - top).max(0);
+            if align == 0 {
+                // stretch: the box background/border reaches the line bottom.
+                if item_h < line_h {
+                    let mut j2 = first;
+                    while j2 < end && j2 < frags.count {
+                        let f = &mut frags.items[j2];
+                        if (f.kind == FragKind::Bg || f.kind == FragKind::Border) && f.node == node {
+                            let want = line_top
+                                .saturating_add(line_h)
+                                .saturating_sub(f.rect.y)
+                                .max(f.rect.h);
+                            f.rect.h = want;
+                        }
+                        j2 += 1;
+                    }
+                }
+            } else if align == 2 || align == 3 {
+                let want_top = if align == 2 {
+                    line_top.saturating_add((line_h - item_h) / 2)
+                } else {
+                    line_top.saturating_add(line_h - item_h)
+                };
+                let dy = want_top.saturating_sub(top);
+                if dy != 0 {
+                    shift_frags(frags, first, dy);
+                    // `shift_frags` shifts up to the end of the list; put the
+                    // following fragments back where they were.
+                    let mut j2 = end;
+                    while j2 < frags.count {
+                        frags.items[j2].rect.y = frags.items[j2].rect.y.saturating_sub(dy);
+                        j2 += 1;
+                    }
+                }
+            }
+        }
+        k += 1;
+    }
+}
+
 fn layout_children(
     dom: &Dom,
     styles: &Styles,
@@ -2028,6 +2215,11 @@ fn layout_children(
     // `justify-content` shifts the packed row: 1 centres it, 2 pushes it to the
     // end. Wrapped rows are not shifted.
     let flex_row = pst.flex == 1;
+    // `flex-wrap: wrap` (1) and `wrap-reverse` (2) keep every item at its base
+    // size and start a new line when the row is full. `nowrap` shrinks the
+    // items instead (see the sizing block below). `wrap-reverse` is laid out
+    // like `wrap`: the line order is not reversed (documented gap).
+    let flex_wrap = flex_row && pst.flex_wrap != 0;
     if flex_row && pst.justify != 0 {
         let mut row_w = 0i32;
         let mut c = dom.node(parent).first;
@@ -2112,11 +2304,17 @@ fn layout_children(
                     0
                 };
                 own = own.max(0);
-                let box_w = own
-                    .max(cmax)
-                    .max(cmin)
-                    .saturating_add(cedge)
-                    .max(1);
+                // An explicit width (px or percentage) fixes the base size:
+                // the item is laid out at that width even when its content is
+                // wider. Only an auto item uses its max-content pref width.
+                // Without this a `width:50%` column whose content holds a
+                // 1024 px image became 1075 px wide and the row shrank both
+                // columns to their min-content widths (debian.org's hero).
+                let box_w = if own > 0 {
+                    own.saturating_add(cedge).max(1)
+                } else {
+                    cmax.max(cmin).saturating_add(cedge).max(1)
+                };
                 flex_box[flex_n] = box_w;
                 total = total
                     .saturating_add(box_w)
@@ -2126,9 +2324,10 @@ fn layout_children(
             }
             c = cn.next;
         }
-        if flex_n > 1 && total > width {
-            // Nothing here can wrap, so shrink the items in proportion to
-            // their max-content widths.
+        if flex_n > 1 && total > width && !flex_wrap {
+            // `nowrap` cannot wrap, so shrink the items in proportion to their
+            // max-content widths until the row fits. A wrapping row keeps the
+            // base sizes and breaks instead.
             let mut budget = width.max(1);
             let mut left = total;
             for k in 0..flex_n {
@@ -2163,6 +2362,13 @@ fn layout_children(
         }
     }
     let mut flex_idx = 0usize;
+    // Per-line bookkeeping for a wrapping flex row: each line's items are
+    // recorded as fragment ranges so `flex_align_line` can align them once the
+    // line height is known (which is when the next line starts or the row
+    // ends).
+    let mut fitems = [(NIL, 0usize, 0usize); MAX_FLEX];
+    let mut fitems_n = 0usize;
+    let mut fitems_top = flow.y;
     // Markers follow the list's own style (`list == 0` means none).
     let parent_pad_l = pst.padding.l.max(0) as i32;
     let mut li_index = 0i32;
@@ -2288,6 +2494,8 @@ fn layout_children(
                     fw = flex_box[flex_idx];
                 }
                 flex_idx += 1;
+                let line_before = flow.y;
+                let item_first = flow.frags.count;
                 if cn.tag == Tag::Img {
                     flow.push_image(child);
                 } else if cn.tag == Tag::Br {
@@ -2296,6 +2504,31 @@ fn layout_children(
                     flow.push_control(child);
                 } else {
                     flow.place_box(child, depth + 1, icb_w, cb_h, fw);
+                }
+                if flex_wrap {
+                    // A box that no longer fits behind the pen started a new
+                    // line, so the previous line is complete: align it before
+                    // this item joins the new one.
+                    if flow.y > line_before && fitems_n > 0 {
+                        // `flow.y` is now the top of the new line, so the
+                        // finished line's height is the difference.
+                        flex_align_line(
+                            flow.frags,
+                            &fitems,
+                            fitems_n,
+                            fitems_top,
+                            flow.y.saturating_sub(fitems_top),
+                            pst.align_items,
+                        );
+                        fitems_n = 0;
+                    }
+                    if fitems_n == 0 {
+                        fitems_top = flow.y;
+                    }
+                    if fitems_n < MAX_FLEX {
+                        fitems[fitems_n] = (child, item_first, flow.frags.count.min(MAX_FRAGS));
+                        fitems_n += 1;
+                    }
                 }
                 child = next;
                 continue;
@@ -2376,14 +2609,15 @@ fn layout_children(
                     let mut marker_index = 0i32;
                     // `list-style-type: none` arrives as `list == 0` on the
                     // item (css.rs copies the container's value down), and a
-                    // browser draws no marker at all in that case.
+                    // browser draws no marker at all in that case. The other
+                    // codes follow css.rs: 1 disc, 2 decimal, 3 circle,
+                    // 4 square, 5 low-roman, 6 up-roman, 7 low-alpha, 8
+                    // up-alpha; anything else falls back to a disc.
                     if disp == Display::ListItem && st.list != 0 {
-                        if st.list == 2 {
-                            li_index = li_index.saturating_add(1);
-                            marker = 2;
+                        marker = st.list.clamp(1, 8);
+                        li_index = li_index.saturating_add(1);
+                        if marker == 2 || marker >= 5 {
                             marker_index = li_index;
-                        } else {
-                            marker = 1;
                         }
                     }
                     // The parent list's own padding already opens the gutter,
@@ -2456,6 +2690,24 @@ fn layout_children(
             }
         }
         child = next;
+    }
+    // Align the last line of a wrapping flex row: it may still be open (its
+    // height is `flow.line.h`) or already flushed.
+    if flex_wrap && fitems_n > 0 {
+        let last_h = if flow.line.any {
+            flow.line.h
+        } else {
+            flow.y.saturating_sub(fitems_top)
+        };
+        flex_align_line(
+            flow.frags,
+            &fitems,
+            fitems_n,
+            fitems_top,
+            last_h,
+            pst.align_items,
+        );
+        fitems_n = 0;
     }
     flow.finish(line_h(&pst), parent);
     let flow_y = flow.y;
@@ -2562,11 +2814,27 @@ fn layout_block(
     let brw = st.border.r.max(0) as i32;
     let bb = st.border.b.max(0) as i32;
     let bl = st.border.l.max(0) as i32;
-    let pt = st.padding.t.max(0) as i32;
-    let pr = st.padding.r.max(0) as i32;
-    let pb = st.padding.b.max(0) as i32;
-    let pl = st.padding.l.max(0) as i32;
+    let mut pt = st.padding.t.max(0) as i32;
+    let mut pr = st.padding.r.max(0) as i32;
+    let mut pb = st.padding.b.max(0) as i32;
+    let mut pl = st.padding.l.max(0) as i32;
     let avail = width.max(1);
+    // Percentage padding resolves against the CONTAINING BLOCK WIDTH for all
+    // four sides (CSS 2.1 8.4), which is what makes `height: 0; padding-top:
+    // 56.25%` an aspect box. Values arrive in hundredths of that width and are
+    // added to this box's padding only (never written back into `Style`).
+    if st.padding_pct[0] > 0 {
+        pt = pt.saturating_add(((avail as i64) * (st.padding_pct[0] as i64) / 10000) as i32);
+    }
+    if st.padding_pct[1] > 0 {
+        pr = pr.saturating_add(((avail as i64) * (st.padding_pct[1] as i64) / 10000) as i32);
+    }
+    if st.padding_pct[2] > 0 {
+        pb = pb.saturating_add(((avail as i64) * (st.padding_pct[2] as i64) / 10000) as i32);
+    }
+    if st.padding_pct[3] > 0 {
+        pl = pl.saturating_add(((avail as i64) * (st.padding_pct[3] as i64) / 10000) as i32);
+    }
     let shift = indent_extra.max(0);
     // Used width: an explicit `width`, else a percentage of the containing
     // block (`width="85%"`), else the containing block itself; then clamped by
@@ -2580,10 +2848,17 @@ fn layout_block(
     // solver (`table_columns`), which also consumed the declared `width` and
     // `width: <pct>`; applying them again would shrink the cell inside its own
     // column (a `width: 30%` cell came out at 30% of 30%).
+    // A flex item's outer width was already resolved by the row (the
+    // pre-pass in `layout_children`); `place_box` passes it as `avail` and
+    // records the node in `WIDTH_FIXED` so the percentage declared on the
+    // item is not applied a second time (debian.org's `width:50%`
+    // columns came out at 25% before this).
+    // SAFETY: single-threaded GUI, read only while that one call is running.
+    let width_fixed = unsafe { WIDTH_FIXED } == node;
     let cell_box = dom.node(node).tag == Tag::Td
         || dom.node(node).tag == Tag::Th
         || st.display == Display::TableCell;
-    let mut used_w = if cell_box {
+    let mut used_w = if cell_box || width_fixed {
         avail
     } else if st.width > 0 {
         st.width as i32
@@ -2665,6 +2940,9 @@ fn layout_block(
                 digits += 1;
             }
             (char_px('0', size) * digits).saturating_add(char_px('.', size))
+        } else if marker >= 5 {
+            // Roman/alpha markers are up to four letters ("xxiv.", "AA.").
+            (char_px('i', size).saturating_mul(3)).saturating_add(char_px('.', size))
         } else {
             char_px('*', size).saturating_add(char_px(' ', size))
         }
@@ -2678,6 +2956,17 @@ fn layout_block(
         .saturating_add(marker_w);
     let content_w = (box_w - bl - brw - pl - pr - shift - marker_w).max(1);
     let content_y = y.saturating_add(bt).saturating_add(pt);
+    // A sticky box keeps its flow position here; the painter shifts it with
+    // the scroll position (the sticky inset is `top`, in px).
+    if st.position == 4 {
+        // `inset_auto` bit 0 set means `top: auto`, i.e. no sticking offset.
+        let top = if st.inset_auto & 0b0001 != 0 {
+            0
+        } else {
+            st.inset[0].max(0) as i32
+        };
+        sticky_push(node, y, top);
+    }
     // A percentage height resolves against the containing block's content
     // height ONLY when that height is definite (the parent has an explicit
     // height, or is itself resolved from one); otherwise it is `auto`. Using
@@ -2705,8 +2994,16 @@ fn layout_block(
     let mut bg_at = usize::MAX;
     // A clipping box needs a rect even without a background: the painter uses
     // the `Bg` fragment of every `overflow: hidden/auto/scroll` box to scissor
-    // its subtree.
-    if st.bg_alpha != 0 || st.radius > 0 || st.overflow_x != 0 || st.overflow_y != 0 {
+    // its subtree. A box with only a `background-image` / `background-size`
+    // declaration needs one too, otherwise the engine has no fragment to hang
+    // the decoded picture on (`background-image` leaves `bg_alpha` at 0).
+    if st.bg_alpha != 0
+        || st.radius > 0
+        || st.overflow_x != 0
+        || st.overflow_y != 0
+        || st.bg_img.len > 0
+        || st.bg_spec.len > 0
+    {
         let idx = frags.count;
         frags.push(Frag {
             rect: Rect {
@@ -2761,6 +3058,9 @@ fn layout_block(
                 digits += 1;
             }
             (char_px('0', size) * digits).saturating_add(char_px('.', size))
+        } else if marker >= 5 {
+            // Roman/alpha markers are up to four letters ("xxiv.", "AA.").
+            (char_px('i', size).saturating_mul(3)).saturating_add(char_px('.', size))
         } else {
             char_px('*', size).saturating_add(char_px(' ', size))
         }
@@ -2782,17 +3082,36 @@ fn layout_block(
             w: mw,
             h: lh,
         };
-        let num = if marker == 2 {
-            marker_index.clamp(1, 65535) as u16
-        } else {
-            0
+        // The painter turns `shape` plus the number into a dot, square, chevron
+        // or a roman/alpha label; a plain decimal keeps the old encoding.
+        let (shape, num) = match marker {
+            2 => (0u16, marker_index.clamp(1, 65535) as u16),
+            3 => (MARKER_CIRCLE, 0u16),
+            4 => (MARKER_SQUARE, 0u16),
+            5 => (
+                MARKER_LOWER_ROMAN,
+                marker_index.clamp(1, MARKER_NUM_MASK as i32) as u16,
+            ),
+            6 => (
+                MARKER_UPPER_ROMAN,
+                marker_index.clamp(1, MARKER_NUM_MASK as i32) as u16,
+            ),
+            7 => (
+                MARKER_LOWER_ALPHA,
+                marker_index.clamp(1, MARKER_NUM_MASK as i32) as u16,
+            ),
+            8 => (
+                MARKER_UPPER_ALPHA,
+                marker_index.clamp(1, MARKER_NUM_MASK as i32) as u16,
+            ),
+            _ => (0u16, 0u16),
         };
         frags.push(Frag {
             rect,
             kind: FragKind::Marker,
             node,
             text: Str::EMPTY,
-            img: num,
+            img: shape | num,
             line_start: true,
         });
     }
@@ -4974,6 +5293,11 @@ pub fn build(
     // A fresh document starts with an empty deferral stack (a previous pass
     // that bailed out early may have left entries behind).
     out_truncate(0);
+    // The painter gets the sticky boxes of this pass only.
+    // SAFETY: single-threaded GUI; reset before any box is recorded.
+    unsafe {
+        STICKY_N = 0;
+    }
     if dom.count == 0 || dom.root == NIL || (dom.root as usize) >= dom.count {
         frags.height = 0;
         return;

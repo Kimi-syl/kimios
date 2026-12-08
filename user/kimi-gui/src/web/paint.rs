@@ -43,6 +43,8 @@ const MAX_Z_LEVELS: usize = 32;
 const MAX_SHADOWS: usize = 8;
 /// Alpha layers used to approximate a shadow blur.
 const MAX_SHADOW_LAYERS: i64 = 6;
+/// `position: sticky` boxes handled per frame (matches `layout::MAX_STICKY`).
+const MAX_STICKY_BOXES: usize = 32;
 
 /// Paint class of a fragment, from the nearest out-of-flow ancestor.
 ///
@@ -69,6 +71,122 @@ fn out_of_flow_class(dom: &Dom, styles: &Styles, node: u16) -> u8 {
         }
         if cur == dom.root {
             break;
+        }
+        cur = dom.node(cur).parent;
+        guard += 1;
+    }
+    0
+}
+
+/// `position` value of the nearest positioned ancestor (`3` = fixed, `4` =
+/// sticky, `2` = absolute, `0` = none). Used to tell a pinned subtree from a
+/// sticky one: sticky boxes follow the scroll until their inset catches.
+fn nearest_position(dom: &Dom, styles: &Styles, node: u16) -> u8 {
+    let mut cur = node;
+    let mut guard = 0u32;
+    while cur != crate::web::NIL && guard < 256 {
+        let s = styles.get(cur);
+        if s.position != 0 {
+            return s.position;
+        }
+        if cur == dom.root {
+            break;
+        }
+        cur = dom.node(cur).parent;
+        guard += 1;
+    }
+    0
+}
+
+/// Bottom (document y) of the nearest ancestor that has a `Bg` fragment, i.e.
+/// the containing block a sticky box must stop sticking at once it scrolls
+/// past it. `i32::MAX` when no ancestor has a fragment (stick to the end).
+fn ancestor_bg_bottom(dom: &Dom, frags: &FragList, node: u16) -> i32 {
+    let mut cur = dom.node(node).parent;
+    let mut guard = 0u32;
+    let n = frags.count.min(frags.items.len());
+    while cur != crate::web::NIL && guard < 64 {
+        let mut idx = 0usize;
+        while idx < n {
+            let f = frags.items[idx];
+            if f.kind == FragKind::Bg && f.node == cur {
+                return f.rect.bottom();
+            }
+            idx += 1;
+        }
+        cur = dom.node(cur).parent;
+        guard += 1;
+    }
+    i32::MAX
+}
+
+/// Per-frame offset of every sticky box in the fragment list (`0` = the box
+/// sits at its flow position). The offset is the scroll distance the inset
+/// has already eaten, capped by the containing block's bottom so a sticky
+/// header leaves the page with its section.
+fn sticky_offsets(
+    dom: &Dom,
+    frags: &FragList,
+    scroll_y: i32,
+    out: &mut [i64; MAX_STICKY_BOXES],
+) -> usize {
+    let n = crate::web::layout::sticky_count().min(MAX_STICKY_BOXES);
+    let mut k = 0usize;
+    while k < n {
+        out[k] = 0;
+        k += 1;
+    }
+    let mut j = 0usize;
+    while j < n {
+        let sb = crate::web::layout::sticky_at(j);
+        if sb.node != crate::web::NIL {
+            // Height of the sticky box itself: the painter only knows it from
+            // the box's own background fragment (0 when it has none).
+            let mut h = 0i32;
+            let count = frags.count.min(frags.items.len());
+            let mut idx = 0usize;
+            while idx < count {
+                let f = frags.items[idx];
+                if f.kind == FragKind::Bg && f.node == sb.node {
+                    h = f.rect.h.max(0);
+                    break;
+                }
+                idx += 1;
+            }
+            let end = ancestor_bg_bottom(dom, frags, sb.node);
+            let limit = if end == i32::MAX {
+                i64::MAX
+            } else {
+                (end as i64 - (sb.y as i64 + h as i64)).max(0)
+            };
+            let want = scroll_y as i64 + sb.top as i64 - sb.y as i64;
+            out[j] = want.clamp(0, limit);
+        }
+        j += 1;
+    }
+    n
+}
+
+/// Sticky offset that applies to a fragment (`0` when it is in no sticky
+/// subtree or nothing is stuck).
+fn sticky_delta_for(
+    dom: &Dom,
+    node: u16,
+    n: usize,
+    dy: &[i64; MAX_STICKY_BOXES],
+) -> i64 {
+    if n == 0 {
+        return 0;
+    }
+    let mut cur = node;
+    let mut guard = 0u32;
+    while cur != crate::web::NIL && guard < 64 {
+        let mut k = 0usize;
+        while k < n {
+            if crate::web::layout::sticky_at(k).node == cur {
+                return dy[k];
+            }
+            k += 1;
         }
         cur = dom.node(cur).parent;
         guard += 1;
@@ -108,14 +226,32 @@ pub fn draw(
     // inside a phase stays document order, so nested positioned boxes keep
     // their tree order.
     let n_frags = frags.count.min(frags.items.len()).min(MAX_PAINT_FRAGS);
+    // `position: sticky` boxes: one offset per box for this frame (constant
+    // while the scroll position is), applied to the box's whole subtree.
+    let mut sticky_dy = [0i64; MAX_STICKY_BOXES];
+    let sticky_n = sticky_offsets(dom, frags, scroll_y, &mut sticky_dy);
     let mut paint_bits = [0u64; PAINT_WORDS];
     let mut k = 0usize;
     while k < n_frags {
-        let c = out_of_flow_class(dom, styles, frags.items[k].node);
+        let node = frags.items[k].node;
+        let mut c = out_of_flow_class(dom, styles, node);
+        let mut pinned = false;
+        if c != 0 {
+            let pos = nearest_position(dom, styles, node);
+            if pos == 4 {
+                // A sticky box paints like normal flow until its inset
+                // catches the scroll, then as a positioned box.
+                if sticky_delta_for(dom, node, sticky_n, &sticky_dy) == 0 {
+                    c = 0;
+                }
+            } else if pos == 3 {
+                pinned = true;
+            }
+        }
         if c != 0 {
             paint_bits[k / 32] |= 1u64 << ((k % 32) * 2);
         }
-        if c == 1 {
+        if pinned {
             paint_bits[k / 32] |= 1u64 << ((k % 32) * 2 + 1);
         }
         k += 1;
@@ -198,7 +334,10 @@ pub fn draw(
                 (bits & 1 != 0, bits & 2 != 0)
             } else {
                 let c = out_of_flow_class(dom, styles, frag.node);
-                (c != 0, c == 1)
+                (
+                    c != 0,
+                    c == 1 && nearest_position(dom, styles, frag.node) == 3,
+                )
             };
             if positioned != (phase == 1) {
                 continue;
@@ -209,10 +348,17 @@ pub fn draw(
                 continue;
             }
             let st = styles.get(frag.node);
-            // `fixed` and `sticky` boxes are laid out in viewport coordinates,
-            // so they must ignore the scroll offset - and so must everything
-            // inside them, because the whole subtree moves with the box.
-            let oy = if pinned { content.y as i64 } else { oy };
+            // `fixed` boxes are laid out in viewport coordinates, so they must
+            // ignore the scroll offset - and so must everything inside them,
+            // because the whole subtree moves with the box. `sticky` boxes
+            // keep the scroll offset plus their sticky delta (item 3).
+            let oy = if pinned {
+                content.y as i64
+            } else if phase == 1 && sticky_n > 0 {
+                oy + sticky_delta_for(dom, frag.node, sticky_n, &sticky_dy)
+            } else {
+                oy
+            };
             // Intersect the content rect with every clipping ancestor, so the
             // fragment is scissored to the innermost `overflow` box it lives in
             // (item 1). With no clipping boxes this is the content rect.
@@ -988,6 +1134,87 @@ fn draw_run(
 }
 
 /// Draw the bullet / number of a list item.
+/// `<details>` disclosure arrow: a small chevron centred in the marker box,
+/// pointing right while collapsed and down while open.
+fn draw_chevron(
+    screen: &crate::draw::Screen,
+    x0: i64,
+    y0: i64,
+    w: i64,
+    h: i64,
+    color: u32,
+    down: bool,
+    clip: &[i64; 4],
+) {
+    let cx = x0 + w / 2;
+    let cy = y0 + h / 2;
+    if cy + 4 < clip[1] || cy - 4 >= clip[3] || cx < clip[0] || cx >= clip[2] {
+        return;
+    }
+    if down {
+        screen.line(x0 + 2, cy - 2, cx, cy + 2, 2, color);
+        screen.line(cx, cy + 2, x0 + w - 2, cy - 2, 2, color);
+    } else {
+        screen.line(x0 + 2, cy - 4, x0 + 7, cy, 2, color);
+        screen.line(x0 + 7, cy, x0 + 2, cy + 4, 2, color);
+    }
+}
+
+/// Roman/alpha marker label (`iv.`, `AA.`) into `out`, returning its length.
+///
+/// The number is the low byte of `Frag.img` (1..=255) so the caller must have
+/// clamped it; values past 3999 fall back to the decimal digits the painter
+/// already knows how to draw.
+fn format_marker_letters(value: u32, shape: u16, out: &mut [u8; 16]) -> usize {
+    let mut n = value;
+    let mut len = 0usize;
+    if shape == super::layout::MARKER_LOWER_ALPHA || shape == super::layout::MARKER_UPPER_ALPHA {
+        let upper = shape == super::layout::MARKER_UPPER_ALPHA;
+        let n = n.max(1);
+        let (c0, c1, count) = if n <= 26 {
+            (b'a' + ((n - 1) as u8), 0u8, 1usize)
+        } else {
+            // 27 -> "aa"; two letters cover 27..=702.
+            let m = (n - 27).min(675);
+            (b'a' + ((m / 26) as u8), b'a' + ((m % 26) as u8), 2usize)
+        };
+        out[0] = if upper { c0.saturating_sub(32) } else { c0 };
+        if count > 1 {
+            out[1] = if upper { c1.saturating_sub(32) } else { c1 };
+        }
+        len = count;
+    } else {
+        const VALS: [u32; 13] = [1000, 900, 500, 400, 100, 90, 50, 40, 10, 9, 5, 4, 1];
+        const SYMS: [&str; 13] = [
+            "m", "cm", "d", "cd", "c", "xc", "l", "xl", "x", "ix", "v", "iv", "i",
+        ];
+        if n > 3999 {
+            return format_number(n, out);
+        }
+        let upper = shape == super::layout::MARKER_UPPER_ROMAN;
+        let mut k = 0usize;
+        while k < VALS.len() && len < 12 {
+            while n >= VALS[k] && len < 12 {
+                let sym = SYMS[k].as_bytes();
+                let mut j = 0usize;
+                while j < sym.len() && len < 12 {
+                    let c = sym[j];
+                    out[len] = if upper { c.saturating_sub(32) } else { c };
+                    len += 1;
+                    j += 1;
+                }
+                n -= VALS[k];
+            }
+            k += 1;
+        }
+    }
+    if len < 15 {
+        out[len] = b'.';
+        len += 1;
+    }
+    len
+}
+
 fn draw_marker(
     screen: &crate::draw::Screen,
     st: &super::Style,
@@ -1010,7 +1237,48 @@ fn draw_marker(
         return;
     }
     let color = st.color;
-    if frag.img == 0 {
+    let shape = frag.img & super::layout::MARKER_SHAPE_MASK;
+    // A plain marker keeps the old encoding: `0` is a disc, `n` the decimal
+    // number. The shapes below set `MARKER_*` bits and carry the number in the
+    // low byte.
+    let num = if shape == 0 {
+        frag.img as u32
+    } else {
+        (frag.img & super::layout::MARKER_NUM_MASK) as u32
+    };
+    if shape == super::layout::MARKER_CHEVRON_RIGHT || shape == super::layout::MARKER_CHEVRON_DOWN {
+        draw_chevron(
+            screen,
+            x0,
+            y0,
+            w,
+            h,
+            color,
+            shape == super::layout::MARKER_CHEVRON_DOWN,
+            clip,
+        );
+        return;
+    }
+    if shape == super::layout::MARKER_SQUARE {
+        // `list-style-type: square`: a filled block where the bullet would be.
+        let side = (size / 3).max(3);
+        let sx = x0 + w - side - 1;
+        let sy = y0 + h / 2 - side / 2;
+        fill_rect(screen, sx, sy, side, side, *clip, color, 255);
+        return;
+    }
+    if shape == super::layout::MARKER_CIRCLE {
+        // `list-style-type: circle`: the hollow version of the disc.
+        let radius = (size / 6).max(3);
+        let cx = x0 + w - radius - 1;
+        let cy = y0 + h / 2;
+        if cy + radius < clip[1] || cy - radius >= clip[3] {
+            return;
+        }
+        screen.ring(cx, cy, radius, 1, color);
+        return;
+    }
+    if num == 0 {
         // Disc bullet: a bullet glyph may be missing from the UI font, so draw
         // the dot itself.
         let radius = (size / 6).max(2);
@@ -1023,7 +1291,11 @@ fn draw_marker(
         return;
     }
     let mut buf = [0u8; 16];
-    let len = format_number(frag.img as u32, &mut buf);
+    let len = if shape == 0 {
+        format_number(num, &mut buf)
+    } else {
+        format_marker_letters(num, shape, &mut buf)
+    };
     if len == 0 {
         return;
     }

@@ -2678,3 +2678,43 @@ pub fn rasterize(d: &[u8], w: usize, h: usize, tint: Option<u32>, out: &mut [u32
     b.nsp = 0;
     true
 }
+/// Rasterise an SVG document straight into an [`ImageStore`] and return its
+/// key. `w`/`h` are the target box; pass 0 for either axis to use the
+/// intrinsic size (`intrinsic_size`). The box is fitted with the document's
+/// `preserveAspectRatio`, so the stored bitmap always has exactly `w` x `h`
+/// pixels and callers that scale it afterwards (CSS `background-size`) should
+/// pass the natural size (0/0) and size it themselves.
+///
+/// This is the entry point for callers that already know the payload is SVG
+/// (for example a stylesheet `url(...)` whose path ends in `.svg`); the shared
+/// `image::decode` path sniffs the format itself and calls the same code.
+pub fn rasterise(bytes: &[u8], w: i32, h: i32, store: &mut super::ImageStore) -> Option<u16> {
+    let (iw, ih) = match intrinsic_size(bytes) {
+        Some(v) => v,
+        None => return None,
+    };
+    let tw = if w > 0 { w } else { iw as i32 };
+    let th = if h > 0 { h } else { ih as i32 };
+    if !super::dims_ok(tw as usize, th as usize) {
+        return None;
+    }
+    match store.alloc(tw, th) {
+        Some((id, off)) => {
+            let n = (tw as usize) * (th as usize);
+            let end = off as usize + n;
+            if end > store.px.len() {
+                store.used = off as usize;
+                store.count = id as usize;
+                return None;
+            }
+            if rasterize(bytes, tw as usize, th as usize, None, &mut store.px[off as usize..end]) {
+                Some(id)
+            } else {
+                store.used = off as usize;
+                store.count = id as usize;
+                None
+            }
+        }
+        None => None,
+    }
+}

@@ -14,7 +14,20 @@ uint64_t kimi_test_render_page(uint64_t html, uint64_t len, uint64_t base,
 uint64_t kimi_test_image(uint64_t path);
 uint64_t kimi_test_page_info(void);
 uint64_t kimi_test_page_dbg(void);
-void kimi_fs_root(const char *root);
+
+/* The disk-root hook was never exported by the Rust side, so it is optional:
+ * pages that only need layout/CSS/text render fine without it. */
+void kimi_fs_root(const char *root) __attribute__((weak));
+
+/* libkimi routes hosted syscalls through these. The render harness needs no
+ * real I/O, so they answer "unavailable" and the engine takes its fallbacks.
+ * Without them the link fails with `undefined reference to kimi_host_syscall`. */
+uint64_t kimi_host_cntpct(void) { return 0; }
+uint64_t kimi_host_syscall(uint64_t number, uint64_t a0, uint64_t a1,
+                           uint64_t a2, uint64_t a3) {
+    (void)number; (void)a0; (void)a1; (void)a2; (void)a3;
+    return (uint64_t)-1;
+}
 
 #define W 480
 #define H 800
@@ -28,7 +41,9 @@ int main(int argc, char **argv)
         fprintf(stderr, "usage: %s <page.html> <out.ppm> [disk-root]\n", argv[0]);
         return 2;
     }
-    kimi_fs_root(argc > 3 ? argv[3] : "/tmp/kimiroot");
+    if (kimi_fs_root) {
+        kimi_fs_root(argc > 3 ? argv[3] : "/tmp/kimiroot");
+    }
 
     int fd = open(argv[1], O_RDONLY);
     if (fd < 0) {
