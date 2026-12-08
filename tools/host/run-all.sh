@@ -135,5 +135,17 @@ if [ -f "$HERE/harness_browser_addr.c" ] && [ -f "$HERE/pages/forms_basic.html" 
     qemu-aarch64-static "$HOME/harness-out/browser_addr" "$HERE/pages/forms_basic.html" || fail=1
 fi
 
+# Virtual layout viewport: no meta lays out at 980 CSS px scaled to the
+# screen, width=device-width stays 1:1, an explicit width scales, and
+# initial-scale pins the zoom.
+if [ -f "$HERE/harness_viewport.c" ]; then
+    $CC -o "$HOME/harness-out/viewport" "$HERE/harness_viewport.c" "$FS" "$STUB" "$LIB" \
+        -lpthread -lm -static || { echo "LINK FAILED: viewport"; fail=1; }
+    echo "--- viewport"
+    qemu-aarch64-static "$HOME/harness-out/viewport" \
+        "$HERE/pages/viewport_none.html" "$HERE/pages/viewport_device.html" \
+        "$HERE/pages/viewport_fixed.html" || fail=1
+fi
+
 echo "HARNESS_EXIT=$fail"
 exit $fail

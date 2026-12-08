@@ -17,6 +17,17 @@ use libkimi as k;
 /// Document height cap so a pathological page cannot make scrolling absurd.
 pub const MAX_DOC_HEIGHT: i32 = 200_000;
 
+/// CSS layout width used when a page has no `<meta name="viewport">`.
+/// Real mobile browsers fall back to a 980 CSS px layout viewport and scale
+/// the result down to the screen, which is what makes desktop pages usable.
+pub const DEFAULT_LAYOUT_W: i64 = 980;
+/// Zoom limits honoured by [`Engine::set_zoom`], in per mille.
+pub const MIN_ZOOM: i64 = 250;
+pub const MAX_ZOOM: i64 = 2000;
+/// Smallest / largest layout viewport accepted from a `width=` value.
+const MIN_LAYOUT_W: i64 = 240;
+const MAX_LAYOUT_W: i64 = 4096;
+
 /// `<select>` menu rows handled per open menu (matches `Engine::sel_opts`).
 pub const MAX_SEL_OPTS: usize = 12;
 /// Row height of the `<select>` menu, in CSS px (matches paint's field font).
@@ -31,6 +42,22 @@ pub struct Engine {
     pub frags: FragList,
     pub images: ImageStore,
     pub vp: Viewport,
+    /// CSS width the document is laid out at: `content.w` when the page
+    /// declares `width=device-width`, the declared width when it names one,
+    /// otherwise [`DEFAULT_LAYOUT_W`] (mobile-browser behaviour).
+    pub layout_w: i64,
+    /// Per-mille scale applied when painting `layout_w`-wide output into the
+    /// content rect (1000 = 1:1). 0 is never stored.
+    pub zoom: i64,
+    /// Viewport meta width handling: 0 = absent, 1 = `device-width`,
+    /// 2 = explicit CSS px in `vp_w`.
+    vp_kind: u8,
+    /// Explicit viewport width in CSS px (`vp_kind == 2`).
+    vp_w: i32,
+    /// `initial-scale` in per mille, 0 when the page does not declare one.
+    vp_scale: i32,
+    /// Per-mille zoom pinned by [`Engine::set_zoom`], 0 while automatic.
+    zoom_override: i32,
     /// Current document URL (for resolving relative links/images).
     pub url: [u8; 512],
     pub url_len: usize,
@@ -81,6 +108,12 @@ impl Engine {
             height: 620,
             scroll_y: 0,
         },
+        layout_w: 480,
+        zoom: 1000,
+        vp_kind: 0,
+        vp_w: 0,
+        vp_scale: 0,
+        zoom_override: 0,
         url: [0u8; 512],
         url_len: 0,
         base: [0u8; 512],
@@ -128,21 +161,20 @@ impl Engine {
         // External stylesheets are what make modern pages look like
         // themselves; they are downloaded while the page is already visible.
         self.queue_stylesheets();
-        // Resolve vw/vh/vmin/vmax and the @media conditions against the real
+        // Desktop pages lay out at a wider virtual viewport (980 CSS px by
+        // default) and are scaled down to the screen, like mobile browsers do.
+        self.apply_viewport(bytes);
+        // Resolve vw/vh/vmin/vmax and the @media conditions against the layout
         // viewport, so a resize flips mobile/desktop blocks.
-        css::compute_window(
-            &self.dom,
-            &self.sheet,
-            &mut self.styles,
-            self.vp.width,
-            self.vp.height,
-        );
+        let lw = self.layout_w as i32;
+        let lh = self.layout_h();
+        css::compute_window(&self.dom, &self.sheet, &mut self.styles, lw, lh);
         layout::build(
             &self.dom,
             &self.styles,
             &self.images,
-            self.vp.width,
-            self.vp.height,
+            lw,
+            lh,
             &mut self.frags,
         );
         if self.frags.height > MAX_DOC_HEIGHT {
@@ -153,6 +185,49 @@ impl Engine {
         let n = tb.len().min(self.title.len());
         self.title[..n].copy_from_slice(&tb[..n]);
         self.title_len = n;
+    }
+
+    /// CSS width the document is laid out at (may be wider than the window when
+/// the page is a desktop design, in which case `zoom` scales it back down).
+    pub fn layout_width(&self) -> i64 {
+        self.layout_w
+    }
+
+    /// Per-mille scale applied when painting the layout viewport into the
+    /// content rect (1000 = 1:1).
+    pub fn zoom(&self) -> i64 {
+        self.zoom
+    }
+
+    /// Pin the paint scale (per mille) and re-run layout at `layout_w`. The
+    /// browser chrome's zoom buttons call this; the scale sticks across
+    /// window resizes until it is set again.
+    pub fn set_zoom(&mut self, per_mille: i64) {
+        let z = per_mille.clamp(MIN_ZOOM, MAX_ZOOM);
+        self.zoom_override = z as i32;
+        let (w, h) = (self.vp.width, self.vp.height);
+        self.relayout(w, h);
+    }
+
+    /// Height of the layout viewport. The layout viewport keeps the window's
+    /// aspect ratio, so a 980-px-wide desktop page laid out on a 440 px screen
+    /// is also taller than the window and `vh`/fixed elements match the page.
+    fn layout_h(&self) -> i32 {
+        let h = self.vp.height.max(1) as i64;
+        let z = self.zoom.max(1);
+        let lh = (h * 1000 + z / 2) / z;
+        lh.clamp(1, i32::MAX as i64) as i32
+    }
+
+    /// Read the `<meta name="viewport">` declaration from the raw document and
+    /// derive the layout width / zoom from it.
+    fn apply_viewport(&mut self, bytes: &[u8]) {
+        let (kind, w, scale) = parse_viewport_meta(bytes);
+        self.vp_kind = kind;
+        self.vp_w = w;
+        self.vp_scale = scale;
+        self.layout_w = plan_layout_w(self.vp_kind, self.vp_w, self.vp.width);
+        self.zoom = plan_zoom(self.vp_kind, self.layout_w, self.vp.width, self.zoom_override, self.vp_scale);
     }
 
     /// Give `<option>` nodes their label in `Node.text` when the parser left it
@@ -621,28 +696,52 @@ impl Engine {
         }
         self.vp.width = width;
         self.vp.height = height;
-        // Rotation changes the window, so the cascade has to run again: @media
-        // conditions and vw/vh lengths are resolved against it, not against the
-        // size the page was first laid out with.
-        css::compute_window(
-            &self.dom,
-            &self.sheet,
-            &mut self.styles,
-            width,
-            height,
-        );
-        layout::build(
-            &self.dom,
-            &self.styles,
-            &self.images,
-            width,
-            height,
-            &mut self.frags,
-        );
+        // The layout viewport (and therefore the zoom the painter applies)
+        // follows the window; `@media` and vw/vh lengths resolve against it.
+        self.layout_w = plan_layout_w(self.vp_kind, self.vp_w, width);
+        self.zoom = plan_zoom(self.vp_kind, self.layout_w, width, self.zoom_override, self.vp_scale);
+        let lw = self.layout_w as i32;
+        let lh = self.layout_h();
+        css::compute_window(&self.dom, &self.sheet, &mut self.styles, lw, lh);
+        layout::build(&self.dom, &self.styles, &self.images, lw, lh, &mut self.frags);
+        self.scale_frags();
         if self.frags.height > MAX_DOC_HEIGHT {
             self.frags.height = MAX_DOC_HEIGHT;
         }
         self.clamp_scroll();
+    }
+
+    /// Scale the freshly laid-out fragments from the layout viewport into the
+    /// window's CSS pixels: a 980-px-wide desktop page painted at 449 per mille
+    /// becomes 440 px wide.
+    ///
+    /// Doing this once, right after `layout::build`, is what keeps the rest of
+    /// the browser simple: every later stage (painting, hit testing, scrolling,
+    /// sticky/fixed handling, the scrollbar maths in `apps.rs`) sees one
+    /// coordinate space, so only glyph sizes have to know about the zoom.
+    fn scale_frags(&mut self) {
+        let z = self.zoom;
+        if z == 1000 {
+            return;
+        }
+        let z = z.clamp(1, 4000);
+        let n = self.frags.count.min(self.frags.items.len());
+        let mut i = 0usize;
+        while i < n {
+            let r = self.frags.items[i].rect;
+            let x = (r.x as i64 * z + 500) / 1000;
+            let y = (r.y as i64 * z + 500) / 1000;
+            let w = (r.w as i64 * z + 500) / 1000;
+            let h = (r.h as i64 * z + 500) / 1000;
+            let f = &mut self.frags.items[i];
+            f.rect.x = x.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+            f.rect.y = y.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+            f.rect.w = w.clamp(0, i32::MAX as i64) as i32;
+            f.rect.h = h.clamp(0, i32::MAX as i64) as i32;
+            i += 1;
+        }
+        let h = (self.frags.height as i64 * z + 500) / 1000;
+        self.frags.height = h.clamp(0, i32::MAX as i64) as i32;
     }
 
     pub fn max_scroll(&self) -> i32 {
@@ -2001,6 +2100,294 @@ fn imap_apply(frags: &mut FragList) {
             i += 1;
         }
     }
+}
+
+/// Case-insensitive ASCII equality for viewport attribute names and values.
+fn eq_ci(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < a.len() {
+        if a[i].to_ascii_lowercase() != b[i].to_ascii_lowercase() {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Trim ASCII whitespace from both ends of a byte slice.
+fn trim_ws(b: &[u8]) -> &[u8] {
+    let mut s = 0usize;
+    let mut e = b.len();
+    while s < e && is_html_ws(b[s]) {
+        s += 1;
+    }
+    while e > s && is_html_ws(b[e - 1]) {
+        e -= 1;
+    }
+    &b[s..e]
+}
+
+/// Parse `<meta name="viewport" content="...">` out of a raw document.
+/// Returns `(kind, width_px, scale_per_mille)` with kind 0 = no declaration,
+/// 1 = `width=device-width`, 2 = explicit pixel width.
+fn parse_viewport_meta(src: &[u8]) -> (u8, i32, i32) {
+    let mut i = 0usize;
+    while i + 4 < src.len() {
+        if src[i] == b'<' && eq_ci(&src[i + 1..i + 5], b"meta") {
+            let after = src.get(i + 5).copied().unwrap_or(b'>');
+            if after == b' ' || after == b'\t' || after == b'\n' || after == b'\r'
+                || after == b'/' || after == b'>'
+            {
+                let mut name = (0usize, 0usize);
+                let mut content = (0usize, 0usize);
+                let end = scan_attrs(src, i + 5, &mut name, &mut content);
+                if name.1 > name.0
+                    && eq_ci(trim_ws(&src[name.0..name.1]), b"viewport")
+                    && content.1 > content.0
+                {
+                    return parse_viewport_content(&src[content.0..content.1]);
+                }
+                i = end.max(i + 5);
+                continue;
+            }
+        }
+        i += 1;
+    }
+    (0, 0, 0)
+}
+
+/// Scan tag attributes starting at `i`, recording the `name` and `content`
+/// value ranges; returns the index just past the closing `>`.
+fn scan_attrs(src: &[u8], mut i: usize, name: &mut (usize, usize), content: &mut (usize, usize)) -> usize {
+    while i < src.len() {
+        while i < src.len() && is_html_ws(src[i]) {
+            i += 1;
+        }
+        if i >= src.len() {
+            break;
+        }
+        if src[i] == b'>' {
+            return i + 1;
+        }
+        if src[i] == b'/' {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < src.len()
+            && !is_html_ws(src[i])
+            && src[i] != b'='
+            && src[i] != b'>'
+            && src[i] != b'/'
+        {
+            i += 1;
+        }
+        let key_end = i;
+        while i < src.len() && is_html_ws(src[i]) {
+            i += 1;
+        }
+        let mut vstart = 0usize;
+        let mut vend = 0usize;
+        if i < src.len() && src[i] == b'=' {
+            i += 1;
+            while i < src.len() && is_html_ws(src[i]) {
+                i += 1;
+            }
+            if i < src.len() && (src[i] == b'"' || src[i] == b'\'') {
+                let q = src[i];
+                i += 1;
+                vstart = i;
+                while i < src.len() && src[i] != q {
+                    i += 1;
+                }
+                vend = i;
+                if i < src.len() {
+                    i += 1;
+                }
+            } else {
+                vstart = i;
+                while i < src.len() && !is_html_ws(src[i]) && src[i] != b'>' {
+                    i += 1;
+                }
+                vend = i;
+            }
+        }
+        if key_end > start {
+            if eq_ci(&src[start..key_end], b"name") {
+                *name = (vstart, vend);
+            } else if eq_ci(&src[start..key_end], b"content") {
+                *content = (vstart, vend);
+            }
+        }
+    }
+    src.len()
+}
+
+/// Parse the viewport `content` attribute: `width=` and `initial-scale=`.
+fn parse_viewport_content(c: &[u8]) -> (u8, i32, i32) {
+    let mut kind = 0u8;
+    let mut width = 0i32;
+    let mut scale = 0i32;
+    let mut i = 0usize;
+    while i < c.len() {
+        while i < c.len() && (is_html_ws(c[i]) || c[i] == b',' || c[i] == b';') {
+            i += 1;
+        }
+        let ks = i;
+        while i < c.len() && c[i] != b'=' && c[i] != b',' && c[i] != b';' {
+            i += 1;
+        }
+        let ke = i;
+        if i < c.len() && c[i] == b'=' {
+            i += 1;
+            let vs = i;
+            while i < c.len() && c[i] != b',' && c[i] != b';' {
+                i += 1;
+            }
+            let key = trim_ws(&c[ks..ke]);
+            let val = trim_ws(&c[vs..i]);
+            if eq_ci(key, b"width") {
+                if eq_ci(val, b"device-width") {
+                    kind = 1;
+                    width = 0;
+                } else if let Some(px) = parse_px_value(val) {
+                    kind = 2;
+                    width = px;
+                }
+            } else if eq_ci(key, b"initial-scale") {
+                if let Some(s) = parse_scale_value(val) {
+                    scale = s;
+                }
+            }
+        }
+        if i < c.len() {
+            i += 1;
+        }
+    }
+    (kind, width, scale)
+}
+
+/// Parse an integer CSS px width ("980", "1280px"); 0 when malformed.
+fn parse_px_value(v: &[u8]) -> Option<i32> {
+    let mut i = 0usize;
+    let mut n = 0i32;
+    while i < v.len() && v[i].is_ascii_digit() {
+        n = n.saturating_mul(10).saturating_add((v[i] - b'0') as i32);
+        if n > MAX_LAYOUT_W as i32 {
+            n = MAX_LAYOUT_W as i32;
+        }
+        i += 1;
+    }
+    if i == 0 {
+        return None;
+    }
+    // A trailing "px" is tolerated; anything else is ignored.
+    if i < v.len() && (v[i] == b'p' || v[i] == b'P') {
+        i += 1;
+        if i < v.len() && (v[i] == b'x' || v[i] == b'X') {
+            i += 1;
+        }
+    }
+    if i != v.len() {
+        return None;
+    }
+    Some(n)
+}
+
+/// Parse `initial-scale`/`maximum-scale` style decimals into per mille.
+fn parse_scale_value(v: &[u8]) -> Option<i32> {
+    let mut i = 0usize;
+    let mut n = 0i32;
+    let mut frac = 0i32;
+    let mut frac_digits = 0u32;
+    while i < v.len() && v[i].is_ascii_digit() {
+        n = n.saturating_mul(10).saturating_add((v[i] - b'0') as i32);
+        i += 1;
+    }
+    if i < v.len() && v[i] == b'.' {
+        i += 1;
+        while i < v.len() && v[i].is_ascii_digit() && frac_digits < 3 {
+            frac = frac * 10 + (v[i] - b'0') as i32;
+            frac_digits += 1;
+            i += 1;
+        }
+        while frac_digits < 3 {
+            frac *= 10;
+            frac_digits += 1;
+        }
+    }
+    if i != v.len() || (n == 0 && frac == 0) {
+        return None;
+    }
+    Some(n.saturating_mul(1000).saturating_add(frac))
+}
+
+/// CSS layout width for a document's viewport declaration.
+fn plan_layout_w(kind: u8, vp_w: i32, content_w: i32) -> i64 {
+    let w = match kind {
+        1 => content_w.max(1) as i64,
+        2 => vp_w as i64,
+        _ => DEFAULT_LAYOUT_W,
+    };
+    w.clamp(MIN_LAYOUT_W, MAX_LAYOUT_W)
+}
+
+/// Per-mille paint scale for a layout width, honouring a pinned user zoom and
+/// an explicit `initial-scale`.
+///
+/// Without an explicit scale the page is shrunk to fit the content width. The
+/// default 980 px viewport rounds to the nearest per mille (440 -> 449), while
+/// an author-declared pixel width floors so the declared width is not cropped
+/// at the right edge (1280 -> 343).
+fn plan_zoom(kind: u8, layout_w: i64, content_w: i32, override_zoom: i32, scale: i32) -> i64 {
+    if override_zoom > 0 {
+        return (override_zoom as i64).clamp(MIN_ZOOM, MAX_ZOOM);
+    }
+    if scale > 0 {
+        return (scale as i64).clamp(MIN_ZOOM, MAX_ZOOM);
+    }
+    let cw = content_w.max(1) as i64;
+    let lw = layout_w.max(1);
+    let z = if kind == 2 {
+        cw * 1000 / lw
+    } else {
+        (cw * 1000 + lw / 2) / lw
+    };
+    z.clamp(MIN_ZOOM, MAX_ZOOM)
+}
+
+/// Host harness probe: layout width and per-mille zoom for a raw document.
+/// `out[0] = layout_w`, `out[1] = zoom`; returns 1 on success.
+#[no_mangle]
+pub extern "C" fn kimi_test_viewport(
+    html: *const u8,
+    len: usize,
+    content_w: i32,
+    out: *mut u64,
+    cap: usize,
+) -> u64 {
+    if out.is_null() || cap < 2 {
+        return 0;
+    }
+    let content_w = if content_w > 0 { content_w } else { 440 };
+    let src: &[u8] = if html.is_null() || len == 0 {
+        b""
+    } else {
+        // SAFETY: the host harness passes a readable buffer of `len` bytes.
+        unsafe { core::slice::from_raw_parts(html, len) }
+    };
+    let (kind, w, scale) = parse_viewport_meta(src);
+    let lw = plan_layout_w(kind, w, content_w);
+    let z = plan_zoom(kind, lw, content_w, 0, scale);
+    // SAFETY: `cap >= 2` was checked above and `out` is not null.
+    unsafe {
+        *out = lw as u64;
+        *out.add(1) = z as u64;
+    }
+    1
 }
 
 /// CSS background-image / mask-image attachments: node -> (store key, flags).
