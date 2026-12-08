@@ -13,7 +13,7 @@
 //! * `ENC` — 24 cached encoded tiles x 48 KiB = **1.125 MiB**. Only the encoded
 //!   PNG is kept in the cache; a decoded 256x256 RGBA tile is 256 KiB, so
 //!   keeping all 24 decoded would cost 6 MiB for no gain.
-//! * `DEC` — 8 decoded tiles x 256 KiB = **2 MiB**, a small ring used for
+//! * `DEC` — 16 decoded tiles x 256 KiB = **4 MiB**, a small ring used for
 //!   painting. A tile is decoded straight into its ring slot (no extra copy)
 //!   the first time it is needed and the least recently painted slot is
 //!   overwritten after that.
@@ -58,7 +58,7 @@ const CACHE: usize = 24;
 /// Refuse anything bigger than this (a 256x256 PNG is 5-25 KiB in practice).
 const TILE_BYTES: usize = 48 * 1024;
 /// Decoded tiles kept for painting.
-const RING: usize = 8;
+const RING: usize = 16;
 const TILE_PX: usize = (TILE as usize) * (TILE as usize);
 /// Fetch slots 0..=3 exist; 0..=2 are the browser's, so this module prefers 3.
 const SLOTS: usize = 4;
@@ -459,6 +459,19 @@ fn cache_victim() -> usize {
     }
 }
 
+/// Ring lookup without touching the LRU clock (used by [`MapApp::busy`], which
+/// the host may call several times per frame).
+fn decoded_has(key: u64) -> bool {
+    unsafe {
+        for i in 0..RING {
+            if DEC_KEY[i] == key {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 fn decoded_slot(key: u64) -> Option<usize> {
     unsafe {
         for i in 0..RING {
@@ -634,15 +647,20 @@ impl MapApp {
                 return true;
             }
             let Some(v) = self.visible() else { return false };
+            let tiles = 1i64 << self.zoom;
             let mut pending = false;
             self.for_each_visible(&v, |tx, ty| {
                 if pending {
                     return;
                 }
-                let key = tile_key(self.zoom, tx, ty);
-                if cache_slot(key).is_some() || DL.iter().any(|d| d.active && d.key == key) {
+                let key = tile_key(self.zoom, tx.rem_euclid(tiles), ty);
+                if decoded_has(key) {
                     return;
                 }
+                // Count failures so a tile that will never decode stops asking
+                // for frames. Anything else — not fetched, fetched, or cached
+                // but not yet in the paint ring — means the painter still owes
+                // this tile a real image.
                 let mut fails = 0u8;
                 for i in 0..CACHE {
                     if META[i].key == key {
@@ -900,12 +918,11 @@ impl MapApp {
             // Which tiles do we still want, in centre-first order?
             let mut wanted: [(u64, u8); 16] = [(0, 0); 16];
             let mut n_wanted = 0usize;
-            let _ = tiles;
             self.for_each_visible(&v, |tx, ty| {
                 if n_wanted >= wanted.len() {
                     return;
                 }
-                let key = tile_key(self.zoom, tx, ty);
+                let key = tile_key(self.zoom, tx.rem_euclid(tiles), ty);
                 let have = cache_slot(key).is_some();
                 let inflight = DL.iter().any(|d| d.active && d.key == key);
                 let retry = {
@@ -1077,7 +1094,10 @@ impl MapApp {
         let bw = 30;
         let bx = ax + aw - bw - 10;
         let gap = 6;
-        let bottom = ay + ah - 8 - bw;
+        // Keep the column clear of the shell's bottom gesture strip: with the
+        // recentre button 8 px from the edge a slightly low tap started a
+        // swipe-up and sent the user to the home screen instead of recentring.
+        let bottom = ay + ah - 44 - bw;
         self.btn_zoom_in = (bx, bottom - 2 * (bw + gap), bw, bw);
         self.btn_zoom_out = (bx, bottom - (bw + gap), bw, bw);
         self.btn_recentre = (bx, bottom, bw, bw);
@@ -1552,7 +1572,7 @@ mod probe {
     /// the right place, and `busy` reporting work that is still owed.
     #[no_mangle]
     pub extern "C" fn kimi_test_map_bugs() -> u64 {
-        let mut ok = [false; 10];
+        let mut ok = [false; 13];
         let area = (0i64, 96i64, 480i64, 704i64);
         let mut app = MapApp::new();
         app.set_location(515_074_000, -1_278_000);
@@ -1630,6 +1650,100 @@ mod probe {
         owed.draw(&screen, area);
         ok[9] = owed.busy();
 
+        // 11. A tile that is cached but not yet decoded is still owed to the
+        //     painter, so the host must keep repainting until it reaches the
+        //     ring. (Device bug: four fetches, one painted tile, then idle
+        //     forever because `busy` only looked at the download cache.)
+        let mut cached = MapApp::new();
+        cached.set_location(515_074_000, -1_278_000);
+        cached.draw(&screen, area);
+        let mut seeded = 0usize;
+        unsafe {
+            DEC_KEY = [0; RING];
+            if let Some(v) = cached.visible() {
+                let tiles = 1i64 << cached.zoom;
+                cached.for_each_visible(&v, |tx, ty| {
+                    if seeded >= RING {
+                        return;
+                    }
+                    let key = tile_key(cached.zoom, tx.rem_euclid(tiles), ty);
+                    ENC[seeded][..8].copy_from_slice(&[0u8; 8]);
+                    META[seeded] = TileEnt {
+                        key,
+                        len: 8,
+                        fails: 0,
+                        retry: 0,
+                    };
+                    seeded += 1;
+                });
+            }
+        }
+        ok[10] = seeded > 0 && cached.busy();
+
+        // 12. Once the retry budget is spent the map stops requesting frames
+        //     instead of spinning on tiles that will never arrive.
+        unsafe {
+            let mut seen = 0usize;
+            if let Some(v) = cached.visible() {
+                let tiles = 1i64 << cached.zoom;
+                cached.for_each_visible(&v, |tx, ty| {
+                    let key = tile_key(cached.zoom, tx.rem_euclid(tiles), ty);
+                    for i in 0..CACHE {
+                        if META[i].key == key {
+                            META[i].fails = MAX_FAILS;
+                        }
+                    }
+                    seen += 1;
+                });
+            }
+            ok[11] = seen > 0 && !cached.busy();
+        }
+
+        // 13. End to end: seed every visible tile with a real 256x256 PNG and
+        //     let the draw loop run for RING frames. Every tile must end up in
+        //     the ring and `busy` must go quiet. This is the loop the host
+        //     drives: one decode per frame, and it must terminate with a full
+        //     map, not one tile and an idle shell.
+        let mut filling = MapApp::new();
+        filling.set_location(515_074_000, -1_278_000);
+        filling.draw(&screen, area);
+        let png_len = build_png();
+        let mut planted = 0usize;
+        unsafe {
+            DEC_KEY = [0; RING];
+            if let Some(v) = filling.visible() {
+                let tiles = 1i64 << filling.zoom;
+                filling.for_each_visible(&v, |tx, ty| {
+                    if planted >= RING {
+                        return;
+                    }
+                    let key = tile_key(filling.zoom, tx.rem_euclid(tiles), ty);
+                    ENC[planted][..png_len].copy_from_slice(&PNG[..png_len]);
+                    META[planted] = TileEnt {
+                        key,
+                        len: png_len as u32,
+                        fails: 0,
+                        retry: 0,
+                    };
+                    planted += 1;
+                });
+            }
+            for _ in 0..RING + 2 {
+                filling.draw(&screen, area);
+            }
+            let mut undecoded = 0usize;
+            if let Some(v) = filling.visible() {
+                let tiles = 1i64 << filling.zoom;
+                filling.for_each_visible(&v, |tx, ty| {
+                    let key = tile_key(filling.zoom, tx.rem_euclid(tiles), ty);
+                    if !decoded_has(key) {
+                        undecoded += 1;
+                    }
+                });
+            }
+            ok[12] = planted > 0 && undecoded == 0 && !filling.busy();
+        }
+
         let mut passed = 0u64;
         let mut bits = 0u64;
         for (i, good) in ok.iter().enumerate() {
@@ -1639,7 +1753,7 @@ mod probe {
             }
         }
         unsafe {
-            INFO[0] = 10;
+            INFO[0] = 13;
             INFO[1] = passed;
             INFO[2] = app.zoom() as u64;
             INFO[3] = app.center().0 as u64;

@@ -277,5 +277,15 @@ if [ -f "$HERE/harness_photos.c" ]; then
     qemu-aarch64-static "$HOME/harness-out/photos" "$HERE" "$ROOT" || fail=1
 fi
 
+# Maps interaction regressions: double tap zooms, a drag cancels an armed tap,
+# `recentre` follows the OS fix, edge taps resolve at the tapped point, and
+# `busy` reports tiles that are still owed so the host keeps repainting.
+if [ -f "$HERE/map_bugs.c" ]; then
+    $CC -o "$HOME/harness-out/map_bugs" "$HERE/map_bugs.c" "$STUB" "$LIB" \
+        -lpthread -lm -static || { echo "LINK FAILED: map_bugs"; fail=1; }
+    echo "--- map_bugs"
+    qemu-aarch64-static "$HOME/harness-out/map_bugs" || fail=1
+fi
+
 echo "HARNESS_EXIT=$fail"
 exit $fail
