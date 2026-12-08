@@ -141,12 +141,20 @@ A Nothing-OS × Material-3 phone shell, all software-rendered in Rust at
   specificity, units, the `font` shorthand, max/min-width, `margin:auto`,
   attribute selectors, external stylesheets, presentational attributes,
   off-canvas and hidden-content detection), block/inline/table flow with
-  content-sized table columns, a painter for backgrounds, borders, text and
+  content-sized table columns, flexbox and grid (named areas and lines), a
+  painter for backgrounds, borders, text and
   images, form controls you can type into and submit, and a cookie jar.
   Navigation never blocks the UI: the page, its stylesheets and its pictures
   download in the background and restyle or repaint as they arrive. PNG,
   baseline JPEG, GIF and BMP decode in-process
   ([docs/web-engine.md](docs/web-engine.md)).
+- **JavaScript** in the page is our own interpreter, not a borrowed engine: an
+  ES5-era subset (functions, closures, objects, prototypes, regular expressions,
+  `JSON`, exceptions) with DOM and event bindings, `setTimeout`/`requestAnimationFrame`,
+  and the platform globals a page notices are missing — `localStorage`/`sessionStorage`,
+  `navigator`, `location`, `history` and `matchMedia`. A script that writes the DOM
+  is laid out and painted like ordinary markup, and a failing script logs one line
+  instead of taking the page down.
 - **Runs other people's software**: a PE32+ x86_64 loader with a
   kernel32/msvcrt shim executes real Windows console programs
   (`win32 app.exe`, or **Run** from Files,
@@ -265,22 +273,27 @@ Full per-phase history: **[docs/phases.md](docs/phases.md)**.
   and anything past that is skipped with a report in `/disk/pet/load_diag.txt`;
   Draco/meshopt geometry, JPEG textures and authored animations are not parsed —
   see [docs/pet-avatars.md](docs/pet-avatars.md#4-which-models-work).
-- **Browser and compatibility layers have honest limits.** The page engine has no
-  JavaScript, floats/flex/grid, `calc()`, animations or web fonts, caps a page at
-  1 MiB, and renders only what it can lay out; forms cover text/password/
-  textarea/select/checkbox/radio/submit with GET and URL-encoded POST but no
-  `file` inputs, validation or autocomplete, and cookies have no expiry or path
-  scoping; progressive JPEG, WebP, SVG and animated GIF are unsupported
-  ([docs/web-engine.md](docs/web-engine.md)). The Win32 layer runs PE32+ **console**
-  programs that use the shimmed kernel32/msvcrt surface (files, memory, console,
-  arguments, printf) — GUI programs, sockets and registry are not there yet
+- **Browser and compatibility layers have honest limits.** The page engine
+  implements flexbox and grid (including `grid-template-areas` and named grid
+  lines), `calc()`/`min()`/`max()`/`clamp()`, custom properties, `@supports`,
+  `:is()`/`:where()`/`:not()` lists, `@media` width queries, and a small
+  JavaScript interpreter with DOM, events, timers, `localStorage`, `location`,
+  `history` and `matchMedia`. There are no web fonts (text uses the built-in
+  bitmap atlases, with a 3 683-glyph CJK fallback), no iframes, no CSS
+  transitions or animations, and no animated GIF; a page is capped at 2 MiB and
+  only what we can lay out is painted. Forms cover text/password/textarea/
+  select/checkbox/radio/submit with GET and URL-encoded POST but no `file`
+  inputs, validation or autocomplete, and cookies persist per domain without
+  `Expires`/`Path` scoping ([docs/web-engine.md](docs/web-engine.md)). PNG, GIF,
+  baseline and progressive JPEG, WebP, BMP and a static SVG subset decode
+  in-process. The Win32 layer runs PE32+ **console** programs over a
+  kernel32/msvcrt surface that covers files, memory, console, arguments, printf,
+  sockets, the registry and thread/process synchronisation — sqlite3, ripgrep,
+  jq, curl and busybox run on the emulator; GUI programs are not supported
   ([docs/win32-compat.md](docs/win32-compat.md)). Guest Linux binaries need a
   matching-architecture sysroot, and glibc's NSS/DNS needs a populated
-  `ld.so.cache`. On the API-35 x86_64 emulator a dynamic musl binary loads and
-  runs (busybox prints its version banner), but busybox *applet dispatch* —
-  `busybox ls` — currently exits 159 after the seccomp trap shim, a seam of that
-  AVD rather than of the loader: static musl/glibc guests and the arm64
-  CPython/Node guests run normally.
+  `ld.so.cache`; on the API-35 x86_64 emulator the 49-row compatibility matrix
+  (static musl/glibc guests plus dynamic `busybox` applet dispatch) passes.
 - **Bare metal on real silicon** (Redmi Note 11, `spes`) is blocked: locked
   bootloader, boot chain not dumped/verified. QEMU `virt` is the working kernel
   target. See [docs/hardware.md](docs/hardware.md).

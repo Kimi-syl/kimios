@@ -369,6 +369,12 @@ anime files are authored against is applied before the light term:
   between 0.15 and 0.45 rather than a threshold, so the terminator follows the
   light instead of stair-stepping, and the sum is still ordered so the round-3
   roll-off runs on top.
+* `shade_color` is authored in linear light while the sampler returns the sRGB
+  bytes the PNG stored, so the factor goes through `sqrt()` before it is
+  multiplied into the texel — that folds the 1/2.2 re-encode into one multiply.
+  Without it the shadow side double-darkens (0.81 authored reads as ~0.66) and
+  VRoid skin turns flat mauve; this is the difference between the first device
+  screenshot and the tuned one.
 * `KHR_materials_unlit` still means unlit, and a VRM 0.x file that carries no
   `materialProperties` at all keeps the old unlit behaviour.
 * The inverted hull now carries the model's own albedo darkened by
@@ -378,9 +384,11 @@ anime files are authored against is applied before the light term:
 
 Measured offline in the runtime camera (`_work/qa/mtoon_compare.py`, model
 pixels only): `AvatarSample_A.vrm` white share 0.08 % → 0.00 %, `>225` 25.8 % →
-0.2 %; `fem_vroid.vrm` `>225` 66.2 % → 0.0 % and mean saturation 12.8 → 19.6.
-Both were rendering at mean luma ≈ 195–199 (clipped white) and now sit at
-130–131, the same range as `testchar.glb`.
+0.2 %; `fem_vroid.vrm` `>225` 66.2 % → 0.0 %, mean luma 199.3 → 140.2 and
+saturation 12.8 → 16.2 (the pre-`sqrt` numbers were luma 131.5 / saturation
+19.6 — lighter and less over-saturated is what "not muddy" looks like here).
+Both were rendering at mean luma ≈ 195–199 (clipped white) and now sit in the
+same 130–140 range as `testchar.glb`.
 
 ---
 
