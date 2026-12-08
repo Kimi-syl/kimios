@@ -32,6 +32,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <poll.h>
+#include <pthread.h>
+#include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -58,6 +61,8 @@
 #define KERROR_PRIVILEGE_NOT_HELD   1314
 #define KERROR_ALREADY_EXISTS       183
 #define KERROR_ENVVAR_NOT_FOUND     203
+#define KERROR_SEM_TIMEOUT          121
+#define KERROR_PIPE_BUSY            231
 
 #define INVALID_HANDLE_VALUE ((w32_handle)(uintptr_t)-1)
 #define CURRENT_PROCESS      ((w32_handle)(uintptr_t)-1)
@@ -774,21 +779,60 @@ KIMI_WINAPI w32_bool shim_CreateProcessA(const char *app, char *cmdline,
                                          const void *env, const char *cwd,
                                          const void *si, void *pi)
 {
-    (void)app;
-    (void)cmdline;
+    static uint16_t app_w[1024];
+    static uint16_t cmd_w[4096];
+    static uint16_t cwd_w[1024];
+    static uint16_t env_w[8192];
+
     (void)pa;
     (void)ta;
-    (void)inherit;
-    (void)flags;
-    (void)env;
-    (void)cwd;
-    (void)si;
-    (void)pi;
-    kimi_dbg("CreateProcessA(%s): guest processes are not supported\n",
-             app ? app : "(null)");
-    return fail(EX(), KERROR_CALL_NOT_IMPLEMENTED);
-}
+    if (app) {
+        kimi_utf8_to_utf16(app, app_w, 1024);
+        app_w[1023] = 0;
+    } else {
+        app_w[0] = 0;
+    }
+    if (cmdline) {
+        kimi_utf8_to_utf16(cmdline, cmd_w, 4096);
+        cmd_w[4095] = 0;
+    } else {
+        cmd_w[0] = 0;
+    }
+    if (cwd) {
+        kimi_utf8_to_utf16(cwd, cwd_w, 1024);
+        cwd_w[1023] = 0;
+    } else {
+        cwd_w[0] = 0;
+    }
+    env_w[0] = 0;
+    if (env) {
+        const char *src = (const char *)env;
+        size_t out = 0;
 
+        /* lpEnvironment is a NUL-separated ANSI block terminated by an empty
+         * string; widen it into a local UTF-16 copy. */
+        while (*src && out + 1100 < 8190) {
+            size_t n = 0;
+
+            while (src[n] && n < 1023) {
+                unsigned char ch = (unsigned char)src[n];
+
+                env_w[out + n] = ch < 0x80 ? ch : '?';
+                n++;
+            }
+            out += n + 1;
+            env_w[out - 1] = 0;
+            src += n;
+            if (*src)
+                src++;
+        }
+        env_w[out] = 0;
+        if (out + 1 < 8192)
+            env_w[out + 1] = 0;
+    }
+    return kimi_create_process_w(app_w, cmd_w, inherit, flags,
+                                 env ? env_w : NULL, cwd_w, si, pi);
+}
 KIMI_WINAPI w32_handle shim_CreateRemoteThread(w32_handle proc, const void *sa,
                                                w32_size stack, void *start,
                                                void *param, w32_dword flags,
@@ -806,6 +850,188 @@ KIMI_WINAPI w32_handle shim_CreateRemoteThread(w32_handle proc, const void *sa,
     return (w32_handle)0;
 }
 
+/* ----------------------------------------------------------- named pipes
+ * The guest has one process at a time, so a "named" pipe only has to
+ * rendezvous inside this process: CreateNamedPipeA publishes a socketpair
+ * under the pipe name, and CreateFileA("\\\\.\\pipe\\NAME") takes the other
+ * end.  ConnectNamedPipe blocks until the client opens (notified over a
+ * helper pipe).  Data then flows through the same kimi_file stream handles
+ * CreatePipe uses, so ReadFile/WriteFile/PeekNamedPipe/CloseHandle need no
+ * special cases.
+ */
+#define KIMI_NP_MAX 8
+#define KIMI_NP_NAME_MAX 128
+
+typedef struct {
+    int used;
+    int connected;
+    char name[KIMI_NP_NAME_MAX];
+    int cli_fd;
+    int notify_r;
+    int notify_w;
+    kimi_file *srv_kf;
+} kimi_named_pipe;
+
+static kimi_named_pipe g_np[KIMI_NP_MAX];
+static pthread_mutex_t g_np_mu = PTHREAD_MUTEX_INITIALIZER;
+
+int kimi_named_pipe_is_name(const char *name)
+{
+    if (!name)
+        return 0;
+    return strncmp(name, "\\\\?\\pipe\\", 9) == 0 ||
+           strncmp(name, "\\\\.\\pipe\\", 9) == 0 ||
+           strncmp(name, "//./pipe/", 9) == 0 ||
+           strncmp(name, "/pipe/", 6) == 0;
+}
+
+static void np_name_of(const char *name, char *out, size_t cap)
+{
+    const char *p = name;
+    const char *base;
+    size_t i = 0;
+
+    /* Skip a device prefix, then keep only the final path element; Windows
+     * treats "\\.\pipe\a\b" and "\\.\pipe\b" as the same name. */
+    if (strncmp(p, "\\\\?\\pipe\\", 9) == 0)
+        p += 9;
+    else if (strncmp(p, "\\\\.\\pipe\\", 9) == 0)
+        p += 9;
+    else if (strncmp(p, "//./pipe/", 9) == 0)
+        p += 9;
+    else if (strncmp(p, "/pipe/", 6) == 0)
+        p += 6;
+    base = p;
+    while (*p) {
+        if (*p == '\\' || *p == '/')
+            base = p + 1;
+        p++;
+    }
+    while (*base && i + 1 < cap)
+        out[i++] = *base++;
+    out[i] = '\0';
+}
+
+static kimi_named_pipe *np_by_name(const char *name)
+{
+    char want[KIMI_NP_NAME_MAX];
+    int i;
+
+    np_name_of(name, want, sizeof(want));
+    for (i = 0; i < KIMI_NP_MAX; i++)
+        if (g_np[i].used && strcmp(g_np[i].name, want) == 0)
+            return &g_np[i];
+    return NULL;
+}
+
+static kimi_named_pipe *np_by_handle(w32_handle h)
+{
+    int i;
+
+    for (i = 0; i < KIMI_NP_MAX; i++)
+        if (g_np[i].used && g_np[i].srv_kf &&
+            g_np[i].srv_kf == (kimi_file *)(uintptr_t)h)
+            return &g_np[i];
+    return NULL;
+}
+
+/* Called from CreateFileA when the path names a pipe. */
+w32_handle kimi_named_pipe_connect(const char *name)
+{
+    kimi_w32_ctx *c = EX();
+    kimi_named_pipe *np;
+    kimi_file *kf;
+    FILE *cf;
+    unsigned char one = 1;
+
+    pthread_mutex_lock(&g_np_mu);
+    np = np_by_name(name);
+    if (!np) {
+        pthread_mutex_unlock(&g_np_mu);
+        kimi_set_last_error(c, KERROR_FILE_NOT_FOUND);
+        return W32_INVALID_HANDLE;
+    }
+    if (np->connected) {
+        pthread_mutex_unlock(&g_np_mu);
+        kimi_set_last_error(c, KERROR_PIPE_BUSY);
+        return W32_INVALID_HANDLE;
+    }
+    cf = fdopen(dup(np->cli_fd), "r+b");
+    if (!cf) {
+        pthread_mutex_unlock(&g_np_mu);
+        kimi_set_last_error(c, KERROR_NOT_ENOUGH_MEMORY);
+        return W32_INVALID_HANDLE;
+    }
+    setvbuf(cf, NULL, _IONBF, 0);
+    np->connected = 1;
+    (void)write(np->notify_w, &one, 1);
+    pthread_mutex_unlock(&g_np_mu);
+    kf = kimi_stream_new(c, cf, KIMI_FILE_PIPE);
+    if (!kf) {
+        fclose(cf);
+        kimi_set_last_error(c, KERROR_NOT_ENOUGH_MEMORY);
+        return W32_INVALID_HANDLE;
+    }
+    return (w32_handle)(uintptr_t)kf;
+}
+
+static int np_connect_server(w32_handle h, w32_dword timeout_ms)
+{
+    kimi_named_pipe *np;
+    struct pollfd pfd;
+    unsigned char one;
+    int rc;
+
+    pthread_mutex_lock(&g_np_mu);
+    np = np_by_handle(h);
+    if (!np) {
+        pthread_mutex_unlock(&g_np_mu);
+        kimi_set_last_error(EX(), KERROR_INVALID_HANDLE);
+        return 0;
+    }
+    if (np->connected) {
+        pthread_mutex_unlock(&g_np_mu);
+        return 1;
+    }
+    pfd.fd = np->notify_r;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    pthread_mutex_unlock(&g_np_mu);
+    rc = poll(&pfd, 1, timeout_ms == 0xFFFFFFFFu ? -1 : (int)timeout_ms);
+    if (rc <= 0) {
+        kimi_set_last_error(EX(), rc == 0 ? KERROR_SEM_TIMEOUT
+                                          : KERROR_INVALID_HANDLE);
+        return 0;
+    }
+    pthread_mutex_lock(&g_np_mu);
+    if (np->used) {
+        (void)read(np->notify_r, &one, 1);
+        np->connected = 1;
+    }
+    pthread_mutex_unlock(&g_np_mu);
+    return 1;
+}
+
+static int np_wait(const char *name)
+{
+    kimi_named_pipe *np;
+
+    pthread_mutex_lock(&g_np_mu);
+    np = np_by_name(name);
+    pthread_mutex_unlock(&g_np_mu);
+    if (!np) {
+        kimi_set_last_error(EX(), KERROR_FILE_NOT_FOUND);
+        return 0;
+    }
+    return 1;
+}
+
+w32_bool kimi_named_pipe_wait(const char *name, w32_dword timeout_ms)
+{
+    /* Sockets are created synchronously, so there is nothing to wait for. */
+    (void)timeout_ms;
+    return np_wait(name) ? 1 : 0;
+}
 KIMI_WINAPI w32_handle shim_CreateNamedPipeA(const char *name,
                                              w32_dword openmode,
                                              w32_dword pipemode,
@@ -815,7 +1041,14 @@ KIMI_WINAPI w32_handle shim_CreateNamedPipeA(const char *name,
                                              w32_dword timeout,
                                              const void *sa)
 {
-    (void)name;
+    kimi_w32_ctx *c = EX();
+    kimi_named_pipe *np = NULL;
+    kimi_file *kf;
+    FILE *sf;
+    int sv[2];
+    int nt[2];
+    int i;
+
     (void)openmode;
     (void)pipemode;
     (void)instances;
@@ -823,10 +1056,85 @@ KIMI_WINAPI w32_handle shim_CreateNamedPipeA(const char *name,
     (void)inbuf;
     (void)timeout;
     (void)sa;
-    /* Named pipes would need a guest-to-guest rendezvous; the layer is one
-     * guest at a time.  Fail explicitly so the caller prints its diagnostic. */
-    kimi_set_last_error(EX(), KERROR_CALL_NOT_IMPLEMENTED);
-    return INVALID_HANDLE_VALUE;
+    if (!name || !kimi_ptr_ok(name, 1) || !kimi_named_pipe_is_name(name))
+        return (fail(c, KERROR_INVALID_PARAMETER), W32_INVALID_HANDLE);
+    pthread_mutex_lock(&g_np_mu);
+    for (i = 0; i < KIMI_NP_MAX; i++) {
+        if (!g_np[i].used) {
+            np = &g_np[i];
+            break;
+        }
+    }
+    if (!np) {
+        pthread_mutex_unlock(&g_np_mu);
+        return (fail(c, KERROR_NOT_ENOUGH_MEMORY), W32_INVALID_HANDLE);
+    }
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0 || pipe(nt) != 0) {
+        pthread_mutex_unlock(&g_np_mu);
+        return (fail(c, KERROR_NOT_ENOUGH_MEMORY), W32_INVALID_HANDLE);
+    }
+    sf = fdopen(sv[0], "r+b");
+    if (!sf) {
+        close(sv[1]);
+        close(nt[0]);
+        close(nt[1]);
+        pthread_mutex_unlock(&g_np_mu);
+        return (fail(c, KERROR_NOT_ENOUGH_MEMORY), W32_INVALID_HANDLE);
+    }
+    setvbuf(sf, NULL, _IONBF, 0);
+    kf = kimi_stream_new(c, sf, KIMI_FILE_PIPE);
+    if (!kf) {
+        close(sv[1]);
+        close(nt[0]);
+        close(nt[1]);
+        pthread_mutex_unlock(&g_np_mu);
+        return (fail(c, KERROR_NOT_ENOUGH_MEMORY), W32_INVALID_HANDLE);
+    }
+    memset(np, 0, sizeof(*np));
+    np->used = 1;
+    np_name_of(name, np->name, sizeof(np->name));
+    np->cli_fd = sv[1];
+    np->notify_r = nt[0];
+    np->notify_w = nt[1];
+    np->srv_kf = kf;
+    pthread_mutex_unlock(&g_np_mu);
+    return (w32_handle)(uintptr_t)kf;
+}
+
+KIMI_WINAPI w32_bool shim_ConnectNamedPipe(w32_handle h, void *ov)
+{
+    (void)ov;
+    return (w32_bool)np_connect_server(h, 0xFFFFFFFFu);
+}
+
+KIMI_WINAPI w32_bool shim_DisconnectNamedPipe(w32_handle h)
+{
+    kimi_named_pipe *np;
+
+    pthread_mutex_lock(&g_np_mu);
+    np = np_by_handle(h);
+    if (np)
+        np->connected = 0;
+    pthread_mutex_unlock(&g_np_mu);
+    if (!np)
+        return (fail(EX(), KERROR_INVALID_HANDLE), 0);
+    return 1;
+}
+
+KIMI_WINAPI w32_bool shim_WaitNamedPipeA(const char *name, w32_dword ms)
+{
+    return (w32_bool)kimi_named_pipe_wait(name, ms);
+}
+
+KIMI_WINAPI w32_bool shim_WaitNamedPipeW(const uint16_t *name, w32_dword ms)
+{
+    char utf8[512];
+
+    if (!name)
+        return (fail(EX(), KERROR_INVALID_PARAMETER), 0);
+    kimi_utf16_to_utf8(name, (size_t)-1, utf8, sizeof(utf8) - 1);
+    utf8[sizeof(utf8) - 1] = '\0';
+    return (w32_bool)kimi_named_pipe_wait(utf8, ms);
 }
 
 KIMI_WINAPI w32_bool shim_ReadConsoleInputA(w32_handle h, void *records,

@@ -179,7 +179,8 @@ enum {
     /* A Winsock handle that a guest turned into a CRT descriptor with
      * _open_osfhandle().  busybox-w32 does exactly this for every socket it
      * opens, so descriptor-shaped socket access has to work. */
-    KIMI_FILE_SOCKET = 5
+    KIMI_FILE_SOCKET = 5,
+    KIMI_FILE_PIPE = 6 /* named-pipe endpoint: byte-stream, no stdio buffering */
 };
 
 typedef struct kimi_w32_ctx {
@@ -432,6 +433,11 @@ void kimi_crt_term(kimi_w32_ctx *c);
 /* Allocate a guest-visible kimi_file, or resolve a guest FILE* to its host
  * stream.  kimi_stream_fp returns NULL for an invalid guest pointer. */
 kimi_file *kimi_stream_new(kimi_w32_ctx *c, FILE *fp, int kind);
+
+/* win32_compat_kernel.c: named pipes rendezvous inside this process. */
+int kimi_named_pipe_is_name(const char *name);
+w32_handle kimi_named_pipe_connect(const char *name);
+w32_bool kimi_named_pipe_wait(const char *name, w32_dword timeout_ms);
 void kimi_stream_bind(kimi_file *f, FILE *fp, int kind, int fd);
 int kimi_stream_fill(kimi_file *f);
 int kimi_stream_filbuf(kimi_file *f);
@@ -530,6 +536,35 @@ void kimi_exit_worker_thread(kimi_w32_ctx *c, uint32_t code) __attribute__((nore
 
 /* Kernel-object handle table: threads, events and toolhelp snapshots. */
 int kimi_handle_close(w32_handle h); /* 1 when h was an object handle */
+
+/* Child guest processes (win32_sync.c owns the kernel object table).  v1
+ * starts a child with fork() and runs it to completion synchronously, so the
+ * handle is created already signalled with the exit code. */
+w32_handle kimi_process_object_create(int32_t pid, w32_dword exit_code);
+int kimi_process_object_query(w32_handle h, int32_t *pid, w32_dword *exit_code,
+                              int *done);
+w32_handle kimi_thread_object_done(w32_dword exit_code);
+int kimi_handle_is_object(w32_handle h);
+
+/* win32_run.c: run a child image in the current (already forked) process.
+ * Does not take g_run_lock and does not restore the cwd; the caller owns the
+ * process. */
+int kimi_win32_run_child(const char *exe, int argc, char **argv, FILE *out,
+                         char *err, size_t errlen);
+/* fork()+exec-the-guest helper used by CreateProcess: returns 0 and the pid on
+ * success; the child dup2()s in_fd/out_fd/err_fd, applies env_block (UTF-16
+ * K=V block, NULL = inherit) and cwd_host, runs the image and _exit()s. */
+int kimi_win32_spawn_child(const char *exe, int argc, char **argv,
+                           const uint16_t *env_block, const char *cwd_host,
+                           int in_fd, int out_fd, int err_fd, int32_t *pid_out);
+/* Shared CreateProcess core (win32_kernel_ext5.c), also used by CreateProcessA
+ * and _spawnve after widening/quoting. */
+w32_bool kimi_create_process_w(const uint16_t *app, uint16_t *cmdline,
+                               w32_bool inherit, w32_dword flags,
+                               const void *env, const uint16_t *cwd,
+                               const void *si, void *pi);
+/* Serialize argv into a Windows command line (MS quoting). 0 on success. */
+int kimi_w32_build_cmdline(char *const *argv, char *out, size_t cap);
 int kimi_duplicate_handle(kimi_w32_ctx *c, w32_handle src_process,
                           w32_handle src, w32_handle dst_process,
                           w32_handle *out, w32_dword options, w32_dword flags);

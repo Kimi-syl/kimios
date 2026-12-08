@@ -57,8 +57,8 @@ const char *kimi_win32_strerror(int code)
     }
 }
 
-int kimi_win32_run(const char *exe, int argc, char **argv, FILE *out, char *err,
-                   size_t errlen)
+static int run_body(const char *exe, int argc, char **argv, FILE *out, char *err,
+                    size_t errlen)
 {
     kimi_w32_ctx *c;
     char cwd_host[1024];
@@ -71,7 +71,6 @@ int kimi_win32_run(const char *exe, int argc, char **argv, FILE *out, char *err,
     if (!exe || !*exe)
         return KIMI_W32_ERR_ARG;
 
-    pthread_mutex_lock(&g_run_lock);
     c = kimi_ctx();
     memset(c, 0, sizeof(*c));
     c->out = out ? out : stdout;
@@ -101,7 +100,6 @@ int kimi_win32_run(const char *exe, int argc, char **argv, FILE *out, char *err,
     full = (char **)calloc((size_t)argc + 2, sizeof(char *));
     if (!full) {
         kimi_env_free();
-        pthread_mutex_unlock(&g_run_lock);
         return KIMI_W32_ERR_SETUP;
     }
     full[0] = (char *)exe;
@@ -171,6 +169,169 @@ done:
     kimi_process_teardown(c);
     kimi_env_free();
     free(full);
+    return rc;
+}
+
+/* ------------------------------------------------------- child processes */
+
+int kimi_win32_run(const char *exe, int argc, char **argv, FILE *out, char *err,
+                   size_t errlen)
+{
+    int rc;
+
+    pthread_mutex_lock(&g_run_lock);
+    rc = run_body(exe, argc, argv, out, err, errlen);
     pthread_mutex_unlock(&g_run_lock);
     return rc;
+}
+
+int kimi_win32_run_child(const char *exe, int argc, char **argv, FILE *out,
+                         char *err, size_t errlen)
+{
+    return run_body(exe, argc, argv, out, err, errlen);
+}
+
+/* Serialize an argv into the Windows command-line syntax (MS quoting rules:
+ * backslashes are doubled before a quote, a backslash before a non-quote is
+ * literal, quotes are escaped with a backslash).  Used by CreateProcessW's
+ * caller paths and by _spawnve. */
+int kimi_w32_build_cmdline(char *const *argv, char *out, size_t cap)
+{
+    size_t o = 0;
+    int i;
+
+    if (!out || cap == 0)
+        return -1;
+    for (i = 0; argv && argv[i]; i++) {
+        const char *a = argv[i];
+        const char *q;
+        int quote = 0;
+
+        if (i) {
+            if (o + 1 >= cap)
+                return -1;
+            out[o++] = ' ';
+        }
+        for (q = a; *q; q++)
+            if (*q == ' ' || *q == '\t' || *q == '"')
+                quote = 1;
+        if (quote) {
+            if (o + 1 >= cap)
+                return -1;
+            out[o++] = '"';
+        }
+        q = a;
+        while (*q) {
+            if (*q == '\\') {
+                size_t n = 0;
+
+                while (*q == '\\') {
+                    n++;
+                    q++;
+                }
+                if (*q == '"' || *q == '\0') {
+                    /* 2n backslashes, then the quote (or the closing one). */
+                    while (n--) {
+                        if (o + 2 >= cap)
+                            return -1;
+                        out[o++] = '\\';
+                        out[o++] = '\\';
+                    }
+                    if (*q == '"') {
+                        if (o + 2 >= cap)
+                            return -1;
+                        out[o++] = '\\';
+                        out[o++] = '"';
+                        q++;
+                    }
+                } else {
+                    while (n--) {
+                        if (o + 1 >= cap)
+                            return -1;
+                        out[o++] = '\\';
+                    }
+                    if (o + 1 >= cap)
+                        return -1;
+                    out[o++] = *q++;
+                }
+            } else if (*q == '"') {
+                if (o + 2 >= cap)
+                    return -1;
+                out[o++] = '\\';
+                out[o++] = '"';
+                q++;
+            } else {
+                if (o + 1 >= cap)
+                    return -1;
+                out[o++] = *q++;
+            }
+        }
+        if (quote) {
+            if (o + 1 >= cap)
+                return -1;
+            out[o++] = '"';
+        }
+    }
+    out[o] = '\0';
+    return 0;
+}
+
+int kimi_win32_spawn_child(const char *exe, int argc, char **argv,
+                           const uint16_t *env_block, const char *cwd_host,
+                           int in_fd, int out_fd, int err_fd, int32_t *pid_out)
+{
+    pid_t pid = fork();
+
+    if (pid < 0)
+        return -1;
+    if (pid == 0) {
+        int rc;
+
+        /* The child is a fresh host process: it must never touch the parent's
+         * g_run_lock (copied while locked), so it calls run_body directly. */
+        if (in_fd >= 0 && in_fd != 0)
+            dup2(in_fd, 0);
+        if (out_fd >= 0 && out_fd != 1)
+            dup2(out_fd, 1);
+        if (err_fd >= 0 && err_fd != 2)
+            dup2(err_fd, 2);
+        /* Handles the parent held open must not leak into the child: an open
+         * write end of a pipe would keep the child's stdin from ever seeing
+         * EOF (the classic pipe deadlock).  v1 does not model handle
+         * inheritance beyond the three standard ones. */
+        {
+            int fd;
+
+            for (fd = 3; fd < 256; fd++)
+                if (fd != in_fd && fd != out_fd && fd != err_fd)
+                    close(fd);
+        }
+        if (cwd_host && *cwd_host)
+            chdir(cwd_host);
+        if (env_block) {
+            const uint16_t *p = env_block;
+
+            while (*p) {
+                char entry[4096];
+                size_t n = kimi_utf16_to_utf8(p, 0, entry, sizeof(entry) - 1);
+                char *eq;
+
+                entry[n] = '\0';
+                eq = strchr(entry, '=');
+                if (eq && eq != entry) {
+                    *eq = '\0';
+                    setenv(entry, eq + 1, 1);
+                }
+                while (*p)
+                    p++;
+                p++;
+            }
+        }
+        rc = run_body(exe, argc, argv, stdout, NULL, 0);
+        fflush(NULL);
+        _exit(rc & 0xFF);
+    }
+    if (pid_out)
+        *pid_out = (int32_t)pid;
+    return 0;
 }

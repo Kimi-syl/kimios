@@ -952,6 +952,10 @@ void kimi_env_refresh(kimi_w32_ctx *c);
     /* ---- busybox-w32 compatibility surface (win32_compat_*.c) ---- */ \
     X(kernel32, CreateConsoleScreenBuffer, shim_CreateConsoleScreenBuffer) \
     X(kernel32, CreateNamedPipeA, shim_CreateNamedPipeA) \
+    X(kernel32, ConnectNamedPipe, shim_ConnectNamedPipe) \
+    X(kernel32, DisconnectNamedPipe, shim_DisconnectNamedPipe) \
+    X(kernel32, WaitNamedPipeA, shim_WaitNamedPipeA) \
+    X(kernel32, WaitNamedPipeW, shim_WaitNamedPipeW) \
     X(kernel32, CreatePipe, shim_CreatePipe) \
     X(kernel32, CreateProcessA, shim_CreateProcessA) \
     X(kernel32, CreateRemoteThread, shim_CreateRemoteThread) \
@@ -2141,6 +2145,10 @@ KIMI_UNSUP_PROTOS(InitSecurityInterfaceW, void *)
 /* ---- busybox-w32 compatibility surface (win32_compat_*.c) ---- */
 KIMI_WINAPI w32_handle shim_CreateConsoleScreenBuffer(w32_dword access, w32_dword share, const void *sa, w32_dword flags, const void *reserved);
 KIMI_WINAPI w32_handle shim_CreateNamedPipeA(const char *name, w32_dword openmode, w32_dword pipemode, w32_dword instances, w32_dword outbuf, w32_dword inbuf, w32_dword timeout, const void *sa);
+KIMI_WINAPI w32_bool shim_ConnectNamedPipe(w32_handle h, void *overlapped);
+KIMI_WINAPI w32_bool shim_DisconnectNamedPipe(w32_handle h);
+KIMI_WINAPI w32_bool shim_WaitNamedPipeA(const char *name, w32_dword timeout_ms);
+KIMI_WINAPI w32_bool shim_WaitNamedPipeW(const uint16_t *name, w32_dword timeout_ms);
 KIMI_WINAPI w32_bool shim_CreatePipe(w32_handle *read_h, w32_handle *write_h, const void *sa, w32_dword size);
 KIMI_WINAPI w32_bool shim_CreateProcessA(const char *app, char *cmdline, const void *pa, const void *ta, w32_bool inherit, w32_dword flags, const void *env, const char *cwd, const void *si, void *pi);
 KIMI_WINAPI w32_handle shim_CreateRemoteThread(w32_handle proc, const void *sa, w32_size stack, void *start, void *param, w32_dword flags, w32_dword *tid);

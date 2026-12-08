@@ -23,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <signal.h>
 #include <time.h>
 #include <unistd.h>
 #include <sys/mman.h>
@@ -822,6 +823,8 @@ KIMI_WINAPI w32_handle shim_CreateFileA(const char *path, w32_dword access,
     (void)tmpl;
     if (!path || !kimi_ptr_ok(path, 1))
         return (fail(c, ERROR_INVALID_PARAMETER), W32_INVALID_HANDLE);
+    if (kimi_named_pipe_is_name(path))
+        return kimi_named_pipe_connect(path);
     if (host_path(path, host, sizeof(host)) != 0)
         return (fail(c, ERROR_INVALID_PARAMETER), W32_INVALID_HANDLE);
 
@@ -921,6 +924,17 @@ static void ov_seek(FILE *fp, const void *ov)
     (void)fseeko(fp, (off_t)off, SEEK_SET);
 }
 
+/* Parameter names "read"/"written" shadow the POSIX calls inside the shims,
+ * so the pipe paths go through these file-scope wrappers. */
+static ssize_t kimi_os_read(int fd, void *buf, size_t n)
+{
+    return read(fd, buf, n);
+}
+
+static ssize_t kimi_os_write(int fd, const void *buf, size_t n)
+{
+    return write(fd, buf, n);
+}
 KIMI_WINAPI w32_bool shim_WriteFile(w32_handle h, const void *buf, w32_dword len,
                                     w32_dword *written, void *ov)
 {
@@ -930,6 +944,31 @@ KIMI_WINAPI w32_bool shim_WriteFile(w32_handle h, const void *buf, w32_dword len
 
     if (written && kimi_ptr_ok(written, 4))
         *written = 0;
+{
+        kimi_file *pf = (kimi_file *)(uintptr_t)h;
+
+        if (pf && kimi_ptr_ok(pf, sizeof(*pf)) && pf->magic == KIMI_FILE_MAGIC &&
+            pf->kind == KIMI_FILE_PIPE && pf->fp) {
+            int pfd = fileno(pf->fp);
+            size_t off = 0;
+
+            if (len && !kimi_ptr_ok(buf, len))
+                return fail(c, ERROR_INVALID_PARAMETER);
+            while (off < len) {
+                ssize_t n2 = kimi_os_write(pfd, (const char *)buf + off, len - off);
+
+                if (n2 < 0) {
+                    if (errno == EINTR)
+                        continue;
+                    return fail(c, ERROR_WRITE_FAULT);
+                }
+                off += (size_t)n2;
+            }
+            if (written && kimi_ptr_ok(written, 4))
+                *written = len;
+            return 1;
+        }
+    }
     fp = handle_stream(c, h, &cons);
     if (!fp)
         return fail(c, ERROR_INVALID_HANDLE);
@@ -1026,6 +1065,31 @@ KIMI_WINAPI w32_bool shim_ReadFile(w32_handle h, void *buf, w32_dword len,
     (void)ov;
     if (read && kimi_ptr_ok(read, 4))
         *read = 0;
+{
+        /* Named pipes are byte streams: Windows ReadFile returns what is
+         * available, while fread() on a blocking stream insists on the whole
+         * count.  Go straight to the descriptor for pipe handles. */
+        kimi_file *pf = (kimi_file *)(uintptr_t)h;
+
+        if (pf && kimi_ptr_ok(pf, sizeof(*pf)) && pf->magic == KIMI_FILE_MAGIC &&
+            pf->kind == KIMI_FILE_PIPE && pf->fp) {
+            int pfd = fileno(pf->fp);
+
+            if (len && !kimi_ptr_ok(buf, len))
+                return fail(c, ERROR_INVALID_PARAMETER);
+            for (;;) {
+                ssize_t r = kimi_os_read(pfd, buf, len);
+
+                if (r >= 0) {
+                    if (read && kimi_ptr_ok(read, 4))
+                        *read = (w32_dword)r;
+                    return 1;
+                }
+                if (errno != EINTR)
+                    return fail(c, ERROR_READ_FAULT);
+            }
+        }
+    }
     fp = handle_stream(c, h, &cons);
     if (!fp)
         return fail(c, ERROR_INVALID_HANDLE);
@@ -1604,7 +1668,20 @@ KIMI_WINAPI w32_handle shim_GetCurrentThread(void)
 
 KIMI_WINAPI w32_bool shim_TerminateProcess(w32_handle h, w32_dword code)
 {
-    (void)h;
+    int32_t pid = 0;
+    w32_dword exit_code = 0;
+    int done = 0;
+
+    /* A child process object refers to a forked host process. */
+    if (kimi_process_object_query(h, &pid, &exit_code, &done)) {
+        if (done) {
+            kimi_set_last_error(CX(), 5 /* ERROR_ACCESS_DENIED */);
+            return 0;
+        }
+        if (pid > 0)
+            kill((pid_t)pid, SIGKILL);
+        return 1;
+    }
     kimi_exit_guest(CX(), code);
 }
 

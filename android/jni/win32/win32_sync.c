@@ -32,6 +32,7 @@
 #include <unistd.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 
 #include "win32_internal.h"
 
@@ -106,6 +107,7 @@ uint32_t kimi_get_last_error(kimi_w32_ctx *c)
 #define OBJ_THREAD   1
 #define OBJ_EVENT    2
 #define OBJ_SNAPSHOT 3
+#define OBJ_PROCESS  4
 
 #define CREATE_SUSPENDED            0x00000004u
 #define STACK_SIZE_PARAM_IS_RESERVATION 0x00010000u
@@ -164,6 +166,12 @@ typedef struct kimi_object {
     uint32_t snap_flags;
     uint32_t snap_pid;
     int snap_index;
+
+    /* OBJ_PROCESS: a child guest started with fork()+kimi_win32_run().
+     * v1 runs the child synchronously, so the object is created already
+     * signalled with the child's exit code; pid is kept so CloseHandle can
+     * reap the zombie and TerminateProcess can signal it. */
+    int32_t proc_pid;
 } kimi_object;
 
 enum {
@@ -280,6 +288,73 @@ static void object_free_locked(kimi_object *o)
     free(o->teb);
     o->teb = NULL;
     memset(o, 0, sizeof(*o));
+}
+
+/* Public object constructors used by the kernel32 shims (win32_sync.c owns
+ * the object table, so a process/thread object cannot be allocated elsewhere).
+ * A child started by CreateProcess runs to completion synchronously in v1, so
+ * the handle is handed out already signalled. */
+w32_handle kimi_process_object_create(int32_t pid, w32_dword exit_code)
+{
+    kimi_object *o;
+    w32_handle h;
+
+    pthread_mutex_lock(&g_mu);
+    h = object_alloc(OBJ_PROCESS, CX());
+    if (h) {
+        o = object_get(h);
+        o->proc_pid = pid;
+        o->done = 1;
+        o->exit_code = exit_code;
+    }
+    pthread_mutex_unlock(&g_mu);
+    return h;
+}
+
+/* True when `h` names a live object in the handle table (used by shims that
+ * answer about handles they did not create in this round). */
+int kimi_handle_is_object(w32_handle h)
+{
+    return object_get((uintptr_t)h) != NULL;
+}
+int kimi_process_object_query(w32_handle h, int32_t *pid, w32_dword *exit_code,
+                              int *done)
+{
+    kimi_object *o;
+    int found = 0;
+
+    pthread_mutex_lock(&g_mu);
+    o = object_get(h);
+    if (o && o->kind == OBJ_PROCESS) {
+        if (pid)
+            *pid = o->proc_pid;
+        if (exit_code)
+            *exit_code = o->exit_code;
+        if (done)
+            *done = o->done;
+        found = 1;
+    }
+    pthread_mutex_unlock(&g_mu);
+    return found;
+}
+
+w32_handle kimi_thread_object_done(w32_dword exit_code)
+{
+    kimi_object *o;
+    w32_handle h;
+
+    pthread_mutex_lock(&g_mu);
+    h = object_alloc(OBJ_THREAD, CX());
+    if (h) {
+        o = object_get(h);
+        o->done = 1;
+        o->started = 1;
+        o->detached = 1; /* synthetic: no pthread behind this handle */
+        o->exit_code = exit_code;
+        o->tid = g_next_tid++;
+    }
+    pthread_mutex_unlock(&g_mu);
+    return h;
 }
 
 /* Convert a timeout in milliseconds to an absolute CLOCK_REALTIME deadline. */
@@ -548,6 +623,20 @@ static int object_ready(kimi_object *o)
         return o->done;
     if (o->kind == OBJ_EVENT)
         return o->signaled;
+    if (o->kind == OBJ_PROCESS) {
+        /* CreateProcess is asynchronous: reap here so a waiter sees the exit
+         * code without a dedicated poller thread. */
+        if (!o->done && o->proc_pid > 0) {
+            int st = 0;
+            pid_t r = waitpid((pid_t)o->proc_pid, &st, WNOHANG);
+
+            if (r == (pid_t)o->proc_pid) {
+                o->exit_code = WIFEXITED(st) ? (w32_dword)WEXITSTATUS(st) : 0xFFFFFFFFu;
+                o->done = 1;
+            }
+        }
+        return o->done;
+    }
     return 0;
 }
 
@@ -1327,11 +1416,22 @@ int kimi_handle_close(w32_handle h)
         pthread_mutex_unlock(&g_mu);
         return 1;
     }
-    if (o->kind == OBJ_THREAD && !o->detached && o->started) {
+    if (o->kind == OBJ_THREAD && !o->detached && o->started && o->pt) {
         /* Reap the finished thread. */
         pthread_join(o->pt, NULL);
         o->joined = 1;
         o->detached = 1;
+    }
+    if (o->kind == OBJ_PROCESS && o->proc_pid > 0) {
+        /* v1 runs the child synchronously, but it is a real host process:
+         * collect it here so closing the handle cannot leave a zombie. */
+        int status = 0;
+
+        waitpid(o->proc_pid, &status, WNOHANG);
+        if (!o->done) {
+            o->done = 1;
+            o->exit_code = WIFEXITED(status) ? (w32_dword)WEXITSTATUS(status) : 1u;
+        }
     }
     object_free_locked(o);
     pthread_mutex_unlock(&g_mu);

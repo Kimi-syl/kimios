@@ -973,10 +973,17 @@ KIMI_WINAPI w32_dword shim_GetProcessId(w32_handle proc)
 
 KIMI_WINAPI w32_bool shim_GetExitCodeProcess(w32_handle proc, w32_dword *code)
 {
-    (void)proc;
+    int32_t pid = 0;
+    w32_dword exit_code = 259;
+    int done = 0;
+
     if (!code || !kimi_ptr_ok(code, 4))
         return kfail(CX(), KERROR_INVALID_PARAMETER);
-    *code = 259; /* STILL_ACTIVE */
+    if (kimi_process_object_query(proc, &pid, &exit_code, &done)) {
+        *code = done ? exit_code : 259; /* STILL_ACTIVE */
+        return 1;
+    }
+    *code = 259; /* STILL_ACTIVE for handles this layer does not model */
     return 1;
 }
 

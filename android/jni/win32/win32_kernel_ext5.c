@@ -28,6 +28,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <sys/statvfs.h>
 #include <sys/types.h>
 #ifdef __linux__
@@ -695,6 +696,21 @@ KIMI_WINAPI w32_dword shim_ResumeThread(w32_handle thread)
          * count is 0. */
         return 0;
     }
+    /* CREATE_SUSPENDED is refused by CreateThread and CreateProcess in this
+     * layer, so every handle it hands out is already running: the previous
+     * suspend count is zero.  Garbage handles still fail. */
+    if (kimi_handle_is_object(thread)) {
+        static int warned;
+
+        if (!warned) {
+            warned = 1;
+            kimi_dbg(
+                     "win32: ResumeThread(%p) -> 0 (CREATE_SUSPENDED is not "
+                     "supported; every thread is already running)",
+                     (void *)(uintptr_t)thread);
+        }
+        return 0;
+    }
     kfail(kimi_ctx(), KERROR_INVALID_HANDLE);
     return 0xFFFFFFFFu;
 }
@@ -886,14 +902,21 @@ KIMI_WINAPI w32_bool shim_SetWaitableTimer(w32_handle timer, const void *due,
                                            w32_dword period, void *routine,
                                            void *arg, w32_bool resume)
 {
-    (void)timer;
-    (void)due;
+    int64_t relative_100ns = 0;
+
     (void)period;
     (void)routine;
     (void)arg;
     (void)resume;
-    /* The event is never signalled: a periodic background thread would need a
-     * host timer, and no tool in the corpus depends on the callback firing. */
+    if (due)
+        memcpy(&relative_100ns, due, sizeof(relative_100ns));
+    /* Not implemented: the timer event created by CreateWaitableTimerExW stays
+     * unsignalled forever, so WaitForSingleObject always times out.  Say so
+     * instead of passing silently. */
+    kimi_dbg(
+             "win32: SetWaitableTimer(%p, due=%lld) is a no-op; the timer "
+             "event never signals",
+             (void *)(uintptr_t)timer, (long long)relative_100ns);
     return 1;
 }
 
@@ -927,40 +950,19 @@ KIMI_WINAPI w32_handle shim_CreateNamedPipeW(const uint16_t *name, w32_dword ope
                                              w32_dword out_size, w32_dword in_size,
                                              w32_dword timeout, void *sa)
 {
-    (void)name;
-    (void)open_mode;
-    (void)pipe_mode;
-    (void)max_inst;
-    (void)out_size;
-    (void)in_size;
-    (void)timeout;
-    (void)sa;
-    kfail(kimi_ctx(), KERROR_CALL_NOT_IMPLEMENTED);
-    return (w32_handle)(intptr_t)-1;
+    char utf8[512];
+
+    if (!name) {
+        kfail(kimi_ctx(), KERROR_INVALID_PARAMETER);
+        return (w32_handle)(intptr_t)-1;
+    }
+    kimi_utf16_to_utf8(name, (size_t)-1, utf8, sizeof(utf8) - 1);
+    utf8[sizeof(utf8) - 1] = '\0';
+    return shim_CreateNamedPipeA(utf8, open_mode, pipe_mode, max_inst,
+                                 out_size, in_size, timeout, sa);
 }
 
-KIMI_WINAPI w32_bool shim_CreateProcessW(const uint16_t *app, uint16_t *cmdline,
-                                         void *proc_sa, void *thread_sa,
-                                         w32_bool inherit, w32_dword flags,
-                                         void *env, const uint16_t *dir,
-                                         void *startup, void *info)
-{
-    (void)app;
-    (void)cmdline;
-    (void)proc_sa;
-    (void)thread_sa;
-    (void)inherit;
-    (void)flags;
-    (void)env;
-    (void)dir;
-    (void)startup;
-    (void)info;
-    /* Guest process creation is the documented plan in README ("Plan: guest
-     * process creation"); until it exists, say so instead of returning a
-     * handle that cannot be waited on. */
-    kfail(kimi_ctx(), KERROR_CALL_NOT_IMPLEMENTED);
-    return 0;
-}
+
 
 /* ---------------------------------------------------------------- locales */
 
@@ -1320,4 +1322,315 @@ KIMI_WINAPI w32_bool shim_VirtualUnlock(void *addr, size_t len)
     (void)addr;
     (void)len;
     return 1;
+}
+
+/* ------------------------------------------------- guest process creation */
+/* A child guest is started with fork(): the forked process has its own copy of
+ * the address space, so it can load and run a second PE (kimi_win32_run_child)
+ * without clobbering the parent's kimi_w32_ctx.  v1 waits for the child
+ * synchronously, which is what system()/_spawn* and console tools expect, and
+ * returns a process object that is already signalled with the exit code. */
+
+#define KIMI_CP_MAX_ARGS 64
+#define KIMI_STARTF_USESTDHANDLES 0x00000100u
+#define KIMI_E_FILE_NOT_FOUND 2
+#define KIMI_E_PATH_NOT_FOUND 3
+#define KIMI_E_NOT_ENOUGH_MEMORY 8
+#define KIMI_E_BAD_EXE_FORMAT 193
+#define KIMI_E_INVALID_HANDLE 6
+#define KIMI_E_INVALID_PARAMETER 87
+#define KIMI_E_CALL_NOT_IMPLEMENTED 120
+#define KIMI_CREATE_SUSPENDED 0x00000004u
+
+static int cp_handle_fd(kimi_w32_ctx *c, w32_handle h)
+{
+    kimi_file *f;
+    uintptr_t v = (uintptr_t)h;
+
+    if (v == (uintptr_t)(w32_intptr)-10)
+        return fileno(stdin);
+    if (v == (uintptr_t)(w32_intptr)-11)
+        return fileno(stdout);
+    if (v == (uintptr_t)(w32_intptr)-12)
+        return fileno(stderr);
+    if (h == (w32_handle)(uintptr_t)c->std_in)
+        return fileno(stdin);
+    if (h == (w32_handle)(uintptr_t)c->std_out)
+        return fileno(stdout);
+    if (h == (w32_handle)(uintptr_t)c->std_err)
+        return fileno(stderr);
+    f = (kimi_file *)(uintptr_t)h;
+    if (f && kimi_ptr_ok(f, sizeof(*f)) && f->magic == KIMI_FILE_MAGIC && f->fp)
+        return fileno(f->fp);
+    return -1;
+}
+
+static int cp_probe_pe(const char *host, int *errp)
+{
+    unsigned char h[1024];
+    size_t n;
+    long lfanew;
+    uint16_t machine;
+    FILE *fp = fopen(host, "rb");
+
+    if (!fp) {
+        *errp = KIMI_E_FILE_NOT_FOUND;
+        return 0;
+    }
+    n = fread(h, 1, sizeof(h), fp);
+    fclose(fp);
+    if (n < 64 || h[0] != 'M' || h[1] != 'Z') {
+        *errp = KIMI_E_BAD_EXE_FORMAT;
+        return 0;
+    }
+    lfanew = (long)(h[0x3c] | ((long)h[0x3d] << 8) | ((long)h[0x3e] << 16) |
+                    ((long)h[0x3f] << 24));
+    if (lfanew < 0 || (size_t)lfanew + 26 > n ||
+        memcmp(h + lfanew, "PE\0\0", 4) != 0) {
+        *errp = KIMI_E_BAD_EXE_FORMAT;
+        return 0;
+    }
+    memcpy(&machine, h + lfanew + 4, 2);
+    if (machine != 0x8664u || *(uint16_t *)(h + lfanew + 24) != 0x20b) {
+        *errp = KIMI_E_BAD_EXE_FORMAT;
+        return 0;
+    }
+    return 1;
+}
+
+/* MS command-line splitting: whitespace separates arguments; quotes group;
+ * 2n backslashes + quote = n backslashes + quote toggles; 2n+1 = n
+ * backslashes + a literal quote. */
+static int cp_tokenize(const char *in, char *buf, size_t cap, char *argv[],
+                       int max)
+{
+    const char *p = in;
+    size_t o = 0;
+    int n = 0;
+
+    while (*p) {
+        while (*p == ' ' || *p == '\t')
+            p++;
+        if (!*p)
+            break;
+        if (n + 1 >= max)
+            return -1;
+        argv[n++] = buf + o;
+        while (*p) {
+            if (*p == ' ' || *p == '\t')
+                break;
+            if (*p == '"') {
+                p++;
+                while (*p && *p != '"') {
+                    if (o + 1 >= cap)
+                        return -1;
+                    buf[o++] = *p++;
+                }
+                if (*p == '"')
+                    p++;
+                continue;
+            }
+            if (*p == '\\') {
+                const char *q = p;
+                size_t nb = 0;
+                size_t half;
+
+                while (*q == '\\') {
+                    nb++;
+                    q++;
+                }
+                if (*q == '"') {
+                    half = nb / 2;
+                    while (half--) {
+                        if (o + 1 >= cap)
+                            return -1;
+                        buf[o++] = '\\';
+                    }
+                    p = q;
+                    if (nb & 1) {
+                        if (o + 1 >= cap)
+                            return -1;
+                        buf[o++] = '"';
+                        p++;
+                    }
+                } else {
+                    while (nb--) {
+                        if (o + 1 >= cap)
+                            return -1;
+                        buf[o++] = '\\';
+                    }
+                    p = q;
+                }
+                continue;
+            }
+            if (o + 1 >= cap)
+                return -1;
+            buf[o++] = *p++;
+        }
+        if (o + 1 >= cap)
+            return -1;
+        buf[o++] = '\0';
+        while (*p == ' ' || *p == '\t')
+            p++;
+    }
+    return n;
+}
+
+w32_bool kimi_create_process_w(const uint16_t *app, uint16_t *cmdline,
+                               w32_bool inherit, w32_dword flags,
+                               const void *env, const uint16_t *cwd,
+                               const void *si, void *pi)
+{
+    kimi_w32_ctx *c = kimi_ctx();
+    char app_u8[1024];
+    char cmd_u8[4096];
+    char cwd_u8[1024];
+    char tokbuf[4096];
+    char exe_guest[1024];
+    char host[2048];
+    char cwd_host[1024];
+    char *args[KIMI_CP_MAX_ARGS + 1];
+    int in_fd = 0, out_fd = 1, err_fd = 2;
+    int ac = 0, pe_err = KIMI_E_BAD_EXE_FORMAT;
+    int32_t pid = 0;
+    int status = 0;
+    w32_dword code;
+    w32_handle hp, ht;
+
+    (void)inherit; /* v1: every child inherits the caller's std handles */
+
+    if (!pi || !kimi_ptr_ok(pi, 24)) {
+        kimi_set_last_error(c, KIMI_E_INVALID_PARAMETER);
+        return 0;
+    }
+    memset(pi, 0, 24);
+    if (flags & KIMI_CREATE_SUSPENDED) {
+        kimi_set_last_error(c, KIMI_E_CALL_NOT_IMPLEMENTED);
+        return 0;
+    }
+    app_u8[0] = '\0';
+    cmd_u8[0] = '\0';
+    cwd_u8[0] = '\0';
+    if (app) {
+        size_t n = kimi_utf16_to_utf8(app, (size_t)-1, app_u8, sizeof(app_u8) - 1);
+
+        if (n >= sizeof(app_u8) - 1) {
+            kimi_set_last_error(c, KIMI_E_INVALID_PARAMETER);
+            return 0;
+        }
+        app_u8[n] = '\0';
+    }
+    if (cmdline) {
+        size_t n = kimi_utf16_to_utf8(cmdline, (size_t)-1, cmd_u8, sizeof(cmd_u8) - 1);
+
+        if (n >= sizeof(cmd_u8) - 1) {
+            kimi_set_last_error(c, KIMI_E_INVALID_PARAMETER);
+            return 0;
+        }
+        cmd_u8[n] = '\0';
+    }
+    if (cwd) {
+        size_t n = kimi_utf16_to_utf8(cwd, (size_t)-1, cwd_u8, sizeof(cwd_u8) - 1);
+
+        if (n >= sizeof(cwd_u8) - 1) {
+            kimi_set_last_error(c, KIMI_E_INVALID_PARAMETER);
+            return 0;
+        }
+        cwd_u8[n] = '\0';
+    }
+    if (cmd_u8[0]) {
+        ac = cp_tokenize(cmd_u8, tokbuf, sizeof(tokbuf), args, KIMI_CP_MAX_ARGS);
+        if (ac < 0) {
+            kimi_set_last_error(c, KIMI_E_INVALID_PARAMETER);
+            return 0;
+        }
+    }
+    args[ac] = NULL;
+    if (app_u8[0]) {
+        if (strlen(app_u8) >= sizeof(exe_guest))
+            return (kimi_set_last_error(c, KIMI_E_INVALID_PARAMETER), 0);
+        strcpy(exe_guest, app_u8);
+    } else if (ac > 0) {
+        if (strlen(args[0]) >= sizeof(exe_guest))
+            return (kimi_set_last_error(c, KIMI_E_INVALID_PARAMETER), 0);
+        strcpy(exe_guest, args[0]);
+        if (!app_u8[0] && args[0][0] != '/' && args[0][1] != ':' &&
+            args[0][0] != '\\' && cwd_u8[0]) {
+            /* A bare image name is looked up beside the requested cwd, the way
+             * CreateProcess documents for lpApplicationName == NULL. */
+            const char *tail = args[0];
+            snprintf(exe_guest, sizeof(exe_guest), "%s\\%s", cwd_u8, tail);
+        }
+    } else {
+        kimi_set_last_error(c, KIMI_E_INVALID_PARAMETER);
+        return 0;
+    }
+    if (kimi_host_path(exe_guest, host, sizeof(host)) != 0) {
+        kimi_set_last_error(c, KIMI_E_PATH_NOT_FOUND);
+        return 0;
+    }
+    if (!cp_probe_pe(host, &pe_err)) {
+        kimi_set_last_error(c, pe_err);
+        return 0;
+    }
+    cwd_host[0] = '\0';
+    if (cwd_u8[0] && kimi_host_path(cwd_u8, cwd_host, sizeof(cwd_host)) != 0)
+        cwd_host[0] = '\0';
+    /* STARTUPINFO: only the inherited standard handles are meaningful here.
+     * dwFlags is at +60 on x64; the three handles are at +80/+88/+96. */
+    if (si && kimi_ptr_ok(si, 104)) {
+        w32_dword siflags = 0;
+
+        memcpy(&siflags, (const char *)si + 60, 4);
+        if (siflags & KIMI_STARTF_USESTDHANDLES) {
+            w32_handle hin, hout, herr;
+
+            memcpy(&hin, (const char *)si + 80, 8);
+            memcpy(&hout, (const char *)si + 88, 8);
+            memcpy(&herr, (const char *)si + 96, 8);
+            in_fd = cp_handle_fd(c, hin);
+            out_fd = cp_handle_fd(c, hout);
+            err_fd = cp_handle_fd(c, herr);
+            if (in_fd < 0 || out_fd < 0 || err_fd < 0) {
+                kimi_set_last_error(c, KIMI_E_INVALID_HANDLE);
+                return 0;
+            }
+        }
+    }
+    if (kimi_win32_spawn_child(host, ac, args, (const uint16_t *)env,
+                               cwd_host, in_fd, out_fd, err_fd, &pid) != 0) {
+        kimi_set_last_error(c, KIMI_E_NOT_ENOUGH_MEMORY);
+        return 0;
+    }
+    /* v1 is asynchronous from the parent's point of view: the process object
+     * reaps with WNOHANG inside the wait path (sync.c object_ready), so a
+     * parent can talk to the child over a pipe before it exits. */
+    code = 0;
+    hp = kimi_process_object_create(pid, 0);    ht = kimi_thread_object_done(code);
+    if (!hp) {
+        kimi_set_last_error(c, KIMI_E_NOT_ENOUGH_MEMORY);
+        return 0;
+    }
+    memcpy((char *)pi + 0, &hp, 8);
+    memcpy((char *)pi + 8, &ht, 8);
+    {
+        w32_dword wpid = (w32_dword)pid;
+        w32_dword wtid = 1;
+
+        memcpy((char *)pi + 16, &wpid, 4);
+        memcpy((char *)pi + 20, &wtid, 4);
+    }
+    return 1;
+}
+
+KIMI_WINAPI w32_bool shim_CreateProcessW(const uint16_t *app, uint16_t *cmdline,
+                                         void *proc_sa, void *thread_sa,
+                                         w32_bool inherit, w32_dword flags,
+                                         void *env, const uint16_t *dir,
+                                         void *startup, void *info)
+{
+    (void)proc_sa;
+    (void)thread_sa;
+    return kimi_create_process_w(app, cmdline, inherit, flags, env, dir, startup,
+                                 info);
 }

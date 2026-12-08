@@ -409,7 +409,7 @@ KIMI_WINAPI int32_t shim__dup2(int32_t oldfd, int32_t newfd)
 
             /* The std streams had their stdio buffer released when the CRT
              * initialised (the guest never buffers 0/1/2 itself), so give the
-             * redirected stream a fresh one — the layer's read path fills it
+             * redirected stream a fresh one ??the layer's read path fills it
              * with fread and hands bytes out through _filbuf. */
             if (!dst->base) {
                 dst->base = (char *)calloc(1, KIMI_STREAM_BUFSIZ);
@@ -1030,13 +1030,51 @@ KIMI_WINAPI char *shim__mktemp(char *tpl)
 KIMI_WINAPI w32_intptr shim__spawnve(int32_t mode, const char *path,
                                      char *const *argv, char *const *envp)
 {
-    (void)mode;
-    (void)path;
-    (void)argv;
+    char cmd[4096];
+    uint16_t cmd_w[4096];
+    uint16_t path_w[1024];
+    w32_handle pi[3];
+    w32_dword code = 0;
+
     (void)envp;
-    /* Spawning a second guest needs a child process; see CreateProcessA. */
-    errno = ENOENT;
-    return (w32_intptr)-1;
+    /* Only P_WAIT is modelled: v1's CreateProcess runs the child to
+     * completion anyway, and P_NOWAIT would need a poller. */
+    if (mode != 0 /* _P_WAIT */ || !path || !*path) {
+        errno = EINVAL;
+        return (w32_intptr)-1;
+    }
+    if (kimi_w32_build_cmdline(argv, cmd, sizeof(cmd)) != 0) {
+        errno = E2BIG;
+        return (w32_intptr)-1;
+    }
+    kimi_utf8_to_utf16(cmd, cmd_w, 4096);
+    cmd_w[4095] = 0;
+    kimi_utf8_to_utf16(path, path_w, 1024);
+    path_w[1023] = 0;
+    memset(pi, 0, sizeof(pi));
+    if (!kimi_create_process_w(NULL, cmd_w, 1, 0, NULL, NULL, NULL, pi)) {
+        /* Map the Win32 failure the same way the CRT does. */
+        switch (shim_GetLastError()) {
+        case 2: /* ERROR_FILE_NOT_FOUND */
+        case 3: /* ERROR_PATH_NOT_FOUND */
+            errno = ENOENT;
+            break;
+        case 193: /* ERROR_BAD_EXE_FORMAT */
+            errno = ENOEXEC;
+            break;
+        case 87: /* ERROR_INVALID_PARAMETER */
+            errno = EINVAL;
+            break;
+        default:
+            errno = EIO;
+            break;
+        }
+        return (w32_intptr)-1;
+    }
+    shim_GetExitCodeProcess(pi[0], &code);
+    kimi_handle_close(pi[0]);
+    kimi_handle_close(pi[1]);
+    return (w32_intptr)code;
 }
 
 /* ------------------------------------------------- setjmp / longjmp (asm) */

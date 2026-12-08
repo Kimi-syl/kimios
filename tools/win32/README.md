@@ -87,7 +87,7 @@ exit with status 1.
 | `pipe_fd.c` | `CreatePipe` + `WriteFile`/`ReadFile`/`PeekNamedPipe` and the same pipe through `_open_osfhandle`. |
 | `sortqsort.c` | `qsort` over `char*`, 16-byte structs and ints, printed with `%s%c`/`%.*s` (busybox `sort`). |
 | `redir.c` | CRT redirection primitives busybox's prelude uses: `_fcntl(F_DUPFD,10)`, `_dup`, `_dup2`, `freopen`-style append (`>>`), `2>`, `2>&1`, and restoring stdout/stderr afterwards. |
-| `tty.c` | `_isatty()` answers 0 for capture files, sockets and pipes, and 1 only for a real console — captured `ls` must not carry ANSI escapes. |
+| `tty.c` | `_isatty()` answers 0 for capture files, sockets and pipes, and 1 only for a real console ??captured `ls` must not carry ANSI escapes. |
 | `env_clear.c` | `_putenv("NAME=")` deletes the variable and the `_environ` data export follows the change (the shell's unsetenv loop). |
 | `shared_map.c` | A named `CreateFileMappingA` object is genuinely shared: the main thread writes, a second thread reads through its own handle, and `OpenFileMappingA` by name attaches to the same bytes. |
 | `dll_add` + `dllapp.c` | A companion DLL: `add.dll` exports two functions plus two variables (by name and by ordinal), `dllapp.exe` imports them implicitly, then uses `LoadLibraryA`/`GetProcAddress` (`#2`, ordinal 1), `GetModuleHandleExA(FROM_ADDRESS)`, `FreeLibrary` refcounting and a stale call after unload. Without `add.dll` beside it the app must exit 1 with `add.dll` in the message. |
@@ -110,7 +110,7 @@ exit with status 1.
   data export is rebuilt after every change (`kimi_env_refresh()`), because
   busybox's shell removes variables by walking `_environ`: with a stale array
   it kept finding the name it had just removed and spun forever in
-  `putenv/malloc/free` — that was the `sh -c "cmd"` hang.
+  `putenv/malloc/free` ??that was the `sh -c "cmd"` hang.
 * `wc -l < file` now works (round 5): the replaced `std_files[0]` record keeps
   its buffer across calls, so `_filbuf` continues past the first byte.
   Previously `stream_lookup()` reset `cnt`/`ptr` on every lookup, which made a
@@ -126,37 +126,50 @@ exit with status 1.
   after a future `fork()`) see the same bytes, which a private heap copy cannot
   provide.  The fixture `shared_map.exe` proves it by writing in the main
   thread and reading through a second thread's own handle.
-* `cmd1 | cmd2` still crashes: busybox forks even for two applets, and before
-  any `CreateProcessA` call it reads its own image
-  (`GetModuleFileNameA`/`CreateFileA`/`GetCompressedFileSizeA`) to hand to the
-  child, then dies at address 0 — guest process creation is still missing
-  (step 2 below is designed but not started).
+* `cmd1 | cmd2` used to crash because guest process creation was missing.
+  `CreateProcessA`/`CreateProcessW`/`_spawnve` are now implemented (below), so
+  busybox's fork emulation has the primitives it needs; the applet pipeline is
+  still being verified on the device.
 
-## Plan: guest process creation (not started)
+## Guest process creation (implemented, v1)
 
-`cmd1 | cmd2` needs a real guest process, not just the mapping layer.  The
-design, in the order it has to be built:
+`CreateProcessA`/`CreateProcessW` and `_spawnve` now start a real guest process
+instead of returning `ERROR_CALL_NOT_IMPLEMENTED`:
 
-1. Make the context per-thread instead of global: `kimi_ctx()` currently
-   returns one `kimi_w32_ctx`, so a child must run with a thread-local pointer
-   and its own guest arena/stack/image base.
-2. Replace the single `g_run_lock` with a per-context lock, and install
-   `pthread_atfork` handlers (child path re-initialises the lock) so a fork
-   that happens while the parent holds it cannot deadlock.
-3. `CreateProcessA(file, cmdline, ..., si)` forks: the child (a) `dup2`s the
-   inherited standard handles into 0/1/2, (b) calls `kimi_win32_run()` on the
-   loaded image rather than `_exit`, (c) `_exit(rc)` with the guest exit code.
-   The parent returns a handle wrapping the pid; `WaitForSingleObject`,
-   `GetExitCodeProcess` and `CloseHandle` understand that kind (a `kimi_object`
-   with a new "process" kind, or a plain `waitpid` in the wait path).
-4. `_spawnve` and busybox's `CreateFileMapping` handshake ride on the same
-   path, which is why the shared mapping had to come first.
+* The layer `fork()`s and the child re-enters `kimi_win32_run()` with its own
+  guest context, so the child boots the same PE, has its own arena/stack/PEB
+  and exits with the guest's exit code.  The parent returns immediately (the
+  child runs concurrently); `WaitForSingleObject`/`GetExitCodeProcess` reap it
+  with `waitpid(WNOHANG)`, `TerminateProcess` sends `SIGKILL`, and
+  `CloseHandle` reaps a finished child.
+* `lpApplicationName`/`lpCommandLine` follow the MS command-line quoting
+  rules (backslash runs before a quote, `\"` escapes), `lpEnvironment` is an
+  inherited UTF-16 `K=V` block when given, and `lpCurrentDirectory` is honoured.
+  Missing executables report `ERROR_FILE_NOT_FOUND`, non-PE32+ images
+  `ERROR_BAD_EXE_FORMAT`.
+* `STARTUPINFO` `STARTF_USESTDHANDLES` maps `hStdInput`/`hStdOutput`/
+  `hStdError` to the child's descriptors; `CreatePipe` + `CreateProcess` with
+  a pipe for stdin works (fixture `pstdin.exe` + `sqlite3.exe`).
+* `bInheritHandles` is accepted but v1 does not copy the handle table: the
+  child gets the three standard streams only, and closes every other inherited
+  host descriptor (otherwise a parent's pipe write end would keep the child's
+  stdin from ever seeing EOF).  `CREATE_SUSPENDED` is refused with
+  `ERROR_CALL_NOT_IMPLEMENTED` (and `ResumeThread` answers 0 with a one-time
+  debug note instead of pretending to resume).  The process "thread handle" is
+  a completed synthetic thread object, and `_spawnve` only supports `P_WAIT`.
 
-Acceptance: `busybox sh -c "busybox echo hi"` produces captured output and
-`busybox sh -c "echo hi | wc -c"` prints `3`.  Until this exists the only
-supported pipeline shape is host `<`/`>` redirection and
-`host_stdout | busybox wc -c` (guest stdin from the parent host process).
+Named pipes (`android/jni/win32/win32_compat_kernel.c`) are implemented over a
+`socketpair` registry keyed by pipe name: `CreateNamedPipeA/W`,
+`ConnectNamedPipe`, `DisconnectNamedPipe`, `WaitNamedPipeA/W`, and
+`CreateFileA/W` on a `\\.\pipe\...` name connect a client; the streams are
+byte-stream (no stdio buffering) so `ReadFile` returns what is available rather
+than waiting for the full count.  v1 keeps up to 8 endpoints alive for the life
+of the guest and ignores `OVERLAPPED` (completion is synchronous), so
+`PeekNamedPipe` works but true overlapped/IOCP semantics do not.
 
+Acceptance covered by fixtures: `spawner.exe` runs `hello.exe` and reports its
+exit code; `pipe1.exe` does a full server/client named-pipe round trip;
+`pstdin.exe` feeds SQL to `sqlite3.exe` over a `CreatePipe` stdin.
 ## Round-5 notes (companion DLLs)
 
 `android/jni/win32/win32_dll.c` loads a PE that is *not* the main image:
@@ -170,7 +183,7 @@ supported pipeline shape is host `<`/`>` redirection and
   `kimi_dll_set_exe()` from the guest path passed to `kimi_win32_run()`.
 * **Imports of imports** are real: a DLL's own import table is resolved by
   `kimi_import_resolve()` during load, and a symbol that maps to another
-  companion DLL recurses.  `libssl-3-x64.dll` → `libcrypto-3-x64.dll` is the
+  companion DLL recurses.  `libssl-3-x64.dll` ??`libcrypto-3-x64.dll` is the
   test case in the corpus.
 * **`GetProcAddress`** takes a name, `#N`, or the raw ordinal (the low 16 bits
   of the pointer, which is how the linker spells it).  Names are case
@@ -179,8 +192,7 @@ supported pipeline shape is host `<`/`>` redirection and
 * **`DllMain`** is honoured: `DLL_PROCESS_ATTACH` runs inside the guest stack
   frame from `kimi_process_enter()`, so a `FALSE` return aborts the run with
   `KIMI_W32_ERR_SETUP`; `DLL_PROCESS_DETACH` runs when the refcount in
-  `FreeLibrary` reaches zero.  `DLL_THREAD_ATTACH`/`DETACH` are not delivered —
-  the layer has one guest thread, and a thread object that is not running guest
+  `FreeLibrary` reaches zero.  `DLL_THREAD_ATTACH`/`DETACH` are not delivered ??  the layer has one guest thread, and a thread object that is not running guest
   code has nothing to attach to.
 * **`FreeLibrary` never unmaps.**  At refcount 0 the module's `DllMain` runs
   `DETACH`, the module is marked unloaded, and the address space is leaked.
