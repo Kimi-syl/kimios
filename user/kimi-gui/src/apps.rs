@@ -264,8 +264,15 @@ const WEB_START: [(&str, &str); 6] = [
     ("Search", "https://lite.duckduckgo.com/lite/"),
     ("Example", "https://example.com/"),
 ];
+/// Host renders only: the start gallery variant asks preview to leave the
+/// browser on its untouched start page instead of loading the sample document.
+#[cfg(not(target_os = "none"))]
+static HOST_START_SEED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
 /// Start-page chip geometry, shared by the painter and the tap handler.
-const START_TOP: i64 = 210;
+const START_CHIPS: usize = 4;
+const START_TOP: i64 = 226;
 const START_PITCH: i64 = 68;
 const START_H: i64 = 56;
 
@@ -660,6 +667,12 @@ impl Browser {
     /// Render a document that is already in memory. Used by the host render
     /// harness and by the built-in start page, never by ordinary navigation.
     pub fn preview(&mut self, bytes: &[u8], base: &str) {
+        #[cfg(not(target_os = "none"))]
+        let start_only = HOST_START_SEED.swap(false, core::sync::atomic::Ordering::Relaxed);
+        #[cfg(not(target_os = "none"))]
+        if start_only {
+            return;
+        }
         let rect = self.content();
         self.loaded = true;
         self.editing = false;
@@ -1042,7 +1055,7 @@ fn start_chip_at(point: (i64, i64)) -> Option<usize> {
         return None;
     }
     let row = (point.1 - START_TOP) / START_PITCH;
-    if row < 0 || row >= 3 {
+    if row < 0 || row >= 2 {
         return None;
     }
     let within = (point.1 - START_TOP) % START_PITCH;
@@ -1051,7 +1064,7 @@ fn start_chip_at(point: (i64, i64)) -> Option<usize> {
     }
     let col = if point.0 < 230 { 0 } else { 1 };
     let index = (row * 2 + col) as usize;
-    if index < WEB_START.len() {
+    if index < START_CHIPS {
         Some(index)
     } else {
         None
@@ -4184,10 +4197,11 @@ fn tab_card_at(browser: &Browser, point: (i64, i64)) -> Option<(usize, bool)> {
         let x = if col == 0 { TAB_CARD_X0 } else { TAB_CARD_X1 };
         let y = TAB_CARD_Y0 + row * TAB_CARD_PITCH;
         if point.0 >= x && point.0 < x + TAB_CARD_W && point.1 >= y && point.1 < y + TAB_CARD_H {
-            let close = point.0 >= x + TAB_CARD_W - 34
-                && point.0 < x + TAB_CARD_W - 6
-                && point.1 >= y + 6
-                && point.1 < y + 34;
+            // The glyph stays 22 px, but the tap target is a 44 px square
+            // centred on it, which is the smallest comfortable thumb target.
+            let ccx = x + TAB_CARD_W - 23;
+            let ccy = y + 19;
+            let close = (point.0 - ccx).abs() <= 22 && (point.1 - ccy).abs() <= 22;
             return Some((i, close));
         }
         i += 1;
@@ -4548,10 +4562,9 @@ fn draw_browser(screen: &Screen, browser: &mut Browser, osk: bool) {
             screen.text_centered(width / 2, 360, &st[..n], 2, 0x00e0_8a8a);
             screen.text_centered(width / 2, 396, "Tap the address bar to try again", 1, MUTED());
         } else {
-            screen.text(24, 176, "Start", 2, TEXT());
-            screen.text(24, 206, "pick a site, or type an address above", 1, MUTED());
+            screen.text(24, 186, "Favourites", 2, TEXT());
             let mut i = 0;
-            while i < WEB_START.len() {
+            while i < START_CHIPS {
                 let row = (i / 2) as i64;
                 let col = (i % 2) as i64;
                 let x = 20 + col * 220;
@@ -4560,7 +4573,16 @@ fn draw_browser(screen: &Screen, browser: &mut Browser, osk: bool) {
                 screen.text_centered(x + 100, y + 16, WEB_START[i].0, 2, TEXT());
                 i += 1;
             }
-            screen.text(24, 430, "Content loads over the network.", 1, MUTED());
+            if browser.start && browser.url_len == 0 {
+                screen.text_centered(
+                    width / 2,
+                    START_TOP + 2 * START_PITCH + 12,
+                    "Type an address above",
+                    1,
+                    MUTED(),
+                );
+            }
+            screen.text_centered(width / 2, 660, "Content loads over the network.", 1, MUTED());
         }
     }
 
@@ -4572,12 +4594,26 @@ fn draw_browser(screen: &Screen, browser: &mut Browser, osk: bool) {
 
         let zoom = crate::web::engine::engine().zoom();
         let mut pct = [0u8; 20];
-        let digits = {
-            let d = unsigned((zoom / 10) as u64, &mut pct);
-            d.len()
-        };
-        pct[digits] = b'%';
-        let pct_text = slice_str(&pct[..digits + 1]);
+        let mut digits = [0u8; 20];
+        let mut dn = 0usize;
+        let mut left = (zoom / 10).max(0) as u64;
+        while left > 0 && dn < digits.len() {
+            digits[dn] = b'0' + (left % 10) as u8;
+            left /= 10;
+            dn += 1;
+        }
+        if dn == 0 {
+            pct[0] = b'0';
+        }
+        let mut n = 0usize;
+        while dn > 0 {
+            dn -= 1;
+            pct[n] = digits[dn];
+            n += 1;
+        }
+        pct[n] = b'%';
+        n += 1;
+        let pct_text = slice_str(&pct[..n]);
         screen.text(
             width - 24 - Screen::text_width(pct_text, 1),
             ZOOM_Y + 4,
@@ -4628,7 +4664,7 @@ fn draw_browser(screen: &Screen, browser: &mut Browser, osk: bool) {
         // A solid band across the chrome, so the sheet's heading never sits on
         // top of the dimmed address bar, then a scrim over the page under it.
         screen.fill(0, 93, width, TAB_CARD_Y0 - 93 - 10, BLACK());
-        screen.fill_blend(0, TAB_CARD_Y0 - 10, width, height - (TAB_CARD_Y0 - 10), BLACK(), 200);
+        screen.fill_blend(0, TAB_CARD_Y0 - 10, width, height - (TAB_CARD_Y0 - 10), BLACK(), 232);
         screen.text(24, 110, "Tabs", 2, TEXT());
         let mut buf = [0u8; 20];
         let count = unsigned(browser.tab_count as u64, &mut buf);
@@ -4659,8 +4695,8 @@ fn draw_browser(screen: &Screen, browser: &mut Browser, osk: bool) {
                 let tab = browser.tabs[i];
                 let title = tab.title_str();
                 let title = if title.is_empty() { "Untitled" } else { title };
-                screen.text(x + 16, y + 16, fit_text(title, 2, TAB_CARD_W - 56), 2, TEXT());
-                screen.text(x + 16, y + 46, fit_text(tab.url_str(), 1, TAB_CARD_W - 32), 1, MUTED());
+                text_elided(screen, x + 16, y + 16, title, 2, TAB_CARD_W - 56, TEXT());
+                text_elided(screen, x + 16, y + 46, tab.url_str(), 1, TAB_CARD_W - 32, MUTED());
                 // The close box: a small X in the card's top-right corner.
                 crate::icons::draw(screen, Icon::Close, x + TAB_CARD_W - 34, y + 8, 22, MUTED());
             }
@@ -4671,8 +4707,12 @@ fn draw_browser(screen: &Screen, browser: &mut Browser, osk: bool) {
 
     // --- overflow menu ----------------------------------------------------
     if browser.show_menu {
+        // Modal like the tab sheet: dim the page, then float a bordered card so
+        // the panel reads as a surface instead of glyphs on top of content.
+        screen.fill_blend(0, 93, width, height - 93, BLACK(), 200);
         let h = MENU_ROWS as i64 * MENU_ROW_H + 12;
-        screen.round_rect(MENU_X, MENU_Y, MENU_W, h, 16, SURFACE_MAX());
+        screen.round_rect(MENU_X - 1, MENU_Y - 1, MENU_W + 2, h + 2, 17, 0x0030_3036);
+        screen.round_rect(MENU_X, MENU_Y, MENU_W, h, 16, SURFACE_HI());
         let labels = ["Home", "Reload", "New tab"];
         let mut i = 0usize;
         while i < MENU_ROWS {
@@ -7291,6 +7331,19 @@ pub fn test_seed(apps: &mut Apps, app: AppKind) {
                     browser.show_tabs = true;
                 } else if mode.starts_with(b"menu") {
                     browser.show_menu = true;
+                } else if mode.starts_with(b"start") {
+                    HOST_START_SEED.store(true, core::sync::atomic::Ordering::Relaxed);
+                    // The untouched start page: no address, nothing loaded, one
+                    // tab, so the gallery can judge the empty state on its own.
+                    browser.set_url("");
+                    browser.start = true;
+                    browser.web_ok = false;
+                    browser.tab_count = 1;
+                    browser.tab_at = 0;
+                    browser.hist_at = 0;
+                    browser.hist_count = 1;
+                    browser.set_status("");
+                    browser.tab_store();
                 }
             }
         }
