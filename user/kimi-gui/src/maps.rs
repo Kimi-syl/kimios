@@ -830,7 +830,11 @@ impl MapApp {
                     continue;
                 }
                 let mut out = [0u64; 3];
-                let valid = k::fetch_progress_slot(DL[s].slot as u64, &mut out);
+                // `Dl.slot` indexes TMP and SLOT_ORDER, not the host slot id:
+                // the request for buffer b runs on host slot SLOT_ORDER[b], so
+                // the progress has to be asked for that slot too.
+                let host_slot = SLOT_ORDER[DL[s].slot];
+                let valid = k::fetch_progress_slot(host_slot as u64, &mut out);
                 DL[s].waited += 1;
                 let done = valid && out[2] == 2;
                 let failed = (valid && out[2] == 3) || DL[s].waited > DL_PATIENCE;
