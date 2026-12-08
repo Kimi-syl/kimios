@@ -277,6 +277,13 @@ static mut FLOAT_REG_W: i32 = 0;
 static mut FLOAT_REG_BOTTOM: i32 = 0;
 static mut FLOAT_GEN: u32 = 0;
 
+/// Device-pixel zoom the page is painted at, in thousandths (`1000` = no
+/// scaling). Glyphs are chosen and sized in device pixels, so a page laid out
+/// at CSS width `w` is drawn at `w * zoom / 1000`; measuring at the CSS size
+/// alone would pick the wrong face near the 20 px title threshold. The engine
+/// sets this before each layout pass.
+static mut MEASURE_ZOOM: i32 = 1000;
+
 /// Node whose border-box width was already decided by a flex row
 /// (`place_box` passes it as the available width). `layout_block` then uses
 /// that width verbatim instead of applying the element's own `width` or
@@ -492,7 +499,12 @@ pub fn char_px(ch: char, size: i32) -> i32 {
 /// The painter scales the units by `size / em`, so callers must do the same or
 /// measurement and paint disagree on wide titles.
 fn measure_units(ch: char, size: i32) -> Option<(i32, i32)> {
-    let (face, g) = crate::draw::resolve_glyph(ch, size as i64, crate::font_store::page_font())?;
+    // The painter chooses the face from the DEVICE size (`size * zoom`), so
+    // emulate that here while keeping `em`/`units` in the chosen face's own
+    // units: callers scale them back down to CSS px with the CSS `size`.
+    let zoom = measure_zoom();
+    let device_size = (size as i64 * zoom as i64 + 500) / 1000;
+    let (face, g) = crate::draw::resolve_glyph(ch, device_size, crate::font_store::page_font())?;
     let em = if face.em > 0 { face.em as i32 } else { 1 };
     let adv = if ch == ' ' {
         (g.advance as i32).max(em / 4)
@@ -500,6 +512,21 @@ fn measure_units(ch: char, size: i32) -> Option<(i32, i32)> {
         g.advance as i32
     };
     Some((em, adv))
+}
+
+/// Read the measurement zoom (`1000` = 1:1). Defaults to `1000`, so the host
+/// harnesses that never call `set_measure_zoom` keep their old output.
+fn measure_zoom() -> i32 {
+    // SAFETY: plain integer read of a single-threaded static.
+    unsafe { *core::ptr::addr_of!(MEASURE_ZOOM) }
+}
+
+/// Tell measurement which device-pixel zoom the painter will use. Call before
+/// every `build`; the value does not affect any other layout arithmetic.
+pub fn set_measure_zoom(zoom: i32) {
+    let z = zoom.clamp(100, 4000);
+    // SAFETY: single-threaded GUI; the engine is the only caller.
+    unsafe { *core::ptr::addr_of_mut!(MEASURE_ZOOM) = z; }
 }
 
 fn scale_advance(units: i32, size: i32, em: i32) -> i32 {

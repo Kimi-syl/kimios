@@ -4778,7 +4778,7 @@ fn prev_element_sibling(dom: &Dom, id: u16) -> u16 {
 /// Pseudo-classes that describe state this DOM cannot carry. They must never
 /// match: `a:visited { color: grey }` would otherwise grey out every link.
 fn is_never_pseudo(name: &[u8]) -> bool {
-    const NEVER: [&[u8]; 30] = [
+    const NEVER: [&[u8]; 29] = [
         b"visited",
         b"hover",
         b"target",
@@ -4797,7 +4797,6 @@ fn is_never_pseudo(name: &[u8]) -> bool {
         b"user-invalid",
         b"user-valid",
         b"autofill",
-        b"defined",
         b"open",
         // Shadow DOM and framework plumbing: these are not ordinary element
         // states and must not match in a flat document. Keeping them matching
@@ -4872,6 +4871,14 @@ fn pseudo_sel_matches(dom: &Dom, id: u16, node: &Node, tok: &[u8]) -> bool {
     }
     if name.eq_ignore_ascii_case(b"empty") {
         return node.first == NIL;
+    }
+    if name.eq_ignore_ascii_case(b"defined") {
+        // Every element a static document can hold is "defined": custom
+        // elements only become undefined until script upgrades them, and this
+        // engine never hides a tag waiting for JavaScript. Reporting false
+        // here made `*:not(:defined) { display: none }` (Shreddit's resets)
+        // hide the whole page.
+        return true;
     }
     if name.eq_ignore_ascii_case(b"active") {
         // `:active` matches the pressed node and its ancestor chain (browsers
@@ -5828,7 +5835,33 @@ fn supports_atom(src: &[u8], s0: usize, e0: usize) -> bool {
     if prop_for_name(bare) != Prop::Unknown {
         return true;
     }
+    // Only recurse into the boolean evaluator when the operand really holds a
+    // top-level `and`/`or`. Calling it unconditionally sends this same range
+    // straight back here (supports_eval -> supports_and_list -> here), which
+    // used to recurse until the stack ran out on atoms such as
+    // `(font-tech(color-COLRv1))` or `selector(:has(a))`.
+    if !has_top_level_bool_word(src, a, b) {
+        return false;
+    }
     supports_eval(src, a, b)
+}
+
+/// Whether `[s, e)` has an `and` or `or` keyword outside any brackets.
+fn has_top_level_bool_word(src: &[u8], s: usize, e: usize) -> bool {
+    let mut i = s;
+    let mut depth = 0i32;
+    while i < e {
+        match src[i] {
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth = (depth - 1).max(0),
+            _ => {}
+        }
+        if depth == 0 && (word_at(src, i, e, b"and") || word_at(src, i, e, b"or")) {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 /// `and` binds tighter than `or`.

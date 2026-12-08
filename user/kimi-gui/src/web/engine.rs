@@ -326,6 +326,8 @@ impl Engine {
         let lw = self.layout_w as i32;
         let lh = self.layout_h();
         css::compute_window(&self.dom, &self.sheet, &mut self.styles, lw, lh);
+        // Measurement must pick faces at the device size the painter uses.
+        layout::set_measure_zoom(self.measure_zoom());
         layout::build(
             &self.dom,
             &self.styles,
@@ -1061,6 +1063,20 @@ fn pump_net(&mut self) -> bool {
         lh.clamp(1, i32::MAX as i64) as i32
     }
 
+    /// Paint scale in thousandths for `layout::set_measure_zoom`.
+    ///
+    /// The painter picks and scales faces in device pixels, so measurement has
+    /// to see the same device em; `1000` keeps every harness that never sets
+    /// a zoom on the old 1:1 path. A zero zoom (before the first relayout)
+    /// also reads as `1000`.
+    fn measure_zoom(&self) -> i32 {
+        if self.zoom > 0 {
+            self.zoom.clamp(100, 4000) as i32
+        } else {
+            1000
+        }
+    }
+
     /// Read the `<meta name="viewport">` declaration from the raw document and
     /// derive the layout width / zoom from it.
     fn apply_viewport(&mut self, bytes: &[u8]) {
@@ -1447,6 +1463,8 @@ fn sheet_log_num(line: &mut [u8; 64], at: &mut usize, mut v: u64) {
         let lw = if self.layout_w > 0 { self.layout_w as i32 } else { self.vp.width };
         let lh = self.layout_h();
         css::compute_window(&self.dom, &self.sheet, &mut self.styles, lw, lh);
+        // Measurement must pick faces at the device size the painter uses.
+        layout::set_measure_zoom(self.measure_zoom());
         layout::build(&self.dom, &self.styles, &self.images, lw, lh, &mut self.frags);
         imap_apply(&mut self.frags);
         bmap_apply(&mut self.frags);
@@ -1469,6 +1487,7 @@ fn sheet_log_num(line: &mut [u8; 64], at: &mut usize, mut v: u64) {
         // space even after a picture arrives mid-page.
         let lw = if self.layout_w > 0 { self.layout_w as i32 } else { self.vp.width };
         let lh = self.layout_h();
+        layout::set_measure_zoom(self.measure_zoom());
         layout::build(&self.dom, &self.styles, &self.images, lw, lh, &mut self.frags);
         // The rebuilt fragments started out with no image keys; put back the
         // ones the map remembers instead of downloading everything again.
@@ -1702,6 +1721,7 @@ fn sheet_log_num(line: &mut [u8; 64], at: &mut usize, mut v: u64) {
         let lh = self.layout_h();
         self.publish_state();
         css::compute_window(&self.dom, &self.sheet, &mut self.styles, lw, lh);
+        layout::set_measure_zoom(self.measure_zoom());
         layout::build(&self.dom, &self.styles, &self.images, lw, lh, &mut self.frags);
         // A rebuild drops every decorative key the fragments carried, so put
         // the decoded pictures and the background maps back before scaling:
