@@ -10,7 +10,7 @@
 //!
 //! Everything is static; there is no allocator in this OS. Byte cost:
 //!
-//! * `ENC` — 24 cached encoded tiles x 24 KiB = **576 KiB**. Only the encoded
+//! * `ENC` — 24 cached encoded tiles x 48 KiB = **1.125 MiB**. Only the encoded
 //!   PNG is kept in the cache; a decoded 256x256 RGBA tile is 256 KiB, so
 //!   keeping all 24 decoded would cost 6 MiB for no gain.
 //! * `DEC` — 8 decoded tiles x 256 KiB = **2 MiB**, a small ring used for
@@ -23,7 +23,7 @@
 //! * `MapApp` itself is a few hundred bytes; the download bookkeeping and the
 //!   metadata tables are well under 1 KiB.
 //!
-//! So the app costs ~18.6 MiB of BSS and touches at most 576 KiB + 256 KiB of
+//! So the app costs ~19.2 MiB of BSS and touches at most 1.125 MiB + 256 KiB of
 //! it in the steady state.
 //!
 //! ## Scope
@@ -56,7 +56,7 @@ pub const MAX_ZOOM: u8 = 19;
 /// Encoded-tile cache slots.
 const CACHE: usize = 24;
 /// Refuse anything bigger than this (a 256x256 PNG is 5-25 KiB in practice).
-const TILE_BYTES: usize = 24 * 1024;
+const TILE_BYTES: usize = 48 * 1024;
 /// Decoded tiles kept for painting.
 const RING: usize = 8;
 const TILE_PX: usize = (TILE as usize) * (TILE as usize);
@@ -70,6 +70,8 @@ const RETRY_MAX: u16 = 480;
 const START_PER_POLL: usize = 2;
 /// Decodes per frame.
 const DECODE_PER_FRAME: usize = 2;
+/// Double-tap window, wall clock (the shell repaints on demand).
+const DOUBLE_TAP_MS: u64 = 300;
 
 const TMP: [&str; SLOTS] = [
     "/disk/tmp/map0.png",
@@ -99,7 +101,6 @@ const EMPTY_ENT: TileEnt = TileEnt { key: 0, len: 0, fails: 0, retry: 0 };
 
 static mut ENC: [[u8; TILE_BYTES]; CACHE] = [[0; TILE_BYTES]; CACHE];
 static mut META: [TileEnt; CACHE] = [EMPTY_ENT; CACHE];
-static mut ROUND: u32 = 0;
 
 #[derive(Clone, Copy)]
 struct Dl {
@@ -259,10 +260,12 @@ fn f_sincos(x: f64) -> (f64, f64) {
     }
 }
 
+#[allow(dead_code)]
 fn f_sin(x: f64) -> f64 {
     f_sincos(x).0
 }
 
+#[allow(dead_code)]
 fn f_cos(x: f64) -> f64 {
     f_sincos(x).1
 }
@@ -496,9 +499,7 @@ fn decode_into_ring(key: u64, enc: &[u8]) -> Option<usize> {
         }
         DEC_KEY[target] = key;
         DEC_USE[target] = USE;
-        unsafe {
-            USE = USE.wrapping_add(1);
-        }
+        USE = USE.wrapping_add(1);
         Some(target)
     }
 }
@@ -509,6 +510,7 @@ fn decode_into_ring(key: u64, enc: &[u8]) -> Option<usize> {
 
 /// Self-contained slippy map. Host wiring: `new`, then per frame `poll` and
 /// `draw`, plus `tap`/`drag` and `busy` to keep repainting while tiles load.
+#[allow(dead_code)]
 pub struct MapApp {
     /// Latitude in 1e-7 degrees (fixed point keeps the struct `Copy`-cheap).
     lat7: i64,
@@ -541,14 +543,16 @@ pub struct MapApp {
     btn_recentre: (i64, i64, i64, i64),
     /// Frame counter (advanced by `poll`).
     frame: u32,
-    /// Last tap, for double-tap detection.
-    tap_frame: u32,
+    /// Last tap, for double-tap detection: wall clock (ms) because the shell
+    /// repaints on demand, so frame counts are not a reliable time base.
+    tap_ms: u64,
     tap_pos: (i64, i64),
     /// `true` once a tile load has been attempted, so `busy` can stop asking
     /// for repaints when the network is simply unavailable.
     had_activity: bool,
 }
 
+#[allow(dead_code)]
 impl MapApp {
     /// Default view: London at z13 (a dense city, so tiles are interesting).
     pub fn new() -> Self {
@@ -573,7 +577,7 @@ impl MapApp {
             btn_zoom_out: (0, 0, 0, 0),
             btn_recentre: (0, 0, 0, 0),
             frame: 0,
-            tap_frame: 0,
+            tap_ms: 0,
             tap_pos: (0, 0),
             had_activity: false,
         };
@@ -1132,16 +1136,18 @@ impl MapApp {
         if aw <= 0 || ah <= 0 || x < ax || y < ay || x >= ax + aw || y >= ay + ah {
             return;
         }
-        let double = self.frame.wrapping_sub(self.tap_frame) < 24
+        let now = k::uptime_ms();
+        let double = self.tap_ms != 0
+            && now.saturating_sub(self.tap_ms) < DOUBLE_TAP_MS
             && (x - self.tap_pos.0).abs() < 28
             && (y - self.tap_pos.1).abs() < 28;
         if double {
             self.set_zoom(self.zoom + 1);
-            self.tap_frame = 0;
+            self.tap_ms = 0;
             self.tap_pos = (x, y);
             return;
         }
-        self.tap_frame = self.frame;
+        self.tap_ms = now;
         self.tap_pos = (x, y);
         let wx = self.cx - aw as f64 * 0.5 + (x - ax) as f64;
         let wy = self.cy - ah as f64 * 0.5 + (y - ay) as f64;

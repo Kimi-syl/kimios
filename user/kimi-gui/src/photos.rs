@@ -248,6 +248,10 @@ pub struct Gallery {
     drag_x: i64,
     /// Grid scroll in logical pixels.
     scroll: i64,
+    /// A full pass over the catalog found nothing left to decode, so the shell
+    /// can stop asking for frames. Cleared whenever the catalog or the viewer
+    /// changes, so a new photo always gets its turn.
+    settled: bool,
 }
 
 impl Gallery {
@@ -264,6 +268,7 @@ impl Gallery {
         view_h: 0,
         drag_x: 0,
         scroll: 0,
+        settled: false,
     };
 
     pub fn new() -> Self {
@@ -280,6 +285,19 @@ impl Gallery {
         } else {
             None
         }
+    }
+
+    /// True while there is still decoding work worth another frame, so the shell
+    /// can keep repainting the grid even with no input. Without this the grid
+    /// only filled in when the user happened to touch the screen.
+    pub fn busy(&self) -> bool {
+        if !self.scanned {
+            return true;
+        }
+        if self.viewer.is_some() && self.view_id == 0 {
+            return true;
+        }
+        !self.settled
     }
 
     pub fn viewing(&self) -> Option<usize> {
@@ -387,6 +405,9 @@ impl Gallery {
         if !self.scanned {
             return;
         }
+        if self.viewer.is_some() && self.view_id == 0 {
+            self.settled = false;
+        }
         // A viewer image takes priority; the grid thumbnails wait.
         if self.viewer.is_some() && self.view_id == 0 {
             let i = self.viewer.unwrap_or(0);
@@ -409,10 +430,13 @@ impl Gallery {
                 continue;
             }
             if self.decode_thumb(i) {
+                self.settled = false;
                 return;
             }
             tries += 1;
         }
+        // A full pass with no decode: everything visible is already in a slot.
+        self.settled = true;
     }
 
     fn slot(&self, i: usize) -> usize {

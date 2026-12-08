@@ -1029,6 +1029,21 @@ fn gui_run() -> ! {
             unsafe { DRAG_BG_VALID = false; }
         }
 
+        // Keep repainting while the visible app still has background work.
+        if !dirty {
+            if let Scene::App(kind) = ui.scene {
+                if apps::app_busy(&ui.apps, kind) {
+                    dirty = true;
+                }
+            }
+        }
+
+        if let Scene::App(AppKind::Maps) = ui.scene {
+            if let Some((lat_x7, lon_x7)) = apps::map_location_x7() {
+                ui.apps.maps.set_location(lat_x7, lon_x7);
+            }
+        }
+
         if dirty {
             if ui.scene == Scene::Home && ui.drag.is_some() {
                 drag_render(&screen, &mut ui, clock);
@@ -2765,6 +2780,7 @@ fn handle(screen: &Screen, ui: &mut Ui, event: k::InputEvent, clock: [u64; 7]) -
                 return true;
             }
             browser_drag_move(screen, ui);
+            maps_drag_move(screen, ui);
             scrolled
         }
         (k::EV_KEY, k::KEY_ESC) if event.value != 0 => {
@@ -2915,6 +2931,7 @@ fn handle(screen: &Screen, ui: &mut Ui, event: k::InputEvent, clock: [u64; 7]) -
             } else {
                 istamp(k::IBOX_HANDLER, k::cntpct());
                 ui.press = Some(ui.touch);
+                apps::maps_touch_begin();
                 ui.scroll_accum = 0;
                 ui.gesture = Gesture {
                     start_x: ui.touch.0,
@@ -3189,6 +3206,14 @@ fn osk_owns_point(ui: &Ui, app_pt: (i64, i64)) -> bool {
         Some((top, bottom)) => app_pt.1 >= top && app_pt.1 < bottom,
         None => false,
     }
+}
+
+fn maps_drag_move(screen: &Screen, ui: &mut Ui) {
+    if ui.scene != Scene::App(AppKind::Maps) || ui.shade || ui.press.is_none() {
+        return;
+    }
+    let point = app_point(screen, ui.touch);
+    apps::maps_touch_move(&mut ui.apps, point);
 }
 
 fn browser_drag_move(screen: &Screen, ui: &mut Ui) {

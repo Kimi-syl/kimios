@@ -354,6 +354,11 @@ pub struct Browser {
 }
 
 impl Browser {
+    /// A page fetch is in flight, so the shell should keep painting.
+    pub fn busy(&self) -> bool {
+        self.pending
+    }
+
     fn new() -> Self {
         let mut browser = Browser {
             url: [0u8; 128],
@@ -928,6 +933,41 @@ pub fn browser_touch_down(apps: &mut Apps, point: (i64, i64)) -> bool {
     browser.drag_y = point.1;
     browser.drag_total = 0;
     true
+}
+
+/// Previous touch point forwarded to the map, packed as `x << 16 | y` with
+/// `u64::MAX` meaning "no previous point". `MapApp::drag` takes deltas while the
+/// shell only sees absolute positions.
+static MAP_DRAG_LAST: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// Start a map pan; the next move becomes the first delta.
+pub fn maps_touch_begin() {
+    MAP_DRAG_LAST.store(u64::MAX, Ordering::Relaxed);
+}
+
+/// Forward a touch move inside the Maps app so the map pans with the finger.
+pub fn maps_touch_move(apps: &mut Apps, point: (i64, i64)) {
+    let packed = ((point.0 as u64 & 0xffff) << 16) | (point.1 as u64 & 0xffff);
+    let previous = MAP_DRAG_LAST.swap(packed, Ordering::Relaxed);
+    if previous == u64::MAX {
+        return;
+    }
+    let px = ((previous >> 16) & 0xffff) as i64;
+    let py = (previous & 0xffff) as i64;
+    apps.maps.drag(point.0 - px, point.1 - py);
+}
+
+/// True while the app still has background work that needs frames even with no
+/// input. Without this a map only fetched a tile per touch, and the photo grid
+/// filled in one thumbnail at a time only when the user prodded the screen.
+pub fn app_busy(apps: &Apps, app: AppKind) -> bool {
+    match app {
+        AppKind::Maps => apps.maps.busy(),
+        AppKind::Photos => apps.photos.busy(),
+        AppKind::Browser => apps.browser.busy(),
+        _ => false,
+    }
 }
 
 pub fn browser_touch_move(apps: &mut Apps, point: (i64, i64)) {
@@ -1745,6 +1785,13 @@ fn location_fix() -> Option<(i64, i64, u64)> {
     let lat = f64::from_bits(fields[0]);
     let lon = f64::from_bits(fields[1]);
     Some((coord_x10k(lat), coord_x10k(lon), fields[2]))
+}
+
+/// The last location fix in 1e-7 degrees, the unit `maps.rs` works in.
+/// `location_fix` keeps 1e-4 degrees because that is what the settings screen
+/// prints, so convert here rather than widening the shared helper.
+pub fn map_location_x7() -> Option<(i64, i64)> {
+    location_fix().map(|(lat_x4, lon_x4, _)| (lat_x4 * 1000, lon_x4 * 1000))
 }
 
 fn format_coord(x10k: i64, buffer: &mut [u8; 24]) -> &str {
