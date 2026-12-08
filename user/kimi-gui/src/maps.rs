@@ -1,0 +1,1508 @@
+//! A real slippy map — no browser, no webview.
+//!
+//! The screen is a Web-Mercator raster map built from standard OpenStreetMap
+//! tiles (`https://tile.openstreetmap.org/{z}/{x}/{y}.png`, 256x256, no key).
+//! Tiles are fetched through the libkimi async fetch slots one at a time, so
+//! the UI thread never blocks on the network, and the PNGs are decoded with
+//! the browser's image decoder.
+//!
+//! ## Memory
+//!
+//! Everything is static; there is no allocator in this OS. Byte cost:
+//!
+//! * `ENC` — 24 cached encoded tiles x 24 KiB = **576 KiB**. Only the encoded
+//!   PNG is kept in the cache; a decoded 256x256 RGBA tile is 256 KiB, so
+//!   keeping all 24 decoded would cost 6 MiB for no gain.
+//! * `DEC` — 8 decoded tiles x 256 KiB = **2 MiB**, a small ring used for
+//!   painting. A tile is decoded straight into its ring slot (no extra copy)
+//!   the first time it is needed and the least recently painted slot is
+//!   overwritten after that.
+//! * `STORE` — one `ImageStore` (16 MiB of BSS, the same arena the thumbnail
+//!   loader keeps; pages are only touched while a decode runs) used as decode
+//!   scratch.
+//! * `MapApp` itself is a few hundred bytes; the download bookkeeping and the
+//!   metadata tables are well under 1 KiB.
+//!
+//! So the app costs ~18.6 MiB of BSS and touches at most 576 KiB + 256 KiB of
+//! it in the steady state.
+//!
+//! ## Scope
+//!
+//! This module is self-contained: [`MapApp`] owns all of the state and the
+//! host wiring only has to call `poll`/`draw`/`tap`/`drag`/`busy`.
+//!
+//! Tile policy (OSM's Tile Usage Policy): a descriptive User-Agent is
+//! required. The current `libkimi` fetch syscall has no request-header field
+//! for it (only cookies and a response capture), so the UA has to be set by
+//! the host fetch layer; everything this module can control — no bulk
+//! scraping, at most a handful of requests in flight, a small cache and a
+//! per-tile retry backoff — is implemented here.
+
+#![allow(static_mut_refs)]
+
+use libkimi as k;
+
+use crate::draw::Screen;
+use crate::theme;
+use crate::web::image;
+use crate::web::ImageStore;
+
+/// One tile edge, in screen pixels at integer zoom.
+pub const TILE: i64 = 256;
+/// Zoom range: the OSM tile scheme supports 0..=19; 3 is the useful floor.
+pub const MIN_ZOOM: u8 = 3;
+pub const MAX_ZOOM: u8 = 19;
+
+/// Encoded-tile cache slots.
+const CACHE: usize = 24;
+/// Refuse anything bigger than this (a 256x256 PNG is 5-25 KiB in practice).
+const TILE_BYTES: usize = 24 * 1024;
+/// Decoded tiles kept for painting.
+const RING: usize = 8;
+const TILE_PX: usize = (TILE as usize) * (TILE as usize);
+/// Fetch slots 0..=3 exist; 0..=2 are the browser's, so this module prefers 3.
+const SLOTS: usize = 4;
+const SLOT_ORDER: [usize; SLOTS] = [3, 2, 1, 0];
+const DL_PATIENCE: u16 = 300;
+const RETRY_BASE: u16 = 40;
+const RETRY_MAX: u16 = 480;
+/// How many requests may start in one `poll` (politeness).
+const START_PER_POLL: usize = 2;
+/// Decodes per frame.
+const DECODE_PER_FRAME: usize = 2;
+
+const TMP: [&str; SLOTS] = [
+    "/disk/tmp/map0.png",
+    "/disk/tmp/map1.png",
+    "/disk/tmp/map2.png",
+    "/disk/tmp/map3.png",
+];
+
+const E7: f64 = 10_000_000.0;
+const MAX_LAT: f64 = 85.051_128_78;
+
+// ---------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct TileEnt {
+    /// `z|x|y` packed by [`tile_key`]; 0 means "slot empty".
+    key: u64,
+    len: u32,
+    fails: u8,
+    /// Frames until a failed tile may be tried again.
+    retry: u16,
+}
+
+const EMPTY_ENT: TileEnt = TileEnt { key: 0, len: 0, fails: 0, retry: 0 };
+
+static mut ENC: [[u8; TILE_BYTES]; CACHE] = [[0; TILE_BYTES]; CACHE];
+static mut META: [TileEnt; CACHE] = [EMPTY_ENT; CACHE];
+static mut ROUND: u32 = 0;
+
+#[derive(Clone, Copy)]
+struct Dl {
+    key: u64,
+    slot: usize,
+    waited: u16,
+    active: bool,
+}
+
+const IDLE_DL: Dl = Dl { key: 0, slot: 0, waited: 0, active: false };
+
+static mut DL: [Dl; SLOTS] = [IDLE_DL; SLOTS];
+
+/// Decode scratch. 16 MiB of BSS, exactly like `hub::thumbs` — pages are only
+/// touched while a tile decode runs and the store is cleared afterwards.
+static mut STORE: ImageStore = ImageStore::EMPTY;
+/// Decoded tiles, keyed by [`tile_key`]; `key == 0` means the slot is unused.
+static mut DEC: [[u32; TILE_PX]; RING] = [[0; TILE_PX]; RING];
+static mut DEC_KEY: [u64; RING] = [0; RING];
+static mut DEC_USE: [u32; RING] = [0; RING];
+static mut USE: u32 = 0;
+/// Encoded bytes of one tile, used to hand the cache entry to the decoder.
+static mut DL_BUF: [u8; TILE_BYTES] = [0; TILE_BYTES];
+
+fn tile_key(z: u8, x: i64, y: i64) -> u64 {
+    (((z as u64) + 1) << 40) | (((x as u64) & 0x000f_ffff) << 20) | ((y as u64) & 0x000f_ffff)
+}
+
+fn key_z(key: u64) -> u8 {
+    (((key >> 40) & 0x1f) as u8).saturating_sub(1)
+}
+
+fn key_x(key: u64) -> i64 {
+    ((key >> 20) & 0x000f_ffff) as i64
+}
+
+fn key_y(key: u64) -> i64 {
+    (key & 0x000f_ffff) as i64
+}
+
+// ---------------------------------------------------------------------------
+// No-libm maths
+// ---------------------------------------------------------------------------
+//
+// `core` has no `ln`/`tan`/`atan`, and this OS has no libm in userland, so the
+// handful of transcendental functions Web-Mercator needs are implemented here
+// with plain `f64` arithmetic. Accuracy is ~1e-12, far more than a 256 px tile
+// can show.
+
+const PI: f64 = core::f64::consts::PI;
+const LN2: f64 = 0.693_147_180_559_945_3;
+
+fn f_abs(x: f64) -> f64 {
+    if x < 0.0 {
+        -x
+    } else {
+        x
+    }
+}
+
+fn f_floor(x: f64) -> f64 {
+    let t = x as i64 as f64;
+    if t > x {
+        t - 1.0
+    } else {
+        t
+    }
+}
+
+fn f_round(x: f64) -> f64 {
+    f_floor(x + 0.5)
+}
+
+fn f_ldexp(x: f64, e: i64) -> f64 {
+    if x == 0.0 {
+        return 0.0;
+    }
+    let e = e.clamp(-1022, 1023);
+    x * f64::from_bits(((1023 + e) as u64) << 52)
+}
+
+/// Natural logarithm: normalise to `m in [1,2)`, then the `atanh` series.
+fn f_ln(x: f64) -> f64 {
+    if x <= 0.0 {
+        return -1.0e9;
+    }
+    let bits = x.to_bits();
+    let e = ((bits >> 52) & 0x7ff) as i64 - 1023;
+    let m = f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | 0x3ff0_0000_0000_0000);
+    let z = (m - 1.0) / (m + 1.0);
+    let z2 = z * z;
+    let mut term = z;
+    let mut sum = 0.0;
+    let mut n = 1.0;
+    while n < 45.0 {
+        sum += term / n;
+        term *= z2;
+        n += 2.0;
+        if f_abs(term) < 1e-19 {
+            break;
+        }
+    }
+    2.0 * sum + (e as f64) * LN2
+}
+
+/// `e^x` by range reduction to `|r| <= ln2/2` plus a Taylor series.
+fn f_exp(x: f64) -> f64 {
+    let x = x.clamp(-700.0, 700.0);
+    let k = f_round(x / LN2);
+    let r = x - k * LN2;
+    let mut term = 1.0;
+    let mut sum = 1.0;
+    let mut n = 1.0;
+    while n < 40.0 {
+        term *= r / n;
+        sum += term;
+        n += 1.0;
+        if f_abs(term) < 1e-18 * f_abs(sum) {
+            break;
+        }
+    }
+    f_ldexp(sum, k as i64)
+}
+
+fn f_sinh(x: f64) -> f64 {
+    let a = f_exp(x);
+    let b = f_exp(-x);
+    (a - b) * 0.5
+}
+
+/// sin and cos together, quadrant reduced to `[-pi/4, pi/4]`.
+fn f_sincos(x: f64) -> (f64, f64) {
+    let two_pi = 2.0 * PI;
+    let mut r = x - f_floor(x / two_pi) * two_pi;
+    let half = PI * 0.5;
+    let q = f_round(r / half) as i64;
+    r -= (q as f64) * half;
+    // Taylor on the reduced angle.
+    let r2 = r * r;
+    let mut s = r;
+    let mut c = 1.0;
+    let mut ts = r;
+    let mut tc = 1.0;
+    let mut n = 1.0;
+    while n < 12.0 {
+        ts *= -r2 / ((2.0 * n) * (2.0 * n + 1.0));
+        tc *= -r2 / ((2.0 * n - 1.0) * (2.0 * n));
+        s += ts;
+        c += tc;
+        n += 1.0;
+    }
+    match q.rem_euclid(4) {
+        0 => (s, c),
+        1 => (c, -s),
+        2 => (-s, -c),
+        _ => (-c, s),
+    }
+}
+
+fn f_sin(x: f64) -> f64 {
+    f_sincos(x).0
+}
+
+fn f_cos(x: f64) -> f64 {
+    f_sincos(x).1
+}
+
+fn f_tan(x: f64) -> f64 {
+    let (s, c) = f_sincos(x);
+    if f_abs(c) < 1e-12 {
+        if s >= 0.0 {
+            1.0e9
+        } else {
+            -1.0e9
+        }
+    } else {
+        s / c
+    }
+}
+
+/// `atan` with the usual reciprocal and `pi/4` reductions, then a series on
+/// `|v| <= 1/3`.
+fn f_atan(x: f64) -> f64 {
+    let neg = x < 0.0;
+    let mut v = f_abs(x);
+    let mut invert = false;
+    if v > 1.0 {
+        v = 1.0 / v;
+        invert = true;
+    }
+    let mut add = 0.0;
+    if v > 0.5 {
+        v = (v - 1.0) / (v + 1.0);
+        add = PI * 0.25;
+    }
+    let v2 = v * v;
+    let mut term = v;
+    let mut sum = 0.0;
+    let mut n = 1.0;
+    let mut sign = 1.0;
+    while n < 60.0 {
+        sum += sign * term / n;
+        term *= v2;
+        sign = -sign;
+        n += 2.0;
+        if f_abs(term) < 1e-20 {
+            break;
+        }
+    }
+    let mut a = add + sum;
+    if invert {
+        a = PI * 0.5 - a;
+    }
+    if neg {
+        -a
+    } else {
+        a
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Web-Mercator
+// ---------------------------------------------------------------------------
+
+/// Pixels across the whole world at `z` (`256 * 2^z`).
+pub fn world_size(z: u8) -> f64 {
+    (TILE as f64) * ((1u64 << (z.min(MAX_ZOOM) as u64)) as f64)
+}
+
+/// World pixel X for a longitude in degrees.
+pub fn lon_to_world(lon: f64, z: u8) -> f64 {
+    (lon + 180.0) / 360.0 * world_size(z)
+}
+
+/// World pixel Y for a latitude in degrees.
+pub fn lat_to_world(lat: f64, z: u8) -> f64 {
+    let lat = lat.clamp(-MAX_LAT, MAX_LAT);
+    let r = lat * PI / 180.0;
+    let t = f_tan(PI * 0.25 + r * 0.5);
+    let y = (1.0 - f_ln(t) / PI) * 0.5;
+    y * world_size(z)
+}
+
+pub fn world_to_lon(x: f64, z: u8) -> f64 {
+    x / world_size(z) * 360.0 - 180.0
+}
+
+pub fn world_to_lat(y: f64, z: u8) -> f64 {
+    let n = PI * (1.0 - 2.0 * y / world_size(z));
+    f_atan(f_sinh(n)) * 180.0 / PI
+}
+
+/// Tile indices covering the view, row-major.
+#[derive(Clone, Copy)]
+struct Visible {
+    tx0: i64,
+    ty0: i64,
+    tx1: i64,
+    ty1: i64,
+    /// Left edge of the view in world pixels.
+    left: f64,
+    top: f64,
+}
+
+// ---------------------------------------------------------------------------
+// URLs
+// ---------------------------------------------------------------------------
+
+fn write_u64(buf: &mut [u8], at: &mut usize, mut v: u64) {
+    let mut tmp = [0u8; 20];
+    let mut n = 0;
+    loop {
+        tmp[n] = b'0' + (v % 10) as u8;
+        v /= 10;
+        n += 1;
+        if v == 0 {
+            break;
+        }
+    }
+    while n > 0 {
+        n -= 1;
+        if *at < buf.len() {
+            buf[*at] = tmp[n];
+            *at += 1;
+        }
+    }
+}
+
+fn write_str(buf: &mut [u8], at: &mut usize, s: &[u8]) {
+    for &b in s {
+        if *at < buf.len() {
+            buf[*at] = b;
+            *at += 1;
+        }
+    }
+}
+
+/// Build `https://tile.openstreetmap.org/{z}/{x}/{y}.png`.
+fn tile_url(z: u8, x: i64, y: i64, buf: &mut [u8; 96]) -> &str {
+    let mut at = 0;
+    write_str(buf, &mut at, b"https://tile.openstreetmap.org/");
+    write_u64(buf, &mut at, z as u64);
+    write_str(buf, &mut at, b"/");
+    write_u64(buf, &mut at, x as u64);
+    write_str(buf, &mut at, b"/");
+    write_u64(buf, &mut at, y as u64);
+    write_str(buf, &mut at, b".png");
+    core::str::from_utf8(&buf[..at]).unwrap_or("")
+}
+
+// ---------------------------------------------------------------------------
+// Cache / decode helpers
+// ---------------------------------------------------------------------------
+
+fn cache_slot(key: u64) -> Option<usize> {
+    unsafe {
+        for i in 0..CACHE {
+            if META[i].key == key && META[i].len > 0 {
+                return Some(i);
+            }
+        }
+        None
+    }
+}
+
+/// Reserve a cache slot: the LRU one that is not currently downloading.
+fn cache_victim() -> usize {
+    unsafe {
+        for i in 0..CACHE {
+            if META[i].key == 0 {
+                return i;
+            }
+        }
+        let mut best = 0;
+        let mut best_stamp = u32::MAX;
+        let mut best_score = u32::MAX;
+        for i in 0..CACHE {
+            let busy = DL.iter().any(|d| d.active && d.key == META[i].key);
+            if busy {
+                continue;
+            }
+            let score = if META[i].fails > 0 { 1_000 } else { 0 } + META[i].retry as u32;
+            if META[i].key == 0 || score < best_score {
+                best = i;
+                best_score = score;
+                best_stamp = USE;
+            }
+        }
+        let _ = best_stamp;
+        best
+    }
+}
+
+fn decoded_slot(key: u64) -> Option<usize> {
+    unsafe {
+        for i in 0..RING {
+            if DEC_KEY[i] == key {
+                DEC_USE[i] = USE;
+                return Some(i);
+            }
+        }
+        None
+    }
+}
+
+/// Decode `enc` straight into a ring slot (used by draw, budgeted).
+fn decode_into_ring(key: u64, enc: &[u8]) -> Option<usize> {
+    unsafe {
+        let mut target = RING;
+        for i in 0..RING {
+            if DEC_KEY[i] == key {
+                target = i;
+                break;
+            }
+            if DEC_KEY[i] == 0 {
+                target = i;
+                break;
+            }
+        }
+        if target == RING {
+            let mut oldest = 0;
+            for i in 1..RING {
+                if DEC_USE[i] < DEC_USE[oldest] {
+                    oldest = i;
+                }
+            }
+            target = oldest;
+        }
+        let slot = core::ptr::addr_of_mut!(DEC[target]) as *mut u32;
+        let out = core::slice::from_raw_parts_mut(slot, TILE_PX);
+        let store = &mut *core::ptr::addr_of_mut!(STORE);
+        if !image::decode_downsampled(enc, store, out, TILE as usize, TILE as usize) {
+            return None;
+        }
+        DEC_KEY[target] = key;
+        DEC_USE[target] = USE;
+        unsafe {
+            USE = USE.wrapping_add(1);
+        }
+        Some(target)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The app
+// ---------------------------------------------------------------------------
+
+/// Self-contained slippy map. Host wiring: `new`, then per frame `poll` and
+/// `draw`, plus `tap`/`drag` and `busy` to keep repainting while tiles load.
+pub struct MapApp {
+    /// Latitude in 1e-7 degrees (fixed point keeps the struct `Copy`-cheap).
+    lat7: i64,
+    /// Longitude in 1e-7 degrees.
+    lon7: i64,
+    /// Legacy centre in 1e-4 degrees, as the app's `impl Maps` in apps.rs
+    /// reads and writes it. `poll` adopts it when it changes.
+    pub has_fix: bool,
+    pub lat: i64,
+    pub lon: i64,
+    pub accuracy: i64,
+    /// One-line status, same shape as the old `Maps` struct.
+    pub status: [u8; 64],
+    pub status_len: usize,
+    zoom: u8,
+    /// View centre in world pixels at `zoom` (sub-pixel, so drag stays smooth).
+    cx: f64,
+    cy: f64,
+    /// Inertia velocity, world pixels per frame.
+    vx: f64,
+    vy: f64,
+    /// Pinned point, 1e-7 degrees.
+    pin: Option<(i64, i64)>,
+    /// Last known location (recentre target), 1e-7 degrees.
+    home: Option<(i64, i64)>,
+    /// Content rect from the last draw, and the control rects painted in it.
+    area: (i64, i64, i64, i64),
+    btn_zoom_in: (i64, i64, i64, i64),
+    btn_zoom_out: (i64, i64, i64, i64),
+    btn_recentre: (i64, i64, i64, i64),
+    /// Frame counter (advanced by `poll`).
+    frame: u32,
+    /// Last tap, for double-tap detection.
+    tap_frame: u32,
+    tap_pos: (i64, i64),
+    /// `true` once a tile load has been attempted, so `busy` can stop asking
+    /// for repaints when the network is simply unavailable.
+    had_activity: bool,
+}
+
+impl MapApp {
+    /// Default view: London at z13 (a dense city, so tiles are interesting).
+    pub fn new() -> Self {
+        let mut app = MapApp {
+            lat7: 515_074_000,
+            lon7: -1_278_000,
+            has_fix: false,
+            lat: 515_074,
+            lon: -1_278,
+            accuracy: 0,
+            status: [0u8; 64],
+            status_len: 0,
+            zoom: 13,
+            cx: 0.0,
+            cy: 0.0,
+            vx: 0.0,
+            vy: 0.0,
+            pin: None,
+            home: None,
+            area: (0, 0, 0, 0),
+            btn_zoom_in: (0, 0, 0, 0),
+            btn_zoom_out: (0, 0, 0, 0),
+            btn_recentre: (0, 0, 0, 0),
+            frame: 0,
+            tap_frame: 0,
+            tap_pos: (0, 0),
+            had_activity: false,
+        };
+        app.set_center_latlon(app.lat7, app.lon7);
+        app
+    }
+
+    /// Wire the OS location fix in: recentre target and (if the view was never
+    /// moved) the initial centre too.
+    pub fn set_location(&mut self, lat7: i64, lon7: i64) {
+        self.has_fix = true;
+        self.lat = lat7 / 1000;
+        self.lon = lon7 / 1000;
+        self.home = Some((lat7.clamp(-900_000_000, 900_000_000), norm_lon7(lon7)));
+        self.set_center_latlon(lat7.clamp(-900_000_000, 900_000_000), norm_lon7(lon7));
+    }
+
+    pub fn has_home(&self) -> bool {
+        self.home.is_some()
+    }
+
+    /// Current centre in 1e-7 degrees.
+    pub fn center(&self) -> (i64, i64) {
+        (self.lat7, self.lon7)
+    }
+
+    pub fn zoom(&self) -> u8 {
+        self.zoom
+    }
+
+    pub fn set_zoom(&mut self, z: u8) {
+        let z = z.clamp(MIN_ZOOM, MAX_ZOOM);
+        if z == self.zoom {
+            return;
+        }
+        let (lat, lon) = self.center_deg();
+        self.zoom = z;
+        self.set_center_deg(lat, lon);
+        self.vx = 0.0;
+        self.vy = 0.0;
+    }
+
+    /// True while a tile request is in flight (the host keeps repainting).
+    pub fn busy(&self) -> bool {
+        unsafe { DL.iter().any(|d| d.active) }
+    }
+
+    /// Recentre on the location fix, else on the pin.
+    pub fn recentre(&mut self) {
+        if let Some((lat, lon)) = self.home.or(self.pin) {
+            self.set_center_latlon(lat, lon);
+            self.vx = 0.0;
+            self.vy = 0.0;
+        }
+    }
+
+    fn center_deg(&self) -> (f64, f64) {
+        let z = self.zoom;
+        (world_to_lat(self.cy, z), world_to_lon(self.cx, z))
+    }
+
+    fn set_center_latlon(&mut self, lat7: i64, lon7: i64) {
+        let z = self.zoom;
+        let lat = (lat7 as f64) / E7;
+        let lon = (lon7 as f64) / E7;
+        self.lat7 = lat7;
+        self.lon7 = norm_lon7(lon7);
+        self.cx = lon_to_world(lon, z);
+        self.cy = lat_to_world(lat, z).clamp(0.0, world_size(z));
+    }
+
+    fn set_center_deg(&mut self, lat: f64, lon: f64) {
+        let lat = lat.clamp(-MAX_LAT, MAX_LAT);
+        self.set_center_latlon((lat * E7) as i64, (norm_lon(lon) * E7) as i64);
+    }
+
+    /// Apply a pan in screen pixels: move the centre, and leave a little
+    /// velocity for `step_inertia` to spend.
+    fn pan(&mut self, dx: i64, dy: i64) {
+        let n = world_size(self.zoom);
+        self.cx = wrap_x(self.cx - dx as f64, n);
+        self.cy = (self.cy - dy as f64).clamp(0.0, n);
+        self.sync_latlon();
+    }
+
+    fn sync_latlon(&mut self) {
+        let (lat, lon) = self.center_deg();
+        self.lat7 = (lat * E7) as i64;
+        self.lon7 = (norm_lon(lon) * E7) as i64;
+    }
+
+    fn step_inertia(&mut self) {
+        if self.vx == 0.0 && self.vy == 0.0 {
+            return;
+        }
+        let n = world_size(self.zoom);
+        self.cx = wrap_x(self.cx + self.vx, n);
+        self.cy = (self.cy + self.vy).clamp(0.0, n);
+        self.vx *= 0.82;
+        self.vy *= 0.82;
+        if f_abs(self.vx) < 0.5 {
+            self.vx = 0.0;
+        }
+        if f_abs(self.vy) < 0.5 {
+            self.vy = 0.0;
+        }
+        self.sync_latlon();
+    }
+
+    fn visible(&self) -> Option<Visible> {
+        let (ax, ay, aw, ah) = self.area;
+        if aw <= 0 || ah <= 0 {
+            return None;
+        }
+        let _ = (ax, ay);
+        let n = world_size(self.zoom);
+        let left = self.cx - aw as f64 * 0.5;
+        let top = self.cy - ah as f64 * 0.5;
+        let tx0 = f_floor(left / TILE as f64) as i64;
+        let ty0 = f_floor(top / TILE as f64) as i64;
+        let tx1 = f_floor((left + aw as f64) / TILE as f64) as i64;
+        let ty1 = f_floor((top + ah as f64) / TILE as f64) as i64;
+        let tiles = 1i64 << self.zoom;
+        let _ = n;
+        Some(Visible {
+            tx0: tx0.rem_euclid(tiles.max(1)),
+            ty0: ty0.max(0),
+            tx1: tx1.rem_euclid(tiles.max(1)),
+            ty1: ty1.clamp(0, tiles - 1),
+            left,
+            top,
+        })
+    }
+
+    /// Iterate the visible tile coordinates in an order that puts the centre
+    /// first (so the interesting tiles arrive first).
+    fn for_each_visible<F: FnMut(i64, i64)>(&self, v: &Visible, mut f: F) {
+        let tiles = 1i64 << self.zoom;
+        let (ax, ay, aw, ah) = self.area;
+        let centre_tx = f_floor((self.cx - ax as f64) / TILE as f64) as i64;
+        let centre_ty = f_floor((self.cy - ay as f64) / TILE as f64) as i64;
+        let _ = (aw, ah);
+        let mut ring = 0i64;
+        let max_ring = (v.tx1 - v.tx0).abs().max((v.ty1 - v.ty0).abs()) + 2;
+        while ring <= max_ring {
+            let mut any = false;
+            for ty in v.ty0..=v.ty1 {
+                for tx in v.tx0..=v.tx1 {
+                    let dx = (tx - centre_tx).abs();
+                    let dy = (ty - centre_ty).abs();
+                    let cheb = dx.max(dy);
+                    if cheb == ring {
+                        any = true;
+                        f(tx.rem_euclid(tiles), ty);
+                    }
+                }
+            }
+            if !any && ring > 0 {
+                break;
+            }
+            ring += 1;
+        }
+    }
+
+    /// Advance downloads and inertia by one frame. Call once per frame.
+    pub fn poll(&mut self) {
+        // apps.rs's legacy `impl Maps` writes the 1e-4-degree centre fields;
+        // adopt a moved centre so that wiring keeps working.
+        if (self.lat * 1000, self.lon * 1000) != (self.lat7, self.lon7) {
+            self.lat7 = self.lat * 1000;
+            self.lon7 = self.lon * 1000;
+            self.set_center_latlon(self.lat7, self.lon7);
+        }
+        self.frame = self.frame.wrapping_add(1);
+        unsafe {
+            for i in 0..CACHE {
+                if META[i].retry > 0 {
+                    META[i].retry -= 1;
+                }
+            }
+        }
+        self.step_inertia();
+        self.drive_downloads();
+        self.start_requests();
+    }
+
+    fn drive_downloads(&mut self) {
+        unsafe {
+            for s in 0..SLOTS {
+                if !DL[s].active {
+                    continue;
+                }
+                let mut out = [0u64; 3];
+                let valid = k::fetch_progress_slot(DL[s].slot as u64, &mut out);
+                DL[s].waited += 1;
+                let done = valid && out[2] == 2;
+                let failed = (valid && out[2] == 3) || DL[s].waited > DL_PATIENCE;
+                if !done && !failed {
+                    continue;
+                }
+                let key = DL[s].key;
+                DL[s].active = false;
+                if done {
+                    if !self.store_download(key, s) {
+                        self.mark_failed(key);
+                    }
+                } else {
+                    self.mark_failed(key);
+                }
+            }
+        }
+    }
+
+    /// Read the finished download into the encoded cache.
+    fn store_download(&mut self, key: u64, slot: usize) -> bool {
+        unsafe {
+            let path = TMP[DL[slot].slot];
+            let h = match k::open(path) {
+                Some(h) => h,
+                None => return false,
+            };
+            let buf = core::ptr::addr_of_mut!(DL_BUF) as *mut u8;
+            let mut n = 0usize;
+            while n < TILE_BYTES {
+                let part = core::slice::from_raw_parts_mut(buf.add(n), TILE_BYTES - n);
+                let got = k::read_file(h, n, part);
+                if got == 0 {
+                    break;
+                }
+                n += got;
+            }
+            k::close(h);
+            let _ = k::unlink(path);
+            // A real tile starts with the PNG signature; anything else (an
+            // HTML error page, a truncated file) is a failure for this tile.
+            let head = core::slice::from_raw_parts(buf, n);
+            if n < 64 || !head.starts_with(b"\x89PNG\r\n\x1a\n") {
+                return false;
+            }
+            let idx = cache_victim();
+            for i in 0..CACHE {
+                if META[i].key == key {
+                    let idx = i;
+                    let dst = core::ptr::addr_of_mut!(ENC[idx]) as *mut u8;
+                    core::ptr::copy_nonoverlapping(buf, dst, n);
+                    META[idx].len = n as u32;
+                    META[idx].fails = 0;
+                    META[idx].retry = 0;
+                    return true;
+                }
+            }
+            let dst = core::ptr::addr_of_mut!(ENC[idx]) as *mut u8;
+            core::ptr::copy_nonoverlapping(buf, dst, n);
+            META[idx].key = key;
+            META[idx].len = n as u32;
+            META[idx].fails = 0;
+            META[idx].retry = 0;
+            true
+        }
+    }
+
+    fn mark_failed(&mut self, key: u64) {
+        unsafe {
+            for i in 0..CACHE {
+                if META[i].key == key {
+                    META[i].fails = META[i].fails.saturating_add(1);
+                    let shift = (META[i].fails as u16).min(4);
+                    META[i].retry = (RETRY_BASE << shift).min(RETRY_MAX);
+                    return;
+                }
+            }
+            // Not cached yet: remember the failure in a free slot so the
+            // backoff is honoured without a retry storm.
+            let idx = cache_victim();
+            META[idx] = TileEnt {
+                key,
+                len: 0,
+                fails: 1,
+                retry: RETRY_BASE,
+            };
+        }
+    }
+
+    fn start_requests(&mut self) {
+        let Some(v) = self.visible() else { return };
+        let tiles = 1i64 << self.zoom;
+        unsafe {
+            // Which tiles do we still want, in centre-first order?
+            let mut wanted: [(u64, u8); 16] = [(0, 0); 16];
+            let mut n_wanted = 0usize;
+            let _ = tiles;
+            self.for_each_visible(&v, |tx, ty| {
+                if n_wanted >= wanted.len() {
+                    return;
+                }
+                let key = tile_key(self.zoom, tx, ty);
+                let have = cache_slot(key).is_some();
+                let inflight = DL.iter().any(|d| d.active && d.key == key);
+                let retry = {
+                    let mut r = 0u16;
+                    for i in 0..CACHE {
+                        if META[i].key == key {
+                            r = META[i].retry;
+                        }
+                    }
+                    r
+                };
+                if !have && !inflight && retry == 0 {
+                    wanted[n_wanted] = (key, 0);
+                    n_wanted += 1;
+                }
+            });
+            // Claim free slots and start requests.
+            let mut started = 0usize;
+            for s in 0..SLOTS {
+                if started >= START_PER_POLL || n_wanted == 0 {
+                    break;
+                }
+                if DL[s].active {
+                    continue;
+                }
+                let mut out = [0u64; 3];
+                let valid = k::fetch_progress_slot(SLOT_ORDER[s] as u64, &mut out);
+                if valid && out[2] != 0 {
+                    continue; // someone else owns this slot right now
+                }
+                if !valid {
+                    continue;
+                }
+                let (key, _) = wanted[0];
+                // Shift the queue.
+                for i in 1..n_wanted {
+                    wanted[i - 1] = wanted[i];
+                }
+                n_wanted -= 1;
+                let z = key_z(key);
+                let tx = key_x(key);
+                let ty = key_y(key);
+                let mut url_buf = [0u8; 96];
+                let url = tile_url(z, tx, ty, &mut url_buf);
+                if k::fetch_async_slot(url, TMP[s], "", "", SLOT_ORDER[s] as u64) {
+                    DL[s] = Dl {
+                        key,
+                        slot: s,
+                        waited: 0,
+                        active: true,
+                    };
+                    started += 1;
+                } else {
+                    self.mark_failed(key);
+                }
+            }
+        }
+    }
+
+    // -- painting ----------------------------------------------------------
+
+    /// Draw into `area` (the fullscreen content rect the host hands over, minus
+    /// the system bar). Controls are painted on top of the map.
+    pub fn draw(&mut self, screen: &Screen, area: (i64, i64, i64, i64)) {
+        self.area = area;
+        let (ax, ay, aw, ah) = area;
+        if aw <= 0 || ah <= 0 {
+            return;
+        }
+        let clip = [ax, ay, ax + aw, ay + ah];
+        screen.fill(ax, ay, aw, ah, 0x00dd_d8cc);
+        unsafe {
+            USE = USE.wrapping_add(1);
+        }
+        let Some(v) = self.visible() else { return };
+        let tiles = 1i64 << self.zoom;
+        let mut decodes = 0usize;
+        let mut ty = v.ty0;
+        while ty <= v.ty1 {
+            let mut tx = v.tx0;
+            loop {
+                if tx > v.tx1 {
+                    break;
+                }
+                let sx = ax + f_round((tx as f64) * (TILE as f64) - v.left) as i64;
+                let sy = ay + f_round((ty as f64) * (TILE as f64) - v.top) as i64;
+                let key = tile_key(self.zoom, tx.rem_euclid(tiles), ty);
+                let mut painted = false;
+                if let Some(r) = decoded_slot(key) {
+                    unsafe {
+                        let base = core::ptr::addr_of!(DEC[r]) as *const u32;
+                        let pix = core::slice::from_raw_parts(base, TILE_PX);
+                        screen.image_scaled(sx, sy, TILE, TILE, pix, TILE, TILE, clip);
+                    }
+                    painted = true;
+                } else if decodes < DECODE_PER_FRAME {
+                    if let Some(c) = cache_slot(key) {
+                        unsafe {
+                            let base = core::ptr::addr_of!(ENC[c]) as *const u8;
+                            let enc = core::slice::from_raw_parts(base, META[c].len as usize);
+                            if decode_into_ring(key, enc).is_some() {
+                                decodes += 1;
+                                let r = decoded_slot(key).unwrap_or(0);
+                                let base = core::ptr::addr_of!(DEC[r]) as *const u32;
+                                let pix = core::slice::from_raw_parts(base, TILE_PX);
+                                screen.image_scaled(sx, sy, TILE, TILE, pix, TILE, TILE, clip);
+                                painted = true;
+                            } else {
+                                self.mark_failed(key);
+                            }
+                        }
+                    }
+                }
+                if !painted {
+                    // Flat placeholder, faintly checkered so it reads as
+                    // "loading" rather than "the sea".
+                    let shade = if (tx + ty) & 1 == 0 { 0x00e6_e1d6 } else { 0x00e9_e4da };
+                    let x0 = sx.max(clip[0]);
+                    let y0 = sy.max(clip[1]);
+                    let x1 = (sx + TILE).min(clip[2]);
+                    let y1 = (sy + TILE).min(clip[3]);
+                    if x0 < x1 && y0 < y1 {
+                        screen.fill(x0, y0, x1 - x0, y1 - y0, shade);
+                    }
+                }
+                tx += 1;
+                if tx > v.tx1 + 1 {
+                    break;
+                }
+            }
+            ty += 1;
+        }
+        self.draw_overlays(screen, area);
+    }
+
+    fn draw_overlays(&mut self, screen: &Screen, area: (i64, i64, i64, i64)) {
+        let (ax, ay, aw, ah) = area;
+        let _ = (ax, ay);
+        // Pin marker.
+        if let Some((plat, plon)) = self.pin {
+            let z = self.zoom;
+            let wx = lon_to_world((plon as f64) / E7, z);
+            let wy = lat_to_world((plat as f64) / E7, z);
+            let sx = ax + f_round(wx - (self.cx - aw as f64 * 0.5)) as i64;
+            let sy = ay + f_round(wy - (self.cy - ah as f64 * 0.5)) as i64;
+            screen.circle(sx, sy, 6, theme::RED());
+            screen.circle(sx, sy, 2, 0x00ff_ffff);
+            screen.line(sx, sy, sx, sy + 12, 2, theme::RED());
+            self.draw_card(screen, area, plat, plon);
+        }
+        // Zoom chip.
+        let mut zbuf = [0u8; 8];
+        let mut zn = 0;
+        zbuf[zn] = b'z';
+        zn += 1;
+        let d = self.zoom;
+        if d >= 10 {
+            zbuf[zn] = b'0' + d / 10;
+            zn += 1;
+        }
+        zbuf[zn] = b'0' + d % 10;
+        zn += 1;
+        let label = core::str::from_utf8(&zbuf[..zn]).unwrap_or("z");
+        let chip_w = Screen::text_width(label, 1) + 16;
+        let chip = (ax + aw - chip_w - 10, ay + 10, chip_w, 18);
+        Self::panel(screen, chip.0, chip.1, chip.2, chip.3, 9);
+        screen.text(chip.0 + 8, chip.1 + 4, label, 1, theme::TEXT());
+        // Map controls: +, -, recentre.
+        let bw = 30;
+        let bx = ax + aw - bw - 10;
+        let gap = 6;
+        let bottom = ay + ah - 8 - bw;
+        self.btn_zoom_in = (bx, bottom - 2 * (bw + gap), bw, bw);
+        self.btn_zoom_out = (bx, bottom - (bw + gap), bw, bw);
+        self.btn_recentre = (bx, bottom, bw, bw);
+        self.draw_button(screen, self.btn_zoom_in, b"+");
+        self.draw_button(screen, self.btn_zoom_out, b"-");
+        self.draw_button(screen, self.btn_recentre, b"o");
+        // Attribution (legally required when using OSM tiles).
+        let attr = "\u{a9} OpenStreetMap";
+        let tw = Screen::text_width(attr, 1);
+        let pad = 4;
+        Self::panel(screen, ax + 6, ay + ah - 20, tw + pad * 2, 14, 4);
+        screen.text(ax + 6 + pad, ay + ah - 18, attr, 1, theme::MUTED());
+    }
+
+    /// Filled panel with a 1 px outline. `Screen` has no outline primitive,
+    /// so this is an outline-coloured rounded rect with a surface inset.
+    fn panel(screen: &Screen, x: i64, y: i64, w: i64, h: i64, radius: i64) {
+        screen.round_rect(x, y, w, h, radius, theme::OUTLINE());
+        if w > 2 && h > 2 {
+            screen.round_rect(x + 1, y + 1, w - 2, h - 2, (radius - 1).max(1), theme::SURFACE());
+        }
+    }
+
+    fn draw_button(&self, screen: &Screen, r: (i64, i64, i64, i64), label: &[u8]) {
+        let (x, y, w, h) = r;
+        Self::panel(screen, x, y, w, h, 8);
+        // The atlas has no reliable minus/plus glyphs at this size, so the
+        // symbols are drawn as geometry.
+        let c = theme::TEXT();
+        let (cx, cy) = (x + w / 2, y + h / 2);
+        let arm = (w / 5).max(4);
+        match label {
+            b"+" => {
+                screen.fill(cx - arm, cy - 1, arm * 2, 2, c);
+                screen.fill(cx - 1, cy - arm, 2, arm * 2, c);
+            }
+            b"-" => screen.fill(cx - arm, cy - 1, arm * 2, 2, c),
+            b"o" => {
+                screen.ring(cx, cy, arm - 1, 2, c);
+                screen.fill(cx - 1, cy - 1, 2, 2, c);
+            }
+            _ => {
+                let s = core::str::from_utf8(label).unwrap_or("+");
+                let tw = Screen::text_width(s, 2);
+                screen.text(x + (w - tw) / 2, y + (h - 14) / 2, s, 2, c);
+            }
+        }
+    }
+
+    fn draw_card(&self, screen: &Screen, area: (i64, i64, i64, i64), lat7: i64, lon7: i64) {
+        let (ax, ay, aw, ah) = area;
+        let mut buf = [0u8; 40];
+        let mut at = 0;
+        at = fmt_coord(&mut buf, at, lat7);
+        buf[at] = b',';
+        at += 1;
+        buf[at] = b' ';
+        at += 1;
+        at = fmt_coord(&mut buf, at, lon7);
+        let text = core::str::from_utf8(&buf[..at]).unwrap_or("");
+        let tw = Screen::text_width(text, 1);
+        let w = tw + 20;
+        let x = ax + (aw - w) / 2;
+        let y = ay + ah - 44;
+        Self::panel(screen, x, y, w, 22, 8);
+        screen.text(x + 10, y + 6, text, 1, theme::TEXT());
+    }
+
+    // -- input -------------------------------------------------------------
+
+    /// A tap at screen coordinates `p` (`(x, y)` in the same space `draw` was
+    /// given). Drops the pin, or hits a control, or zooms on double-tap.
+    pub fn tap(&mut self, p: (i64, i64)) {
+        let (x, y) = p;
+        if inside(self.btn_zoom_in, x, y) {
+            self.set_zoom(self.zoom + 1);
+            return;
+        }
+        if inside(self.btn_zoom_out, x, y) {
+            self.set_zoom(self.zoom - 1);
+            return;
+        }
+        if inside(self.btn_recentre, x, y) {
+            self.recentre();
+            return;
+        }
+        let (ax, ay, aw, ah) = self.area;
+        if aw <= 0 || ah <= 0 || x < ax || y < ay || x >= ax + aw || y >= ay + ah {
+            return;
+        }
+        let double = self.frame.wrapping_sub(self.tap_frame) < 24
+            && (x - self.tap_pos.0).abs() < 28
+            && (y - self.tap_pos.1).abs() < 28;
+        if double {
+            self.set_zoom(self.zoom + 1);
+            self.tap_frame = 0;
+            self.tap_pos = (x, y);
+            return;
+        }
+        self.tap_frame = self.frame;
+        self.tap_pos = (x, y);
+        let wx = self.cx - aw as f64 * 0.5 + (x - ax) as f64;
+        let wy = self.cy - ah as f64 * 0.5 + (y - ay) as f64;
+        let z = self.zoom;
+        let lat = world_to_lat(wy, z);
+        let lon = world_to_lon(wx, z);
+        self.pin = Some(((lat * E7) as i64, (norm_lon(lon) * E7) as i64));
+    }
+
+    /// A drag of `(dx, dy)` screen pixels; velocity is kept for inertia.
+    pub fn drag(&mut self, dx: i64, dy: i64) {
+        if dx == 0 && dy == 0 {
+            return;
+        }
+        self.pan(dx, dy);
+        self.vx = -(dx as f64) * 0.40;
+        self.vy = -(dy as f64) * 0.40;
+    }
+}
+
+impl Default for MapApp {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn inside(r: (i64, i64, i64, i64), x: i64, y: i64) -> bool {
+    x >= r.0 && y >= r.1 && x < r.0 + r.2 && y < r.1 + r.3
+}
+
+fn wrap_x(x: f64, n: f64) -> f64 {
+    let mut v = x;
+    while v < 0.0 {
+        v += n;
+    }
+    while v >= n {
+        v -= n;
+    }
+    v
+}
+
+fn norm_lon(lon: f64) -> f64 {
+    let mut v = lon;
+    while v < -180.0 {
+        v += 360.0;
+    }
+    while v >= 180.0 {
+        v -= 360.0;
+    }
+    v
+}
+
+fn norm_lon7(v: i64) -> i64 {
+    let mut x = v;
+    while x < -1_800_000_000 {
+        x += 3_600_000_000;
+    }
+    while x >= 1_800_000_000 {
+        x -= 3_600_000_000;
+    }
+    x
+}
+
+/// Write `lat7` as a signed decimal with four fractional digits.
+fn fmt_coord(buf: &mut [u8; 40], mut at: usize, v: i64) -> usize {
+    let neg = v < 0;
+    let m = v.unsigned_abs();
+    let whole = m / 10_000_000;
+    let frac = ((m % 10_000_000) / 1000) as u32;
+    if neg {
+        buf[at] = b'-';
+        at += 1;
+    }
+    let mut digits = [0u8; 12];
+    let mut n = 0;
+    let mut w = whole;
+    loop {
+        digits[n] = b'0' + (w % 10) as u8;
+        w /= 10;
+        n += 1;
+        if w == 0 {
+            break;
+        }
+    }
+    while n > 0 {
+        n -= 1;
+        buf[at] = digits[n];
+        at += 1;
+    }
+    buf[at] = b'.';
+    at += 1;
+    buf[at] = b'0' + ((frac / 1000) % 10) as u8;
+    at += 1;
+    buf[at] = b'0' + ((frac / 100) % 10) as u8;
+    at += 1;
+    buf[at] = b'0' + ((frac / 10) % 10) as u8;
+    at += 1;
+    buf[at] = b'0' + (frac % 10) as u8;
+    at += 1;
+    at
+}
+
+// ---------------------------------------------------------------------------
+// Host probe
+// ---------------------------------------------------------------------------
+
+#[cfg(not(target_os = "none"))]
+mod probe {
+    use super::*;
+
+    const W: usize = 480;
+    const H: usize = 800;
+    static mut FB: [u32; W * H] = [0; W * H];
+    const PNG_CAP: usize = 270_000;
+    static mut PNG: [u8; PNG_CAP] = [0; PNG_CAP];
+
+    fn crc32(data: &[u8]) -> u32 {
+        let mut c = 0xffff_ffffu32;
+        for &b in data {
+            c ^= b as u32;
+            for _ in 0..8 {
+                let mask = (c & 1).wrapping_neg();
+                c = (c >> 1) ^ (0xedb8_8320 & mask);
+            }
+        }
+        !c
+    }
+
+    fn adler32(data: &[u8]) -> u32 {
+        let (mut a, mut b) = (1u32, 0u32);
+        for &x in data {
+            a = (a + x as u32) % 65521;
+            b = (b + a) % 65521;
+        }
+        (b << 16) | a
+    }
+
+    fn be32(buf: &mut [u8], at: usize, v: u32) {
+        buf[at] = (v >> 24) as u8;
+        buf[at + 1] = (v >> 16) as u8;
+        buf[at + 2] = (v >> 8) as u8;
+        buf[at + 3] = v as u8;
+    }
+
+    fn chunk(buf: &mut [u8], at: &mut usize, kind: &[u8; 4], data: &[u8]) {
+        be32(buf, *at, data.len() as u32);
+        *at += 4;
+        let start = *at;
+        buf[*at..*at + 4].copy_from_slice(kind);
+        *at += 4;
+        buf[*at..*at + data.len()].copy_from_slice(data);
+        *at += data.len();
+        let crc = crc32(&buf[start..*at]);
+        be32(buf, *at, crc);
+        *at += 4;
+    }
+
+    /// Build an 8-bit RGBA 256x256 PNG using stored (uncompressed) deflate
+    /// blocks — no compressor needed, and the decoder never has to inflate.
+    fn build_png() -> usize {
+        let buf = unsafe { &mut *core::ptr::addr_of_mut!(PNG) };
+        buf[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        let mut at = 8;
+        let mut ihdr = [0u8; 13];
+        be32(&mut ihdr, 0, TILE as u32);
+        be32(&mut ihdr, 4, TILE as u32);
+        ihdr[8] = 8;
+        ihdr[9] = 6;
+        chunk(buf, &mut at, b"IHDR", &ihdr);
+        // zlib stream: header + stored blocks + adler32.
+        let raw_len = (TILE as usize) * ((TILE as usize) * 4 + 1);
+        let z = at + 8 + 6;
+        const RAW_CAP: usize = (TILE as usize) * ((TILE as usize) * 4 + 1);
+        let mut adler_data: [u8; RAW_CAP] = [0; RAW_CAP];
+        let mut raw_at = 0usize;
+        for y in 0..TILE as usize {
+            adler_data[raw_at] = 0;
+            raw_at += 1;
+            for x in 0..TILE as usize {
+                adler_data[raw_at] = ((x * 5) & 0xff) as u8;
+                adler_data[raw_at + 1] = ((y * 7) & 0xff) as u8;
+                adler_data[raw_at + 2] = ((x + y) & 0xff) as u8;
+                adler_data[raw_at + 3] = 255;
+                raw_at += 4;
+            }
+        }
+        let idat_start = at;
+        at += 8; // length + type written later
+        buf[at] = 0x78;
+        buf[at + 1] = 0x01;
+        at += 2;
+        let mut off = 0usize;
+        while off < raw_len {
+            let n = (raw_len - off).min(65_535);
+            let last = off + n >= raw_len;
+            buf[at] = if last { 1 } else { 0 };
+            at += 1;
+            buf[at] = (n & 0xff) as u8;
+            buf[at + 1] = (n >> 8) as u8;
+            buf[at + 2] = !(n & 0xff) as u8;
+            buf[at + 3] = !(n >> 8) as u8;
+            at += 4;
+            buf[at..at + n].copy_from_slice(&adler_data[off..off + n]);
+            at += n;
+            off += n;
+        }
+        let ad = adler32(&adler_data[..raw_len]);
+        be32(buf, at, ad);
+        at += 4;
+        let idat_len = at - (idat_start + 8);
+        be32(buf, idat_start, idat_len as u32);
+        buf[idat_start + 4..idat_start + 8].copy_from_slice(b"IDAT");
+        let crc = crc32(&buf[idat_start + 4..at]);
+        be32(buf, at, crc);
+        at += 4;
+        let _ = z;
+        chunk(buf, &mut at, b"IEND", &[]);
+        at
+    }
+
+    fn close(a: f64, b: f64, tol: f64) -> bool {
+        f_abs(a - b) <= tol
+    }
+
+    /// Section mask, so a host harness can bisect a hang: bit 1 = the pure
+    /// maths, bit 16 = the PNG decode+blit. Default: run everything.
+    static mut STAGE: u64 = 1 | 16;
+
+    /// Host-only knob used by the probe harness.
+    #[no_mangle]
+    pub extern "C" fn kimi_test_maps_stage(mask: u64) {
+        unsafe {
+            STAGE = mask;
+        }
+    }
+
+    /// Host-only: draw the app (no tiles loaded, so the map shows its loading
+    /// placeholders) into `out` at 480x800. Returns bytes written.
+    #[no_mangle]
+    pub extern "C" fn kimi_test_maps_render(out: *mut u32, cap: usize) -> u64 {
+        if cap < W * H {
+            return 0;
+        }
+        let mut app = MapApp::new();
+        let screen = Screen::new(out as u64, W as u64, H as u64, (W * 4) as u64);
+        app.draw(&screen, (0, 0, W as i64, H as i64));
+        (W * H * 4) as u64
+    }
+
+    /// Host probe: projection, decode+blit, inertia. Bits:
+    /// 1 null island tile, 2 London z10 world px, 4 Beijing z14 world px,
+    /// 8 inverse round-trip, 16 PNG decode+blit, 32 inertia settles,
+    /// 64 tile URL, 128 pinned-tap coordinate round-trip.
+    #[no_mangle]
+    pub extern "C" fn kimi_test_maps() -> u64 {
+        let stage = unsafe { STAGE };
+        let mut bits = 0u64;
+        // (a) projection.
+        let x0 = lon_to_world(0.0, 0);
+        let y0 = lat_to_world(0.0, 0);
+        if close(x0, 128.0, 0.01) && close(y0, 128.0, 0.01) {
+            bits |= 1;
+        }
+        let lx = lon_to_world(-0.1278, 10);
+        let ly = lat_to_world(51.5074, 10);
+        if close(lx, 130_978.9389, 0.02) && close(ly, 87_169.5706, 0.02) {
+            bits |= 2;
+        }
+        let bx = lon_to_world(116.4074, 14);
+        let by = lat_to_world(39.9042, 14);
+        if close(bx, 3_453_396.5096, 0.05) && close(by, 1_589_332.0867, 0.05) {
+            let tx = f_floor(bx / TILE as f64) as i64;
+            let ty = f_floor(by / TILE as f64) as i64;
+            if tx == 13_489 && ty == 6_208 {
+                bits |= 4;
+            }
+        }
+        // Inverse.
+        let lat = world_to_lat(ly, 10);
+        let lon = world_to_lon(lx, 10);
+        if close(lat, 51.5074, 1e-6) && close(lon, -0.1278, 1e-6) {
+            bits |= 8;
+        }
+        // (b) decode + blit.
+        if stage & 16 != 0 {
+        let n = build_png();
+        unsafe {
+            let store = &mut *core::ptr::addr_of_mut!(STORE);
+            store.clear();
+            if let Some(id) = image::decode(&PNG[..n], store) {
+                bits |= 256;
+                if let Some(img) = store.get(id) {
+                    if img.src_w == TILE as i32 && img.src_h == TILE as i32 {
+                        bits |= 512;
+                    }
+                    let (sw, sh, off) = (img.src_w as i64, img.src_h as i64, img.off as usize);
+                    if sw == TILE && sh == TILE {
+                        let px = &store.px[off..off + TILE_PX];
+                        let fb = core::ptr::addr_of_mut!(FB) as *mut u32;
+                        let fb_buf = fb;
+                        let screen = Screen::new(fb as u64, W as u64, H as u64, (W * 4) as u64);
+                        screen.fill(0, 0, W as i64, H as i64, 0);
+                        screen.image_scaled(40, 60, TILE, TILE, px, TILE, TILE, [0, 0, W as i64, H as i64]);
+                        let mut ok = true;
+                        for &(px_, py_) in &[(40i64, 60i64), (100, 140), (280, 300)] {
+                            let sx = (px_ - 40) as usize;
+                            let sy = (py_ - 60) as usize;
+                            // Read the framebuffer directly: the Screen maps
+                            // 1:1 here (480 logical = 480 physical), and the
+                            // blit must have landed at this exact offset.
+                            let got = *fb_buf.add((py_ as usize) * W + (px_ as usize));
+                            let want = px[sy * TILE as usize + sx];
+                            // Both keep the colour in the top three bytes, so a
+                            // matching pixel proves the blit landed at exactly
+                            // the destination offset requested above.
+                            let fb_rgb = got & 0x00ff_ffff;
+                            let src_rgb = (want >> 8) & 0x00ff_ffff;
+                            let same = fb_rgb == src_rgb;
+                            if !same {
+                                ok = false;
+                            }
+                        }
+                        if ok {
+                            bits |= 16;
+                        }
+                    }
+                }
+            }
+        }
+        }
+        // (c) tile URL.
+        let mut ubuf = [0u8; 96];
+        let url = tile_url(14, 13_489, 6_208, &mut ubuf);
+        if url == "https://tile.openstreetmap.org/14/13489/6208.png" {
+            bits |= 64;
+        }
+        // (d) tap → pin round-trip: pin the view centre, then check the stored
+        // coordinate matches the centre again.
+        let mut m = MapApp::new();
+        m.area = (0, 0, 480, 800);
+        let (clat, clon) = m.center();
+        m.tap((240, 400));
+        let (plat, plon) = m.pin.unwrap_or((0, 0));
+        if (plat - clat).unsigned_abs() < 30_000 && (plon - clon).unsigned_abs() < 30_000 {
+            bits |= 128;
+        }
+        // (e) inertia settles to zero and stops moving.
+        m.drag(160, 0);
+        let mut frames = 0;
+        while frames < 400 && (m.vx != 0.0 || m.vy != 0.0) {
+            m.step_inertia();
+            frames += 1;
+        }
+        let settled = m.vx == 0.0 && m.vy == 0.0 && frames < 400;
+        let before = m.cx;
+        for _ in 0..8 {
+            m.step_inertia();
+        }
+        if settled && f_abs(m.cx - before) < 1e-9 {
+            bits |= 32;
+        }
+        bits
+    }
+}

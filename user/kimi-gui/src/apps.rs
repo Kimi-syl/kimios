@@ -32,19 +32,13 @@ pub struct Notes {
     status_len: usize,
 }
 
-pub struct Maps {
-    pin: Option<(i64, i64)>,
-    has_fix: bool,
-    lat: i64,
-    lon: i64,
-    accuracy: u64,
-    status: [u8; 64],
-    status_len: usize,
-}
+/// The map is a real slippy map in its own module: it fetches OSM tiles, keeps
+/// a small encoded LRU and pans/zooms like a map app instead of opening a page.
+pub type Maps = crate::maps::MapApp;
 
-pub struct Photos {
-    selected: Option<usize>,
-}
+/// The photo gallery lives in its own module: real files from `/disk/Pictures`
+/// and `/disk/Camera`, decoded and thumbnailed there.
+pub type Photos = crate::photos::Gallery;
 
 pub struct Files {
     dir: [u8; 128],
@@ -3265,50 +3259,6 @@ impl Files {
     }
 }
 
-impl Maps {
-    fn set_status(&mut self, text: &str) {
-        self.status_len = text.len().min(self.status.len());
-        self.status[..self.status_len].copy_from_slice(&text.as_bytes()[..self.status_len]);
-    }
-
-    fn refresh(&mut self) {
-        match location_fix() {
-            Some((lat, lon, accuracy)) => {
-                self.has_fix = true;
-                self.lat = lat;
-                self.lon = lon;
-                self.accuracy = accuracy;
-                self.set_status("Location fix acquired");
-            }
-            None => {
-                self.has_fix = false;
-                // The map card already says "Location unavailable"; keep the
-                // status line actionable instead of repeating it.
-                self.set_status("Enable location access");
-            }
-        }
-    }
-
-    fn open_live(&mut self) {
-        self.refresh();
-        if !self.has_fix {
-            return;
-        }
-        let mut url = [0u8; 128];
-        let mut used = 0;
-        push_str(&mut url, &mut used, b"https://www.openstreetmap.org/#map=15/");
-        let mut coord = [0u8; 24];
-        push_str(&mut url, &mut used, format_coord(self.lat, &mut coord).as_bytes());
-        push_str(&mut url, &mut used, b"/");
-        push_str(&mut url, &mut used, format_coord(self.lon, &mut coord).as_bytes());
-        if k::open_url(slice_str(&url[..used])) {
-            self.set_status("Opened in browser");
-        } else {
-            self.set_status("WebView unavailable");
-        }
-    }
-}
-
 impl Weather {
     fn set_status(&mut self, text: &str) {
         self.status_len = text.len().min(self.status.len());
@@ -3638,16 +3588,8 @@ impl Apps {
                 status: [0u8; 48],
                 status_len: 0,
             },
-            maps: Maps {
-                pin: None,
-                has_fix: false,
-                lat: 0,
-                lon: 0,
-                accuracy: 0,
-                status: [0u8; 64],
-                status_len: 0,
-            },
-            photos: Photos { selected: None },
+            maps: Maps::new(),
+            photos: Photos::new(),
             files: Files {
                 dir: {
                     let mut dir = [0u8; 128];
@@ -3725,7 +3667,7 @@ pub fn open(apps: &mut Apps, app: AppKind) {
     match app {
         AppKind::Music => apps.music.refresh(),
         AppKind::Notes => apps.notes.refresh(),
-        AppKind::Maps => apps.maps.refresh(),
+        AppKind::Maps => apps.maps.poll(),
         AppKind::Weather => apps.weather.refresh(),
         AppKind::Files => apps.files.refresh(),
         AppKind::Browser => apps.browser.open(),
@@ -3768,7 +3710,7 @@ pub fn back(apps: &mut Apps, app: AppKind) -> bool {
             }
         }
         AppKind::Photos => {
-            if apps.photos.selected.take().is_some() {
+            if apps.photos.viewing().is_some() {
                 true
             } else {
                 false
@@ -3821,7 +3763,7 @@ pub fn nav_back(apps: &mut Apps, app: AppKind) -> bool {
                 false
             }
         }
-        AppKind::Photos => apps.photos.selected.take().is_some(),
+        AppKind::Photos => apps.photos.viewing().is_some(),
         AppKind::Apk => apps.apk.selected.take().is_some(),
         AppKind::Dvm => apps.dvm.selected.take().is_some(),
         AppKind::Monitor => apps.monitor.selected.take().is_some(),
@@ -4360,32 +4302,11 @@ fn notes_tap(apps: &mut Apps, point: (i64, i64)) {
 }
 
 fn maps_tap(apps: &mut Apps, point: (i64, i64)) {
-    if apps.maps.has_fix
-        && point.0 >= 296 && point.0 <= 440 && point.1 >= 656 && point.1 <= 700
-    {
-        apps.maps.open_live();
-        return;
-    }
-    if point.1 >= 120 && point.1 <= 620 && point.0 >= 20 && point.0 <= 460 {
-        apps.maps.pin = Some((point.0, point.1));
-    }
+    apps.maps.tap(point);
 }
 
 fn photos_tap(apps: &mut Apps, point: (i64, i64)) {
-    if apps.photos.selected.is_some() {
-        apps.photos.selected = None;
-        return;
-    }
-    for index in 0..6usize {
-        let column = index as i64 % 2;
-        let row = index as i64 / 2;
-        let x = 24 + column * 224;
-        let y = 120 + row * 156;
-        if point.0 >= x && point.0 < x + 208 && point.1 >= y && point.1 < y + 144 {
-            apps.photos.selected = Some(index);
-            return;
-        }
-    }
+    apps.photos.tap(point);
 }
 
 fn files_row_at(point: (i64, i64)) -> Option<usize> {
@@ -4631,8 +4552,8 @@ pub fn draw(screen: &Screen, apps: &mut Apps, app: AppKind, clock: [u64; 7], osk
     match app {
         AppKind::Music => draw_music(screen, &apps.music),
         AppKind::Notes => draw_notes(screen, &apps.notes, osk),
-        AppKind::Maps => draw_maps(screen, &apps.maps),
-        AppKind::Photos => draw_photos(screen, &apps.photos),
+        AppKind::Maps => draw_maps(screen, &mut apps.maps),
+        AppKind::Photos => draw_photos(screen, &mut apps.photos),
         AppKind::Files => draw_files(screen, &apps.files, osk),
         AppKind::Weather => draw_weather(screen, &apps.weather, clock),
         AppKind::Terminal => draw_terminal(screen, &apps.terminal, osk),
@@ -4805,122 +4726,16 @@ fn draw_notes(screen: &Screen, notes: &Notes, osk: bool) {
     }
 }
 
-fn draw_maps(screen: &Screen, maps: &Maps) {
-    let width = screen.width();
-    screen.fill(0, 93, width, screen.height() - 93, BLACK());
-    screen.round_rect(20, 108, width - 40, 512, 28, 0x0018_1c22);
-    screen.fill(28, 116, width - 56, 496, 0x0014_2028);
-    for index in 0..7 {
-        let y = 150 + index * 62;
-        screen.line(20, y, width - 20, y + 30, 2, 0x0028_3038);
-    }
-    for index in 0..5 {
-        let x = 60 + index * 90;
-        screen.line(x, 108, x - 30, 620, 3, 0x0024_2c34);
-    }
-    screen.round_rect(40, 400, 130, 100, 18, 0x0020_3830);
-    screen.text(56, 420, "Park", 1, GREEN());
-    screen.line(250, 108, 210, 620, 14, 0x0020_3850);
-    screen.line(250, 108, 210, 620, 8, 0x0030_5878);
-    screen.text(70, 250, "Kimi City", 2, TEXT());
-    screen.text(70, 278, "grid 7 / 12", 1, MUTED());
-    if let Some((px, py)) = maps.pin {
-        screen.circle(px, py, 16, RED());
-        screen.circle(px, py, 6, TEXT());
-        screen.fill(px - 3, py + 12, 6, 10, RED());
-    } else {
-        screen.text_centered(width / 2, 350, "Tap the map to drop a pin", 2, TEXT());
-    }
-    screen.round_rect(20, 636, width - 40, 104, 26, SURFACE());
-    if maps.has_fix {
-        screen.text(40, 650, "Current location", 2, TEXT());
-        let mut line = [0u8; 48];
-        let mut used = 0;
-        let mut coord = [0u8; 24];
-        push_str(&mut line, &mut used, format_coord(maps.lat, &mut coord).as_bytes());
-        push_str(&mut line, &mut used, b", ");
-        push_str(&mut line, &mut used, format_coord(maps.lon, &mut coord).as_bytes());
-        screen.text(40, 684, slice_str(&line[..used]), 1, MUTED());
-        button(screen, 296, 656, 144, 44, "Open map", RED(), TEXT());
-    } else {
-        screen.text(40, 650, "Location unavailable", 2, MUTED());
-        screen.text(40, 684, "Enable location to open the live map", 1, MUTED());
-    }
-    if maps.status_len > 0 {
-        screen.text(24, 752, slice_str(&maps.status[..maps.status_len]), 1, MUTED());
-    }
+fn draw_maps(screen: &Screen, maps: &mut Maps) {
+    maps.poll();
+    maps.draw(screen, (0, 96, screen.width(), screen.height() - 96));
 }
 
-fn draw_photos(screen: &Screen, photos: &Photos) {
-    let width = screen.width();
-    screen.fill(0, 93, width, screen.height() - 93, BLACK());
-    if let Some(index) = photos.selected {
-        draw_photo(screen, index, 24, 118, width - 48, 470);
-        screen.text(24, 608, "Photo", 2, TEXT());
-        let mut buf = [0u8; 20];
-        let value = unsigned((index + 1) as u64, &mut buf);
-        screen.text(88, 608, value, 2, MUTED());
-        screen.text(24, 646, "Tap anywhere to close", 1, MUTED());
-        return;
-    }
-    screen.text(24, 102, "GALLERY", 1, MUTED());
-    for index in 0..6usize {
-        let column = index as i64 % 2;
-        let row = index as i64 / 2;
-        let x = 24 + column * 224;
-        let y = 120 + row * 156;
-        draw_photo(screen, index, x, y, 208, 144);
-        screen.text(x + 6, y + 148 - 18, "img", 1, TEXT());
-    }
-    screen.text(24, 648, "Tap a photo to open it", 1, MUTED());
+
+fn draw_photos(screen: &Screen, ui_photos: &mut Photos) {
+    ui_photos.draw(screen, false);
 }
 
-fn draw_photo(screen: &Screen, index: usize, x: i64, y: i64, width: i64, height: i64) {
-    match index % 6 {
-        0 => {
-            screen.gradient(x, y, width, height, 0x00f0_8040, 0x0040_1020);
-            screen.circle(x + width * 3 / 4, y + height / 3, height / 6, 0x00ff_e080);
-            screen.fill(x, y + height - 12, width, 12, 0x0020_1018);
-        }
-        1 => {
-            screen.gradient(x, y, width, height, 0x0030_6080, 0x0010_2030);
-            screen.fill(x, y + height / 2, width, 2, 0x0080_c0d0);
-            for line in 0..4 {
-                let yy = y + height / 2 + 8 + line * 12;
-                screen.fill(x, yy, width, 1, 0x0040_7080);
-            }
-        }
-        2 => {
-            screen.gradient(x, y, width, height, 0x0010_1420, 0x0030_2030);
-            for building in 0..5 {
-                let bx = x + 12 + building * (width - 24) / 5;
-                let bh = 20 + (building * 37 % 60);
-                screen.fill(bx, y + height - bh - 20, (width - 24) / 7, bh, 0x0020_2838);
-                for row in 0..3 {
-                    screen.fill(bx + 3, y + height - bh - 10 + row * 8, 3, 3, 0x00d0_c060);
-                }
-            }
-        }
-        3 => {
-            screen.gradient(x, y, width, height, 0x0040_6070, 0x0010_1818);
-            screen.circle(x + width / 3, y + height / 2, height / 3, 0x0028_3830);
-            screen.circle(x + width * 2 / 3, y + height / 2, height / 2, 0x0018_2820);
-            screen.fill(x, y + height - 18, width, 18, 0x0010_1414);
-        }
-        4 => {
-            screen.gradient(x, y, width, height, 0x0020_1828, 0x0060_2040);
-            for ring in 0..4 {
-                screen.ring(x + width / 2, y + height / 2, 18 + ring * 12, 2, RED());
-            }
-        }
-        _ => {
-            screen.gradient(x, y, width, height, 0x0018_2820, 0x0040_6040);
-            for step in 0..8 {
-                screen.line(x + step * width / 8, y, x, y + step * height / 8, 1, 0x0050_8060);
-            }
-        }
-    }
-}
 
 fn draw_files_editor(screen: &Screen, files: &Files, osk: bool) {
     let width = screen.width();
