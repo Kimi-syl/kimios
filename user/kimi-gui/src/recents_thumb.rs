@@ -55,8 +55,6 @@ pub const SLOTS: usize = 8;
 pub const OUT_W: i64 = W as i64;
 /// Snapshot height as an `i64`.
 pub const OUT_H: i64 = H as i64;
-/// Pixels per snapshot as an `i64`.
-pub const OUT_PIXELS: usize = PIXELS;
 
 /// Snapshot pixels, one slot per app. BSS: 691 200 bytes.
 static mut SNAP: [[u32; PIXELS]; SLOTS] = [[0; PIXELS]; SLOTS];

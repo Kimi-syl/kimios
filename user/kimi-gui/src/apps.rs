@@ -181,16 +181,28 @@ pub struct Terminal {
     tui: bool,
 }
 
-const WEB_X0: i64 = 20;
-/// Top of the page viewport. The address bar owns 100..148, so the page starts
-/// eight px under it: a phone browser gives the page everything above the
-/// toolbar, and the old 196 left a dead band where the Back/Next/Reload text row
-/// used to be.
-const WEB_Y0: i64 = 156;
-const WEB_X1: i64 = 460;
+/// Left edge of the page viewport. The page is edge to edge: a phone browser
+/// gives the document the full screen width, and the 20 px gutters that used to
+/// frame it made the page read as a card sitting on the wallpaper.
+const WEB_X0: i64 = 0;
+/// Top of the page viewport. The address bar owns 100..148, so the page butts
+/// straight against the chrome: a phone browser gives the page everything above
+/// the toolbar, and the old 196 left a dead band where the Back/Next/Reload text
+/// row used to be.
+const WEB_Y0: i64 = 148;
+/// Right edge of the page viewport; the scrollbar overlays its last few px.
+const WEB_X1: i64 = 480;
 /// Bottom of the page viewport: the status row (698) and the toolbar (720) sit
 /// below it.
 const WEB_Y1: i64 = 694;
+
+/// Host-test hook: the page viewport in logical framebuffer coordinates,
+/// `(left, top, right, bottom)`. Harnesses derive their tap points and pixel
+/// checks from this, so a chrome change cannot silently move the page under
+/// them.
+pub fn test_content_rect() -> (i64, i64, i64, i64) {
+    (WEB_X0, WEB_Y0, WEB_X1, WEB_Y1)
+}
 /// Height of one scroll row. The shared drag/keyboard helpers work in rows;
 /// the page itself scrolls in pixels and stays in sync with this.
 const BROWSER_ROW: usize = 14;
@@ -203,14 +215,20 @@ const URL_H: i64 = 48;
 const URL_ICON: i64 = 22;
 const URL_ICON_X: i64 = 32;
 const URL_ICON_Y: i64 = 113;
-/// The address text starts after the globe and stops before the reload glyph.
-const URL_TEXT_X: i64 = 64;
-const URL_TEXT_Y: i64 = 114;
-const URL_TEXT_MAX: i64 = 336;
 /// Reload glyph, centred in a 30 px hit box at the pill's right end.
 const RELOAD_CX: i64 = 428;
 const RELOAD_CY: i64 = 124;
 const RELOAD_BOX: i64 = 30;
+/// The address text starts 10 px after the globe and stops 12 px short of the
+/// reload hit box. Both ends are derived from the glyph geometry rather than
+/// written down, so moving an icon cannot leave the URL running underneath it
+/// again: text is elided to `URL_TEXT_MAX`, and the reload ring draws at
+/// `RELOAD_CX - 13`, which is exactly `URL_TEXT_RIGHT + 14`.
+const URL_TEXT_X: i64 = URL_ICON_X + URL_ICON + 10;
+const URL_TEXT_Y: i64 = 114;
+const URL_TEXT_RIGHT: i64 = RELOAD_CX - RELOAD_BOX / 2 - 12;
+const URL_TEXT_MAX: i64 = URL_TEXT_RIGHT - URL_TEXT_X;
+const _: () = assert!(URL_TEXT_MAX > 0);
 
 /// Bottom toolbar: one pill, five glyph-only buttons, 88 px apart.
 const BAR_X: i64 = 16;
@@ -225,8 +243,13 @@ const BAR_ICON: i64 = 26;
 const ZOOM_Y: i64 = 697;
 const ZOOM_H: i64 = 20;
 const ZOOM_W: i64 = 40;
-const ZOOM_OUT_X: i64 = 16;
-const ZOOM_IN_X: i64 = 60;
+/// Zoom controls read as one cluster on the right -- `-`, the current scale,
+/// `+` -- because a percentage chip that sits far from the buttons reads as a
+/// status badge instead of something the buttons own.
+const ZOOM_PCT_W: i64 = 56;
+const ZOOM_PCT_X: i64 = 360;
+const ZOOM_IN_X: i64 = 424;
+const ZOOM_OUT_X: i64 = 312;
 
 fn bar_button_x(i: i64) -> i64 {
     BAR_X + 48 + i * 88
@@ -4528,10 +4551,6 @@ fn draw_browser(screen: &Screen, browser: &mut Browser, osk: bool) {
     // --- page -------------------------------------------------------------
     let rect = browser.content();
     if browser.web_ok && !browser.start {
-        screen.fill(WEB_X0 - 1, WEB_Y0 - 1, WEB_X1 - WEB_X0 + 2, 1, OUTLINE());
-        screen.fill(WEB_X0 - 1, WEB_Y1, WEB_X1 - WEB_X0 + 2, 1, OUTLINE());
-        screen.fill(WEB_X0 - 1, WEB_Y0 - 1, 1, WEB_Y1 - WEB_Y0 + 2, OUTLINE());
-        screen.fill(WEB_X1, WEB_Y0 - 1, 1, WEB_Y1 - WEB_Y0 + 2, OUTLINE());
         crate::web::engine::engine().draw(screen, rect);
         let max = crate::web::engine::engine().max_scroll() as i64;
         if max > 0 {
@@ -4567,7 +4586,10 @@ fn draw_browser(screen: &Screen, browser: &mut Browser, osk: bool) {
             while i < START_CHIPS {
                 let row = (i / 2) as i64;
                 let col = (i % 2) as i64;
-                let x = 20 + col * 220;
+                // Full-bleed page: two 200 px chips and a 20 px gutter centre on
+                // the screen (30..450), which is also where the hint below is
+                // centred, instead of leaving a 40 px margin on the right.
+                let x = 30 + col * 220;
                 let y = START_TOP + row * START_PITCH;
                 screen.round_rect(x, y, 200, START_H, 14, SURFACE_HI());
                 screen.text_centered(x + 100, y + 16, WEB_START[i].0, 2, TEXT());
@@ -4590,7 +4612,7 @@ fn draw_browser(screen: &Screen, browser: &mut Browser, osk: bool) {
         // --- status row ---------------------------------------------------
         let status = slice_str(&browser.status[..browser.status_len]);
         let sn = status.len().min(30);
-        screen.text(124, ZOOM_Y + 4, &status[..sn], 1, MUTED());
+        screen.text(16, ZOOM_Y + 4, &status[..sn], 1, MUTED());
 
         let zoom = crate::web::engine::engine().zoom();
         let mut pct = [0u8; 20];
@@ -4614,32 +4636,43 @@ fn draw_browser(screen: &Screen, browser: &mut Browser, osk: bool) {
         pct[n] = b'%';
         n += 1;
         let pct_text = slice_str(&pct[..n]);
-        screen.text(
-            width - 24 - Screen::text_width(pct_text, 1),
-            ZOOM_Y + 4,
+        // The scale is always visible, in a fixed chip between the two buttons:
+        // a percentage that only appears once the page has been zoomed reads as
+        // a warning, and a reader cannot tell what 100% would look like.
+        let _ = width;
+        // 11 px text on a near-black chip: a 2x label inside a 20 px pill runs
+        // edge to edge and the digits look clipped, while 1x on SURFACE_HI was
+        // the fuzzy grey the round-12 render showed.
+        screen.round_rect(ZOOM_PCT_X, ZOOM_Y, ZOOM_PCT_W, ZOOM_H, 10, SURFACE());
+        screen.text_centered(
+            ZOOM_PCT_X + ZOOM_PCT_W / 2,
+            ZOOM_Y + 7,
             pct_text,
             1,
-            MUTED(),
+            TEXT(),
         );
-        screen.round_rect(ZOOM_OUT_X, ZOOM_Y, ZOOM_W, ZOOM_H, 10, SURFACE_HI());
-        // The sign is drawn as strokes: at one-texel scale the `-` and `+`
-        // glyphs are too faint to read on a phone, the strokes are not.
+
+        // Signs as geometry, not letters: the atlas has no reliable minus or
+        // plus glyph at this size (maps.rs draws its buttons the same way), and
+        // an `A` at 11 px next to a two-texel stroke read as a dash floating in
+        // the pill. A three-texel arm centred in its own pill reads as a button
+        // at 1x and at 2x, and the percentage between the pair carries the
+        // meaning that the `A` used to.
         let zoom_out_ink = if zoom > crate::web::engine::MIN_ZOOM {
             TEXT()
         } else {
             MUTED()
         };
-        screen.text_centered(ZOOM_OUT_X + 14, ZOOM_Y + 4, "A", 1, zoom_out_ink);
-        screen.fill(ZOOM_OUT_X + 23, ZOOM_Y + ZOOM_H / 2 - 1, 10, 2, zoom_out_ink);
-        screen.round_rect(ZOOM_IN_X, ZOOM_Y, ZOOM_W, ZOOM_H, 10, SURFACE_HI());
+        screen.round_rect(ZOOM_OUT_X, ZOOM_Y, ZOOM_W, ZOOM_H, 10, SURFACE_HI());
+        screen.fill(ZOOM_OUT_X + 12, ZOOM_Y + 9, 17, 3, zoom_out_ink);
         let zoom_in_ink = if zoom < crate::web::engine::MAX_ZOOM {
             TEXT()
         } else {
             MUTED()
         };
-        screen.text_centered(ZOOM_IN_X + 14, ZOOM_Y + 4, "A", 1, zoom_in_ink);
-        screen.fill(ZOOM_IN_X + 23, ZOOM_Y + ZOOM_H / 2 - 1, 10, 2, zoom_in_ink);
-        screen.fill(ZOOM_IN_X + 27, ZOOM_Y + ZOOM_H / 2 - 5, 2, 10, zoom_in_ink);
+        screen.round_rect(ZOOM_IN_X, ZOOM_Y, ZOOM_W, ZOOM_H, 10, SURFACE_HI());
+        screen.fill(ZOOM_IN_X + 12, ZOOM_Y + 9, 17, 3, zoom_in_ink);
+        screen.fill(ZOOM_IN_X + 19, ZOOM_Y + 4, 3, 13, zoom_in_ink);
 
         // --- bottom toolbar ----------------------------------------------
         screen.round_rect(BAR_X, BAR_Y, BAR_W, BAR_H, 20, SURFACE());

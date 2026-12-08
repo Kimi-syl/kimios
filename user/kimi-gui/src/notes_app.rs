@@ -1157,6 +1157,13 @@ impl NotesApp {
         let had = self.len > 0 || self.notes[self.open].preview_len > 0;
         let ok = Self::write_atomic(&name[..nl], &title[..tlen], &self.buf[..self.len], had);
         if ok {
+            // The row is shown as soon as the editor closes, so refresh its
+            // preview and timestamp from what we just wrote instead of waiting
+            // for the next scan.
+            let body = &self.buf[..self.len];
+            let pl = build_preview(body, &mut self.notes[self.open].preview);
+            self.notes[self.open].preview_len = pl as u8;
+            self.notes[self.open].time = now_secs();
             self.set_stamp(&name[..nl], now_secs());
             self.write_stamps();
             self.status_len = prompt(&mut self.status, b"Saved");

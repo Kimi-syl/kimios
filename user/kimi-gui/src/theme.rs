@@ -58,6 +58,14 @@ pub fn MUTED() -> u32 { P.muted.load(Ordering::Relaxed) }
 pub fn RED() -> u32 { P.accent.load(Ordering::Relaxed) }
 pub fn RED_DIM() -> u32 { P.accent_dim.load(Ordering::Relaxed) }
 pub fn GREEN() -> u32 { P.green.load(Ordering::Relaxed) }
+
+/// Interactive accent: switches, selection rings, active indicators. Blue on
+/// purpose - RED() stays the brand and destructive colour, so a column of "on"
+/// switches must not read as a column of warnings.
+pub fn ACCENT() -> u32 { 0x004f_8dff }
+
+/// Track colour under an on switch, one step darker than ACCENT().
+pub fn ACCENT_DIM() -> u32 { 0x0023_4c8f }
 pub fn PANEL() -> u32 { P.panel.load(Ordering::Relaxed) }
 
 /// A built-in theme preset (also the layout used by downloadable theme files).

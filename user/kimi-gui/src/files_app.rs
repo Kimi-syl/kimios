@@ -22,10 +22,10 @@
 //!   not survive a theme change.
 //! * **Empty state.** An empty folder draws a centred glyph, "This folder is
 //!   empty" and where imported files land, instead of a blank list.
-//! * **Breadcrumb.** The shell's title strip is redrawn as
-//!   "Home / import / img", trailing segment in `TEXT()` and the rest
-//!   `MUTED()`; tapping it goes up one level (same as the back chip). The
-//!   separator is ASCII on purpose: the UI font has no `\u{203a}` glyph and
+//! * **Breadcrumb.** The shell's title strip is redrawn as a surface pill
+//!   holding "Home / import / img", trailing segment in `TEXT()` and the rest
+//!   `MUTED()`; tapping the pill goes up one level (same as the back chip).
+//!   The separator is ASCII on purpose: the UI font has no `\u{203a}` glyph and
 //!   drew it as `?`.
 //! * **Dates.** `libkimi::stat` reports `(kind, size)` only, so the kernel has
 //!   no modification time; the date shown under a name is parsed out of the
@@ -1013,20 +1013,34 @@ impl FilesApp {
                     screen.text(text_x, y + 42, ds, 1, theme::MUTED());
                 }
             }
+            // A hairline between rows keeps the list from floating; it starts
+            // at x=88 so the selection pill's left edge stays clean.
+            if y + ROW_H < bottom {
+                screen.fill(ax + 88, y + ROW_H - 1, (aw - 88 - 16).max(0), 1, theme::OUTLINE());
+            }
             y += ROW_H;
             i += 1;
         }
     }
 
-    /// The shell's 36 px title strip (breadcrumb) plus the count/sort line.
-    /// The strip is above `area`; filling it keeps the shell's own title text
-    /// (drawn before this) out of the way, so the app owns its header.
+    /// The breadcrumb pill plus the count/sort line.
+    ///
+    /// The shell paints a light title strip just above `area`; filling it black
+    /// first keeps that strip from reading as a second title bar, and the pill
+    /// carries the trail. The strip sits above `area`; painting it also keeps
+    /// the shell's own title text (drawn before this) out of the way, so the
+    /// app owns its header.
     fn draw_chrome(&self, screen: &Screen, area: (i64, i64, i64, i64)) {
         let (ax, ay, aw, _) = area;
         let strip_y = ay - STRIP_H;
-        if strip_y >= 0 && aw > 0 {
-            screen.fill(ax, strip_y, aw, STRIP_H, theme::SURFACE());
-            self.draw_breadcrumb(screen, ax + 16, strip_y + 9, aw - 32);
+        if strip_y >= 0 && aw > 40 {
+            screen.fill(ax, strip_y, aw, STRIP_H, theme::BLACK());
+            let pill_w = aw - 40;
+            let pill_h = 34;
+            let pill_x = ax + 20;
+            let pill_y = strip_y + 3;
+            screen.round_rect(pill_x, pill_y, pill_w, pill_h, 17, theme::SURFACE());
+            self.draw_breadcrumb(screen, pill_x + 14, pill_y + 7, pill_w - 28);
         }
         let mut line = [0u8; 64];
         let n = header_text(self.count, self.sort, &mut line);

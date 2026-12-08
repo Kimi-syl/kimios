@@ -729,6 +729,64 @@ fn pinch_maps(ui: &mut Ui, delta_pct: i64, cx: i64, cy: i64) {
     }
 }
 
+/// One shade notification: an app, a short line, and when it happened. Fixed
+/// storage because the shell has no allocator.
+const NOTICE_MAX: usize = 4;
+const NOTICE_TEXT: usize = 64;
+
+#[derive(Clone, Copy)]
+struct Notice {
+    app: AppKind,
+    text: [u8; NOTICE_TEXT],
+    len: u8,
+    at_ms: u64,
+}
+
+impl Notice {
+    const EMPTY: Notice = Notice {
+        app: AppKind::Settings,
+        text: [0; NOTICE_TEXT],
+        len: 0,
+        at_ms: 0,
+    };
+
+    fn text(&self) -> &str {
+        core::str::from_utf8(&self.text[..self.len as usize]).unwrap_or("")
+    }
+}
+
+/// Coarse relative age for a notification card: no allocation, and false
+/// precision ("47m") would be worse than "10m+".
+fn notice_age(ms: u64) -> &'static str {
+    const AGES: [&str; 11] = [
+        "now", "1m", "2m", "3m", "4m", "5m", "6m", "7m", "8m", "9m", "10m",
+    ];
+    if ms >= 3_600_000 {
+        return "1h";
+    }
+    AGES[((ms / 60_000) as usize).min(AGES.len() - 1)]
+}
+
+/// Push onto the shade, newest first. Old entries fall off the end.
+fn push_notice(ui: &mut Ui, app: AppKind, text: &str) {
+    let mut index = NOTICE_MAX - 1;
+    while index > 0 {
+        ui.notices[index] = ui.notices[index - 1];
+        index -= 1;
+    }
+    let mut notice = Notice::EMPTY;
+    notice.app = app;
+    notice.at_ms = k::uptime_ms();
+    let bytes = text.as_bytes();
+    let take = bytes.len().min(NOTICE_TEXT - 1);
+    notice.text[..take].copy_from_slice(&bytes[..take]);
+    notice.len = take as u8;
+    ui.notices[0] = notice;
+    if ui.notice_count < NOTICE_MAX {
+        ui.notice_count += 1;
+    }
+}
+
 struct Ui {    scene: Scene,
     touch: (i64, i64),
     /// Second finger, when two are down (Maps pinch). None while one is.
@@ -782,6 +840,12 @@ struct Ui {    scene: Scene,
     pet_drag: Option<(i64, f32)>,
     /// Last tick at which the VRoid download state machine was stepped.
     last_hub_poll_ms: u64,
+    /// Shade notifications, newest first.
+    notices: [Notice; NOTICE_MAX],
+    notice_count: usize,
+    /// Last VRoid phase seen by the poll loop, so a completion is announced
+    /// exactly once instead of on every tick of the Done state.
+    dl_seen: u8,
 }
 
 impl Ui {
@@ -830,6 +894,9 @@ impl Ui {
             pet_last_tap: 0,
             pet_drag: None,
             last_hub_poll_ms: 0,
+            notices: [Notice::EMPTY; NOTICE_MAX],
+            notice_count: 0,
+            dl_seen: 0,
         }
     }
 
@@ -985,6 +1052,27 @@ fn gui_run() -> ! {
                 dirty = true;
             }
             dirty |= vroid_dl::poll();
+            // Announce a finished or failed model download once, from the
+            // phase transition, so the shade keeps a record the toast cannot.
+            let phase = match vroid_dl::phase() {
+                vroid_dl::Phase::Idle => 0,
+                vroid_dl::Phase::Licensing => 1,
+                vroid_dl::Phase::Locating => 2,
+                vroid_dl::Phase::Downloading => 3,
+                vroid_dl::Phase::Inflating => 4,
+                vroid_dl::Phase::Done => 5,
+                vroid_dl::Phase::Failed => 6,
+            };
+            if phase != ui.dl_seen {
+                if phase == 5 {
+                    push_notice(&mut ui, AppKind::Market, "VRoid model downloaded and installed");
+                    dirty = true;
+                } else if phase == 6 {
+                    push_notice(&mut ui, AppKind::Market, "VRoid download failed");
+                    dirty = true;
+                }
+                ui.dl_seen = phase;
+            }
         }
         // The Browser polls every frame: a page load or a picture landing has
         // to show up immediately, not on the next one-second tick.
@@ -2059,6 +2147,17 @@ pub extern "C" fn kimi_test_render(app: u64, dst: u64) -> u64 {
             ui.home_page = 1;
         }
         21 => ui.scene = Scene::Lock,
+        23 => {
+            // Shade with a few notifications, so its list layout can be
+            // inspected on the host instead of only on a device.
+            ui.scene = Scene::Home;
+            ui.shade = true;
+            ui.settings.wifi = true;
+            ui.settings.bluetooth = false;
+            ui.settings.brightness = 62;
+            push_notice(&mut ui, AppKind::Notes, "Saved to notes");
+            push_notice(&mut ui, AppKind::Market, "VRoid model downloaded and installed");
+        }
         22 => {
             ui.scene = Scene::Recents;
             // Seed a few entries so the gallery exercises the card layout, not
@@ -2073,6 +2172,9 @@ pub extern "C" fn kimi_test_render(app: u64, dst: u64) -> u64 {
     // between runs so two captures can be diffed.
     let clock = [0, 2026, 11, 29, 21, 25, 0];
     draw_scene(&screen, &mut ui, clock, true);
+    if ui.shade {
+        draw_shade(&screen, &ui, clock, 0);
+    }
     // The shell paints the status bar over the scene, not inside it, so the
     // gallery has to ask for it explicitly or every capture is missing the one
     // strip a user sees on every screen.
@@ -3901,6 +4003,11 @@ fn open_app(screen: &Screen, ui: &mut Ui, app: AppKind, clock: [u64; 7]) {
     if ui.scene == Scene::App(AppKind::Browser) && app != AppKind::Browser {
         apps::browser_pause(&mut ui.apps);
     }
+    // Leaving one app for another has to refresh the outgoing snapshot as well,
+    // not just the trip back to the home screen.
+    if let Scene::App(previous) = ui.scene {
+        recents_thumb::capture(screen, previous);
+    }
     apps::open(&mut ui.apps, app);
     ui.scroll_accum = 0;
     ui.push_recent(app);
@@ -4362,6 +4469,7 @@ fn draw_lock(screen: &Screen, clock: [u64; 7], y_offset: i64) {
         28,
         screen.sy(300) + y_offset,
         0x00b8_c4ff,
+        crate::icons::Icon::Settings,
         "System",
         "KimiOS 0.1 is up to date",
         "2m",
@@ -4388,6 +4496,7 @@ fn notification_card(
     x: i64,
     y: i64,
     accent: u32,
+    icon: crate::icons::Icon,
     title: &str,
     body: &str,
     age: &str,
@@ -4396,7 +4505,7 @@ fn notification_card(
     let height = screen.sy(92);
     screen.round_rect(x, y, width, height, 26, SURFACE());
     screen.circle(x + 38, y + height / 2, 16, accent);
-    screen.circle(x + 38, y + height / 2, 6, BLACK());
+    crate::icons::draw(screen, icon, x + 26, y + height / 2 - 12, 24, 0x00ff_ffff);
     screen.text(x + 68, y + height * 22 / 100, title, 2, TEXT());
     screen.text(x + 68, y + height * 52 / 100, body, 1, MUTED());
     screen.text(x + width - 34, y + height * 24 / 100, age, 1, 0x0060_606c);
@@ -5129,7 +5238,7 @@ fn draw_settings(screen: &Screen, settings: &Settings, x_offset: i64) {
     use crate::icons::Icon;
     screen.text(x + 24, 112, "CONNECTIVITY", 1, MUTED());
     let rows = [
-        ("Wi-Fi", "KimiOS-5G", settings.wifi, RED(), Icon::Wifi, false),
+        ("Wi-Fi", "KimiOS-5G", settings.wifi, 0x0030_a46c, Icon::Wifi, false),
         (
             "Bluetooth",
             "Not connected",
@@ -5165,7 +5274,7 @@ fn draw_settings(screen: &Screen, settings: &Settings, x_offset: i64) {
     screen.fill(x + 40, 490, width - 80, 1, OUTLINE());
     settings_disc(screen, x + 58, 526, 0x00d8_9040, Icon::More, 0x0000_0000);
     screen.text(x + 88, 508, "UI animations", 2, TEXT());
-    screen.text(x + 88, 536, "Experimental - disabled by default", 1, 0x00d8_9040);
+    screen.text(x + 88, 536, "Smooth slide and fade", 1, MUTED());
     draw_switch(screen, x + width - 92, 510, settings.animations);
     screen.fill(x + 40, 560, width - 80, 1, OUTLINE());
     settings_disc(screen, x + 58, 596, 0x0060_a8fa, Icon::Pet, 0x0000_0000);
@@ -5181,7 +5290,7 @@ fn draw_settings(screen: &Screen, settings: &Settings, x_offset: i64) {
         let sx = wallpaper_swatch_x(x, width, index);
         screen.round_rect(sx, 672, 28, 28, 9, *color);
         if settings.wallpaper as usize == index {
-            screen.ring(sx + 14, 686, 16, 2, RED());
+            screen.ring(sx + 14, 686, 16, 2, crate::theme::ACCENT());
         }
     }
 }
@@ -5218,6 +5327,7 @@ fn draw_pet_app(screen: &Screen, ui: &mut Ui, x_offset: i64) {
             if pet3d::install_model_from("/disk/pet/import") {
                 ui.pet3d_busy = false;
                 ui.pet_msg = 1;
+                push_notice(ui, AppKind::Pet, "New 3D model installed as the avatar");
             }
         }
     }
@@ -5438,13 +5548,10 @@ fn pet_app_hit(ui: &mut Ui, point: (i64, i64)) {
 }
 
 fn draw_switch(screen: &Screen, x: i64, y: i64, on: bool) {
-    let track = if on { RED_DIM() } else { SURFACE_MAX() };
+    let track = if on { crate::theme::ACCENT_DIM() } else { SURFACE_MAX() };
     screen.round_rect(x, y, 52, 32, 16, track);
-    if on {
-        screen.round_rect(x, y, 52, 32, 16, RED_DIM());
-    }
     let knob = if on { x + 38 } else { x + 14 };
-    screen.circle(knob, y + 16, 11, if on { RED() } else { MUTED() });
+    screen.circle(knob, y + 16, 11, if on { 0x00ff_ffff } else { MUTED() });
 }
 
 fn settings_hit(screen: &Screen, point: (i64, i64)) -> Option<usize> {
@@ -5529,12 +5636,11 @@ fn draw_shade(screen: &Screen, ui: &Ui, clock: [u64; 7], y_offset: i64) {
 
     screen.round_rect(width / 2 - 20, y_offset + 12, 40, 4, 2, 0x0050_505a);
 
-    let mut time = [0u8; 5];
-    format_time(clock[4], clock[5], &mut time);
-    screen.text(28, y_offset + 30, str_of(&time), 2, TEXT());
+    // The status bar already shows the clock; a second copy here read as two
+    // stacked times, so the sheet starts straight at its title.
     let title = "Quick settings";
-    let title_x = (width - Screen::text_width(title, 1)) / 2;
-    screen.text(title_x, y_offset + 34, title, 1, MUTED());
+    let title_x = (width - Screen::text_width(title, 2)) / 2;
+    screen.text(title_x, y_offset + 30, title, 2, MUTED());
 
     for index in 0..4 {
         let column = index % 2;
@@ -5553,7 +5659,7 @@ fn draw_shade(screen: &Screen, ui: &Ui, clock: [u64; 7], y_offset: i64) {
             2 => ("Do Not Disturb", if enabled { "On" } else { "Off" }),
             _ => ("Torch", if enabled { "On" } else { "Off" }),
         };
-        let card = if enabled { RED_DIM() } else { SURFACE_HI() };
+        let card = if enabled { crate::theme::ACCENT_DIM() } else { SURFACE_HI() };
         screen.round_rect(x, y, 208, 96, 30, card);
         shade_glyph(screen, index, x + 26, y + 30, enabled);
         screen.text(x + 22, y + 56, title, 1, TEXT());
@@ -5566,18 +5672,32 @@ fn draw_shade(screen: &Screen, ui: &Ui, clock: [u64; 7], y_offset: i64) {
     screen.round_rect(24, y_offset + 322, width - 48, 22, 11, SURFACE_HI());
     let fill = (width - 48) * ui.settings.brightness / 100;
     screen.round_rect(24, y_offset + 322, fill, 22, 11, TEXT());
-    screen.circle(24 + fill, y_offset + 333, 14, RED());
+    screen.circle(24 + fill, y_offset + 333, 14, 0x00ff_ffff);
 
     screen.text(24, y_offset + 366, "NOTIFICATIONS", 1, MUTED());
-    notification_card(
-        screen,
-        24,
-        y_offset + 390,
-        0x00b8_c4ff,
-        "System",
-        "KimiOS 0.1 is up to date",
-        "2m",
-    );
+    if ui.notice_count == 0 {
+        screen.text(24, y_offset + 392, "No notifications", 1, MUTED());
+    }
+    let now = k::uptime_ms();
+    let mut row = 0;
+    while row < ui.notice_count {
+        let notice = ui.notices[row];
+        if notice.len == 0 {
+            row += 1;
+            continue;
+        }
+        notification_card(
+            screen,
+            24,
+            y_offset + 390 + row as i64 * 86,
+            app_accent(notice.app),
+            icon_for(notice.app),
+            notice.app.label(),
+            notice.text(),
+            notice_age(now.saturating_sub(notice.at_ms)),
+        );
+        row += 1;
+    }
 
     // Settings shortcut in the header.
     screen.ring(width - 42, y_offset + 40, 11, 2, TEXT());
