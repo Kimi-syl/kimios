@@ -10,6 +10,9 @@
 
 use libkimi as k;
 
+/// Background thumbnail ring for the Avatars tab (`hub/thumbs.rs`).
+pub mod thumbs;
+
 /// Page size requested per call. Each entry is ~4.7 KB of JSON.
 const PAGE: usize = 20;
 /// Entries kept at once across pages.
@@ -17,6 +20,9 @@ pub const MAX_HUB: usize = 60;
 const ID_LEN: usize = 24;
 const NAME_LEN: usize = 72;
 const NEXT_LEN: usize = 96;
+/// A `portrait_image.sq150.url` runs to ~120 characters; 144 leaves room for a
+/// CDN host change without silently truncating the middle of a URL.
+pub const ICON_LEN: usize = 144;
 
 pub const API: &str = "https://hub.vroid.com/api/character_models";
 const CACHE: &str = "/disk/pet/hub.json";
@@ -30,6 +36,9 @@ pub struct Entry {
     pub downloadable: bool,
     /// Triangle count from the model version, 0 when unknown.
     pub triangles: u32,
+    /// Thumbnail URL, empty on a cache written before icons were captured.
+    pub icon: [u8; ICON_LEN],
+    pub icon_len: usize,
 }
 
 const EMPTY: Entry = Entry {
@@ -39,6 +48,8 @@ const EMPTY: Entry = Entry {
     name_len: 0,
     downloadable: false,
     triangles: 0,
+    icon: [0; ICON_LEN],
+    icon_len: 0,
 };
 
 static mut HUB: [Entry; MAX_HUB] = [EMPTY; MAX_HUB];
@@ -230,6 +241,24 @@ fn parse_entry(buf: &[u8], i: usize) -> (Entry, usize) {
                         n += 1;
                     }
                     e.triangles = v;
+                }
+            }
+            i = end;
+        } else if key == b"portrait_image" {
+            // The one image a 56 px row can use is `portrait_image.sq150.url`:
+            // a 150x150 PNG on `vroid-hub.pximg.net/c/150x150_...` costing
+            // 10-20 KB. `sq300`, `w600` and `original` are the same picture at
+            // 4-16x the bytes, so the smallest sibling is the only one kept.
+            let end = skip_value(buf, j).min(buf.len());
+            // Resume past the *whole* object, not past the URL string: the
+            // branch above walks one object per key, so stopping inside
+            // `sq150` would let its closing brace end the entry and truncate
+            // the page to a single row.
+            if let Some(sq) = find(&buf[j..end], 0, b"\"sq150\":") {
+                let sq = j + sq;
+                if let Some(u) = find(&buf[sq..end], 0, b"\"url\":\"") {
+                    let (_nj, n) = read_string(buf, sq + u + 7, &mut e.icon);
+                    e.icon_len = n;
                 }
             }
             i = end;
@@ -450,6 +479,20 @@ pub fn entry_id(i: usize) -> Option<&'static str> {
         }
         let e = &HUB[i];
         core::str::from_utf8(&e.id[..e.id_len]).ok()
+    }
+}
+
+/// Thumbnail URL of entry `i`, or `""` when the cache predates icon capture.
+pub fn icon_url(i: usize) -> &'static str {
+    unsafe {
+        if i >= HUB_COUNT {
+            return "";
+        }
+        let e = &HUB[i];
+        match core::str::from_utf8(&e.icon[..e.icon_len]) {
+            Ok(s) => s,
+            Err(_) => "",
+        }
     }
 }
 

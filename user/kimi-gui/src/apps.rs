@@ -1587,20 +1587,76 @@ fn av_rows(osk: bool) -> i64 {
     }
 }
 
-/// One Avatars row: rounded box, a scale-2 name and a scale-1 subtitle. The
-/// whole row is the tap target, so no per-row button is needed.
-fn av_row(screen: &Screen, y: i64, name: &str, sub: &str, sub_color: u32) {
+/// One Avatars row: rounded box, a 56x56 thumbnail (or a monogram when the
+/// picture has not arrived), a scale-2 name and a scale-1 subtitle. The whole
+/// row is the tap target, so no per-row button is needed.
+///
+/// `thumb` is the Hub entry index, which is all `hub::thumbs` needs to look up
+/// pixels; installed models have no Hub entry and pass `None`.
+fn av_row(screen: &Screen, y: i64, name: &str, sub: &str, sub_color: u32, thumb: Option<usize>) {
     screen.round_rect(20, y, 440, AV_ROW_H, 16, SURFACE());
+    // Thumbnail well: the 1 px outline is the well showing through a square
+    // that is drawn one pixel inside it.
+    let (tx, ty, ts) = (32, y + 4, 56);
+    screen.round_rect(tx - 1, ty - 1, ts + 2, ts + 2, 15, OUTLINE());
+    screen.round_rect(tx, ty, ts, ts, 14, SURFACE_HI());
     let shown = if name.is_empty() { "(untitled)" } else { name };
-    // Truncate on a UTF-8 boundary: Hub names are mostly Japanese, and slicing
-    // mid-sequence would drop the whole label.
-    let mut cut = shown.len().min(26);
-    while cut > 0 && !shown.is_char_boundary(cut) {
-        cut -= 1;
+    match thumb.and_then(crate::hub::thumbs::get) {
+        Some(px) => {
+            screen.image_rounded(
+                tx,
+                ty,
+                ts,
+                ts,
+                px,
+                crate::hub::thumbs::TW as i64,
+                crate::hub::thumbs::TH as i64,
+                14,
+                [0, 0, 480, 720],
+            );
+        }
+        None => {
+            // Monogram: the first glyph on a per-model accent, so a row without
+            // a picture still reads as a specific avatar instead of a hole.
+            // Exactly one glyph: two scale-2 characters already overflow the
+            // 56 px square, and "Model 906817" rendered as "Mode" ran into the
+            // name column.
+            let end = shown
+                .char_indices()
+                .nth(1)
+                .map_or(shown.len(), |(i, _)| i);
+            let tint = match thumb {
+                Some(i) => crate::hub::thumbs::tint(i),
+                None => SURFACE_MAX(),
+            };
+            screen.round_rect(tx, ty, ts, ts, 14, tint);
+            screen.text_centered(tx + ts / 2, ty + 22, &shown[..end], 2, TEXT());
+        }
     }
-    screen.text(36, y + 8, &shown[..cut], 2, TEXT());
+    // Truncate on a UTF-8 boundary: Hub names are mostly Japanese, and slicing
+    // mid-sequence would drop the whole label. The text column starts at 100
+    // now, so the clamp is measured against the available width rather than a
+    // fixed character count -- CJK glyphs are wider than the Latin ones the old
+    // 26-character limit was tuned for. One width probe plus a ratio estimate
+    // keeps this O(1) per row instead of re-measuring for every candidate cut.
+    const NAME_COL: i64 = 348;
+    let full = Screen::text_width(shown, 2);
+    let mut cut = shown.len();
+    if full > NAME_COL {
+        cut = ((shown.len() as i64 * NAME_COL / full.max(1)) as usize).max(1);
+        while cut > 0 && !shown.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        while cut > 0 && Screen::text_width(&shown[..cut], 2) > NAME_COL {
+            cut -= 1;
+            while cut > 0 && !shown.is_char_boundary(cut) {
+                cut -= 1;
+            }
+        }
+    }
+    screen.text(100, y + 10, &shown[..cut], 2, TEXT());
     if !sub.is_empty() {
-        screen.text(36, y + 38, sub, 1, sub_color);
+        screen.text(100, y + 38, sub, 1, sub_color);
     }
 }
 
@@ -7784,6 +7840,9 @@ fn draw_market(screen: &Screen, m: &mut Market, osk: bool) {
 
         // When the Hub catalog has been loaded it takes precedence: it is the
         // real VRoid Hub listing, filtered here because the API ignores search.
+        // One background thumbnail step per frame: start a download, or finish
+        // the one in flight. Never blocks this draw.
+        crate::hub::thumbs::poll();
         let hub_n = crate::hub::count();
         if hub_n > 0 {
             let mut shown = 0i64;
@@ -7817,6 +7876,7 @@ fn draw_market(screen: &Screen, m: &mut Market, osk: bool) {
                     name,
                     slice_str(&sub[..sn]),
                     if downloadable { GREEN() } else { MUTED() },
+                    Some(i),
                 );
                 idx += 1;
                 shown += 1;
@@ -7893,6 +7953,7 @@ fn draw_market(screen: &Screen, m: &mut Market, osk: bool) {
                     name,
                     if installed { "Installed" } else { "Tap to install" },
                     if installed { GREEN() } else { MUTED() },
+                    None,
                 );
                 matched += 1;
                 shown += 1;
@@ -7935,6 +7996,7 @@ fn draw_market(screen: &Screen, m: &mut Market, osk: bool) {
                         name,
                         if installed { "Installed" } else { "Tap to install" },
                         if installed { GREEN() } else { MUTED() },
+                        None,
                     );
                 }
             }

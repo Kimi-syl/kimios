@@ -5663,3 +5663,79 @@ pub fn pick_srcset(
         width: width[best],
     })
 }
+
+/// Decode `data` and box-downsample it into `out` (`ow` x `oh`, row-major,
+/// `0xRRGGBBAA`), in one call.
+///
+/// Callers outside `web` (the Avatars tab's thumbnail ring) need the pixels but
+/// not the arena, and the arena holds one decoded page image at a time anyway,
+/// so this keeps `ImageStore`'s fields private and always leaves the store
+/// empty on the way out. Returns false when the bytes are not an image this
+/// decoder supports, or when the decoded bitmap is too broken to carry an
+/// offset.
+pub fn decode_downsampled(
+    data: &[u8],
+    store: &mut ImageStore,
+    out: &mut [u32],
+    ow: usize,
+    oh: usize,
+) -> bool {
+    if ow == 0 || oh == 0 || out.len() < ow * oh {
+        return false;
+    }
+    store.clear();
+    let id = match decode(data, store) {
+        Some(v) => v,
+        None => {
+            store.clear();
+            return false;
+        }
+    };
+    // Copy the geometry out so the immutable borrow of the arena below does not
+    // conflict with the mutable `out`.
+    let (sw, sh, off) = match store.get(id) {
+        Some(i) => (i.src_w.max(1) as usize, i.src_h.max(1) as usize, i.off as usize),
+        None => {
+            store.clear();
+            return false;
+        }
+    };
+    let n = match sw.checked_mul(sh) {
+        Some(n) => n,
+        None => {
+            store.clear();
+            return false;
+        }
+    };
+    if off >= store.px.len() || n > store.px.len() - off {
+        store.clear();
+        return false;
+    }
+    let src = &store.px[off..off + n];
+    for oy in 0..oh {
+        let y0 = oy * sh / oh;
+        let y1 = (((oy + 1) * sh + oh - 1) / oh).max(y0 + 1).min(sh);
+        for ox in 0..ow {
+            let x0 = ox * sw / ow;
+            let x1 = (((ox + 1) * sw + ow - 1) / ow).max(x0 + 1).min(sw);
+            let (mut r, mut g, mut b, mut a, mut c) = (0u32, 0u32, 0u32, 0u32, 0u32);
+            for y in y0..y1 {
+                let row = y * sw;
+                for x in x0..x1 {
+                    let p = src[row + x];
+                    r += (p >> 24) & 0xFF;
+                    g += (p >> 16) & 0xFF;
+                    b += (p >> 8) & 0xFF;
+                    a += p & 0xFF;
+                    c += 1;
+                }
+            }
+            if c == 0 {
+                continue;
+            }
+            out[oy * ow + ox] = ((r / c) << 24) | ((g / c) << 16) | ((b / c) << 8) | (a / c);
+        }
+    }
+    store.clear();
+    true
+}
