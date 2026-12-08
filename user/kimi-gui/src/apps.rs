@@ -351,6 +351,11 @@ pub struct Browser {
     pending_push: bool,
     /// A page form control owns the keyboard instead of the address bar.
     field_focus: bool,
+    /// The address bar was just tapped, so the whole URL is "selected" and the
+    /// next character typed replaces it. Without this a reader who taps the
+    /// bar and types ends up appending to the old address, which is the one
+    /// thing every other browser gets right.
+    url_sel: bool,
 }
 
 impl Browser {
@@ -381,6 +386,7 @@ impl Browser {
             pending_ms: 0,
             pending_push: false,
             field_focus: false,
+            url_sel: false,
         };
         browser.set_url(BROWSER_HOME);
         browser
@@ -3977,7 +3983,14 @@ pub fn key(apps: &mut Apps, app: AppKind, code: u16, shift: bool) -> bool {
             } else {
                 match key_event(code, shift) {
                     Some((0, true)) => {
-                        apps.browser.url_len = apps.browser.url_len.saturating_sub(1);
+                        // Backspace with the whole address selected clears it,
+                        // like every other browser.
+                        if apps.browser.url_sel {
+                            apps.browser.url_len = 0;
+                            apps.browser.url_sel = false;
+                        } else {
+                            apps.browser.url_len = apps.browser.url_len.saturating_sub(1);
+                        }
                         true
                     }
                     Some((b'\n', _)) => {
@@ -3986,6 +3999,10 @@ pub fn key(apps: &mut Apps, app: AppKind, code: u16, shift: bool) -> bool {
                     }
                     Some((byte, _)) => {
                         let browser = &mut apps.browser;
+                        if browser.url_sel {
+                            browser.url_len = 0;
+                            browser.url_sel = false;
+                        }
                         if browser.url_len < browser.url.len() {
                             let index = browser.url_len;
                             browser.url[index] = byte;
@@ -5365,6 +5382,7 @@ fn browser_tap(apps: &mut Apps, point: (i64, i64), osk: bool) {
             crate::web::engine::engine().clear_focus();
         }
         browser.editing = true;
+        browser.url_sel = true;
         return;
     }
     if point.1 >= NAV_Y && point.1 <= NAV_Y + NAV_H + 4 {
@@ -5393,6 +5411,7 @@ fn browser_go(apps: &mut Apps) {
     let browser = &mut apps.browser;
     browser.editing = false;
     browser.field_focus = false;
+    browser.url_sel = false;
     if browser.url_len == 0 {
         browser.set_status("Enter an address");
         return;
@@ -5546,6 +5565,12 @@ fn draw_browser(screen: &Screen, browser: &mut Browser, osk: bool) {
         screen.text(36, 116, "search or address", 2, 0x0050_505a);
     } else {
         let y = if url_scale == 2 { 116 } else { 122 };
+        // A freshly tapped address bar highlights its text, so a reader can see
+        // that the next key replaces the address instead of extending it.
+        if browser.editing && browser.url_sel {
+            let text_w = Screen::text_width(&shown_text[..shown], url_scale);
+            screen.fill(32, y - 4, (text_w + 8).min(avail + 8), url_scale * 11 + 8, 0x0040_6c9a);
+        }
         screen.text(
             36,
             y,

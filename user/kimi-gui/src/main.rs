@@ -5354,6 +5354,33 @@ fn cstr_of(bytes: &[u8]) -> &str {
 }
 
 #[panic_handler]
-fn panic(_info: &PanicInfo) -> ! {
+fn panic(info: &PanicInfo) -> ! {
+    // A silent `exit(2)` tells the log nothing; the location does. Format into
+    // a fixed buffer: the GUI is no_std and may be panicking *because* an index
+    // or a length went bad, so no allocation and no cleverness.
+    struct Buf {
+        bytes: [u8; 160],
+        used: usize,
+    }
+    impl core::fmt::Write for Buf {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            for &b in s.as_bytes() {
+                if self.used < self.bytes.len() {
+                    self.bytes[self.used] = b;
+                    self.used += 1;
+                }
+            }
+            Ok(())
+        }
+    }
+    let mut buf = Buf {
+        bytes: [0u8; 160],
+        used: 0,
+    };
+    let _ = core::fmt::Write::write_fmt(&mut buf, format_args!("PANIC {}", info));
+    if let Ok(text) = core::str::from_utf8(&buf.bytes[..buf.used.min(159)]) {
+        k::print(text);
+    }
+    k::print("\n");
     k::exit(2)
 }
