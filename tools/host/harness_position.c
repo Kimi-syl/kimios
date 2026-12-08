@@ -63,6 +63,32 @@ static long band_diff(const unsigned char *a, const unsigned char *b, int y0, in
     return diff;
 }
 
+/* Rows in [y0,y1) that differ at all: a scrolled page changes many rows even
+ * when the zoom makes each row mostly background. */
+static long rows_changed(const unsigned char *a, const unsigned char *b, int y0, int y1) {
+    long rows = 0;
+    for (int y = y0; y < y1; y++) {
+        size_t off = (size_t)y * W * 4;
+        for (size_t i = 0; i < (size_t)W * 4; i++) {
+            if (a[off + i] != b[off + i]) {
+                rows++;
+                break;
+            }
+        }
+    }
+    return rows;
+}
+
+/* True while row `y` is covered by the fixture's fixed header (#3366cc). The
+ * framebuffer is 0xAARRGGBB little endian, so the bytes read B, G, R, A. */
+static int row_is_header(const unsigned char *fb, int y) {
+    size_t off = (size_t)y * (size_t)W * 4 + (size_t)448 * 4;
+    unsigned char b = fb[off];
+    unsigned char g = fb[off + 1];
+    unsigned char r = fb[off + 2];
+    return b > 0xB0 && b < 0xE8 && g > 0x50 && g < 0x84 && r > 0x20 && r < 0x50;
+}
+
 int main(int argc, char **argv) {
     if (argc < 3) {
         fprintf(stderr, "usage: %s <page.html> <disk-root>\n", argv[0]);
@@ -88,14 +114,32 @@ int main(int argc, char **argv) {
         fprintf(stderr, "[pos] render scroll=200 failed\n");
         return 2;
     }
-    long header = band_diff(g_a, g_b, 196, 234);
+    /* The header is not necessarily 40 rows tall on screen: a page without a
+     * meta viewport lays out at 980 CSS px and is painted scaled down, so 40
+     * CSS px becomes ~18 screen rows. Measure the band instead of assuming it,
+     * otherwise the rows below the shrunken header are page content and the
+     * comparison reports a moved header when the header never moved. */
+    int rows = 0;
+    while (rows < 80 && row_is_header(g_a, 196 + rows)) {
+        rows++;
+    }
+    if (rows < 8) {
+        printf("[pos] FAIL: no fixed header band at the top of the content (rows=%d)\n", rows);
+        free(page);
+        return 1;
+    }
+    long header = band_diff(g_a, g_b, 196 + 2, 196 + rows - 2);
+    long header_bytes = (long)(rows - 4) * W * 4;
     long body = band_diff(g_a, g_b, 320, 700);
-    long header_bytes = (long)(234 - 196) * W * 4;
-    long body_bytes = (long)(700 - 320) * W * 4;
-    printf("[pos] header band diff=%ld/%ld  body band diff=%ld/%ld\n", header, header_bytes, body,
-           body_bytes);
-    int ok = header * 200 < header_bytes && body * 10 > body_bytes;
+    long body_rows = rows_changed(g_a, g_b, 320, 700);
+    printf("[pos] header rows=%d band diff=%ld/%ld  body diff=%ld, rows changed=%ld\n", rows,
+           header, header_bytes, body, body_rows);
+    /* Pinned means pixel-identical inside the band; a page that did not scroll
+     * leaves the body band untouched. Row counting is scale independent, so the
+     * body thresholds do not depend on the zoom. */
+    int ok = header == 0 && body_rows >= 20;
     printf("[pos] %s\n", ok ? "fixed header pinned ok" : "FAIL: fixed header moved or page did not scroll");
     free(page);
     return ok ? 0 : 1;
 }
+

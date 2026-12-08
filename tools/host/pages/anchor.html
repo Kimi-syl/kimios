@@ -1,4 +1,9 @@
-<html><head><title>anchor test</title></head><body>
+<!-- width=device-width keeps this fixture in the 440 px layout the harness
+     measures. Without it the page lays out at 980 CSS px, the paragraphs stop
+     wrapping, the document becomes shorter than the viewport and the anchor
+     scroll is correctly clamped to zero, which the fold check then reports as
+     a failure. -->
+<html><head><title>anchor test</title><meta name="viewport" content="width=device-width"></head><body>
 <h1>Long article</h1>
 <p>The preamble exists so the target sits well below the fold.</p>
 <p>Paragraph one pads the page with enough text to push the anchor down.</p>
