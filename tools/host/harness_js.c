@@ -175,6 +175,44 @@ int main(void) {
         printf("[js] FAIL capture log: got \"%s\"\n", cap);
     }
 
+    /* Round 9: JS platform APIs. Each script starts from an empty page, so the
+       storage checks do their setup and read inside one script. */
+    expect("store_set", "localStorage.setItem('a', '1'); localStorage.getItem('a')", "1");
+    expect("store_miss", "String(localStorage.getItem('nope'))", "null");
+    expect("store_len", "localStorage.setItem('b', '2'); localStorage.setItem('c', '3'); localStorage.length", "2");
+    expect("store_key", "localStorage.setItem('d', '4'); localStorage.key(0)", "d");
+    expect("store_remove", "localStorage.setItem('e', '5'); localStorage.removeItem('e'); String(localStorage.getItem('e'))", "null");
+    expect("store_clear", "localStorage.setItem('f', '6'); localStorage.clear(); localStorage.length", "0");
+    expect("store_session", "sessionStorage.setItem('s', '9'); sessionStorage.getItem('s')", "9");
+    expect("store_coerce", "localStorage.setItem('n', 42); localStorage.getItem('n')", "42");
+    expect("store_prop", "localStorage.k = 'v'; localStorage.getItem('k')", "v");
+    expect("nav_ua", "navigator.userAgent.indexOf('KimiOS') >= 0", "true");
+    expect("nav_props", "navigator.platform.length > 0 && navigator.onLine === true", "true");
+    expect("nav_lang", "navigator.language", "en-US");
+    expect("loc_href", "location.href", "about:blank");
+    expect("loc_assign", "location.assign('/next'); location.pathname", "/next");
+    expect("cookie_set", "document.cookie = 'a=1'; document.cookie", "a=1");
+    expect("cookie_two", "document.cookie = 'a=1'; document.cookie = 'b=2'; document.cookie", "a=1; b=2");
+    expect("media_matches", "var m = matchMedia('(min-width: 1px)'); m.matches + ' ' + m.media", "false (min-width: 1px)");
+    expect("media_listen", "matchMedia('(max-width: 1px)').addEventListener('change', function () {}); 'ok'", "ok");
+    expect("timer_type", "typeof setTimeout + ' ' + typeof clearTimeout + ' ' + typeof requestAnimationFrame", "function function function");
+    expect("perf_now", "typeof performance.now()", "number");
+    expect("timer_clear", "var id = setTimeout(function () { document.title = 'x'; }, 5); clearTimeout(id); 'ok'", "ok");
+    expect("hist_len", "history.length", "1");
+    expect("hist_push", "history.pushState({}, '', '/x'); location.pathname", "/x");
+
+    /* A timer callback runs before the script batch ends: log proof. */
+    expect_run("timer_runs", "setTimeout(function () { console.log('timer ran'); }, 0);", 1);
+    char tcap[2048];
+    uint64_t tn = kimi_test_js_capture((uint64_t)(uintptr_t)tcap, sizeof tcap - 1);
+    if (tn >= sizeof tcap) tn = sizeof tcap - 1;
+    tcap[tn] = 0;
+    checks++;
+    if (!strstr(tcap, "timer ran")) {
+        failed++;
+        printf("[js] FAIL timer callback: got \"%s\"\n", tcap);
+    }
+
     /* Budget: an endless loop is aborted, not hung. */
     expect_run("budget", "while (true) {}", 2);
     checks++;

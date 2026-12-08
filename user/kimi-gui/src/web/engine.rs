@@ -321,6 +321,9 @@ impl Engine {
         }
         let mut s = 0usize;
         let mut fresh = true;
+        // Expose the page URL to `location` before any script runs.
+        let ul = self.url_len.min(self.url.len());
+        js::platform::set_page_url(&self.url[..ul]);
         while s < n {
             let id = ids[s];
             s += 1;

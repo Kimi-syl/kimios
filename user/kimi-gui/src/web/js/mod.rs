@@ -18,6 +18,7 @@ pub mod dom;
 pub mod eval;
 pub mod lex;
 pub mod parse;
+pub mod platform;
 pub mod value;
 
 use crate::web::{Dom, NIL};
@@ -44,6 +45,11 @@ pub trait Io {
     /// means "no DOM here": DOM calls fail cleanly instead of touching memory.
     fn dom(&mut self) -> Option<&mut Dom> {
         None
+    }
+    /// The document URL, for `location`. Empty by default (the host harness
+    /// has no URL); the engine supplies the real one.
+    fn url(&mut self) -> &[u8] {
+        b""
     }
 }
 
@@ -102,6 +108,9 @@ pub fn reset() {
     parse::ast_reset();
     lex::lit_reset();
     dom::reset();
+    // Storage, cookies, the recorded history URL and pending timers are all
+    // page-scoped, so a new document starts with none of them.
+    platform::reset();
 }
 
 fn syntax_result() -> RunResult {

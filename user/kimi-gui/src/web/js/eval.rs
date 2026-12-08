@@ -259,8 +259,28 @@ pub const N_DOC_CREATE_EL: u8 = 35;
 pub const N_DOC_CREATE_TEXT: u8 = 36;
 pub const N_EVENT_PREVENT: u8 = 37;
 pub const N_DOC_LISTEN: u8 = 38;
+// Round 9: JS platform APIs.
+pub const N_STORE_GET: u8 = 39;
+pub const N_STORE_SET: u8 = 40;
+pub const N_STORE_REMOVE: u8 = 41;
+pub const N_STORE_CLEAR: u8 = 42;
+pub const N_STORE_KEY: u8 = 43;
+pub const N_LOC_ASSIGN: u8 = 44;
+pub const N_LOC_REPLACE: u8 = 45;
+pub const N_LOC_RELOAD: u8 = 46;
+pub const N_HIST_PUSH: u8 = 47;
+pub const N_HIST_REPLACE: u8 = 48;
+pub const N_HIST_BACK: u8 = 49;
+pub const N_HIST_FORWARD: u8 = 50;
+pub const N_HIST_GO: u8 = 51;
+pub const N_MATCH_MEDIA: u8 = 52;
+pub const N_TIMER_SET: u8 = 53;
+pub const N_TIMER_CLEAR: u8 = 54;
+pub const N_RAF: u8 = 55;
+pub const N_PERF_NOW: u8 = 56;
+pub const N_MEDIA_NOP: u8 = 57;
 
-fn native_value(id: u8) -> Value {
+pub fn native_value(id: u8) -> Value {
     Value::Func(NATIVE_BASE | id as u16)
 }
 
@@ -340,6 +360,9 @@ impl<'a> Interp<'a> {
                 }
             }
         }
+        // Timers scheduled by the script run before the batch ends (there is
+        // no event loop in this browser yet).
+        self.run_timers();
         (ERR_NONE, self.steps)
     }
 
@@ -370,6 +393,7 @@ impl<'a> Interp<'a> {
                 return (e.code, last);
             }
         }
+        self.run_timers();
         (ERR_NONE, last)
     }
 
@@ -985,7 +1009,39 @@ impl<'a> Interp<'a> {
         if b == b"document" {
             return Some(Value::Obj(self.doc_obj));
         }
+        if b == b"localStorage" {
+            return Some(super::platform::storage_object(super::platform::STORE_LOCAL));
+        }
+        if b == b"sessionStorage" {
+            return Some(super::platform::storage_object(super::platform::STORE_SESSION));
+        }
+        if b == b"navigator" || b == b"clientInformation" {
+            return Some(super::platform::navigator_object());
+        }
+        if b == b"location" {
+            // A navigation request wins over the initial document URL.
+            let nav = super::platform::nav_href();
+            let page = super::platform::page_url();
+            let url = if !nav.bytes().is_empty() {
+                nav.bytes()
+            } else if !page.is_empty() {
+                page
+            } else {
+                self.io.url()
+            };
+            return Some(super::platform::location_object(url));
+        }
+        if b == b"history" {
+            return Some(super::platform::history_object());
+        }
+        if b == b"performance" {
+            return Some(super::platform::performance_object());
+        }
         let id = match b {
+            b"matchMedia" => N_MATCH_MEDIA,
+            b"setTimeout" => N_TIMER_SET,
+            b"clearTimeout" => N_TIMER_CLEAR,
+            b"requestAnimationFrame" => N_RAF,
             b"parseInt" => N_PARSE_INT,
             b"parseFloat" => N_PARSE_FLOAT,
             b"isNaN" => N_ISNAN,
@@ -1069,6 +1125,9 @@ impl<'a> Interp<'a> {
                 native_value(id)
             }
             value::OBJ_DOCUMENT => {
+                if name.eq_ascii(b"cookie") {
+                    return Value::Str(super::platform::cookie());
+                }
                 if name.eq_ascii(b"write") {
                     return native_value(N_DOC_WRITE);
                 }
@@ -1115,6 +1174,34 @@ impl<'a> Interp<'a> {
                     None => Value::Undefined,
                 }
             }
+            value::OBJ_STORAGE => {
+                if name.eq_ascii(b"length") {
+                    return Value::Num(super::platform::storage_len(value::obj_aux(o) as u8) as f64);
+                }
+                let id = match name.bytes() {
+                    b"getItem" => N_STORE_GET,
+                    b"setItem" => N_STORE_SET,
+                    b"removeItem" => N_STORE_REMOVE,
+                    b"clear" => N_STORE_CLEAR,
+                    b"key" => N_STORE_KEY,
+                    _ => return Value::Undefined,
+                };
+                native_value(id)
+            }
+            value::OBJ_LOCATION => {
+                let id = match name.bytes() {
+                    b"assign" => N_LOC_ASSIGN,
+                    b"replace" => N_LOC_REPLACE,
+                    b"reload" => N_LOC_RELOAD,
+                    _ => return value::prop_get(o, name),
+                };
+                native_value(id)
+            }
+            value::OBJ_MEDIA => match name.bytes() {
+                b"addListener" | b"removeListener" | b"addEventListener"
+                | b"removeEventListener" => native_value(N_MEDIA_NOP),
+                _ => value::prop_get(o, name),
+            },
             value::OBJ_ELEMENT | value::OBJ_STYLE | value::OBJ_CLASSLIST => {
                 self.dom_member(o, name)
             }
@@ -1518,6 +1605,26 @@ impl<'a> Interp<'a> {
                 }
                 return;
             }
+            // `localStorage.foo = 'x'` behaves like `setItem`.
+            if value::obj_kind(o) == value::OBJ_STORAGE {
+                let s = self.to_str(v);
+                super::platform::storage_set(value::obj_aux(o) as u8, name, s);
+                return;
+            }
+            // `location.href = '/next'` records a navigation request.
+            if value::obj_kind(o) == value::OBJ_LOCATION
+                && (name.eq_ascii(b"href") || name.eq_ascii(b"pathname") || name.eq_ascii(b"hash"))
+            {
+                let s = self.to_str(v);
+                super::platform::record_navigation(b"assign", s.bytes());
+                return;
+            }
+            // `document.cookie = 'a=1'` appends a page-scoped pair.
+            if value::obj_kind(o) == value::OBJ_DOCUMENT && name.eq_ascii(b"cookie") {
+                let s = self.to_str(v);
+                super::platform::cookie_append(s);
+                return;
+            }
             value::prop_set(o, name, v);
         }
     }
@@ -1610,6 +1717,7 @@ impl<'a> Interp<'a> {
     fn call_native(&mut self, id: u8, args: &[Value]) -> Result<Value, JErr> {
         let a0 = Self::arg(args, 0);
         let a1 = Self::arg(args, 1);
+        let a2 = Self::arg(args, 2);
         match id {
             N_CONSOLE_LOG => {
                 self.log(0, args);
@@ -1767,6 +1875,100 @@ impl<'a> Interp<'a> {
                 Ok(Value::Undefined)
             }
             N_EVENT_PREVENT => Ok(Value::Undefined),
+            N_STORE_GET => {
+                let k = self.to_str(a0);
+                Ok(super::platform::storage_get(self.storage_id(), k))
+            }
+            N_STORE_SET => {
+                let k = self.to_str(a0);
+                let v = self.to_str(a1);
+                super::platform::storage_set(self.storage_id(), k, v);
+                Ok(Value::Undefined)
+            }
+            N_STORE_REMOVE => {
+                let k = self.to_str(a0);
+                super::platform::storage_remove(self.storage_id(), k);
+                Ok(Value::Undefined)
+            }
+            N_STORE_CLEAR => {
+                super::platform::storage_clear(self.storage_id());
+                Ok(Value::Undefined)
+            }
+            N_STORE_KEY => {
+                let i = a0.to_num();
+                let idx = if i.is_finite() { (i as i32).clamp(0, 4095) as u32 } else { 0 };
+                Ok(super::platform::storage_key(self.storage_id(), idx))
+            }
+            N_LOC_ASSIGN | N_LOC_REPLACE => {
+                let u = self.to_str(a0);
+                let verb: &[u8] = if id == N_LOC_ASSIGN { b"assign" } else { b"replace" };
+                super::platform::record_navigation(verb, u.bytes());
+                self.log_location(verb, u.bytes());
+                Ok(Value::Undefined)
+            }
+            N_LOC_RELOAD => {
+                super::platform::record_navigation(b"reload", b"");
+                self.log_location(b"reload", b"");
+                Ok(Value::Undefined)
+            }
+            N_HIST_PUSH | N_HIST_REPLACE => {
+                // Signature is (state, title, url); the URL is the third arg.
+                let u = self.to_str(a2);
+                let verb: &[u8] = if id == N_HIST_PUSH { b"pushState" } else { b"replaceState" };
+                super::platform::record_navigation(verb, u.bytes());
+                self.log_location(verb, u.bytes());
+                Ok(Value::Undefined)
+            }
+            N_HIST_BACK => {
+                self.log_location(b"back", b"");
+                Ok(Value::Undefined)
+            }
+            N_HIST_FORWARD => {
+                self.log_location(b"forward", b"");
+                Ok(Value::Undefined)
+            }
+            N_HIST_GO => {
+                let d = a0.to_num();
+                let mut n = [0u8; 40];
+                let nlen = value::fmt_num(d, &mut n);
+                self.log_location(b"go", &n[..nlen]);
+                Ok(Value::Undefined)
+            }
+            N_MATCH_MEDIA => {
+                let q = self.to_str(a0);
+                Ok(super::platform::media_object(q))
+            }
+            N_TIMER_SET | N_RAF => {
+                let kind = if id == N_RAF {
+                    super::platform::raf_kind()
+                } else {
+                    super::platform::timeout_kind()
+                };
+                let func = match a0 {
+                    Value::Func(f) => f,
+                    _ => return Ok(Value::Undefined),
+                };
+                let tid = super::platform::timer_set(func, kind);
+                if tid == 0 {
+                    self.io.log(1, b"js: timer budget");
+                }
+                Ok(Value::Num(tid as f64))
+            }
+            N_TIMER_CLEAR => {
+                let t = a0.to_num();
+                if t.is_finite() && t >= 0.0 {
+                    super::platform::timer_clear(t as u32);
+                }
+                Ok(Value::Undefined)
+            }
+            N_PERF_NOW => {
+                // A monotonic clock when the host has one; 0 otherwise (the
+                // value only needs to be finite for feature detection).
+                let t = k::uptime_ms();
+                let ms = if t > (1u64 << 40) { 0.0 } else { t as f64 };
+                Ok(Value::Num(ms))
+            }
+            N_MEDIA_NOP => Ok(Value::Undefined),
             N_ARRAY_ISARRAY => Ok(Value::Bool(matches!(a0, Value::Obj(o) if value::obj_kind(o) == value::OBJ_ARRAY))),
             _ => Err(JErr::new(ERR_UNSUPPORTED)),
         }
@@ -1787,6 +1989,45 @@ impl<'a> Interp<'a> {
             n += k;
         }
         self.io.log(level, &buf[..n]);
+    }
+
+    /// Storage kind for the `localStorage.getItem(...)` style calls: the
+    /// receiver object's `aux` is 0 for local and 1 for session.
+    fn storage_id(&self) -> u8 {
+        match self.this {
+            Value::Obj(o) if value::obj_kind(o) == value::OBJ_STORAGE => value::obj_aux(o) as u8,
+            _ => 0,
+        }
+    }
+
+    /// `location <verb> <url>`: navigation is recorded, not performed. The caller's
+    /// `Io::log` adds the `js: ` prefix.
+    fn log_location(&mut self, verb: &[u8], url: &[u8]) {
+        let mut buf = [0u8; 384];
+        let mut n = 0usize;
+        for part in [&b"location "[..], verb, b" ", url] {
+            let k = part.len().min(buf.len() - n);
+            buf[n..n + k].copy_from_slice(&part[..k]);
+            n += k;
+        }
+        self.io.log(0, &buf[..n]);
+    }
+
+    /// Run the callbacks queued by `setTimeout` / `requestAnimationFrame`
+    /// before the script batch ends. Timers scheduled by timers are also run,
+    /// bounded by the queue cap and the interpreter budget.
+    pub fn run_timers(&mut self) {
+        let mut guard = 0u32;
+        loop {
+            let Some(f) = super::platform::timer_pop() else {
+                return;
+            };
+            if self.steps >= BUDGET_STEPS || guard >= 64 {
+                return;
+            }
+            guard += 1;
+            let _ = self.call_value(Value::Func(f), [Value::Undefined; 8]);
+        }
     }
 
     // -- conversions --------------------------------------------------------
@@ -1865,7 +2106,13 @@ impl<'a> Interp<'a> {
                 if value::obj_kind(o) != value::OBJ_PLAIN {
                     let f = self.obj_member(o, name);
                     if let Value::Func(_) = f {
-                        return self.call_value(f, *args);
+                        // Storage/location methods read their receiver from
+                        // `this`, so bind it for the duration of the call.
+                        let save_this = self.this;
+                        self.this = Value::Obj(o);
+                        let r = self.call_value(f, *args);
+                        self.this = save_this;
+                        return r;
                     }
                 }
                 // Generic object methods.

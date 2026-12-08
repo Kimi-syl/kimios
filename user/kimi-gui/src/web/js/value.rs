@@ -543,6 +543,12 @@ pub const OBJ_ELEMENT: u8 = 6;
 pub const OBJ_STYLE: u8 = 7;
 /// An `element.classList` wrapper: `aux` holds the node id.
 pub const OBJ_CLASSLIST: u8 = 8;
+/// `localStorage` / `sessionStorage`: `aux` holds 0 for local, 1 for session.
+pub const OBJ_STORAGE: u8 = 9;
+/// The `location` singleton (its parts are plain string properties).
+pub const OBJ_LOCATION: u8 = 10;
+/// A `matchMedia()` result; the methods are no-op natives.
+pub const OBJ_MEDIA: u8 = 11;
 
 #[derive(Clone, Copy)]
 pub struct Obj {
