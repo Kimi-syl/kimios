@@ -136,11 +136,14 @@ pub fn poll() {
                 let i = ACTIVE_ENTRY;
                 ACTIVE_SLOT = SLOTS;
                 finish(i);
-            } else if !valid || out[2] == 3 || WAITED > DL_PATIENCE {
+            } else if (valid && out[2] == 3) || WAITED > DL_PATIENCE {
                 let i = ACTIVE_ENTRY;
                 ACTIVE_SLOT = SLOTS;
                 fail(i);
             } else {
+                // Still downloading. A failed progress query is treated as
+                // "keep waiting" like the browser does, so `DL_PATIENCE`
+                // bounds it either way instead of failing on frame two.
                 return;
             }
         }
