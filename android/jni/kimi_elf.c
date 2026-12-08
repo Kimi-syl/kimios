@@ -2358,6 +2358,17 @@ static void k_path_escape_log(const char *p) {
     if (g_trace_fd >= 0) k_write_n(g_trace_fd, buf, n);
     k_write_n(2, buf, n);
 }
+// Log a real escape (an absolute host path handed in by the guest) and stay
+// quiet for the far more common case of a guest path that simply does not
+// exist: the raw path existing on the host is what makes it an escape.
+static void k_path_escape_note(const char *p) {
+    if (!k_path_abs_outside_sysroot(p)) return;
+    long f = k_safe_open(p, 0, 0);
+    if (f < 0) return;
+    k_sys(K_SYS_CLOSE, f, 0, 0, 0, 0, 0);
+    k_path_escape_log(p);
+}
+
 static long k_proc_fake_open(const char *path);
 static long k_guest_open(const char *path, long flags, long mode) {
     long rc;
@@ -2384,7 +2395,7 @@ static long k_guest_open(const char *path, long flags, long mode) {
             long r2 = k_open_untrapped(g, flags, mode);
             if (r2 != -2) return r2;
         }
-        if (k_path_abs_outside_sysroot(path)) k_path_escape_log(path);
+        k_path_escape_note(path);
     }
     return rc;
 }
@@ -2409,7 +2420,7 @@ static long k_guest_stat(long dirfd, const char *path, long buf, int nofollow) {
             long r2 = k_stat_via_open(AT_FDCWD, g, buf, nofollow);
             if (r2 != -2) return r2;
         }
-        if (k_path_abs_outside_sysroot(path)) k_path_escape_log(path);
+        k_path_escape_note(path);
     }
     return rc;
 }
@@ -2434,7 +2445,7 @@ static long k_guest_access(long dirfd, const char *path, long mode, long flags) 
             long r2 = k_access_via_stat(AT_FDCWD, g, mode, flags);
             if (r2 != -2) return r2;
         }
-        if (k_path_abs_outside_sysroot(path)) k_path_escape_log(path);
+        k_path_escape_note(path);
     }
     return rc;
 }
@@ -2767,10 +2778,10 @@ static long k_guest_pathop(int op, const char *path, const char *second, long a2
     }
     if (np == 1) {
         // Only the raw path was a candidate: no disk or sysroot mapping exists
-        // for it at all, so this really is a guest path escaping the root.
-        // A path that maps but does not exist is just ENOENT and saying it
-        // "escaped the sysroot" (as it did for /etc/gitconfig) is noise.
-        k_path_escape_log(path);
+        // for it at all. Log it only if that raw path actually exists on the
+        // host, which is what an escape is; a missing guest path is just
+        // ENOENT (this used to complain about /etc/gitconfig).
+        k_path_escape_note(path);
     }
     return rc;
 }

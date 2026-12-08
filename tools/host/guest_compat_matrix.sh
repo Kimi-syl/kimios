@@ -221,6 +221,201 @@ else
     echo "ENV make-cc no make or cc" >> "$out"
 fi
 
+# ---- real applications (host-qualified, then device-verified) ----
+# Known environmental (never loader bugs, kept out of the FAIL count):
+#   * hardlink/chown -> SELinux refuses them for an app sandbox
+#   * ps             -> /proc is filtered by the sandbox (header only)
+#   * ssh -V         -> getpwuid(getuid()) before printing; the app uid has no
+#                       /etc/passwd entry and the uid differs per install
+#   * TLS/certs      -> needs a CA bundle at /etc/ssl/certs plus /etc/resolv.conf
+#                       in the image, not a syscall
+envrow() { echo "ENV $1 $2" >> "$out"; }
+
+head -c 32 /dev/urandom > /tmp/cm_ur 2>/dev/null
+sz=$(wc -c < /tmp/cm_ur 2>/dev/null)
+[ "$sz" = 32 ]
+row $? dev-urandom "bytes=$sz"
+
+if have /usr/bin/python3; then
+    rm -rf /tmp/cm_ap; mkdir -p /tmp/cm_ap
+    cat > /tmp/cm_ap/imp.py <<'PYEOF'
+import os, sys, json, re, urllib.request, ssl
+print("imports-ok", json.dumps({"a": [1, 2, 3]}), re.sub(r"\d+", "N", "x12y"))
+print("ssl", ssl.OPENSSL_VERSION.split()[0], "urandom", len(os.urandom(8)))
+PYEOF
+    timeout 120 /usr/bin/python3 /tmp/cm_ap/imp.py > /tmp/cm_ap/imp.out 2>&1
+    rc=$?
+    grep -q imports-ok /tmp/cm_ap/imp.out && [ "$rc" = 0 ]
+    row $? python3-imports "rc=$rc $(clean < /tmp/cm_ap/imp.out | head -1)"
+    echo '{"b":2,"a":[1,2,3]}' > /tmp/cm_ap/j.json
+    timeout 60 /usr/bin/python3 -m json.tool /tmp/cm_ap/j.json > /tmp/cm_ap/j.out 2>&1
+    rc=$?
+    grep -q '"a": \[' /tmp/cm_ap/j.out && [ "$rc" = 0 ]
+    row $? python3-jsontool "rc=$rc"
+else
+    echo "ENV python3-imports no python3" >> "$out"
+    echo "ENV python3-jsontool no python3" >> "$out"
+fi
+
+if have /usr/bin/openssl; then
+    timeout 60 /usr/bin/openssl version > /tmp/cm_ap/ov.out 2>&1
+    rc=$?
+    grep -q '^OpenSSL' /tmp/cm_ap/ov.out && [ "$rc" = 0 ]
+    row $? openssl-version "rc=$rc $(clean < /tmp/cm_ap/ov.out | head -1)"
+    printf abc > /tmp/cm_ap/d.txt
+    timeout 60 /usr/bin/openssl dgst -sha256 /tmp/cm_ap/d.txt > /tmp/cm_ap/od.out 2>&1
+    rc=$?
+    grep -q ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad /tmp/cm_ap/od.out
+    row $? openssl-dgst "rc=$rc"
+else
+    echo "ENV openssl-version no openssl" >> "$out"
+    echo "ENV openssl-dgst no openssl" >> "$out"
+fi
+
+if have /usr/bin/curl; then
+    timeout 90 /usr/bin/curl -sS -o /tmp/cm_ap/ex.html -w '%{http_code}' https://example.com > /tmp/cm_ap/cu.out 2>/tmp/cm_ap/cu.err
+    rc=$?; code=$(cat /tmp/cm_ap/cu.out 2>/dev/null)
+    [ "$rc" = 0 ] && [ "$code" = 200 ] && grep -qi 'Example Domain' /tmp/cm_ap/ex.html
+    if [ $? = 0 ]; then
+        row 0 curl-https "code=$code"
+    elif [ ! -f /etc/ssl/certs/ca-certificates.crt ] && [ ! -d /etc/ssl/certs ] && [ "$(ls /etc/ssl/certs 2>/dev/null | wc -l)" -lt 2 ]; then
+        envrow curl-https "no CA bundle in the image ($(clean < /tmp/cm_ap/cu.err | head -1))"
+    elif [ ! -f /etc/resolv.conf ]; then
+        envrow curl-https "no /etc/resolv.conf in the image ($(clean < /tmp/cm_ap/cu.err | head -1))"
+    else
+        row 1 curl-https "rc=$rc code=$code $(clean < /tmp/cm_ap/cu.err | head -1)"
+    fi
+else
+    echo "ENV curl-https no curl" >> "$out"
+fi
+
+# Composite: guest python http.server in the background + guest curl of it.
+# One PASS only if listen/accept/poll/select AND the HTTP response all work.
+if have /usr/bin/python3 && have /usr/bin/curl; then
+    pkill -f 'http.server' 2>/dev/null
+    sleep 1
+    port=$((8100 + ($$ % 300)))
+    ( cd /tmp/cm_ap && /usr/bin/python3 -m http.server $port > /tmp/cm_ap/srv.log 2>&1 & echo $! > /tmp/cm_ap/srv.pid )
+    i=0
+    rc=7
+    while [ $i -lt 20 ]; do
+        sleep 1
+        /usr/bin/curl -s -o /tmp/cm_ap/cl.out http://127.0.0.1:$port/j.json 2>/tmp/cm_ap/cl.err
+        rc=$?
+        [ "$rc" = 0 ] && break
+        i=$((i+1))
+    done
+    kill -9 "$(cat /tmp/cm_ap/srv.pid 2>/dev/null)" 2>/dev/null
+    grep -q '"a":' /tmp/cm_ap/cl.out && [ "$rc" = 0 ]
+    row $? http-curl-loopback "rc=$rc port=$port $(clean < /tmp/cm_ap/cl.err | tail -1)"
+    grep -q 'GET /j.json' /tmp/cm_ap/srv.log
+    row $? http-curl-served "$(clean < /tmp/cm_ap/srv.log | tail -1)"
+else
+    echo "ENV http-curl-loopback no python3/curl" >> "$out"
+    echo "ENV http-curl-served no python3/curl" >> "$out"
+fi
+
+if have /usr/bin/git; then
+    rm -rf /tmp/cm_ap/bare.git /tmp/cm_ap/w /tmp/cm_ap/wc
+    git init -q --bare /tmp/cm_ap/bare.git > /tmp/cm_ap/g.log 2>&1
+    mkdir -p /tmp/cm_ap/w && cd /tmp/cm_ap/w
+    git init -q >> /tmp/cm_ap/g.log 2>&1
+    echo one > a.txt
+    git add a.txt >> /tmp/cm_ap/g.log 2>&1
+    git -c user.email=a@b -c user.name=t commit -qm first >> /tmp/cm_ap/g.log 2>&1
+    git remote add origin /tmp/cm_ap/bare.git >> /tmp/cm_ap/g.log 2>&1
+    git push -q origin HEAD >> /tmp/cm_ap/g.log 2>&1
+    rt=$?
+    cd /tmp
+    timeout 120 git clone -q /tmp/cm_ap/bare.git /tmp/cm_ap/wc >> /tmp/cm_ap/g.log 2>&1
+    rc=$?
+    [ "$rc" = 0 ] && [ -f /tmp/cm_ap/wc/a.txt ]
+    row $? git-bare-clone "push=$rt clone=$rc $(clean < /tmp/cm_ap/g.log | tail -1)"
+else
+    echo "ENV git-bare-clone no git" >> "$out"
+fi
+
+if have /usr/bin/make && have /usr/bin/cc; then
+    rm -rf /tmp/cm_ap/mk; mkdir -p /tmp/cm_ap/mk; cd /tmp/cm_ap/mk
+    printf '#include <stdio.h>\n#include "util.h"\nint main(void) { printf("%%d\\n", add(20, 22)); return 0; }\n' > main.c
+    printf '#include "util.h"\nint add(int a, int b) { return a + b; }\n' > util.c
+    printf 'int add(int a, int b);\n' > util.h
+    printf 'all: app\napp: main.o util.o\n\t$(CC) -o app main.o util.o\nmain.o: main.c util.h\n\t$(CC) -c main.c\nutil.o: util.c util.h\n\t$(CC) -c util.c\n' > Makefile
+    timeout 180 make -f Makefile > /tmp/cm_ap/mk.log 2>&1
+    rc=$?
+    res=$(./app 2>&1)
+    cd /tmp
+    [ "$rc" = 0 ] && [ "$res" = 42 ]
+    row $? make-two-file "rc=$rc out=$res"
+    CC1=$(cc -print-prog-name=cc1 2>/dev/null)
+    { i=0; echo 'int f200(void){'; while [ $i -lt 200 ]; do echo "  int v$i = $i + 1;"; i=$((i+1)); done; echo '  return v199;'; echo '}'; } > /tmp/cm_ap/big200.c
+    if [ -n "$CC1" ] && [ -x "$CC1" ]; then
+        timeout 120 "$CC1" -quiet /tmp/cm_ap/big200.c -o /tmp/cm_ap/big200.s > /tmp/cm_ap/cc1.log 2>&1
+        rc=$?
+        sz=$(wc -c < /tmp/cm_ap/big200.s 2>/dev/null)
+        [ "$rc" = 0 ] && [ "${sz:-0}" -gt 1000 ]
+        row $? cc1-200-lines "rc=$rc asm-bytes=$sz"
+    else
+        echo "ENV cc1-200-lines no cc1" >> "$out"
+    fi
+else
+    echo "ENV make-two-file no make/cc" >> "$out"
+    echo "ENV cc1-200-lines no make/cc" >> "$out"
+fi
+
+if have /usr/bin/git; then
+    rm -rf /tmp/cm_ap/https
+    timeout 240 git clone -q --depth 1 https://github.com/octocat/Hello-World.git /tmp/cm_ap/https > /tmp/cm_ap/gh.log 2>&1
+    rc=$?
+    [ "$rc" = 0 ] && [ -f /tmp/cm_ap/https/README ]
+    row $? git-https-clone "rc=$rc $(clean < /tmp/cm_ap/gh.log | tail -1)"
+else
+    echo "ENV git-https-clone no git" >> "$out"
+fi
+
+# ---- text tools (busybox applets; patch needs its own package) ----
+rm -rf /tmp/cm_ap/txt; mkdir -p /tmp/cm_ap/txt; cd /tmp/cm_ap/txt
+printf 'alpha 1\nbeta 2\ngamma 3\n' > t.txt
+timeout 30 grep -r beta . > /tmp/cm_ap/gr.out 2>&1; rc=$?
+grep -q beta /tmp/cm_ap/gr.out && [ "$rc" = 0 ]
+row $? grep-r "rc=$rc"
+timeout 30 sed 's/beta/BETA/' t.txt > /tmp/cm_ap/sd.out 2>&1; rc=$?
+grep -q BETA /tmp/cm_ap/sd.out && [ "$rc" = 0 ]
+row $? sed "rc=$rc"
+timeout 30 awk '{ s += $2 } END { print s }' t.txt > /tmp/cm_ap/aw.out 2>&1; rc=$?
+grep -q '^6$' /tmp/cm_ap/aw.out && [ "$rc" = 0 ]
+row $? awk "rc=$rc out=$(cat /tmp/cm_ap/aw.out 2>/dev/null)"
+printf 'x\ny\n' > d1.txt; printf 'x\nz\n' > d2.txt
+timeout 30 diff -u d1.txt d2.txt > /tmp/cm_ap/df.out 2>&1; rc=$?
+grep -q '^+z' /tmp/cm_ap/df.out
+row $? diff "rc=$rc"
+if have /usr/bin/patch; then
+    printf 'one\ntwo\n' > p1.txt
+    sed 's/two/TWO/' p1.txt > p2.txt
+    diff -u p1.txt p2.txt > p.diff 2>/dev/null
+    cp p1.txt p3.txt
+    timeout 30 patch p3.txt < p.diff > /tmp/cm_ap/pt.log 2>&1; rc=$?
+    grep -q '^TWO' p3.txt && [ "$rc" = 0 ]
+    row $? patch "rc=$rc $(clean < /tmp/cm_ap/pt.log | head -1)"
+else
+    echo "ENV patch no patch" >> "$out"
+fi
+cd /tmp
+if have /usr/bin/ssh; then
+    timeout 30 ssh -V > /tmp/cm_ap/ssh.out 2>&1
+    if clean < /tmp/cm_ap/ssh.out | grep -q '^OpenSSH'; then
+        row 0 ssh-version "$(clean < /tmp/cm_ap/ssh.out | head -1)"
+    elif clean < /tmp/cm_ap/ssh.out | grep -q 'No user exists for uid'; then
+        envrow ssh-version "no /etc/passwd entry for the caller uid"
+    else
+        row 1 ssh-version "$(clean < /tmp/cm_ap/ssh.out | head -1)"
+    fi
+else
+    echo "ENV ssh-version no ssh" >> "$out"
+fi
+cp /tmp/cm_ap/srv.log /tmp/cm_srv.log 2>/dev/null
+rm -rf /tmp/cm_ap
+
 # ---- rows Android's sandbox makes impossible: report, never fail ----
 echo x > /tmp/cm_h1 2>/dev/null
 ln /tmp/cm_h1 /tmp/cm_h2 2>/tmp/cm_e2
