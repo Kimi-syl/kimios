@@ -176,11 +176,41 @@ if [ -f "$HERE/harness_fetch_slots.c" ]; then
 fi
 
 # srcset / sizes candidate selection (pure logic; no filesystem bridge).
-if [ -f "$HERE/harness_srcset.c" ]; then
-    $CC -o "$HOME/harness-out/srcset" "$HERE/harness_srcset.c" "$STUB" "$LIB" \
+if [ -s "$HERE/harness_srcset.c" ]; then
+    $CC -o "$HOME/harness-out/srcset" "$HERE/harness_srcset.c" "$FS" "$STUB" "$LIB" \
         -lpthread -lm -static || { echo "LINK FAILED: srcset"; fail=1; }
     echo "--- srcset"
     qemu-aarch64-static "$HOME/harness-out/srcset" || fail=1
 fi
+# Interactive CSS states and the selector subset real pages rely on: `:active`
+# while a link is pressed, `:focus`/`:focus-within`, child/adjacent/general
+# sibling combinators, structural pseudo-classes and attribute selectors.
+if [ -f "$HERE/harness_state.c" ]; then
+    $CC -o "$HOME/harness-out/state" "$HERE/harness_state.c" "$FS" "$STUB" "$LIB" \
+        -lpthread -lm -static || { echo "LINK FAILED: state"; fail=1; }
+    echo "--- state"
+    qemu-aarch64-static "$HOME/harness-out/state" "$HERE/pages/interactive.html" || fail=1
+fi
+
+# Static memory budget of the browser: per-subsystem bytes measured from the
+# real struct sizes (kimi_test_mem), not estimated.
+if [ -f "$HERE/harness_memory.c" ]; then
+    $CC -o "$HOME/harness-out/memory" "$HERE/harness_memory.c" "$FS" "$STUB" "$LIB" \
+        -lpthread -lm -static || { echo "LINK FAILED: memory"; fail=1; }
+    echo "--- memory"
+    qemu-aarch64-static "$HOME/harness-out/memory" || fail=1
+fi
+
+# Modern CSS selectors and at-rules: @supports, :is()/:where()/:not() lists,
+# calc()/min()/max()/clamp() with var(), and inline onclick handlers. Pure
+# logic plus the engine: it brings its own syscall stubs and does not link the
+# filesystem bridge.
+if [ -f "$HERE/harness_css_extra.c" ]; then
+    $CC -o "$HOME/harness-out/css_extra" "$HERE/harness_css_extra.c" "$STUB" "$LIB" \
+        -lpthread -lm -static || { echo "LINK FAILED: css_extra"; fail=1; }
+    echo "--- css extra"
+    qemu-aarch64-static "$HOME/harness-out/css_extra" "$HERE" || fail=1
+fi
+
 echo "HARNESS_EXIT=$fail"
 exit $fail

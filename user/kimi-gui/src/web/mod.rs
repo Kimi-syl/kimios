@@ -906,6 +906,22 @@ pub struct Style {
     /// (`0` = the cursor's current track). Read by the grid layout pass; a
     /// start at or past the track count starts a new row.
     pub grid_col_start: u8,
+    /// `grid-area: <name>` on a grid item. The layout pass resolves it against
+    /// the container's `grid_areas`, which is how modern pages place their
+    /// header/sidebar/article (`grid-template-areas`).
+    pub grid_area: Str,
+    /// `grid-template-areas` on a grid container, kept as the raw declared
+    /// text (quoted rows). Empty means no named areas. The layout pass parses
+    /// it so the cascade stays a value copier.
+    pub grid_areas: Str,
+    /// `grid-row: <start> / <end>` line numbers: 0 = auto, >0 counts from the
+    /// start line, <0 from the end line (-1 = last line).
+    pub grid_row_line: i16,
+    pub grid_row_line_end: i16,
+    /// `grid-column: <start> / <end>` line numbers, same encoding. Kept apart
+    /// from `grid_col_start`, which is the `locator` skip cursor.
+    pub grid_col_line: i16,
+    pub grid_col_line_end: i16,
     /// `box-sizing`: 0 content-box, 1 border-box.
     pub box_sizing: u8,
     /// `clear`: 0 none, 1 left, 2 right, 3 both.
@@ -1009,6 +1025,12 @@ impl Style {
         grid_cols: Str::EMPTY,
         grid_col_span: 0,
         grid_col_start: 0,
+        grid_area: Str::EMPTY,
+        grid_areas: Str::EMPTY,
+        grid_row_line: 0,
+        grid_row_line_end: 0,
+        grid_col_line: 0,
+        grid_col_line_end: 0,
         box_sizing: 0,
         clear: 0,
         align_items: 0,
@@ -1235,6 +1257,18 @@ pub enum Prop {
     /// `2` monospace). A value is `Val::Kw(class)`; unknown families resolve
     /// to `0` after walking every comma-separated candidate.
     FontFamily,
+    /// `grid-template-areas`: raw quoted-rows text -> `Style.grid_areas`.
+    /// A value is `Val::Str(off)`.
+    GridAreas,
+    /// `grid-area: <name>` -> `Style.grid_area` (`Val::Str`).
+    GridArea,
+    /// `grid-row: <start> / <end>` line numbers -> `Style.grid_row_line(_end)`,
+    /// packed as `Val::Px(start * 256 + end_offset)` by the parser so the
+    /// cascade needs one slot; the layout pass unpacks it.
+    GridRowLines,
+    /// `grid-column: <start> / <end>` line numbers -> `Style.grid_col_line(_end)`,
+    /// same packing as `GridRowLines`.
+    GridColLines,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

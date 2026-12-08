@@ -59,6 +59,17 @@ pub struct RunResult {
 static mut SRC: [u8; MAX_SRC] = [0; MAX_SRC];
 static mut SRC_LEN: usize = 0;
 
+/// Total static bytes held by the interpreter (memory budget probe).
+pub fn static_bytes() -> u64 {
+    MAX_SRC as u64
+        + 8192 // result capture buffer
+        + value::static_bytes()
+        + lex::static_bytes()
+        + parse::static_bytes()
+        + eval::static_bytes()
+        + dom::static_bytes()
+}
+
 /// Copy a script body into the interpreter's private source buffer. Returns
 /// the number of bytes accepted (0 when empty).
 pub fn load_source(src: &[u8]) -> usize {
@@ -85,7 +96,7 @@ pub fn source() -> &'static [u8] {
 
 /// Reset the interpreter arenas. Called before every script so one page's
 /// objects cannot leak into the next.
-fn reset() {
+pub fn reset() {
     value::arena_reset();
     value::heap_reset();
     parse::ast_reset();
@@ -133,6 +144,48 @@ pub fn run(io: &mut dyn Io) -> RunResult {
 /// the first.
 pub fn run_keep(io: &mut dyn Io) -> RunResult {
     run_inner(io, false)
+}
+
+/// Compile an inline event handler body into a JS function value.
+///
+/// The body is wrapped as an anonymous function so statement-level handlers
+/// (`document.getElementById('x').textContent = 'y'`) behave like a listener.
+/// The interpreter arenas are kept, so the returned function stays valid for
+/// the life of the page.
+pub fn compile_handler(io: &mut dyn Io, body: &[u8]) -> Option<u16> {
+    let head: &[u8] = b"(function(){";
+    let tail: &[u8] = b"})";
+    let total = body.len() + head.len() + tail.len();
+    if body.is_empty() || total > MAX_SRC {
+        return None;
+    }
+    // SAFETY: `total <= MAX_SRC`; single-threaded interpreter.
+    unsafe {
+        let p = SRC.as_mut_ptr();
+        core::ptr::copy_nonoverlapping(head.as_ptr(), p, head.len());
+        core::ptr::copy_nonoverlapping(body.as_ptr(), p.add(head.len()), body.len());
+        core::ptr::copy_nonoverlapping(tail.as_ptr(), p.add(head.len() + body.len()), tail.len());
+        SRC_LEN = total;
+    }
+    let src = source();
+    let mut p = parse::Parser::new(src);
+    if p.err {
+        return None;
+    }
+    let mut program = [parse::NILX; 4096];
+    let n = p.program(&mut program);
+    if p.err || n == 0 {
+        return None;
+    }
+    let mut it = eval::Interp::new(io, deadline_now());
+    let (code, val) = it.run_program_value(&program[..n]);
+    if code != 0 {
+        return None;
+    }
+    match val {
+        Some(Value::Func(f)) if f < eval::NATIVE_BASE => Some(f),
+        _ => None,
+    }
 }
 
 fn run_inner(io: &mut dyn Io, fresh: bool) -> RunResult {

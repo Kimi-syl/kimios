@@ -54,6 +54,30 @@ use super::{
 };
 use core::sync::atomic::{AtomicI32, Ordering};
 
+/// Interactive state for `:active`: the node the pointer is currently pressing.
+/// Set by the engine (host harnesses use `kimi_test_tap`); `NIL` means no press.
+/// `:active` matches the node itself and every ancestor, as browsers do.
+pub static mut ACTIVE_NODE: u16 = NIL;
+/// Interactive state for `:focus`/`:focus-visible`/`:focus-within`.
+pub static mut FOCUS_NODE: u16 = NIL;
+
+/// True when `id` is `target` or one of its ancestors.
+fn is_self_or_ancestor(dom: &Dom, id: u16, target: u16) -> bool {
+    if target == NIL {
+        return false;
+    }
+    let mut cur = target;
+    let mut guard = 0u16;
+    while cur != NIL && guard < 4096 {
+        if cur == id {
+            return true;
+        }
+        cur = dom.node(cur).parent;
+        guard += 1;
+    }
+    false
+}
+
 /// Root font size (px) used to resolve `rem` lengths. `compute_ctx` set it
 /// from the computed `<html>` font size before any `rem` value is applied; the
 /// viewport-driven `media_px` keeps the initial 16 px because media queries
@@ -75,9 +99,9 @@ fn set_rem_base(px: i32) {
 /// `vertical-align` keywords were silently dropped in `Cascade::offer` before
 /// they could ever win, and no assertion caught it. `Prop::VAlignKw` sits last
 /// in the enum, so adding a variant after it must move this constant's anchor
-/// too — the `const _` check below fails the build if `ALL_PROPS` then names a
+/// too: the `const _` check below fails the build if `ALL_PROPS` then names a
 /// property with no cascade slot.
-const NPROPS: usize = Prop::FontFamily as usize + 1;
+const NPROPS: usize = Prop::GridColLines as usize + 1;
 
 /// Every property the cascade can carry must have a slot above.
 const _: () = assert!(ALL_PROPS.len() <= NPROPS);
@@ -524,6 +548,54 @@ fn neg_index(v: Val) -> Option<usize> {
         Val::Px(i) if i < 0 => Some((-i - 1) as usize),
         _ => None,
     }
+}
+
+/// One grid line number: `2`, `-1` (from the end) or `auto`/`span N` (no line).
+/// Clamped to +/-63 so a packed pair still fits in a signed 16-bit [`Val`].
+fn parse_grid_line(t: &[u8]) -> Option<i16> {
+    let t = trim_bytes(t);
+    if t.is_empty() || t.eq_ignore_ascii_case(b"auto") || starts_ci(t, b"span") {
+        return None;
+    }
+    let (neg, digits) = match t[0] {
+        b'-' => (true, &t[1..]),
+        b'+' => (false, &t[1..]),
+        _ => (false, t),
+    };
+    if digits.is_empty() || digits.len() > 3 {
+        return None;
+    }
+    let mut n: i32 = 0;
+    for &b in digits {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        n = n * 10 + (b - b'0') as i32;
+    }
+    if neg {
+        n = -n;
+    }
+    Some(n.clamp(-63, 63) as i16)
+}
+
+/// Pack a start/end line pair (each biased by 64) into one [`Val::Px`].
+fn pack_lines(start: i16, end: i16) -> Val {
+    let a = (start.clamp(-63, 63) + 64) as u16;
+    let b = (end.clamp(-63, 63) + 64) as u16;
+    Val::Px(((a << 8) | b) as i16)
+}
+
+/// Split a declaration value at its first `/`, returning both sides (the right
+/// side is empty when there is no slash).
+fn split_slash(t: &[u8]) -> (&[u8], &[u8]) {
+    let mut i = 0usize;
+    while i < t.len() {
+        if t[i] == b'/' {
+            return (&t[..i], &t[i + 1..]);
+        }
+        i += 1;
+    }
+    (t, &t[..0])
 }
 
 /// Range of a `linear-gradient(...)` / `radial-gradient(...)` /
@@ -1426,7 +1498,7 @@ pub fn default_style(tag: Tag, parent: Style) -> Style {
     let mut s = Style::EMPTY;
     s.display = tag.default_display();
     s.font_size = parent.font_size.max(1);
-    // `color_auto` — not the value — says whether a colour was ever chosen:
+    // `color_auto` - not the value - says whether a colour was ever chosen:
     // a declared `#000` is 0 just like the empty style, and comparing the
     // value would silently replace inherited black with the light default.
     s.color = if parent.color_auto {
@@ -1906,6 +1978,20 @@ static mut TRACE_SPEC: [u16; 32] = [0; 32];
 static mut TRACE_DISP: [u8; 32] = [0; 32];
 static mut TRACE_SELLEN: [u8; 32] = [0; 32];
 static mut TRACE_SEL: [[u8; 64]; 32] = [[0; 64]; 32];
+
+/// Static bytes held by the cascade/parse tables (memory budget probe).
+pub fn static_bytes() -> u64 {
+    (core::mem::size_of::<RawDecl>() * MAX_RAW_DECLS
+        + core::mem::size_of::<EnvEntry>() * MAX_ENV_ENTRIES
+        + core::mem::size_of::<u16>() * MAX_NODES
+        + core::mem::size_of::<u8>() * MAX_NODES
+        + core::mem::size_of::<ImgUrl>() * MAX_IMG_URLS
+        + core::mem::size_of::<Str>() * MAX_GRID_STRS
+        + GRID_TEXT_CAP
+        + core::mem::size_of::<LongSel>() * LONG_SEL_CAP
+        + core::mem::size_of::<Str>() * CHAIN_TOKEN_CAP
+        + 64 * 32) as u64
+}
 
 /// TEMP: select the element whose matching rules should be recorded.
 #[no_mangle]
@@ -2581,6 +2667,17 @@ pub extern "C" fn kimi_test_style_word(idx: u32, field: u32) -> i32 {
         16 => s.grid_col_span as i32,
         17 => s.grid_col_start as i32,
         18 => s.font_kind as i32,
+        // Flex fields, so host probes and web-layout can read what the
+        // cascade produced: grow/shrink are factors times 100, basis is px
+        // (positive), `-percent` (negative) or auto (0).
+        19 => s.flex_grow as i32,
+        20 => s.flex_shrink as i32,
+        21 => s.flex_basis as i32,
+        22 => s.flex as i32,
+        23 => s.flex_wrap as i32,
+        // Box width/height produced by `width:`/`height:` (0 = auto).
+        25 => s.width as i32,
+        26 => s.height as i32,
         _ => 0x7fff_ffff,
     }
 }
@@ -3128,7 +3225,7 @@ impl Cascade {
     }
 }
 
-const ALL_PROPS: [Prop; 74] = [
+const ALL_PROPS: [Prop; 78] = [
     Prop::Unknown,
     Prop::Color,
     Prop::BgColor,
@@ -3200,6 +3297,10 @@ const ALL_PROPS: [Prop; 74] = [
     Prop::GridCols,
     Prop::GridColSpan,
     Prop::GridColStart,
+    Prop::GridAreas,
+    Prop::GridArea,
+    Prop::GridRowLines,
+    Prop::GridColLines,
     Prop::BoxSizing,
     Prop::Clear,
     Prop::AlignItems,
@@ -3223,7 +3324,7 @@ const ALL_PROPS: [Prop; 74] = [
 
 // Order in which winning declarations are applied. Flex factors and generated
 // content apply last; `content` only ever fires for `::before`/`::after` rules.
-const APPLY_ORDER: [Prop; 70] = [
+const APPLY_ORDER: [Prop; 74] = [
     Prop::Display,
     // `flex-direction` and `justify-content` apply after `display` so a
     // `display: flex; flex-direction: column` pair ends with `flex = 2`.
@@ -3289,6 +3390,10 @@ const APPLY_ORDER: [Prop; 70] = [
     Prop::GridCols,
     Prop::GridColSpan,
     Prop::GridColStart,
+    Prop::GridAreas,
+    Prop::GridArea,
+    Prop::GridRowLines,
+    Prop::GridColLines,
     Prop::BoxSizing,
     Prop::Clear,
     Prop::AlignItems,
@@ -3842,6 +3947,58 @@ fn apply_val(dom: Option<&Dom>, s: &mut Style, prop: Prop, val: Val, base_fs: i1
             Val::Px(v) => s.grid_col_start = v.clamp(0, 255) as u8,
             _ => {}
         },
+        // `grid-template-areas`: the quoted rows as raw text (negative handle
+        // into `GRID_STRS`, exactly like `grid_cols`).
+        Prop::GridAreas => match val {
+            Val::None => s.grid_areas = Str::EMPTY,
+            Val::Px(_) => {
+                if let Some(idx) = neg_index(val) {
+                    if let Some(g) = grid_str_at(idx) {
+                        s.grid_areas = g;
+                    }
+                }
+            }
+            _ => {}
+        },
+        // `grid-area: <name>`; the layout pass resolves it against the
+        // container's area map.
+        Prop::GridArea => match val {
+            Val::None => s.grid_area = Str::EMPTY,
+            Val::Px(_) => {
+                if let Some(idx) = neg_index(val) {
+                    if let Some(g) = grid_str_at(idx) {
+                        s.grid_area = g;
+                    }
+                }
+            }
+            _ => {}
+        },
+        // Line placement, both components packed into one slot: each line is
+        // biased by 64 so `-1` (the last line) survives, then 8 bits each.
+        Prop::GridRowLines => match val {
+            Val::None => {
+                s.grid_row_line = 0;
+                s.grid_row_line_end = 0;
+            }
+            Val::Px(v) => {
+                let p = v as u16;
+                s.grid_row_line = (p >> 8) as i16 - 64;
+                s.grid_row_line_end = (p & 0xff) as i16 - 64;
+            }
+            _ => {}
+        },
+        Prop::GridColLines => match val {
+            Val::None => {
+                s.grid_col_line = 0;
+                s.grid_col_line_end = 0;
+            }
+            Val::Px(v) => {
+                let p = v as u16;
+                s.grid_col_line = (p >> 8) as i16 - 64;
+                s.grid_col_line_end = (p & 0xff) as i16 - 64;
+            }
+            _ => {}
+        },
         Prop::BoxSizing => {
             if let Val::Px(v) = val {
                 s.box_sizing = v.clamp(0, 1) as u8;
@@ -3875,7 +4032,14 @@ fn apply_val(dom: Option<&Dom>, s: &mut Style, prop: Prop, val: Val, base_fs: i1
         Prop::FlexBasis => match val {
             Val::Px(v) => s.flex_basis = v.clamp(0, 4096),
             Val::Em(v) => s.flex_basis = (fs as i32 * v as i32 / 100).clamp(0, 4096) as i16,
-            // Percentages and `auto` keep the item at its own content size.
+            // A percentage basis is stored as `-percent` so layout can resolve
+            // it against the container's content width (which only layout
+            // knows). Positive values stay px, 0 stays `auto`.
+            Val::Pct(p) => {
+                let pct = (p as i32).clamp(0, 4096);
+                s.flex_basis = if pct > 0 { -(pct as i16) } else { 0 };
+            }
+            // `auto`/`content` keep the item at its own content size.
             _ => s.flex_basis = 0,
         },
         // Literal generated text, or an empty box for `content: ""`. Layout and
@@ -4524,13 +4688,9 @@ fn prev_element_sibling(dom: &Dom, id: u16) -> u16 {
 /// Pseudo-classes that describe state this DOM cannot carry. They must never
 /// match: `a:visited { color: grey }` would otherwise grey out every link.
 fn is_never_pseudo(name: &[u8]) -> bool {
-    const NEVER: [&[u8]; 34] = [
+    const NEVER: [&[u8]; 30] = [
         b"visited",
         b"hover",
-        b"active",
-        b"focus",
-        b"focus-visible",
-        b"focus-within",
         b"target",
         b"disabled",
         b"invalid",
@@ -4623,6 +4783,20 @@ fn pseudo_sel_matches(dom: &Dom, id: u16, node: &Node, tok: &[u8]) -> bool {
     if name.eq_ignore_ascii_case(b"empty") {
         return node.first == NIL;
     }
+    if name.eq_ignore_ascii_case(b"active") {
+        // `:active` matches the pressed node and its ancestor chain (browsers
+        // mark the link around the tapped text too).
+        let active = unsafe { ACTIVE_NODE };
+        return active != NIL && is_self_or_ancestor(dom, id, active);
+    }
+    if name.eq_ignore_ascii_case(b"focus") || name.eq_ignore_ascii_case(b"focus-visible") {
+        let f = unsafe { FOCUS_NODE };
+        return f != NIL && f == id;
+    }
+    if name.eq_ignore_ascii_case(b"focus-within") {
+        let f = unsafe { FOCUS_NODE };
+        return f != NIL && is_self_or_ancestor(dom, id, f);
+    }
     if is_never_pseudo(name) {
         return false;
     }
@@ -4663,7 +4837,9 @@ fn not_sel_matches(dom: &Dom, id: u16, node: &Node, tok: &[u8]) -> bool {
     if arg.is_empty() {
         return false;
     }
-    !simple_sel_matches(dom, id, node, arg)
+    // A selector list is allowed inside `:not()` in CSS Selectors 4: the
+    // negation matches when no argument matches.
+    !list_sel_matches(dom, id, node, arg)
 }
 
 /// Extract the argument of `:not(...)` from its stored token.
@@ -5407,12 +5583,218 @@ fn parse_at_rule(
         return after;
     }
     if name.eq_ignore_ascii_case(b"supports") && depth < 4 {
-        // We cannot prove a feature missing, and dropping a whole block is
-        // worse than applying it: keep the body under the enclosing media.
-        parse_rule_list(src, base, k + 1, body_end, media, sheet, order, depth + 1);
+        // Feature queries decide whether a block applies at all -- MDN wraps
+        // its grid layout in `@supports (display: grid)`. Include the body only
+        // when the condition is one we can satisfy with the real parser.
+        if supports_eval(src, name_end, k) {
+            parse_rule_list(src, base, k + 1, body_end, media, sheet, order, depth + 1);
+        }
         return after;
     }
     after
+}
+
+// ---------------------------------------------------------------------------
+// @supports feature queries
+// ---------------------------------------------------------------------------
+
+/// Does `src[i..]` start with the whole word `w` (ASCII case-insensitive) and
+/// end at a non-identifier boundary before `e`?
+fn word_at(src: &[u8], i: usize, e: usize, w: &[u8]) -> bool {
+    let n = w.len();
+    if i + n > e {
+        return false;
+    }
+    if !src[i..i + n].eq_ignore_ascii_case(w) {
+        return false;
+    }
+    let before_ok = i == 0 || !is_ident_char(src[i - 1]);
+    let after_ok = i + n >= e || !is_ident_char(src[i + n]);
+    before_ok && after_ok
+}
+
+/// Case-insensitive substring search for ASCII needles.
+fn contains_fold(hay: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || needle.len() > hay.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i + needle.len() <= hay.len() {
+        if hay[i..i + needle.len()].eq_ignore_ascii_case(needle) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Index of the first `:` outside parentheses/brackets in `src[s..e]`.
+fn top_colon_idx(src: &[u8], s: usize, e: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    let mut i = s;
+    while i < e {
+        match src[i] {
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth = (depth - 1).max(0),
+            b':' if depth == 0 => return Some(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// One `@supports` feature test, e.g. `(display: grid)`.
+fn supports_feature(src: &[u8], name_s: usize, name_e: usize, val_s: usize, val_e: usize) -> bool {
+    let (a, b) = trim_range(src, name_s, name_e);
+    if b <= a {
+        return false;
+    }
+    let name = &src[a..b];
+    if prop_for_name(name) == Prop::Unknown {
+        return false;
+    }
+    let (va, vb) = trim_range(src, val_s, val_e);
+    if vb <= va {
+        // `(display)` tests the property alone.
+        return true;
+    }
+    let value = &src[va..vb];
+    // Values built on functions the engine does not implement must test false,
+    // otherwise we would apply blocks written for a richer renderer.
+    const UNSUPPORTED: [&[u8]; 14] = [
+        b"color-mix(",
+        b"light-dark(",
+        b"oklch(",
+        b"oklab(",
+        b"lch(",
+        b"lab(",
+        b"env(",
+        b"anchor(",
+        b"anchor-size(",
+        b"attr(",
+        b"image-set(",
+        b"cross-fade(",
+        b"paint(",
+        b"element(",
+    ];
+    let mut k = 0usize;
+    while k < UNSUPPORTED.len() {
+        if contains_fold(value, UNSUPPORTED[k]) {
+            return false;
+        }
+        k += 1;
+    }
+    // Accept the feature when the real declaration parser stores a value for it.
+    let mut probe = Cascade::new();
+    parse_declaration(name, value, 1, 0, false, NO_BASE, &mut probe);
+    probe.any()
+}
+
+/// A single operand of an `and`/`or` chain.
+fn supports_atom(src: &[u8], s0: usize, e0: usize) -> bool {
+    let (mut a, mut b) = trim_range(src, s0, e0);
+    if b <= a {
+        return false;
+    }
+    if word_at(src, a, b, b"not") {
+        let mut k = a + 3;
+        while k < b && is_space_byte(src[k]) {
+            k += 1;
+        }
+        return !supports_atom(src, k, b);
+    }
+    // Strip one pair of parentheses that wraps the whole operand.
+    if src[a] == b'(' {
+        let mut depth = 0i32;
+        let mut k = a;
+        let mut close = usize::MAX;
+        while k < b {
+            if src[k] == b'(' {
+                depth += 1;
+            } else if src[k] == b')' {
+                depth -= 1;
+                if depth == 0 {
+                    close = k;
+                    break;
+                }
+            }
+            k += 1;
+        }
+        if close != usize::MAX && close + 1 == b {
+            let (a2, b2) = trim_range(src, a + 1, close);
+            a = a2;
+            b = b2;
+            if b <= a {
+                return false;
+            }
+        }
+    }
+    if let Some(ci) = top_colon_idx(src, a, b) {
+        return supports_feature(src, a, ci, ci + 1, b);
+    }
+    // A bare property name, or a nested condition without its own parentheses.
+    let bare = &src[a..b];
+    if prop_for_name(bare) != Prop::Unknown {
+        return true;
+    }
+    supports_eval(src, a, b)
+}
+
+/// `and` binds tighter than `or`.
+fn supports_and_list(src: &[u8], s0: usize, e0: usize) -> bool {
+    let (s, e) = trim_range(src, s0, e0);
+    if e <= s {
+        return false;
+    }
+    let mut start = s;
+    let mut i = s;
+    let mut depth = 0i32;
+    while i < e {
+        match src[i] {
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth = (depth - 1).max(0),
+            _ => {}
+        }
+        if depth == 0 && word_at(src, i, e, b"and") {
+            if !supports_atom(src, start, i) {
+                return false;
+            }
+            start = i + 3;
+            i = start;
+            continue;
+        }
+        i += 1;
+    }
+    supports_atom(src, start, e)
+}
+
+/// Evaluate an `@supports` prelude.
+fn supports_eval(src: &[u8], s0: usize, e0: usize) -> bool {
+    let (s, e) = trim_range(src, s0, e0);
+    if e <= s {
+        return false;
+    }
+    let mut start = s;
+    let mut i = s;
+    let mut depth = 0i32;
+    while i < e {
+        match src[i] {
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth = (depth - 1).max(0),
+            _ => {}
+        }
+        if depth == 0 && word_at(src, i, e, b"or") {
+            if supports_and_list(src, start, i) {
+                return true;
+            }
+            start = i + 2;
+            i = start;
+            continue;
+        }
+        i += 1;
+    }
+    supports_and_list(src, start, e)
 }
 
 fn emit_rules(
@@ -6315,8 +6697,17 @@ fn copy_prop(dst: &mut Style, p: Prop, src: &Style) {
         Prop::GridCols => dst.grid_cols = src.grid_cols,
         Prop::GridColSpan => dst.grid_col_span = src.grid_col_span,
         Prop::GridColStart => dst.grid_col_start = src.grid_col_start,
-        Prop::GridColSpan => dst.grid_col_span = src.grid_col_span,
-        Prop::GridColStart => dst.grid_col_start = src.grid_col_start,
+        // Named placement and line numbers travel with the computed style.
+        Prop::GridAreas => dst.grid_areas = src.grid_areas,
+        Prop::GridArea => dst.grid_area = src.grid_area,
+        Prop::GridRowLines => {
+            dst.grid_row_line = src.grid_row_line;
+            dst.grid_row_line_end = src.grid_row_line_end;
+        }
+        Prop::GridColLines => {
+            dst.grid_col_line = src.grid_col_line;
+            dst.grid_col_line_end = src.grid_col_line_end;
+        }
         Prop::BoxSizing => dst.box_sizing = src.box_sizing,
         Prop::Clear => dst.clear = src.clear,
         Prop::AlignItems => dst.align_items = src.align_items,
@@ -6666,6 +7057,39 @@ fn parse_declaration(
     }
     if name.eq_ignore_ascii_case(b"font") {
         parse_font_shorthand(value, spec, order, c);
+        return;
+    }
+    // `flex` shorthand: `<grow> [<shrink>] [<basis>]` plus the keywords. There
+    // is no `Prop::Flex` slot (the longhands carry the values), so it expands
+    // here into `FlexGrow`/`FlexShrink`/`FlexBasis` declarations that share
+    // this rule's specificity and order. `flex: 1` used to be dropped whole
+    // because `prop_for_name` had no `flex` arm.
+    if name.eq_ignore_ascii_case(b"flex") {
+        parse_flex_shorthand(value, spec, order, c);
+        return;
+    }
+    // `flex-flow` combines `flex-direction` and `flex-wrap`, in either order.
+    if name.eq_ignore_ascii_case(b"flex-flow") {
+        let t = trim_bytes(value);
+        let mut pos = 0usize;
+        while let Some((s, e, next)) = next_token(t, pos) {
+            pos = next;
+            let tok = trim_bytes(&t[s..e]);
+            if tok.is_empty() {
+                continue;
+            }
+            if tok.eq_ignore_ascii_case(b"column") || tok.eq_ignore_ascii_case(b"column-reverse") {
+                c.offer(Prop::FlexDir, Val::Kw(KW_COLUMN), spec, order);
+            } else if tok.eq_ignore_ascii_case(b"row") || tok.eq_ignore_ascii_case(b"row-reverse") {
+                c.offer(Prop::FlexDir, Val::Kw(KW_ROW), spec, order);
+            } else if tok.eq_ignore_ascii_case(b"wrap-reverse") {
+                c.offer(Prop::FlexWrap, Val::Px(2), spec, order);
+            } else if tok.eq_ignore_ascii_case(b"wrap") {
+                c.offer(Prop::FlexWrap, Val::Px(1), spec, order);
+            } else if tok.eq_ignore_ascii_case(b"nowrap") {
+                c.offer(Prop::FlexWrap, Val::Px(0), spec, order);
+            }
+        }
         return;
     }
     // Axis-only background positions (`background-position-x: center` is
@@ -7157,6 +7581,83 @@ fn parse_declaration(
                 }
                 c.offer(Prop::GridColStart, Val::Px(start), spec, order);
                 c.offer(Prop::GridColSpan, Val::Px(span), spec, order);
+                // Line numbers are a second, independent reading of the same
+                // declaration: `1 / -1` means "the full row", which the span
+                // form cannot express ("span -1" is not a span). Both are
+                // offered and the layout pass prefers line numbers when set.
+                let ls = parse_grid_line(left).unwrap_or(0);
+                let le = parse_grid_line(right).unwrap_or(0);
+                if ls != 0 || le != 0 {
+                    c.offer(Prop::GridColLines, pack_lines(ls, le), spec, order);
+                }
+            }
+        }
+        // `grid-column: <start> / <end>` as plain line numbers.
+        Prop::GridColLines => {
+            let t = trim_bytes(value);
+            let (left, right) = split_slash(t);
+            c.offer(
+                Prop::GridColLines,
+                pack_lines(
+                    parse_grid_line(trim_bytes(left)).unwrap_or(0),
+                    parse_grid_line(trim_bytes(right)).unwrap_or(0),
+                ),
+                spec,
+                order,
+            );
+        }
+        // `grid-row: <start> / <end>` as plain line numbers. Row spans are
+        // rare next to column spans, so they are only ever lines here.
+        Prop::GridRowLines => {
+            let t = trim_bytes(value);
+            let (left, right) = split_slash(t);
+            c.offer(
+                Prop::GridRowLines,
+                pack_lines(
+                    parse_grid_line(trim_bytes(left)).unwrap_or(0),
+                    parse_grid_line(trim_bytes(right)).unwrap_or(0),
+                ),
+                spec,
+                order,
+            );
+        }
+        // `grid-template-areas: "head head" "side main"`: raw quoted rows,
+        // carried like `grid_cols` so the layout pass parses them.
+        Prop::GridAreas => {
+            if let Some(v) = raw_text_val(value, base, 0, value.len()) {
+                c.offer(Prop::GridAreas, neg_handle(v), spec, order);
+            }
+        }
+        // `grid-area: <name>` (the common modern form) or the four-line
+        // shorthand `grid-area: <row-start> / <col-start> / <row-end> / <col-end>`.
+        Prop::GridArea => {
+            let t = trim_bytes(value);
+            let mut parts = [&t[..0]; 4];
+            let mut n = 0usize;
+            let mut at = 0usize;
+            while n < 4 && at <= t.len() {
+                let mut end = at;
+                while end < t.len() && t[end] != b'/' {
+                    end += 1;
+                }
+                parts[n] = trim_bytes(&t[at..end]);
+                n += 1;
+                at = end + 1;
+            }
+            if n >= 4 && !parts[0].is_empty() {
+                if let (Some(rs), Some(cs), Some(re_), Some(ce)) = (
+                    parse_grid_line(parts[0]),
+                    parse_grid_line(parts[1]),
+                    parse_grid_line(parts[2]),
+                    parse_grid_line(parts[3]),
+                ) {
+                    c.offer(Prop::GridRowLines, pack_lines(rs, re_), spec, order);
+                    c.offer(Prop::GridColLines, pack_lines(cs, ce), spec, order);
+                } else if let Some(v) = raw_text_val(value, base, 0, value.len()) {
+                    c.offer(Prop::GridArea, neg_handle(v), spec, order);
+                }
+            } else if let Some(v) = raw_text_val(value, base, 0, value.len()) {
+                c.offer(Prop::GridArea, neg_handle(v), spec, order);
             }
         }
         Prop::GridColStart => {
@@ -7463,6 +7964,88 @@ fn parse_flex(prop: Prop, value: &[u8], spec: u16, order: u16, c: &mut Cascade) 
         }
         pos = next;
     }
+}
+
+/// Expand the `flex` shorthand (`<grow> [<shrink>] [<basis>]`, plus the
+/// `none`/`auto`/`initial` keywords) into the three longhand declarations.
+///
+/// Factors are offered times 100 to match `Style::flex_grow` /
+/// `Style::flex_shrink`. The basis keeps the same encoding as the
+/// `flex-basis` longhand: `0` means `auto`, a positive number is a px length,
+/// and a negative number is `-percent` of the container's content width
+/// (layout resolves that, because only layout knows the container width).
+fn parse_flex_shorthand(value: &[u8], spec: u16, order: u16, c: &mut Cascade) {
+    let t = trim_bytes(value);
+    if t.is_empty() {
+        return;
+    }
+    if t.eq_ignore_ascii_case(b"none") {
+        // 0 0 auto
+        c.offer(Prop::FlexGrow, Val::Px(0), spec, order);
+        c.offer(Prop::FlexShrink, Val::Px(0), spec, order);
+        c.offer(Prop::FlexBasis, Val::Px(0), spec, order);
+        return;
+    }
+    if t.eq_ignore_ascii_case(b"auto") {
+        // 1 1 auto
+        c.offer(Prop::FlexGrow, Val::Px(100), spec, order);
+        c.offer(Prop::FlexShrink, Val::Px(100), spec, order);
+        c.offer(Prop::FlexBasis, Val::Px(0), spec, order);
+        return;
+    }
+    if t.eq_ignore_ascii_case(b"initial") {
+        // 0 1 auto
+        c.offer(Prop::FlexGrow, Val::Px(0), spec, order);
+        c.offer(Prop::FlexShrink, Val::Px(100), spec, order);
+        c.offer(Prop::FlexBasis, Val::Px(0), spec, order);
+        return;
+    }
+    // Components: up to two unitless numbers (grow, then shrink) and one
+    // length or percentage (basis), in that order. An omitted component keeps
+    // its initial value, so `flex: 1` means `1 1 0%`.
+    let mut grow: Option<i16> = None;
+    let mut shrink: Option<i16> = None;
+    let mut basis: Option<Val> = None;
+    let mut pos = 0usize;
+    while let Some((s, e, next)) = next_token(t, pos) {
+        pos = next;
+        let tok = trim_bytes(&t[s..e]);
+        if tok.is_empty() {
+            continue;
+        }
+        let mut unit = false;
+        for &b in tok {
+            if b == b'%' || b.is_ascii_alphabetic() {
+                unit = true;
+            }
+        }
+        if !unit {
+            if let Some((h, used)) = parse_num(tok) {
+                if used == tok.len() {
+                    let v = clamp_range(h, 0, 25_500);
+                    if grow.is_none() {
+                        grow = Some(v);
+                    } else if shrink.is_none() {
+                        shrink = Some(v);
+                    }
+                    continue;
+                }
+            }
+        }
+        if basis.is_none() {
+            if let Some(v) = parse_len(tok) {
+                basis = Some(v);
+            }
+        }
+    }
+    c.offer(Prop::FlexGrow, Val::Px(grow.unwrap_or(100)), spec, order);
+    c.offer(
+        Prop::FlexShrink,
+        Val::Px(shrink.unwrap_or(100)),
+        spec,
+        order,
+    );
+    c.offer(Prop::FlexBasis, basis.unwrap_or(Val::Px(0)), spec, order);
 }
 
 /// Offer a `url(...)` image value: intern its arena span in the image table and
@@ -8300,6 +8883,19 @@ fn prop_for_name(name: &[u8]) -> Prop {
         Prop::GridColSpan
     } else if name.eq_ignore_ascii_case(b"grid-column-start") {
         Prop::GridColStart
+    } else if name.eq_ignore_ascii_case(b"grid-column-end") {
+        Prop::GridColLines
+    } else if name.eq_ignore_ascii_case(b"grid-row")
+        || name.eq_ignore_ascii_case(b"grid-row-end")
+    {
+        // grid-row: <line> / <line>; row placement is lines only here.
+        Prop::GridRowLines
+    } else if name.eq_ignore_ascii_case(b"grid-template-areas") {
+        // Named areas: raw quoted rows, parsed by the layout pass.
+        Prop::GridAreas
+    } else if name.eq_ignore_ascii_case(b"grid-area") {
+        // Either an area name or the four-line shorthand.
+        Prop::GridArea
     } else if name.eq_ignore_ascii_case(b"box-sizing") {
         Prop::BoxSizing
     } else if name.eq_ignore_ascii_case(b"clear") {
@@ -8674,6 +9270,226 @@ fn round_pct(h: i32) -> i32 {
 /// relative (`Val::Em`) and are resolved against the element's font size during
 /// the cascade; `vw`/`vh` stay relative against the viewport. `auto`/`inherit`
 /// are `Val::None`.
+/// Unit tag used by the CSS math evaluator: 0 unitless/px, 1 px, 2 em,
+/// 3 rem, 4 %, 5 vw, 6 vh, 7 vmin, 8 vmax.
+fn math_unit_code(u: &[u8]) -> Option<u8> {
+    if u.is_empty() || u.eq_ignore_ascii_case(b"px") {
+        Some(1)
+    } else if u.eq_ignore_ascii_case(b"em") {
+        Some(2)
+    } else if u.eq_ignore_ascii_case(b"rem") {
+        Some(3)
+    } else if u == b"%" {
+        Some(4)
+    } else if u.eq_ignore_ascii_case(b"vw") {
+        Some(5)
+    } else if u.eq_ignore_ascii_case(b"vh") {
+        Some(6)
+    } else if u.eq_ignore_ascii_case(b"vmin") {
+        Some(7)
+    } else if u.eq_ignore_ascii_case(b"vmax") {
+        Some(8)
+    } else {
+        None
+    }
+}
+
+/// `a + b` for two (hundredths, unit) terms; mixed units are unsupported.
+fn math_add(a: (i32, u8), b: (i32, u8), sub: bool) -> Option<(i32, u8)> {
+    let b0 = if sub { -b.0 } else { b.0 };
+    if a.1 == b.1 {
+        Some((a.0.saturating_add(b0), a.1))
+    } else if b.0 == 0 {
+        Some((a.0, a.1))
+    } else if a.0 == 0 {
+        Some((b0, b.1))
+    } else {
+        None
+    }
+}
+
+/// `a * b` / `a / b`: one side must be a unitless number.
+fn math_mul(a: (i32, u8), b: (i32, u8), div: bool) -> Option<(i32, u8)> {
+    if div {
+        if b.0 == 0 {
+            return None;
+        }
+        let unit = if a.1 == 0 { b.1 } else { a.1 };
+        Some((a.0.saturating_mul(100) / b.0, unit))
+    } else if b.1 == 0 && a.1 != 0 {
+        Some((a.0.saturating_mul(b.0) / 100, a.1))
+    } else if a.1 == 0 && b.1 != 0 {
+        Some((a.0.saturating_mul(b.0) / 100, b.1))
+    } else if a.1 == b.1 {
+        Some((a.0.saturating_mul(b.0) / 100, a.1))
+    } else {
+        None
+    }
+}
+
+fn skip_math_ws(src: &[u8], i: &mut usize, e: usize) {
+    while *i < e && is_space_byte(src[*i]) {
+        *i += 1;
+    }
+}
+
+/// A single primary: `(expr)`, a nested math function, or a number+unit.
+fn math_primary(src: &[u8], i: &mut usize, e: usize) -> Option<(i32, u8)> {
+    skip_math_ws(src, i, e);
+    if *i >= e {
+        return None;
+    }
+    if src[*i] == b'(' {
+        *i += 1;
+        let r = math_sum(src, i, e)?;
+        skip_math_ws(src, i, e);
+        if *i < e && src[*i] == b')' {
+            *i += 1;
+            return Some(r);
+        }
+        return None;
+    }
+    if is_alpha_byte(src[*i]) {
+        return math_func(src, i, e);
+    }
+    let (h, used) = parse_num(&src[*i..e])?;
+    *i += used;
+    let us = *i;
+    while *i < e && (is_alpha_byte(src[*i]) || src[*i] == b'%') {
+        *i += 1;
+    }
+    let unit = &src[us..*i];
+    Some((h, math_unit_code(unit)?))
+}
+
+fn math_prod(src: &[u8], i: &mut usize, e: usize) -> Option<(i32, u8)> {
+    let mut acc = math_primary(src, i, e)?;
+    loop {
+        skip_math_ws(src, i, e);
+        if *i >= e {
+            break;
+        }
+        let m = src[*i];
+        if m != b'*' && m != b'/' {
+            break;
+        }
+        *i += 1;
+        let rhs = math_primary(src, i, e)?;
+        acc = math_mul(acc, rhs, m == b'/')?;
+    }
+    Some(acc)
+}
+
+fn math_sum(src: &[u8], i: &mut usize, e: usize) -> Option<(i32, u8)> {
+    let mut acc = math_prod(src, i, e)?;
+    loop {
+        skip_math_ws(src, i, e);
+        if *i >= e {
+            break;
+        }
+        let m = src[*i];
+        if m != b'+' && m != b'-' {
+            break;
+        }
+        *i += 1;
+        let rhs = math_prod(src, i, e)?;
+        acc = math_add(acc, rhs, m == b'-')?;
+    }
+    Some(acc)
+}
+
+/// Parse one `calc()`/`min()`/`max()`/`clamp()` call starting at `*i`.
+fn math_func(src: &[u8], i: &mut usize, e: usize) -> Option<(i32, u8)> {
+    let name_start = *i;
+    while *i < e && (is_alpha_byte(src[*i]) || src[*i] == b'-') {
+        *i += 1;
+    }
+    let name = &src[name_start..*i];
+    skip_math_ws(src, i, e);
+    if *i >= e || src[*i] != b'(' {
+        return None;
+    }
+    *i += 1;
+    let r = if name.eq_ignore_ascii_case(b"calc") {
+        math_sum(src, i, e)?
+    } else if name.eq_ignore_ascii_case(b"min") || name.eq_ignore_ascii_case(b"max") {
+        let pick_min = name.eq_ignore_ascii_case(b"min");
+        let mut best = math_sum(src, i, e)?;
+        loop {
+            skip_math_ws(src, i, e);
+            if *i >= e || src[*i] != b',' {
+                break;
+            }
+            *i += 1;
+            let t = math_sum(src, i, e)?;
+            if t.1 != best.1 {
+                return None;
+            }
+            if (pick_min && t.0 < best.0) || (!pick_min && t.0 > best.0) {
+                best = t;
+            }
+        }
+        best
+    } else if name.eq_ignore_ascii_case(b"clamp") {
+        // clamp(min, value, max) == max(min, min(value, max))
+        let lo = math_sum(src, i, e)?;
+        skip_math_ws(src, i, e);
+        if *i >= e || src[*i] != b',' {
+            return None;
+        }
+        *i += 1;
+        let val = math_sum(src, i, e)?;
+        skip_math_ws(src, i, e);
+        if *i >= e || src[*i] != b',' {
+            return None;
+        }
+        *i += 1;
+        let hi = math_sum(src, i, e)?;
+        if lo.1 != val.1 || hi.1 != val.1 {
+            return None;
+        }
+        let clamped = if val.0 < lo.0 { lo.0 } else if val.0 > hi.0 { hi.0 } else { val.0 };
+        (clamped, val.1)
+    } else {
+        return None;
+    };
+    skip_math_ws(src, i, e);
+    if *i < e && src[*i] == b')' {
+        *i += 1;
+        Some(r)
+    } else {
+        None
+    }
+}
+
+/// Parse a whole-value CSS math function into a `Val`.
+fn parse_math_len(t: &[u8]) -> Option<Val> {
+    if t.is_empty() || !is_alpha_byte(t[0]) {
+        return None;
+    }
+    let mut i = 0usize;
+    let (h, code) = math_func(t, &mut i, t.len())?;
+    if i != t.len() {
+        return None;
+    }
+    match code {
+        1 => Some(Val::Px(clamp_len(round_h(h)))),
+        2 => Some(Val::Em(clamp_em(h))),
+        3 => Some(Val::Rem(clamp_em(h))),
+        4 => Some(Val::Pct(clamp_pct(round_pct(h)))),
+        5 => Some(Val::Vw(clamp_em(h))),
+        6 => Some(Val::Vh(clamp_em(h))),
+        7 => Some(Val::Vmin(clamp_em(h))),
+        8 => Some(Val::Vmax(clamp_em(h))),
+        _ => None,
+    }
+}
+
+/// True for ASCII letters (helper shared by the math evaluator).
+fn is_alpha_byte(b: u8) -> bool {
+    b.is_ascii_alphabetic()
+}
+
 fn parse_len(v: &[u8]) -> Option<Val> {
     let t = trim_bytes(v);
     if t.is_empty() {
@@ -8685,6 +9501,12 @@ fn parse_len(v: &[u8]) -> Option<Val> {
         || t.eq_ignore_ascii_case(b"unset")
     {
         return Some(Val::None);
+    }
+    // CSS math functions first: `calc()`, `min()`, `max()` and `clamp()` can
+    // wrap a whole length value. `var()` has already been substituted by
+    // `expand_vars`, so the arguments are plain terms by the time we get here.
+    if let Some(v) = parse_math_len(t) {
+        return Some(v);
     }
     let (h, used) = parse_num(t)?;
     let unit = trim_bytes(&t[used..]);
@@ -8943,6 +9765,18 @@ fn parse_selector(src: &[u8], base: u32, s0: usize, e0: usize) -> Option<Selecto
             continue;
         }
         if c == b']' {
+            depth = (depth - 1).max(0);
+            i += 1;
+            continue;
+        }
+        // Functional pseudo-classes (`:is(a, b)`, `:not(...)`) may hold spaces
+        // and commas; their parentheses must not split the compound.
+        if c == b'(' {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if c == b')' {
             depth = (depth - 1).max(0);
             i += 1;
             continue;
@@ -9345,13 +10179,28 @@ fn parse_compound(src: &[u8], base: u32, s: usize, e: usize) -> Option<Compound>
                     || pname.eq_ignore_ascii_case(b"matches")
                 {
                     let arg_end = if i > arg0 { i - 1 } else { arg0 };
+                    let mut has_comma = false;
+                    let mut has_space = false;
                     let mut k = arg0;
                     while k < arg_end && k < e {
                         let b = src[k];
-                        if b == b' ' || b == b'>' || b == b'+' || b == b'~' || b == b',' {
+                        if b == b'>' || b == b'+' || b == b'~' {
+                            // Combinators inside the argument are not modelled.
                             return None;
                         }
+                        if b == b',' {
+                            has_comma = true;
+                        }
+                        if is_space_byte(b) {
+                            has_space = true;
+                        }
                         k += 1;
+                    }
+                    // A space without a comma is a descendant combinator, which
+                    // the simple matcher cannot represent; drop the rule rather
+                    // than match the wrong elements.
+                    if has_space && !has_comma {
+                        return None;
                     }
                 }
             }
@@ -9406,6 +10255,40 @@ fn parse_compound(src: &[u8], base: u32, s: usize, e: usize) -> Option<Compound>
     Some(c)
 }
 
+/// Specificity of the highest-specificity selector argument (used by
+/// `:not(...)`, `:is(...)` and `:has(...)`, which adopt their strongest arm).
+fn max_arg_spec(src: &[u8], s: usize, e: usize) -> (u32, u32, u32) {
+    let mut best = (0u32, 0u32, 0u32);
+    let mut best_score = 0u32;
+    let mut start = s;
+    let mut depth = 0i32;
+    let mut i = s;
+    while i <= e {
+        let at_end = i == e;
+        if !at_end {
+            match src[i] {
+                b'(' | b'[' => depth += 1,
+                b')' | b']' => depth = (depth - 1).max(0),
+                _ => {}
+            }
+        }
+        if at_end || (depth == 0 && src[i] == b',') {
+            let (a, b) = trim_range(src, start, i);
+            if b > a {
+                let (ii, cc, tt) = count_compound(src, a, b);
+                let score = ii.saturating_mul(100).saturating_add(cc.saturating_mul(10)).saturating_add(tt);
+                if score > best_score {
+                    best_score = score;
+                    best = (ii, cc, tt);
+                }
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    best
+}
+
 fn count_compound(src: &[u8], s: usize, e: usize) -> (u32, u32, u32) {
     let mut ids = 0u32;
     let mut cls = 0u32;
@@ -9426,9 +10309,9 @@ fn count_compound(src: &[u8], s: usize, e: usize) -> (u32, u32, u32) {
                 i += 1;
             }
         } else if c == b':' {
-            // Pseudo-classes carry no specificity in this engine's subset, but
-            // `:not(...)` adds the specificity of its simple-selector argument.
-            // Its argument must not be read as ordinary tags/classes here.
+            // `:not()`, `:is()` and `:has()` take the specificity of their
+            // highest-specificity argument; `:where()` contributes zero; every
+            // other pseudo-class is a class-level selector here.
             i += 1;
             if i < e && src[i] == b':' {
                 i += 1;
@@ -9437,7 +10320,10 @@ fn count_compound(src: &[u8], s: usize, e: usize) -> (u32, u32, u32) {
             while i < e && is_ident_char(src[i]) {
                 i += 1;
             }
-            let is_not = src[name_start..i].eq_ignore_ascii_case(b"not");
+            let name = &src[name_start..i];
+            let takes_args = name.eq_ignore_ascii_case(b"not")
+                || name.eq_ignore_ascii_case(b"is")
+                || name.eq_ignore_ascii_case(b"has");
             if i < e && src[i] == b'(' {
                 let a0 = i + 1;
                 let mut depth = 0i32;
@@ -9454,13 +10340,19 @@ fn count_compound(src: &[u8], s: usize, e: usize) -> (u32, u32, u32) {
                     }
                     i += 1;
                 }
-                if is_not {
+                if takes_args {
                     let a1 = if i > a0 { i - 1 } else { a0 };
-                    let (i2, c2, t2) = count_compound(src, a0, a1);
+                    let (i2, c2, t2) = max_arg_spec(src, a0, a1);
                     ids += i2;
                     cls += c2;
                     tags += t2;
+                } else if !name.eq_ignore_ascii_case(b"where") {
+                    // `:nth-child()`, `:lang()` and friends are class-level;
+                    // `:where()` always contributes zero specificity.
+                    cls += 1;
                 }
+            } else {
+                cls += 1;
             }
         } else if c == b'[' {
             cls += 1;

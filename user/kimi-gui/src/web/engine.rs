@@ -79,6 +79,8 @@ pub struct Engine {
     pub dbg_fail_len: usize,
     /// Form control that owns the keyboard, `NIL` when nothing is focused.
     pub focus: u16,
+    /// Node currently pressed by the pointer (`:active`), `NIL` when up.
+    pub active: u16,
     /// Byte offset of the caret inside the focused control's value.
     pub caret: u16,
     /// Node of the `<select>` whose menu is open, `NIL` when closed.
@@ -227,6 +229,7 @@ impl Engine {
         dbg_fail: [0; 192],
         dbg_fail_len: 0,
         focus: NIL,
+        active: NIL,
         caret: 0,
         select: NIL,
         sel_opts: [NIL; MAX_SEL_OPTS],
@@ -255,6 +258,8 @@ impl Engine {
         self.close_select();
         // Stopgap for the missing `Node.placeholder`: pair the raw markup's
         // `placeholder` attributes with the parsed controls in document order.
+        self.active = NIL;
+        self.publish_state();
         self.capture_placeholders(bytes);
         self.capture_option_labels();
         // Splice `@import` rules into the <style> text before the cascade reads
@@ -365,6 +370,38 @@ impl Engine {
             parent: body,
         };
         js::fire_dom_content_loaded(&mut io);
+        // Inline `onclick="..."` attributes were kept verbatim by the parser;
+        // compile them into listeners now that the tree and the scripts are
+        // done, so handlers may call functions the page defined.
+        if fresh {
+            // No script ran: clear arenas left over from the previous page.
+            js::reset();
+        }
+        let nh = html::handlers().len();
+        let mut h = 0usize;
+        while h < nh {
+            let hd = html::handlers()[h];
+            h += 1;
+            if hd.node == NIL || (hd.node as usize) >= self.dom.count {
+                continue;
+            }
+            let src = self.dom.text.bytes(hd.src);
+            if src.is_empty() {
+                continue;
+            }
+            // Copy out of the arena: the interpreter needs `&mut Dom` while
+            // compiling, and handler bodies are small.
+            let mut hbuf = [0u8; 1024];
+            let hn = src.len().min(hbuf.len());
+            hbuf[..hn].copy_from_slice(&src[..hn]);
+            let mut hio = JsIo {
+                dom: &mut self.dom,
+                parent: body,
+            };
+            if let Some(f) = js::compile_handler(&mut hio, &hbuf[..hn]) {
+                js::dom::add_listener(hd.node, js::dom::KIND_CLICK, f);
+            }
+        }
     }
 
     /// Run the `click` listeners registered on `node` (bubbling through its
@@ -777,6 +814,7 @@ fn sheet_log_num(line: &mut [u8; 64], at: &mut usize, mut v: u64) {
     /// Re-run the cascade and layout after new rules arrived.
     fn recompute(&mut self) {
         self.styles = crate::web::Styles::EMPTY;
+        self.publish_state();
         css::compute_window(
             &self.dom,
             &self.sheet,
@@ -951,6 +989,59 @@ fn sheet_log_num(line: &mut [u8; 64], at: &mut usize, mut v: u64) {
         core::str::from_utf8(&self.title[..self.title_len]).unwrap_or("")
     }
 
+    /// Publish the interactive state (`:active`, `:focus`) to the cascade. The
+    /// probes are read by `pseudo_sel_matches`, so this must run before every
+    /// `css::compute_window` call.
+    fn publish_state(&self) {
+        // SAFETY: the cascade probes are plain single-threaded statics.
+        unsafe {
+            css::ACTIVE_NODE = self.active;
+            css::FOCUS_NODE = self.focus;
+        }
+    }
+
+    /// Pointer went down on `node`: `:active` applies to it (and its ancestor
+    /// chain, so a link around the tapped text gets the rule) until
+    /// [`Engine::clear_active`]. Recomputes the cascade so the painter sees the
+    /// pressed style on the very next frame.
+    pub fn set_active(&mut self, node: u16) {
+        self.active = if (node as usize) < self.dom.count {
+            node
+        } else {
+            NIL
+        };
+        self.publish_state();
+        if self.vp.width > 0 && self.vp.height > 0 {
+            self.relayout(self.vp.width, self.vp.height);
+        }
+    }
+
+    /// Pointer up / tap cancelled: drop `:active` and recompute.
+    pub fn clear_active(&mut self) {
+        if self.active == NIL {
+            return;
+        }
+        self.active = NIL;
+        self.publish_state();
+        if self.vp.width > 0 && self.vp.height > 0 {
+            self.relayout(self.vp.width, self.vp.height);
+        }
+    }
+
+    /// Move keyboard focus to `node` (`NIL` clears it) and recompute, so
+    /// `:focus`/`:focus-within` restyle the page immediately.
+    pub fn set_focus(&mut self, node: u16) {
+        self.focus = if (node as usize) < self.dom.count {
+            node
+        } else {
+            NIL
+        };
+        self.publish_state();
+        if self.vp.width > 0 && self.vp.height > 0 {
+            self.relayout(self.vp.width, self.vp.height);
+        }
+    }
+
     /// Re-run layout after a viewport change (rotation, window resize).
     pub fn relayout(&mut self, width: i32, height: i32) {
         if width <= 0 || height <= 0 {
@@ -964,6 +1055,7 @@ fn sheet_log_num(line: &mut [u8; 64], at: &mut usize, mut v: u64) {
         self.zoom = plan_zoom(self.vp_kind, self.layout_w, width, self.zoom_override, self.vp_scale);
         let lw = self.layout_w as i32;
         let lh = self.layout_h();
+        self.publish_state();
         css::compute_window(&self.dom, &self.sheet, &mut self.styles, lw, lh);
         layout::build(&self.dom, &self.styles, &self.images, lw, lh, &mut self.frags);
         // A rebuild drops every decorative key the fragments carried, so put
@@ -3623,6 +3715,142 @@ pub extern "C" fn kimi_test_frag_boxes(out: *mut u64, cap: usize) -> u64 {
         n += 1;
     }
     n as u64
+}
+
+/// Memory budget probe: fixed static bytes per browser subsystem.
+///
+/// Writes `(label, bytes)` pairs into `out` and returns the number of words
+/// written. The order is fixed and documented by `tools/host/harness_memory.c`:
+/// 0 whole `Engine`, 1 DOM node array, 2 text arena, 3 computed-style array,
+/// 4 stylesheet rules, 5 fragment list, 6 image store, 7 CSS parse tables,
+/// 8 JS arenas, 9 page source buffer, 10 total, 11 node count,
+/// 12 rule capacity, 13 fragment capacity.
+#[no_mangle]
+pub extern "C" fn kimi_test_mem(out: *mut u64, cap: usize) -> u64 {
+    if out.is_null() || cap < 14 {
+        return 0;
+    }
+    let engine = core::mem::size_of::<crate::web::engine::Engine>() as u64;
+    let nodes = (core::mem::size_of::<crate::web::Node>() as u64) * super::MAX_NODES as u64;
+    let text = super::TEXT_CAP as u64;
+    let styles = (core::mem::size_of::<crate::web::Style>() as u64) * super::MAX_NODES as u64;
+    let rules = core::mem::size_of::<crate::web::Sheet>() as u64;
+    let frags = core::mem::size_of::<crate::web::FragList>() as u64;
+    let images = core::mem::size_of::<crate::web::ImageStore>() as u64;
+    let css_tables = crate::web::css::static_bytes();
+    let js = crate::web::js::static_bytes();
+    let page_buf = PAGE_BUF_LEN as u64;
+    let total = engine + nodes + text + styles + rules + frags + images + css_tables + js + page_buf;
+    let words = [
+        engine,
+        nodes,
+        text,
+        styles,
+        rules,
+        frags,
+        images,
+        css_tables,
+        js,
+        page_buf,
+        total,
+        super::MAX_NODES as u64,
+        super::MAX_RULES as u64,
+        super::MAX_FRAGS as u64,
+    ];
+    let mut i = 0usize;
+    while i < words.len() {
+        // SAFETY: `cap >= 14` and the host harness passes that many words.
+        unsafe {
+            *out.add(i) = words[i];
+        }
+        i += 1;
+    }
+    words.len() as u64
+}
+
+/// Load `html` and apply a simulated press (`down != 0`) on `node`, then read
+/// `field` from that node's computed style with [`crate::web::css::kimi_test_style_word`].
+/// Returns -1 when the node or field is out of range. Used by
+/// `tools/host/harness_state.c` to prove `:active`/`:focus` take effect and to
+/// capture the before/after value table.
+#[no_mangle]
+pub extern "C" fn kimi_test_tap_style(
+    html: *const u8,
+    len: usize,
+    node: u16,
+    down: u8,
+    field: u32,
+) -> i32 {
+    if html.is_null() || len == 0 {
+        return -1;
+    }
+    // SAFETY: the host harness passes `len` readable bytes.
+    let bytes = unsafe { core::slice::from_raw_parts(html, len) };
+    let e = engine();
+    e.load_html(bytes, "about:blank", 440, 800);
+    if (node as usize) < e.dom.count {
+        if down != 0 {
+            e.set_active(node);
+            let tag = e.dom.node(node).tag;
+            if matches!(tag, Tag::Input | Tag::Textarea | Tag::Select | Tag::Button) {
+                e.focus = node;
+                e.relayout(440, 800);
+            }
+        } else {
+            e.clear_active();
+        }
+    }
+    css::kimi_test_style_word(node as u32, field)
+}
+
+/// Same as [`kimi_test_tap_style`] but locates the element by its `id`.
+#[no_mangle]
+pub extern "C" fn kimi_test_tap_id_style(
+    html: *const u8,
+    len: usize,
+    id: *const u8,
+    idlen: usize,
+    down: u8,
+    field: u32,
+) -> i32 {
+    if html.is_null() || len == 0 || id.is_null() || idlen == 0 {
+        return -1;
+    }
+    // SAFETY: the host harness passes readable ranges.
+    let bytes = unsafe { core::slice::from_raw_parts(html, len) };
+    let want = unsafe { core::slice::from_raw_parts(id, idlen) };
+    let e = engine();
+    e.load_html(bytes, "about:blank", 440, 800);
+    let mut i = 0usize;
+    while i < e.dom.count && i < 32768 {
+        let nd = e.dom.node(i as u16);
+        if nd.is_element() && e.dom.bytes(nd.id).eq_ignore_ascii_case(want) {
+            return kimi_test_tap_style(html, len, i as u16, down, field);
+        }
+        i += 1;
+    }
+    -1
+}
+
+/// Node id of the first element whose `id` is `id`, in the engine state left by
+/// the last load/tap call. Returns -1 when absent.
+#[no_mangle]
+pub extern "C" fn kimi_test_node_by_id(id: *const u8, idlen: usize) -> i32 {
+    if id.is_null() || idlen == 0 {
+        return -1;
+    }
+    // SAFETY: the host harness passes a readable range.
+    let want = unsafe { core::slice::from_raw_parts(id, idlen) };
+    let e = engine();
+    let mut i = 0usize;
+    while i < e.dom.count && i < 32768 {
+        let nd = e.dom.node(i as u16);
+        if nd.is_element() && e.dom.bytes(nd.id).eq_ignore_ascii_case(want) {
+            return i as i32;
+        }
+        i += 1;
+    }
+    -1
 }
 
 fn bmap_reset() {

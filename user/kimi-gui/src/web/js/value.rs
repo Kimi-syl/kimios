@@ -623,6 +623,15 @@ pub fn heap_reset() {
     }
 }
 
+/// Static bytes held by the value heaps and string arena (memory probe).
+pub fn static_bytes() -> u64 {
+    (STR_CAP
+        + core::mem::size_of::<Obj>() * MAX_OBJS
+        + core::mem::size_of::<Prop>() * MAX_PROPS
+        + core::mem::size_of::<Elem>() * MAX_ELEMS
+        + core::mem::size_of::<Func>() * MAX_FUNCS) as u64
+}
+
 pub fn obj_new(kind: u8) -> u16 {
     obj_new_aux(kind, 0)
 }

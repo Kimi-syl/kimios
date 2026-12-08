@@ -516,6 +516,11 @@ pub fn lit_reset() {
     }
 }
 
+/// Static bytes held by the literal table (memory budget probe).
+pub fn static_bytes() -> u64 {
+    (core::mem::size_of::<JStr>() * MAX_LITS) as u64
+}
+
 pub fn lit_at(k: usize) -> JStr {
     if k < unsafe { LIT_N } {
         unsafe { LITS[k] }

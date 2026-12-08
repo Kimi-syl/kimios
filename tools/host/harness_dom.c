@@ -11,6 +11,8 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
+#include <signal.h>
 
 extern uint64_t kimi_test_dom_text(uint64_t html, uint64_t len, uint64_t click,
                                    uint64_t out, uint64_t cap);
@@ -88,7 +90,19 @@ static int32_t style_of(const char *id, uint64_t field) {
     return (int32_t)n;
 }
 
+/* Watchdog: exit hard instead of spinning qemu forever on a wedged dispatch. */
+static void on_alarm(int sig) {
+    (void)sig;
+    printf("[dom] FAIL watchdog timeout\n");
+    fflush(stdout);
+    _exit(2);
+}
+
 int main(int argc, char **argv) {
+    /* The harness must never outlive its checks: a wedged interpreter or event
+     * dispatch would otherwise hang the whole host suite under qemu. */
+    signal(SIGALRM, on_alarm);
+    alarm(60);
     const char *path =
         argc > 1 ? argv[1] : "/mnt/c/Users/Siu/Documents/kimios/tools/host/pages/js_dom.html";
 
@@ -125,5 +139,8 @@ int main(int argc, char **argv) {
 
     printf("[dom] %d check(s), %d failure(s)\n", checks, failed);
     printf("[dom] %s\n", failed == 0 ? "PASS" : "FAIL");
-    return failed == 0 ? 0 : 1;
+    /* Explicit exit: some engines leave the interpreter shim's state alive and
+     * qemu would otherwise never terminate after the last check. */
+    fflush(stdout);
+    _exit(failed == 0 ? 0 : 1);
 }

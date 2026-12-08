@@ -101,6 +101,12 @@ fn env_reset() {
     }
 }
 
+/// Static bytes held by the scope and binding stores (memory budget probe).
+pub fn static_bytes() -> u64 {
+    (core::mem::size_of::<Env>() * MAX_ENVS
+        + core::mem::size_of::<Binding>() * MAX_BINDINGS) as u64
+}
+
 fn env_new(parent: u16) -> u16 {
     let n = unsafe { ENV_N };
     if n >= MAX_ENVS {

@@ -37,6 +37,17 @@ static mut LSN_N: usize = 0;
 /// Scratch used to rebuild inline style / class attribute text.
 static mut SCRATCH: [u8; 4096] = [0; 4096];
 
+/// Static bytes held by the wrapper cache, listeners and scratch buffers.
+pub fn static_bytes() -> u64 {
+    (core::mem::size_of::<u16>() * MAX_WRAPPED
+        + core::mem::size_of::<u8>() * MAX_WRAPPED
+        + core::mem::size_of::<u16>() * MAX_WRAPPED
+        + core::mem::size_of::<u16>() * MAX_LISTENERS
+        + core::mem::size_of::<u8>() * MAX_LISTENERS
+        + core::mem::size_of::<u16>() * MAX_LISTENERS
+        + 4096) as u64
+}
+
 /// Forget every wrapper and listener; called before a page's scripts run.
 pub fn reset() {
     // SAFETY: plain single-threaded counters.
@@ -733,11 +744,17 @@ pub fn style_set(dom: &mut Dom, node: u16, prop: &[u8], val: &[u8]) {
 // Selectors
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy)]
 struct Compound<'a> {
     tag: &'a [u8],
     id: &'a [u8],
     classes: [&'a [u8]; 3],
     nclass: usize,
+    /// Attribute selector: `[name]` or `[name=value]`. Empty when unused.
+    attr: [u8; 24],
+    alen: usize,
+    aval: [u8; 48],
+    avlen: usize,
 }
 
 fn parse_compound(text: &[u8]) -> Compound<'_> {
@@ -746,10 +763,19 @@ fn parse_compound(text: &[u8]) -> Compound<'_> {
         id: b"",
         classes: [b""; 3],
         nclass: 0,
+        attr: [0; 24],
+        alen: 0,
+        aval: [0; 48],
+        avlen: 0,
     };
     let mut i = 0usize;
     let ts = i;
-    while i < text.len() && text[i] != b'#' && text[i] != b'.' && !is_space(text[i]) {
+    while i < text.len()
+        && text[i] != b'#'
+        && text[i] != b'.'
+        && text[i] != b'['
+        && !is_space(text[i])
+    {
         i += 1;
     }
     c.tag = &text[ts..i];
@@ -762,7 +788,12 @@ fn parse_compound(text: &[u8]) -> Compound<'_> {
         if ch == b'#' || ch == b'.' {
             i += 1;
             let s = i;
-            while i < text.len() && text[i] != b'#' && text[i] != b'.' && !is_space(text[i]) {
+            while i < text.len()
+                && text[i] != b'#'
+                && text[i] != b'.'
+                && text[i] != b'['
+                && !is_space(text[i])
+            {
                 i += 1;
             }
             if i > s {
@@ -773,8 +804,52 @@ fn parse_compound(text: &[u8]) -> Compound<'_> {
                     c.nclass += 1;
                 }
             }
+        } else if ch == b'[' {
+            // Attribute selector, `[name]`, `[name=value]` or `[name="value"]`.
+            i += 1;
+            let ns = i;
+            while i < text.len() && text[i] != b']' && text[i] != b'=' && !is_space(text[i]) {
+                i += 1;
+            }
+            let name_len = (i - ns).min(c.attr.len());
+            c.attr[..name_len].copy_from_slice(&text[ns..ns + name_len]);
+            c.alen = name_len;
+            while i < text.len() && is_space(text[i]) {
+                i += 1;
+            }
+            if i < text.len() && text[i] == b'=' {
+                i += 1;
+                while i < text.len() && is_space(text[i]) {
+                    i += 1;
+                }
+                if i < text.len() && (text[i] == b'"' || text[i] == b'\'') {
+                    let q = text[i];
+                    i += 1;
+                    let vs = i;
+                    while i < text.len() && text[i] != q {
+                        i += 1;
+                    }
+                    let vlen = (i - vs).min(c.aval.len());
+                    c.aval[..vlen].copy_from_slice(&text[vs..vs + vlen]);
+                    c.avlen = vlen;
+                } else {
+                    let vs = i;
+                    while i < text.len() && text[i] != b']' && !is_space(text[i]) {
+                        i += 1;
+                    }
+                    let vlen = (i - vs).min(c.aval.len());
+                    c.aval[..vlen].copy_from_slice(&text[vs..vs + vlen]);
+                    c.avlen = vlen;
+                }
+                while i < text.len() && text[i] != b']' {
+                    i += 1;
+                }
+            }
+            if i < text.len() {
+                i += 1;
+            }
         } else {
-            // Unsupported pseudo/attribute syntax: skip the character.
+            // Unsupported pseudo syntax: skip the character.
             i += 1;
         }
     }
@@ -806,6 +881,17 @@ fn compound_matches(dom: &Dom, node: u16, c: &Compound<'_>) -> bool {
         }
         i += 1;
     }
+    if c.alen > 0 {
+        let mut name = [0u8; 24];
+        name[..c.alen].copy_from_slice(&c.attr[..c.alen]);
+        let val = match attr_str(dom, node, &name[..c.alen]) {
+            Some(s) => dom.bytes(s),
+            None => return false,
+        };
+        if c.avlen > 0 && !val.eq_ignore_ascii_case(&c.aval[..c.avlen]) {
+            return false;
+        }
+    }
     true
 }
 
@@ -815,12 +901,17 @@ fn selector_matches(
     subject: &Compound<'_>,
     anc: &Compound<'_>,
     has_anc: bool,
+    direct_parent: bool,
 ) -> bool {
     if !compound_matches(dom, node, subject) {
         return false;
     }
     if !has_anc {
         return true;
+    }
+    if direct_parent {
+        let parent = dom.node(node).parent;
+        return valid(dom, parent) && compound_matches(dom, parent, anc);
     }
     let mut cur = dom.node(node).parent;
     let mut guard = 0usize;
@@ -834,20 +925,42 @@ fn selector_matches(
     false
 }
 
-fn split_selector(sel: &[u8]) -> (&[u8], &[u8]) {
-    let sel = trim_ascii(sel);
-    let mut i = sel.len();
+/// Split "ancestor subject" keeping bracket contents intact. The third field is
+/// true for the child combinator (`anc > subject`).
+fn split_selector(sel: &[u8]) -> (&[u8], &[u8], bool) {
+    let s = trim_ascii(sel);
+    let mut depth = 0i32;
+    let mut i = s.len();
     while i > 0 {
         i -= 1;
-        if is_space(sel[i]) {
-            let left = trim_ascii(&sel[..i]);
-            let right = trim_ascii(&sel[i + 1..]);
-            if !right.is_empty() {
-                return (left, right);
+        match s[i] {
+            b']' => depth += 1,
+            b'[' => depth -= 1,
+            _ if depth != 0 => {}
+            b'>' => {
+                let left = trim_ascii(&s[..i]);
+                let right = trim_ascii(&s[i + 1..]);
+                if !left.is_empty() && !right.is_empty() {
+                    return (left, right, true);
+                }
             }
+            b' ' if depth == 0 => {
+                let left = trim_ascii(&s[..i]);
+                let right = trim_ascii(&s[i + 1..]);
+                if left.is_empty() || right.is_empty() {
+                    continue;
+                }
+                // "a > b": the rightmost separator is a space, the ancestor
+                // still carries the child marker.
+                if left.len() >= 1 && left[left.len() - 1] == b'>' {
+                    return (trim_ascii(&left[..left.len() - 1]), right, true);
+                }
+                return (left, right, false);
+            }
+            _ => {}
         }
     }
-    (b"", sel)
+    (b"", s, false)
 }
 
 /// Query descendants of `root` (excluding `root` itself).
@@ -855,7 +968,7 @@ pub fn query(dom: &Dom, root: u16, sel: &[u8], out: &mut [u16], first_only: bool
     if !valid(dom, root) || out.is_empty() {
         return 0;
     }
-    let (anc_text, subj_text) = split_selector(sel);
+    let (anc_text, subj_text, child) = split_selector(sel);
     if subj_text.is_empty() {
         return 0;
     }
@@ -888,7 +1001,9 @@ pub fn query(dom: &Dom, root: u16, sel: &[u8], out: &mut [u16], first_only: bool
         if !valid(dom, cur) {
             continue;
         }
-        if dom.node(cur).is_element() && selector_matches(dom, cur, &subject, &anc, has_anc) {
+        if dom.node(cur).is_element()
+            && selector_matches(dom, cur, &subject, &anc, has_anc, child)
+        {
             if n < out.len() {
                 out[n] = cur;
                 n += 1;

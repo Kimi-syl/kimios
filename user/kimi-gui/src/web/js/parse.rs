@@ -164,6 +164,18 @@ pub fn ast_reset() {
     }
 }
 
+/// Static bytes held by the AST arenas (memory budget probe).
+pub fn static_bytes() -> u64 {
+    (core::mem::size_of::<Expr>() * MAX_EXPRS
+        + core::mem::size_of::<Stmt>() * MAX_STMTS
+        + core::mem::size_of::<u32>() * MAX_AUX
+        + core::mem::size_of::<u16>() * MAX_AUX
+        + core::mem::size_of::<JStr>() * MAX_VARS
+        + core::mem::size_of::<u32>() * MAX_VARS
+        + core::mem::size_of::<JStr>() * MAX_OBJ_KEYS
+        + core::mem::size_of::<u32>() * MAX_OBJ_KEYS) as u64
+}
+
 pub fn expr_at(i: u32) -> Option<&'static Expr> {
     if i == NILX || i as usize >= unsafe { EXPR_N } {
         return None;

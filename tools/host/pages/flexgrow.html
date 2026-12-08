@@ -1,0 +1,25 @@
+<!doctype html>
+<html><head><style>
+body{margin:0;font-size:16px}
+.row{display:flex;flex-direction:row}
+.a{flex-grow:1;background:#fee}
+.b{width:100px;background:#eef}
+.c{flex-grow:2;background:#efe}
+.two{display:flex;flex-direction:row;width:440px}
+.x{width:80px;background:#ffd}
+.y{flex-grow:2;background:#dff}
+.z{flex-grow:1;background:#fdf}
+/* Shorthand and percentage-basis rows: `flex: 1` must fill the row the way
+   `flex-grow: 1` does, and `flex-basis: 100%` must be kept as a percentage
+   (stored as -100) instead of being dropped to `auto`. */
+.one{flex:1;background:#fde}
+.pct{flex-basis:100%;background:#edf}
+.never{flex:none;background:#ffd}
+.init{flex:initial;background:#dfd}
+</style></head><body>
+<div class=row><span class=a>grow one</span><span class=b>fixed</span></div>
+<div class=two><span class=x>80</span><span class=y>grow two</span><span class=z>grow one</span></div>
+<div class=row><span class=one>flex one</span><span class=b>fixed</span></div>
+<div class=row><span class=pct>pct basis</span><span class=b>fixed</span></div>
+<div class=row><span class=never>no grow</span><span class=init>initial</span><span class=b>fixed</span></div>
+</body></html>

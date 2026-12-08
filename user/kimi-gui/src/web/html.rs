@@ -72,8 +72,59 @@ struct Parser<'a> {
     doc_space: bool,
 }
 
+/// One inline `onclick="..."` attribute captured while parsing.
+#[derive(Clone, Copy)]
+pub struct ClickHandler {
+    /// Node the attribute belongs to.
+    pub node: u16,
+    /// Raw handler body (not entity-decoded: it is JavaScript source).
+    pub src: Str,
+}
+
+/// Inline event handlers kept per document; extra ones are dropped.
+pub const MAX_HANDLERS: usize = 16;
+
+impl ClickHandler {
+    const EMPTY: ClickHandler = ClickHandler {
+        node: NIL,
+        src: Str::EMPTY,
+    };
+}
+
+static mut HANDLERS: [ClickHandler; MAX_HANDLERS] = [ClickHandler::EMPTY; MAX_HANDLERS];
+static mut HANDLER_N: usize = 0;
+
+/// Forget the handlers of the previous document.
+pub fn reset_handlers() {
+    // SAFETY: plain single-threaded counter.
+    unsafe {
+        HANDLER_N = 0;
+    }
+}
+
+/// Handlers captured by the last `parse` (in document order).
+pub fn handlers() -> &'static [ClickHandler] {
+    let n = unsafe { HANDLER_N };
+    // SAFETY: `HANDLER_N <= MAX_HANDLERS`; the array is static.
+    unsafe { core::slice::from_raw_parts(core::ptr::addr_of!(HANDLERS) as *const ClickHandler, n) }
+}
+
+/// Register one handler; the node id is only valid for the current document.
+fn add_handler(node: u16, src: Str) {
+    let n = unsafe { HANDLER_N };
+    if n >= MAX_HANDLERS {
+        return;
+    }
+    // SAFETY: `n < MAX_HANDLERS`.
+    unsafe {
+        HANDLERS[n] = ClickHandler { node, src };
+        HANDLER_N = n + 1;
+    }
+}
+
 /// Parse `src` as an HTML document into `dom`.
 pub fn parse(dom: &mut Dom, src: &[u8]) -> bool {
+    reset_handlers();
     dom.clear();
     let root = dom.alloc(Tag::Document, false);
     if root == NIL {
@@ -892,6 +943,17 @@ impl<'a> Parser<'a> {
             let ns = at.name.0 as usize;
             let ne = at.name.1 as usize;
             if ne <= ns || ne > src.len() {
+                continue;
+            }
+            // Inline event handlers are kept as raw JavaScript source; the
+            // engine compiles them into JS functions after the tree is parsed.
+            if src[ns..ne].eq_ignore_ascii_case(b"onclick")
+                || src[ns..ne].eq_ignore_ascii_case(b"onmousedown")
+            {
+                let vs0 = (at.val.0 as usize).min(src.len());
+                let ve0 = (at.val.1 as usize).min(src.len()).max(vs0);
+                let v = self.dom.intern(&src[vs0..ve0]);
+                add_handler(id, v);
                 continue;
             }
             let bit = attr_bit(&src[ns..ne]);
