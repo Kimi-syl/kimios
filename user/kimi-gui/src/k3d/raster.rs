@@ -50,6 +50,21 @@ fn exp_neg(x: f32) -> f32 {
 }
 
 /// Map the raw light sum onto `[0, 0.969]`. See [`LIGHT_ROLLOFF_K`].
+/// 0 where the shaded MToon colour wins, 1 where the lit colour does, with a
+/// smoothstep between so the terminator follows the light instead of an edge.
+#[inline]
+fn toon_ramp(ndl: f32) -> f32 {
+    let t = (ndl - MTOON_TOON_LOW) / (MTOON_TOON_HIGH - MTOON_TOON_LOW);
+    let t = if t < 0.0 {
+        0.0
+    } else if t > 1.0 {
+        1.0
+    } else {
+        t
+    };
+    t * t * (3.0 - 2.0 * t)
+}
+
 #[inline]
 fn light_rolloff(x: f32) -> f32 {
     1.0 - exp_neg(LIGHT_ROLLOFF_K * x)
@@ -67,6 +82,30 @@ const OUTLINE_MIN_SLOPE: f32 = 0.139_173; // sin 8°
 /// from the lens (the faces straddling the threshold alternated between "full
 /// hull" and "gone"); a ramp keeps the ring continuous.
 const OUTLINE_FULL_SLOPE: f32 = 0.342_020; // sin 20°
+
+/// Faces smaller than this many pixels are skipped by the outline pass.
+///
+/// A ruffle, a sleeve seam or a pleat fold on a 176-pixel-tall avatar covers a
+/// handful of pixels; its inverted hull is bigger than the feature itself, so the
+/// outline turns the garment into a grey blob. Dropping those faces keeps the
+/// silhouette line and lets the small folds read as the shading they are.
+const OUTLINE_AREA_MIN: f32 = 3.0;
+
+/// How much of the outline tint is given back on bright albedo.
+///
+/// One flat `darken` factor cannot serve both ends: at 0.58 a white cardigan rim
+/// stays at ~150 (a pale curtain behind the model), while a dark skirt rim falls to
+/// near-black. Fading the factor by the *local* albedo makes the rim track a
+/// roughly constant target value instead — dark hair keeps a dim rim
+/// (`darken`, ~0.58), white cloth gets a much subtler one (0.58 x 0.58 = 0.34).
+const OUTLINE_BRIGHT_FALLOFF: f32 = 0.42;
+
+/// VRM MToon two-tone: N.L where the shaded colour has fully taken over and
+/// where the lit colour has.  The band between the two is smooth (see
+/// [`toon_ramp`]) rather than a threshold, because a hard terminator on a
+/// 176-pixel avatar reads as a seam rather than as shading.
+const MTOON_TOON_LOW: f32 = 0.15;
+const MTOON_TOON_HIGH: f32 = 0.45;
 
 /// Post-transform vertex in screen space.
 #[derive(Clone, Copy, Default)]
@@ -155,6 +194,7 @@ pub fn draw_outline(
             alpha_cutoff: 0.5,
             double_sided: true,
             unlit: true,
+            ..Material::default()
         };
         if arena.material_count > 0 {
             let src = arena.materials[(prim.material as usize).min(arena.material_count - 1)];
@@ -242,6 +282,11 @@ pub fn draw_outline(
                 if area < 0.0 {
                     continue;
                 }
+                // Sub-pixel faces get no hull: their ruffle/seam expansion is
+                // wider than the feature and would read as a blob.
+                if area < OUTLINE_AREA_MIN {
+                    continue;
+                }
                 fill(
                     target,
                     &a,
@@ -254,7 +299,9 @@ pub fn draw_outline(
                     &mat,
                     tex,
                     None,
+                    None,
                     darken,
+                    true,
                     &mut stats,
                 );
             }
@@ -294,6 +341,16 @@ pub fn draw(params: DrawParams<'_>) -> DrawStats {
         let mat = arena.materials[(prim.material as usize).min(arena.material_count - 1)];
         let tex = if mat.texture != NO_TEXTURE {
             arena.textures.get(mat.texture as usize).filter(|t| t.loaded)
+        } else {
+            None
+        };
+        // MToon's shade multiply texture, when the file carries one. It tints
+        // the shaded side of the two-tone split, so it lives with the albedo.
+        let shade_tex = if mat.shade_texture != NO_TEXTURE {
+            arena
+                .textures
+                .get(mat.shade_texture as usize)
+                .filter(|t| t.loaded)
         } else {
             None
         };
@@ -367,7 +424,23 @@ pub fn draw(params: DrawParams<'_>) -> DrawStats {
                 if !mat.double_sided && area > 0.0 {
                     continue;
                 }
-                if fill(target, &a, &b, &c, area, light, ambient, view_dir, &mat, tex, flat_color, 1.0, &mut stats) {
+                if fill(
+                    target,
+                    &a,
+                    &b,
+                    &c,
+                    area,
+                    light,
+                    ambient,
+                    view_dir,
+                    &mat,
+                    tex,
+                    shade_tex,
+                    flat_color,
+                    1.0,
+                    false,
+                    &mut stats,
+                ) {
                     stats.drawn += 1;
                 }
             }
@@ -515,8 +588,10 @@ fn fill(
     view_dir: Vec3,
     mat: &Material,
     tex: Option<&Texture>,
+    shade_tex: Option<&Texture>,
     flat_color: Option<u32>,
     albedo_scale: f32,
+    outline: bool,
     stats: &mut DrawStats,
 ) -> bool {
     let inv_area = 1.0 / area;
@@ -588,6 +663,11 @@ fn fill(
                     (flat & 0xff) as f32,
                 )
             } else {
+                let mut albedo = [
+                    texel[0] as f32 * mat.base_color[0],
+                    texel[1] as f32 * mat.base_color[1],
+                    texel[2] as f32 * mat.base_color[2],
+                ];
                 let shade = if mat.unlit {
                     // Unlit means *no* shading: exact albedo, no ambient gain.
                     1.0
@@ -597,6 +677,28 @@ fn fill(
                     let nz = (a.normal.z * wa + b.normal.z * wb + c.normal.z * wc) * iw;
                     let n = Vec3::new(nx, ny, nz).normalised();
                     let ndl = n.dot(light).max(0.0);
+                    // MToon two-tone: the shaded side is the same albedo tinted by
+                    // `shade_color` (and the shade texture, when the file has one),
+                    // blended in on the shadow side of the N.L band.  Anime models
+                    // are authored against this term - without it every VRoid
+                    // avatar renders flat and pale, because the loader used to send
+                    // all of them down the unlit path.
+                    if mat.shade_color[0] < 1.0
+                        || mat.shade_color[1] < 1.0
+                        || mat.shade_color[2] < 1.0
+                        || shade_tex.is_some()
+                    {
+                        let toon = toon_ramp(ndl);
+                        let stex = match shade_tex {
+                            Some(t) => t.sample(u, v),
+                            None => [255, 255, 255, 255],
+                        };
+                        for c in 0..3 {
+                            let shaded =
+                                albedo[c] * mat.shade_color[c] * (stex[c] as f32 / 255.0);
+                            albedo[c] = shaded + (albedo[c] - shaded) * toon;
+                        }
+                    }
                     // Rim/fresnel term: lifts the silhouette, which reads as a
                     // stylised outline without a second render pass.
                     let ndv = super::abs(n.dot(view_dir));
@@ -605,10 +707,20 @@ fn fill(
                     // preserved and nothing can clip. See [`LIGHT_ROLLOFF_K`].
                     light_rolloff(ambient + ndl * 0.55 + rim * rim * 0.38)
                 };
+                // The inverted hull carries the model's own albedo, so the rim
+                // colour has to be chosen per texel: a flat factor leaves white
+                // cloth pale enough to read as a slab behind thin garments, while
+                // dark hair needs all of its factor to stay visible at all.
+                let tint = if outline {
+                    let al = (0.299 * albedo[0] + 0.587 * albedo[1] + 0.114 * albedo[2]) / 255.0;
+                    albedo_scale * (1.0 - OUTLINE_BRIGHT_FALLOFF * al.min(1.0))
+                } else {
+                    albedo_scale
+                };
                 (
-                    texel[0] as f32 * mat.base_color[0] * shade * albedo_scale,
-                    texel[1] as f32 * mat.base_color[1] * shade * albedo_scale,
-                    texel[2] as f32 * mat.base_color[2] * shade * albedo_scale,
+                    albedo[0] * shade * tint,
+                    albedo[1] * shade * tint,
+                    albedo[2] * shade * tint,
                 )
             };
 

@@ -353,6 +353,35 @@ are no longer multiplied by `SHADE_FRONT`. The runtime-accurate preview in
 `_runtime_material` replays the same roll-off, so `testchar_app.png` keeps matching
 the device.
 
+### VRM materials are no longer unlit (MToon two-tone)
+
+`VRM` / `VRMC_materials_mtoon` materials used to be loaded with `unlit = true`,
+which is why every VRoid avatar rendered as a flat plaster doll: the rasteriser
+returned the raw albedo, so a white cardigan was literally pure white and the
+modelled shading never showed. They are lit now, and the two-tone model that
+anime files are authored against is applied before the light term:
+
+* `shadeColorFactor` (VRM 1.0) or `VRM.materialProperties[i].vectorProperties._ShadeColor`
+  (VRM 0.x) becomes `Material.shade_color`, and `shadeMultiplyTexture` becomes
+  `Material.shade_texture`.
+* `fill()` multiplies the albedo by `shade_color` (and samples the shade texture)
+  on the side facing away from the light. The split is a smoothstep of `N·L`
+  between 0.15 and 0.45 rather than a threshold, so the terminator follows the
+  light instead of stair-stepping, and the sum is still ordered so the round-3
+  roll-off runs on top.
+* `KHR_materials_unlit` still means unlit, and a VRM 0.x file that carries no
+  `materialProperties` at all keeps the old unlit behaviour.
+* The inverted hull now carries the model's own albedo darkened by
+  `OUTLINE_DARKEN = 0.58` and faded by `OUTLINE_BRIGHT_FALLOFF = 0.42` of the
+  local albedo, and faces under ~3 px² are skipped — this is what removes the
+  pale "curtain" behind thin cardigans.
+
+Measured offline in the runtime camera (`_work/qa/mtoon_compare.py`, model
+pixels only): `AvatarSample_A.vrm` white share 0.08 % → 0.00 %, `>225` 25.8 % →
+0.2 %; `fem_vroid.vrm` `>225` 66.2 % → 0.0 % and mean saturation 12.8 → 19.6.
+Both were rendering at mean luma ≈ 195–199 (clipped white) and now sit at
+130–131, the same range as `testchar.glb`.
+
 ---
 
 ## Blender 5.2 surprises worth knowing (found empirically)

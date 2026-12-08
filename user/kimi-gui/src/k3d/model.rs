@@ -168,6 +168,12 @@ pub struct Material {
     pub double_sided: bool,
     /// Emissive/shadeless factor, used by the MToon fallback.
     pub unlit: bool,
+    /// VRM MToon shaded-side colour, multiplied over the albedo on the side of
+    /// the model facing away from the light. `[1, 1, 1]` means "no second tone".
+    pub shade_color: [f32; 4],
+    /// Index into the texture table for MToon's shade multiply texture, or
+    /// `NO_TEXTURE` when the file does not carry one.
+    pub shade_texture: u16,
 }
 
 pub const NO_TEXTURE: u16 = u16::MAX;
@@ -181,6 +187,8 @@ impl Default for Material {
             alpha_cutoff: 0.5,
             double_sided: false,
             unlit: false,
+            shade_color: [1.0, 1.0, 1.0, 1.0],
+            shade_texture: NO_TEXTURE,
         }
     }
 }
@@ -361,6 +369,8 @@ impl ModelArena {
                 alpha_cutoff: 0.5,
                 double_sided: false,
                 unlit: false,
+                shade_color: [1.0, 1.0, 1.0, 1.0],
+                shade_texture: NO_TEXTURE,
             }; MAX_MATERIALS],
             material_count: 0,
             nodes: [Node {

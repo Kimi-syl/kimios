@@ -1051,7 +1051,27 @@ struct BonePair {
 }
 
 /// Everything the loader remembers between the two JSON passes.
+/// One VRM 0.x `materialProperties` entry.  Held in `State` until the material
+/// table is complete, because `extensions` may appear before `materials` in the
+/// JSON and the loader must not depend on key order.
+#[derive(Clone, Copy)]
+struct MToonProps {
+    lit: [f32; 3],
+    shade: [f32; 3],
+    shade_tex: i64,
+    valid: bool,
+}
+
+const MTOON_NONE: MToonProps = MToonProps {
+    lit: [1.0, 1.0, 1.0],
+    shade: [1.0, 1.0, 1.0],
+    shade_tex: -1,
+    valid: false,
+};
+
 struct State {
+    mtoon: [MToonProps; MAX_MATERIALS],
+    mtoon_count: usize,
     views: [View; MAX_VIEWS],
     nviews: usize,
     views_total: usize,
@@ -1116,6 +1136,8 @@ const EMPTY_BONE: BonePair = BonePair {
 
 /// A freshly reset [`State`]; every load starts from this.
 const EMPTY_STATE: State = State {
+    mtoon: [MTOON_NONE; MAX_MATERIALS],
+    mtoon_count: 0,
     views: [EMPTY_VIEW; MAX_VIEWS],
     nviews: 0,
     views_total: 0,
@@ -1204,6 +1226,7 @@ pub fn load(read: &mut dyn ReadAt, size: u64, arena: &mut ModelArena) -> Result<
         arena.materials[0] = Material::default();
         arena.material_count = 1;
     }
+    apply_vrm0_materials(&*st, arena);
     finalize_materials(arena);
 
     // Pass 2: geometry. Accessor nodes point into the validated tables.
@@ -1742,13 +1765,19 @@ fn parse_material_extensions(s: &mut Src, m: &mut Material) -> Result<(), LoadEr
             None => break,
         };
         match &key[..n] {
-            // Flat-shaded fallbacks: the rasteriser's `unlit` path.
-            b"KHR_materials_unlit" | b"VRMC_materials_mtoon" => {
+            // `KHR_materials_unlit` really is flat shading: no light term.
+            b"KHR_materials_unlit" => {
                 m.unlit = true;
                 s.skip_value(MAX_DEPTH)?;
             }
+            // VRM MToon is *not* flat.  It is a two-tone model - a lit colour
+            // and a shaded colour - and sending it down the unlit path is what
+            // made every VRoid avatar render at full brightness.  VRM 1.0 keeps
+            // the shaded colour right here; VRM 0.x keeps it in the root
+            // `materialProperties` array (see `parse_vrm0_materials`).
+            b"VRMC_materials_mtoon" => parse_mtoon1(s, m)?,
             b"VRM" => {
-                m.unlit = true;
+                m.unlit = false;
                 s.skip_value(MAX_DEPTH)?;
             }
             _ => s.skip_value(MAX_DEPTH)?,
@@ -2008,10 +2037,146 @@ fn parse_vrm0(s: &mut Src, st: &mut State) -> Result<(), LoadError> {
             }
             b"blendShapeMaster" => parse_vrm0_blendshapes(s, st)?,
             b"secondaryAnimation" => parse_vrm0_secondary(s)?,
+            b"materialProperties" => parse_vrm0_materials(s, st)?,
             _ => s.skip_value(MAX_DEPTH)?,
         }
     }
     Ok(())
+}
+
+/// VRM 1.0 `VRMC_materials_mtoon`: `shadeColorFactor` plus the optional
+/// `shadeMultiplyTexture` that replaces the shaded albedo.
+fn parse_mtoon1(s: &mut Src, m: &mut Material) -> Result<(), LoadError> {
+    m.unlit = false;
+    s.expect(b'{')?;
+    let mut key = [0u8; KEY_MAX];
+    loop {
+        let n = match s.obj_key(&mut key)? {
+            Some(n) => n,
+            None => break,
+        };
+        match &key[..n] {
+            b"shadeColorFactor" => {
+                let mut c = [1.0f32, 1.0, 1.0, 1.0];
+                f32_array(s, &mut c)?;
+                for i in 0..3 {
+                    m.shade_color[i] = c[i];
+                }
+            }
+            b"shadeMultiplyTexture" => {
+                let t = tex_ref(s)?;
+                if t >= 0 && t <= NO_TEXTURE as i64 {
+                    m.shade_texture = t as u16;
+                }
+            }
+            _ => s.skip_value(MAX_DEPTH)?,
+        }
+    }
+    Ok(())
+}
+
+/// VRM 0.x `materialProperties`: the per-material MToon colours.  The array runs
+/// parallel to the glTF material table (VRM exporters emit one entry per
+/// material, in the same order), so it is stashed and folded in later.
+fn parse_vrm0_materials(s: &mut Src, st: &mut State) -> Result<(), LoadError> {
+    s.expect(b'[')?;
+    let mut index = 0usize;
+    let mut key = [0u8; KEY_MAX];
+    while s.arr_next()? {
+        if index >= MAX_MATERIALS {
+            s.skip_value(MAX_DEPTH)?;
+            index += 1;
+            continue;
+        }
+        let mut props = MToonProps {
+            valid: true,
+            ..MTOON_NONE
+        };
+        s.expect(b'{')?;
+        loop {
+            let n = match s.obj_key(&mut key)? {
+                Some(n) => n,
+                None => break,
+            };
+            match &key[..n] {
+                b"vectorProperties" => {
+                    s.expect(b'{')?;
+                    let mut k2 = [0u8; KEY_MAX];
+                    loop {
+                        let n2 = match s.obj_key(&mut k2)? {
+                            Some(n2) => n2,
+                            None => break,
+                        };
+                        match &k2[..n2] {
+                            b"_Color" | b"litColorFactor" => {
+                                let mut c = [1.0f32, 1.0, 1.0, 1.0];
+                                f32_array(s, &mut c)?;
+                                props.lit = [c[0], c[1], c[2]];
+                            }
+                            b"_ShadeColor" | b"shadeColorFactor" => {
+                                let mut c = [1.0f32, 1.0, 1.0, 1.0];
+                                f32_array(s, &mut c)?;
+                                props.shade = [c[0], c[1], c[2]];
+                            }
+                            _ => s.skip_value(MAX_DEPTH)?,
+                        }
+                    }
+                }
+                b"textureProperties" => {
+                    s.expect(b'{')?;
+                    let mut k2 = [0u8; KEY_MAX];
+                    loop {
+                        let n2 = match s.obj_key(&mut k2)? {
+                            Some(n2) => n2,
+                            None => break,
+                        };
+                        match &k2[..n2] {
+                            b"_ShadeMultiplyTexture" | b"shadeMultiplyTexture" => {
+                                props.shade_tex = s.number_i64()?
+                            }
+                            _ => s.skip_value(MAX_DEPTH)?,
+                        }
+                    }
+                }
+                _ => s.skip_value(MAX_DEPTH)?,
+            }
+        }
+        st.mtoon[index] = props;
+        index += 1;
+        if index > st.mtoon_count {
+            st.mtoon_count = index;
+        }
+    }
+    Ok(())
+}
+
+/// Fold the stashed VRM 0.x colours into the material table: the lit colour
+/// multiplies the albedo and the shaded colour becomes the second tone.
+fn apply_vrm0_materials(st: &State, arena: &mut ModelArena) {
+    let n = st.mtoon_count.min(arena.material_count);
+    for i in 0..n {
+        let p = st.mtoon[i];
+        if !p.valid {
+            continue;
+        }
+        let m = &mut arena.materials[i];
+        m.unlit = false;
+        for c in 0..3 {
+            m.base_color[c] *= p.lit[c];
+            m.shade_color[c] = p.shade[c];
+        }
+        if p.shade_tex >= 0 && p.shade_tex <= NO_TEXTURE as i64 {
+            m.shade_texture = p.shade_tex as u16;
+        }
+    }
+    // A VRM 0.x file is MToon throughout: materials that carry no entry in
+    // `materialProperties` still belong to the toon model, they just have no
+    // second tone of their own, so they must not fall back to `unlit`.
+    if st.mtoon_count > 0 {
+        for i in n..arena.material_count {
+            arena.materials[i].unlit = false;
+        }
+    }
 }
 
 fn parse_vrm0_bone(s: &mut Src, st: &mut State) -> Result<(), LoadError> {
@@ -4005,13 +4170,23 @@ fn decode_textures(read: &mut dyn ReadAt, st: &State, arena: &mut ModelArena, gl
 
 fn finalize_materials(arena: &mut ModelArena) {
     for i in 0..arena.material_count {
-        let t = arena.materials[i].texture;
-        if t == NO_TEXTURE {
-            continue;
-        }
-        let ti = t as usize;
-        if ti >= MAX_TEXTURES || !arena.textures[ti].loaded {
-            arena.materials[i].texture = NO_TEXTURE;
+        for slot in 0..2 {
+            let t = if slot == 0 {
+                arena.materials[i].texture
+            } else {
+                arena.materials[i].shade_texture
+            };
+            if t == NO_TEXTURE {
+                continue;
+            }
+            let ti = t as usize;
+            if ti >= MAX_TEXTURES || !arena.textures[ti].loaded {
+                if slot == 0 {
+                    arena.materials[i].texture = NO_TEXTURE;
+                } else {
+                    arena.materials[i].shade_texture = NO_TEXTURE;
+                }
+            }
         }
     }
 }

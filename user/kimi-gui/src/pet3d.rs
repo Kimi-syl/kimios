@@ -508,10 +508,8 @@ pub fn build_cube(size: f32, centre: Vec3) -> bool {
     m.materials[0] = Material {
         base_color: [1.0, 1.0, 1.0, 1.0],
         texture: 0,
-        alpha_mode: AlphaMode::Opaque,
-        alpha_cutoff: 0.5,
         double_sided: true,
-        unlit: false,
+        ..Material::default()
     };
     m.material_count = 1;
     m.primitives[0] = Primitive {
