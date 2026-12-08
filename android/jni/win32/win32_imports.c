@@ -478,9 +478,15 @@ int kimi_import_resolve(kimi_w32_ctx *c, kimi_pe_image *img)
                  * most of its exports.  Both import spellings land in the same
                  * implementation here, so a name exported by msvcrt but
                  * registered once under `ucrt` must not be reported missing.
+                 * The reverse direction matters just as much: the layer
+                 * implements one C runtime and most of it was registered under
+                 * msvcrt, so a modern ucrt-importing tool (jq, sqlite3, vim,
+                 * openssl) would otherwise see strlen/memcpy/sqrt as missing.
                  * Ordinals are not aliased: they were renumbered. */
                 if (!shim && strcmp(key, "msvcrt") == 0)
                     shim = kimi_shim_find("ucrt", import_name);
+                if (!shim && strcmp(key, "ucrt") == 0)
+                    shim = kimi_shim_find("msvcrt", import_name);
                 if (!shim && !kimi_module_linked_stub(key))
                     add_missing(&missing, key, import_name, 0);
             }

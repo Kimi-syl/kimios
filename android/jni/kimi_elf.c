@@ -1787,6 +1787,98 @@ static const char *k_virt_resolve(const char *path) {
     return g_virt_path;
 }
 
+static long k_stat_via_open(long dirfd, const char *path, long buf, int nofollow);
+static long k_access_via_stat(long dirfd, const char *path, long mode, long flags);
+// Guest path policy: an absolute path that exists in the rootfs is served
+// from the rootfs (what a Linux guest expects: /etc, /bin, /usr are the
+// distro's); only a path the rootfs genuinely lacks falls through to the
+// Android host, and that escape is reported once per process. Raw writes
+// only: liblog opens /dev/pmsg0 and would nest a fatal trap in the handler.
+static int g_path_escape_logged;
+static int k_path_abs_outside_sysroot(const char *p) {
+    if (!p || p[0] != '/' || !g_sysroot[0]) return 0;
+    size_t slen = strlen(g_sysroot), pl = strlen(p);
+    if (pl >= slen && strncmp(p, g_sysroot, slen) == 0 &&
+        (pl == slen || p[slen] == '/'))
+        return 0;
+    return 1;
+}
+static void k_path_escape_log(const char *p) {
+    if (g_path_escape_logged) return;
+    g_path_escape_logged = 1;
+    char buf[256];
+    char *q = buf;
+    const char *m = "kimi-elf: path escaped sysroot: ";
+    while (*m) *q++ = *m++;
+    while (*p && q < buf + (long)sizeof buf - 2) *q++ = *p++;
+    *q++ = '\n';
+    long n = (long)(q - buf);
+    if (g_trace_fd >= 0) k_write_n(g_trace_fd, buf, n);
+    k_write_n(2, buf, n);
+}
+static long k_guest_open(const char *path, long flags, long mode) {
+    long rc;
+    if (!path) return k_open_untrapped(path, flags, mode);
+    if (k_path_abs_outside_sysroot(path)) {
+        const char *g = k_virt_resolve(path);
+        if (g) {
+            rc = k_open_untrapped(g, flags, mode);
+            if (rc != -2) return rc;
+        }
+    }
+    rc = k_open_untrapped(path, flags, mode);
+    if (rc == -2) { // rootfs symlinks may target guest-absolute paths
+        const char *g = k_virt_resolve(path);
+        if (g) {
+            long r2 = k_open_untrapped(g, flags, mode);
+            if (r2 != -2) return r2;
+        }
+        k_path_escape_log(path);
+    }
+    return rc;
+}
+static long k_guest_stat(long dirfd, const char *path, long buf, int nofollow) {
+    long rc;
+    if (!path) return -14;
+    if (dirfd == AT_FDCWD && k_path_abs_outside_sysroot(path)) {
+        const char *g = k_virt_resolve(path);
+        if (g) {
+            rc = k_stat_via_open(AT_FDCWD, g, buf, nofollow);
+            if (rc != -2) return rc;
+        }
+    }
+    rc = k_stat_via_open(dirfd, path, buf, nofollow);
+    if (rc == -2 && dirfd == AT_FDCWD) {
+        const char *g = k_virt_resolve(path);
+        if (g) {
+            long r2 = k_stat_via_open(AT_FDCWD, g, buf, nofollow);
+            if (r2 != -2) return r2;
+        }
+        k_path_escape_log(path);
+    }
+    return rc;
+}
+static long k_guest_access(long dirfd, const char *path, long mode, long flags) {
+    long rc;
+    if (!path) return -14;
+    if (dirfd == AT_FDCWD && k_path_abs_outside_sysroot(path)) {
+        const char *g = k_virt_resolve(path);
+        if (g) {
+            rc = k_access_via_stat(AT_FDCWD, g, mode, flags);
+            if (rc != -2) return rc;
+        }
+    }
+    rc = k_access_via_stat(dirfd, path, mode, flags);
+    if (rc == -2 && dirfd == AT_FDCWD) {
+        const char *g = k_virt_resolve(path);
+        if (g) {
+            long r2 = k_access_via_stat(AT_FDCWD, g, mode, flags);
+            if (r2 != -2) return r2;
+        }
+        k_path_escape_log(path);
+    }
+    return rc;
+}
 // stat/lstat by opening the path with O_PATH and fstat-ing the fd: the only
 // untrapped way to answer a stat from inside the handler (openat, newfstatat
 // and the legacy stat/lstat entry points are all trapped or policy-blocked).
@@ -1797,10 +1889,6 @@ static long k_stat_via_open(long dirfd, const char *path, long buf, int nofollow
     long fd;
     if (dirfd == AT_FDCWD) {
         fd = k_open_untrapped(path, oflags, 0);
-        if (fd == -2) { // -ENOENT: retry inside the sysroot
-            const char *g = k_virt_resolve(path);
-            if (g) fd = k_open_untrapped(g, oflags, 0);
-        }
     } else {
         static char fp[1152];
         if (k_fd_join(fp, sizeof fp, dirfd, path) != 0) return -36;
@@ -1954,25 +2042,26 @@ static long k_seccomp_emulate(long nr, void *ucv) {
     // one has an exact modern equivalent that the sandbox does allow, so the
     // fix is a forward, not an approximation: same arguments, same struct
     // layout, same return convention.
+
     case 4: // stat
-        return k_stat_via_open(AT_FDCWD, (const char *)(uintptr_t)k_sig_arg(ucv, 0),
-                               k_sig_arg(ucv, 1), 0);
+        return k_guest_stat(AT_FDCWD, (const char *)(uintptr_t)k_sig_arg(ucv, 0),
+                            k_sig_arg(ucv, 1), 0);
     case 6: // lstat
-        return k_stat_via_open(AT_FDCWD, (const char *)(uintptr_t)k_sig_arg(ucv, 0),
-                               k_sig_arg(ucv, 1), 1);
+        return k_guest_stat(AT_FDCWD, (const char *)(uintptr_t)k_sig_arg(ucv, 0),
+                            k_sig_arg(ucv, 1), 1);
     case 21: { // access
         long p = k_sig_arg(ucv, 0);
-        return k_access_via_stat(AT_FDCWD, (const char *)(uintptr_t)p,
-                                 k_sig_arg(ucv, 1), 0);
+        return k_guest_access(AT_FDCWD, (const char *)(uintptr_t)p,
+                              k_sig_arg(ucv, 1), 0);
     }
     // faccessat/faccessat2 are trapped as well: the handler answers them from
     // a stat, because both entry points would otherwise be re-trapped.
     case K_SYS_FACCESSAT:
     case K_SYS_FACCESSAT2:
-        return k_access_via_stat(k_sig_arg(ucv, 0),
-                                 (const char *)(uintptr_t)k_sig_arg(ucv, 1),
-                                 k_sig_arg(ucv, 2),
-                                 nr == K_SYS_FACCESSAT2 ? k_sig_arg(ucv, 3) : 0);
+        return k_guest_access(k_sig_arg(ucv, 0),
+                              (const char *)(uintptr_t)k_sig_arg(ucv, 1),
+                              k_sig_arg(ucv, 2),
+                              nr == K_SYS_FACCESSAT2 ? k_sig_arg(ucv, 3) : 0);
     // Path syscalls trapped by the compat filter. Forwards go through open(2)
     // (k_open_untrapped), never openat/newfstatat/lstat themselves: those are
     // trapped, and a trapped syscall issued from this handler kills the
@@ -2036,12 +2125,7 @@ static long k_seccomp_emulate(long nr, void *ucv) {
         long p = k_sig_arg(ucv, 0);
         long f = k_sig_arg(ucv, 1);
         long m = k_sig_arg(ucv, 2);
-        long rc = k_open_untrapped((const char *)(uintptr_t)p, f, m);
-        if (rc == -2) {
-            const char *g = k_virt_resolve((const char *)(uintptr_t)p);
-            if (g) rc = k_open_untrapped(g, f, m);
-        }
-        return rc;
+        return k_guest_open((const char *)(uintptr_t)p, f, m);
     }
     case K_SYS_OPENAT: {
         long dirfd = k_sig_arg(ucv, 0);
@@ -2050,11 +2134,7 @@ static long k_seccomp_emulate(long nr, void *ucv) {
         long m = k_sig_arg(ucv, 3);
         long rc;
         if (dirfd == AT_FDCWD) {
-            rc = k_open_untrapped((const char *)(uintptr_t)p, f, m);
-            if (rc == -2) {
-                const char *g = k_virt_resolve((const char *)(uintptr_t)p);
-                if (g) rc = k_open_untrapped(g, f, m);
-            }
+            rc = k_guest_open((const char *)(uintptr_t)p, f, m);
         } else {
             static char fp[1152];
             if (k_fd_join(fp, sizeof fp, dirfd, (const char *)(uintptr_t)p) != 0)
@@ -2071,8 +2151,8 @@ static long k_seccomp_emulate(long nr, void *ucv) {
         if (!p) return -14; // -EFAULT
         if (*(const char *)(uintptr_t)p == 0 && (fl & AT_EMPTY_PATH))
             return k_sys(K_SYS_FSTAT, dirfd, buf, 0, 0, 0, 0);
-        return k_stat_via_open(dirfd, (const char *)(uintptr_t)p, buf,
-                               (fl & AT_SYMLINK_NOFOLLOW) != 0);
+        return k_guest_stat(dirfd, (const char *)(uintptr_t)p, buf,
+                            (fl & AT_SYMLINK_NOFOLLOW) != 0);
     }
 #endif
     #if defined(__aarch64__)
@@ -2107,6 +2187,19 @@ static long k_seccomp_emulate(long nr, void *ucv) {
 // ===========================================================================
 // In-process execve / execveat
 // ===========================================================================
+//
+// Known divergences from a real execve (documented, not fixed):
+//   - Threads: Linux kills every other thread on exec. This emulation cannot
+//     enumerate them without ptrace/pidfd tricks, so threads of a multi-
+//     threaded guest keep running against the old address space; a guest that
+//     execs from a thread pool leaves stale threads alive until they exit.
+//   - The old image's heap, TLS block and signal stack are not unmapped (their
+//     exact ranges are not tracked); each exec leaks them until the guest
+//     process ends.
+//   - Signal handlers and alternate stacks stay installed (a real exec resets
+//     the dispositions to default); our SIGSYS shim must stay installed.
+//   - argv/envp/path pointers are validated against /proc/self/maps and come
+//     back as EFAULT when unreadable, matching the kernel's fault behaviour.
 //
 // Android's SELinux policy refuses execute_no_trans for files under the app's
 // data dir, so a guest exec can never reach the kernel (measured: EACCES for
@@ -2151,6 +2244,100 @@ static char g_exec_interp[K_EXEC_DEPTH][K_EXEC_PATH];   // #! interpreter paths
 static char g_exec_sharg[K_EXEC_DEPTH][K_EXEC_PATH];    // optional #! argument
 static char g_exec_dir[K_EXEC_PATH];                    // /proc/self/fd/<n>
 static uint8_t g_exec_head[K_EXEC_PATH];                // header probe
+
+// Exec argument validation. The kernel answers unreadable argv/envp/path
+// pointers with EFAULT; without this check a wild pointer would take a
+// SIGSEGV inside the SIGSYS handler and kill the whole guest (the handler runs
+// with SIGSYS blocked, so it must never fault). Readable ranges come from
+// /proc/self/maps via untrapped syscalls, reloaded per exec attempt.
+#define K_EXEC_MAPS_MAX 32768
+static char g_exec_maps[K_EXEC_MAPS_MAX];
+static int g_exec_maps_ok;
+
+static int k_exec_maps_load(void) {
+    long fd = k_open_untrapped("/proc/self/maps", O_RDONLY, 0);
+    if (fd < 0) return -1;
+    size_t off = 0;
+    while (off + 1 < sizeof g_exec_maps) {
+        long n = k_sys(K_SYS_READ, fd, (long)(uintptr_t)(g_exec_maps + off),
+                       (long)(sizeof g_exec_maps - 1 - off), 0, 0, 0);
+        if (n <= 0) break;
+        off += (size_t)n;
+    }
+    k_sys(K_SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+    g_exec_maps[off] = 0;
+    g_exec_maps_ok = off > 0;
+    return g_exec_maps_ok ? 0 : -1;
+}
+
+static int k_exec_hexval(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+}
+
+// End (exclusive) of the readable mapping containing , or 0.
+static uintptr_t k_exec_vma_end(uintptr_t a) {
+    const char *s = g_exec_maps;
+    while (*s) {
+        uintptr_t lo = 0, hi = 0;
+        int d, any = 0;
+        while (*s == ' ') s++;
+        while ((d = k_exec_hexval(*s)) >= 0) {
+            lo = (lo << 4) | (uintptr_t)d;
+            any = 1;
+            s++;
+        }
+        if (!any || *s != '-') {
+            while (*s && *s != '\n') s++;
+            if (*s) s++;
+            continue;
+        }
+        s++;
+        any = 0;
+        while ((d = k_exec_hexval(*s)) >= 0) {
+            hi = (hi << 4) | (uintptr_t)d;
+            any = 1;
+            s++;
+        }
+        if (!any || *s != ' ') {
+            while (*s && *s != '\n') s++;
+            if (*s) s++;
+            continue;
+        }
+        s++;
+        if (s[0] == 'r' && a >= lo && a < hi) return hi;
+        while (*s && *s != '\n') s++;
+        if (*s) s++;
+    }
+    return 0;
+}
+
+// 1 when the 8-byte slot at p is readable (1 also when maps are unavailable,
+// i.e. best effort), 0 when provably unreadable.
+static int k_exec_ok_slot(long p) {
+    if (!g_exec_maps_ok) return 1;
+    if (!p) return 0;
+    uintptr_t e = k_exec_vma_end((uintptr_t)p);
+    return e != 0 && e - (uintptr_t)p >= 8;
+}
+
+// 1 when the C string at p is readable and NUL-terminated within a mapping.
+static int k_exec_ok_str(long p) {
+    if (!g_exec_maps_ok) return 1;
+    if (!p) return 0;
+    uintptr_t va = (uintptr_t)p;
+    int guard = 0;
+    while (guard++ < 64) {
+        uintptr_t e = k_exec_vma_end(va);
+        if (!e) return 0;
+        const char *s = (const char *)va;
+        for (uintptr_t i = 0; i < e - va; i++)
+            if (!s[i]) return 1;
+        va = e;
+    }
+    return 0;
+}
 
 // Copy a NUL-terminated guest string. Returns 0, or -1 when unreadable/too long.
 static int k_exec_str(long p, char *out, size_t cap) {
@@ -2383,7 +2570,11 @@ static long k_exec_emulate(long nr, void *ucv) {
     long envp = is_at ? k_sig_arg(ucv, 3) : k_sig_arg(ucv, 2);
     long flags = is_at ? k_sig_arg(ucv, 4) : 0;
 
-    if (!pathp) return -14; // -EFAULT
+    // Bad guest pointers must come back as EFAULT, not a fatal SIGSEGV inside
+    // the handler: load the readable ranges, then validate every pointer.
+    g_exec_maps_ok = 0;
+    k_exec_maps_load();
+    if (!k_exec_ok_str(pathp)) return -14; // -EFAULT
     // Only AT_SYMLINK_NOFOLLOW / AT_EMPTY_PATH exist for execveat.
     if (flags & ~(long)(0x100 | 0x1000)) return -22;
     // Defensive: only an entered guest can exec (kimi_elf_load records these).
@@ -2400,8 +2591,10 @@ static long k_exec_emulate(long nr, void *ucv) {
     if (argp) {
         const uint64_t *ap = (const uint64_t *)(uintptr_t)argp;
         while (ac < KIMI_MAX_ARGV) {
+            if (!k_exec_ok_slot(argp + 8L * ac)) return -14; // -EFAULT
             uint64_t v = ap[ac];
             if (!v) break;
+            if (!k_exec_ok_str((long)v)) return -14;
             av[ac] = (char *)(uintptr_t)v;
             ac++;
         }
@@ -2413,8 +2606,10 @@ static long k_exec_emulate(long nr, void *ucv) {
     if (envp) {
         const uint64_t *ep = (const uint64_t *)(uintptr_t)envp;
         while (ec < KIMI_MAX_ENVP) {
+            if (!k_exec_ok_slot(envp + 8L * ec)) return -14; // -EFAULT
             uint64_t v = ep[ec];
             if (!v) break;
+            if (!k_exec_ok_str((long)v)) return -14;
             ev[ec] = (char *)(uintptr_t)v;
             ec++;
         }

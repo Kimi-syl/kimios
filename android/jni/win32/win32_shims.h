@@ -31,7 +31,16 @@ extern int32_t kimi_data__timezone;
 #define KIMI_W32_DATA(D)                 \
     D(msvcrt, __argv, kimi_data___argv)  \
     D(msvcrt, _environ, kimi_data__environ) \
-    D(msvcrt, _timezone, kimi_data__timezone)
+    D(msvcrt, _timezone, kimi_data__timezone) \
+    D(ucrt, __timezone, kimi_data__timezone) \
+    D(ucrt, __daylight, kimi_data__daylight) \
+    D(ucrt, __tzname, kimi_data__tzname)
+
+/* _timezone/__daylight/__tzname are plain variables in ucrt, and tools import
+ * them as DATA: the IAT slot must point at the variable, not at a function. */
+extern int32_t kimi_data__timezone;
+extern int32_t kimi_data__daylight;
+extern char **kimi_data__tzname;
 
 void *kimi_w32_data_find(const char *module, const char *name);
 void kimi_compat_data_init(kimi_w32_ctx *c);
@@ -1068,6 +1077,49 @@ void kimi_env_refresh(kimi_w32_ctx *c);
     X(kernel32, RtlPcToFileHeader, shim_RtlPcToFileHeader) \
     X(bcrypt, ProcessPrng, shim_ProcessPrng) \
     X(userenv, GetUserProfileDirectoryW, shim_GetUserProfileDirectoryW) \
+    /* ---- ucrt spellings of names the layer already implements ----     \
+     * Modern tools import the api-ms-win-crt set, which kimi_module_key   \
+     * folds to "ucrt".  Registering the same implementations under ucrt   \
+     * is what let sqlite3/rg/vim/openssl see atoi/strncpy/signal instead  \
+     * of "unresolved imports" (they bound the msvcrt aliases before). */ \
+    X(ucrt, atoi, shim_atoi) \
+    X(ucrt, atol, shim_atol) \
+    X(ucrt, strncpy, shim_strncpy) \
+    X(ucrt, isspace, shim_isspace) \
+    X(ucrt, isdigit, shim_isdigit) \
+    X(ucrt, tolower, shim_tolower) \
+    X(ucrt, signal, shim_signal) \
+    X(ucrt, raise, shim_raise) \
+    X(ucrt, _endthreadex, shim__endthreadex) \
+    X(ucrt, _chmod, shim__chmod) \
+    X(ucrt, setbuf, shim_setbuf) \
+    X(ucrt, wcslen, shim_wcslen) \
+    X(ucrt, longjmp, shim_longjmp) \
+    X(ucrt, __C_specific_handler, shim___C_specific_handler) \
+    X(ucrt, localeconv, shim_localeconv) \
+    X(ucrt, perror, shim_perror) \
+    X(ucrt, _tzset, shim__tzset) \
+    X(ucrt, _localtime64, shim__localtime64) \
+    X(ucrt, _gmtime64, shim__gmtime64) \
+    X(ucrt, __p___argv, shim___p___argv) \
+    X(ucrt, _lock_file, shim__lock_file) \
+    X(ucrt, _unlock_file, shim__unlock_file) \
+    X(ucrt, rand_s, shim_rand_s) \
+    X(ucrt, _wassert, shim__wassert) \
+    X(ucrt, _mkgmtime64, shim__mkgmtime64) \
+    X(ucrt, wcrtomb, shim_wcrtomb) \
+    X(ucrt, mbrtowc, shim_mbrtowc) \
+    X(ucrt, _seh_filter_dll, shim__seh_filter_dll) \
+    X(ucrt, __intrinsic_setjmpex, shim__setjmp) \
+    X(ucrt, __p__environ, shim___p__environ) \
+    X(ucrt, __p__wenviron, shim___p__wenviron) \
+    X(ucrt, __stdio_common_vsscanf, shim___stdio_common_vsscanf) \
+    X(ucrt, __stdio_common_vsprintf_s, shim___stdio_common_vsprintf_s) \
+    X(ucrt, _stat64i32, shim__stat64i32) \
+    X(ucrt, _fstat64i32, shim__fstat64i32) \
+    X(kernel32, CreateSemaphoreA, shim_CreateSemaphoreA) \
+    X(kernel32, VirtualLock, shim_VirtualLock) \
+    X(kernel32, VirtualUnlock, shim_VirtualUnlock) \
     /* ---- honest-failure modules (see win32_unsupported.c) ---- */ \
     X(crypt32, CryptDecodeObjectEx, shim_CryptDecodeObjectEx)  \
     X(crypt32, CertFreeCertificateContext, shim_CertFreeCertificateContext) \
@@ -2242,5 +2294,35 @@ KIMI_WINAPI w32_bool shim_CreateProcessW(const uint16_t *app, uint16_t *cmdline,
 KIMI_WINAPI w32_bool shim_ProcessPrng(void *data, size_t len);
 KIMI_WINAPI w32_bool shim_GetUserProfileDirectoryW(w32_handle token,
                                                    uint16_t *buf, w32_dword *len);
+
+KIMI_WINAPI int32_t shim__lock_file(void *stream);
+KIMI_WINAPI int32_t shim__unlock_file(void *stream);
+KIMI_WINAPI int32_t shim_rand_s(w32_dword *out);
+KIMI_WINAPI void shim__wassert(const uint16_t *expr, const uint16_t *file,
+                               w32_dword line);
+KIMI_WINAPI int64_t shim__mkgmtime64(void *tout);
+KIMI_WINAPI w32_size shim_wcrtomb(char *s, uint16_t wc, void *ps);
+KIMI_WINAPI w32_size shim_mbrtowc(uint16_t *pwc, const char *s, w32_size n,
+                                  void *ps);
+KIMI_WINAPI int32_t shim__seh_filter_dll(w32_dword code, void *info);
+KIMI_WINAPI char ***shim___p__environ(void);
+KIMI_WINAPI uint16_t ***shim___p__wenviron(void);
+KIMI_WINAPI int32_t shim___stdio_common_vsscanf(uint64_t options,
+                                                const char *buf, w32_size len,
+                                                const char *fmt, void *locale,
+                                                char *va);
+KIMI_WINAPI int32_t shim___stdio_common_vsprintf_s(uint64_t options, char *buf,
+                                                   w32_size bufsz,
+                                                   const char *fmt,
+                                                   void *locale, char *va);
+KIMI_WINAPI int shim__stat64i32(const char *path, void *out);
+KIMI_WINAPI int shim__fstat64i32(int32_t fd, void *out);
+
+KIMI_WINAPI w32_handle shim_CreateSemaphoreA(void *attrs,
+                                             w32_dword initial,
+                                             w32_dword max,
+                                             const char *name);
+KIMI_WINAPI w32_bool shim_VirtualLock(void *addr, size_t len);
+KIMI_WINAPI w32_bool shim_VirtualUnlock(void *addr, size_t len);
 
 #endif /* KIMI_WIN32_SHIMS_H */

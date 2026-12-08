@@ -903,6 +903,24 @@ KIMI_WINAPI w32_handle shim_CreateFileW(const uint16_t *path, w32_dword access,
     return shim_CreateFileA(utf8, access, share, sa, disp, flags, tmpl);
 }
 
+/* Position a disk stream at the offset carried in an OVERLAPPED.  sqlite3 and
+ * other Windows tools read and write pages with explicit offsets instead of
+ * seeking first, so ignoring the OVERLAPPED made every page access continue
+ * wherever the previous call left the stream - that is what produced
+ * sqlite3's "file is not a database" for a database it had just written. */
+static void ov_seek(FILE *fp, const void *ov)
+{
+    uint32_t lo = 0, hi = 0;
+    int64_t off;
+
+    if (!ov || !kimi_ptr_ok((void *)(uintptr_t)ov, 24))
+        return;
+    memcpy(&lo, (const char *)ov + 16, 4);
+    memcpy(&hi, (const char *)ov + 20, 4);
+    off = ((int64_t)hi << 32) | (int64_t)lo;
+    (void)fseeko(fp, (off_t)off, SEEK_SET);
+}
+
 KIMI_WINAPI w32_bool shim_WriteFile(w32_handle h, const void *buf, w32_dword len,
                                     w32_dword *written, void *ov)
 {
@@ -910,7 +928,6 @@ KIMI_WINAPI w32_bool shim_WriteFile(w32_handle h, const void *buf, w32_dword len
     int cons;
     FILE *fp;
 
-    (void)ov;
     if (written && kimi_ptr_ok(written, 4))
         *written = 0;
     fp = handle_stream(c, h, &cons);
@@ -918,6 +935,8 @@ KIMI_WINAPI w32_bool shim_WriteFile(w32_handle h, const void *buf, w32_dword len
         return fail(c, ERROR_INVALID_HANDLE);
     if (len && !kimi_ptr_ok(buf, len))
         return fail(c, ERROR_INVALID_PARAMETER);
+    if (!cons)
+        ov_seek(fp, ov);
     if (len) {
         size_t n = fwrite(buf, 1, len, fp);
 
@@ -950,6 +969,14 @@ KIMI_WINAPI w32_bool shim_WriteConsoleW(w32_handle h, const void *buf, w32_dword
         *written = 0;
     if (len && !kimi_ptr_ok(buf, (size_t)len * 2))
         return fail(c, ERROR_INVALID_PARAMETER);
+    if (getenv("KIMI_WIN32_IOTRACE")) {
+        unsigned k;
+
+        fprintf(stderr, "[consolew] len=%u units:", (unsigned)len);
+        for (k = 0; k < len && k < 8; k++)
+            fprintf(stderr, " %04x", ((const uint16_t *)buf)[k]);
+        fprintf(stderr, "\n");
+    }
     for (i = 0; i < len; i++) {
         uint32_t cp = ((const uint16_t *)buf)[i];
 
@@ -1004,6 +1031,8 @@ KIMI_WINAPI w32_bool shim_ReadFile(w32_handle h, void *buf, w32_dword len,
         return fail(c, ERROR_INVALID_HANDLE);
     if (len && !kimi_ptr_ok(buf, len))
         return fail(c, ERROR_INVALID_PARAMETER);
+    if (!cons)
+        ov_seek(fp, ov);
     n = len ? fread(buf, 1, len, fp) : 0;
     if (read && kimi_ptr_ok(read, 4))
         *read = (w32_dword)n;
@@ -2183,6 +2212,9 @@ KIMI_WINAPI int32_t shim_MultiByteToWideChar(w32_dword cp, w32_dword flags, cons
 {
     (void)cp;
     (void)flags;
+    if (getenv("KIMI_WIN32_IOTRACE"))
+        fprintf(stderr, "[mb2wc] in=%s in_len=%d out=%p cap=%d\n",
+                in ? in : "(null)", (int)in_len, (void *)out, (int)out_cap);
     if (!in || !kimi_ptr_ok(in, 1))
         return 0;
     /* Windows treats cchWideChar < 0 as "the string is NUL terminated and the
@@ -2203,6 +2235,9 @@ KIMI_WINAPI int32_t shim_MultiByteToWideChar(w32_dword cp, w32_dword flags, cons
         memcpy(tmp, in, n);
         tmp[n] = '\0';
         units = kimi_utf8_to_utf16(tmp, out, out_cap > 0 ? (size_t)out_cap : 0);
+        if (getenv("KIMI_WIN32_IOTRACE"))
+            fprintf(stderr, "[mb2wc] wrote units=%u out0=%04x\n",
+                    (unsigned)units, out && out_cap > 0 ? out[0] : 0);
         return (int32_t)units;
     }
 }

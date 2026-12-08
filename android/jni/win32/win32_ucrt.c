@@ -647,6 +647,57 @@ KIMI_WINAPI int shim__fstat64(int32_t fd, void *out)
     return 0;
 }
 
+/* _stat64i32/_fstat64i32: the layout MSVC kept before large-file support.
+ * st_size is a 32-bit long at offset 20 instead of a 64-bit value at 24, so
+ * these cannot alias _stat64.  Tools built against the 32-bit time/size CRT
+ * (openssl, vim) size the struct themselves and would read garbage from a
+ * _stat64 buffer. */
+static void fill_stat32(struct stat *st, uint8_t *out)
+{
+    memset(out, 0, 36);
+    *(uint32_t *)(out + 0) = (uint32_t)st->st_dev;
+    *(uint16_t *)(out + 4) = 0; /* ino */
+    *(uint16_t *)(out + 6) = (uint16_t)((st->st_mode & 0777) |
+                                        (S_ISDIR(st->st_mode) ? 0040000 : 0100000));
+    *(uint16_t *)(out + 8) = (uint16_t)st->st_nlink;
+    *(uint16_t *)(out + 10) = (uint16_t)st->st_uid;
+    *(uint16_t *)(out + 12) = (uint16_t)st->st_gid;
+    *(uint32_t *)(out + 16) = (uint32_t)st->st_rdev;
+    *(int32_t *)(out + 20) = (int32_t)st->st_size;
+    *(int32_t *)(out + 24) = (int32_t)st->st_atime;
+    *(int32_t *)(out + 28) = (int32_t)st->st_mtime;
+    *(int32_t *)(out + 32) = (int32_t)st->st_ctime;
+}
+
+KIMI_WINAPI int shim__fstat64i32(int32_t fd, void *out)
+{
+    kimi_w32_ctx *c = kimi_ctx();
+    FILE *fp = fd_stream(c, fd);
+    struct stat st;
+
+    if (!fp || !out || !kimi_ptr_ok(out, 36))
+        return -1;
+    if (fstat(fileno(fp), &st) != 0)
+        return -1;
+    fill_stat32(&st, (uint8_t *)out);
+    return 0;
+}
+
+KIMI_WINAPI int shim__stat64i32(const char *path, void *out)
+{
+    char h[1024];
+    struct stat st;
+
+    if (!path || !out || !kimi_ptr_ok(out, 36))
+        return -1;
+    if (kimi_host_path(path, h, sizeof(h)) != 0)
+        return -1;
+    if (stat(h, &st) != 0)
+        return -1;
+    fill_stat32(&st, (uint8_t *)out);
+    return 0;
+}
+
 KIMI_WINAPI int shim__wstat64(const uint16_t *path, void *out)
 {
     char p[1024];

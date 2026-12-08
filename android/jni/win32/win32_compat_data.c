@@ -23,6 +23,8 @@
 char **kimi_data___argv;
 char **kimi_data__environ;
 int32_t kimi_data__timezone;
+int32_t kimi_data__daylight;
+char **kimi_data__tzname;
 
 void kimi_compat_data_init(kimi_w32_ctx *c)
 {
@@ -38,6 +40,10 @@ void kimi_compat_data_init(kimi_w32_ctx *c)
     }
     tzset();
     kimi_data__timezone = (int32_t)(-timezone);
+    kimi_data__daylight = daylight;
+    /* tzname[] lives in the host C library and the guest shares the address
+     * space, so the array itself can be exported directly. */
+    kimi_data__tzname = (char **)tzname;
 }
 
 /* Rebuild the guest-visible environ array after a putenv/setenv change.

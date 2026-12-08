@@ -318,8 +318,14 @@ size_t kimi_utf8_to_utf16(const char *in, uint16_t *out, size_t cap)
         }
         s += adv;
     }
-    if (out && cap)
-        out[n < cap ? n : cap - 1] = 0;
+    /* Only add a terminator when there is room for it.  MultiByteToWideChar
+     * with an explicit length writes exactly the requested characters and no
+     * terminator, so clamping at "cap - 1" used to clobber the last unit:
+     * sqlite3 converts one character at a time into a one-unit buffer, and the
+     * clobber turned every printed character into 0x0000 (the "sqlite3 prints
+     * NULs" bug). */
+    if (out && cap && n < cap)
+        out[n] = 0;
     return n;
 }
 
