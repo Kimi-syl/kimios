@@ -4170,8 +4170,8 @@ fn draw_status_bar(screen: &Screen, clock: [u64; 7], ui: &Ui) {
     format_time(clock[4], clock[5], &mut time);
     screen.text(16, 7, str_of(&time), 2, TEXT());
 
-    // Notification dot.
-    screen.circle(120, 14, 3, RED());
+    // No notification dot: a red speck with nothing behind it read as a stuck
+    // notification. Real status items belong in the shade.
 
     icons::draw(screen, icons::Icon::Signal, width - 108, 6, 15, TEXT());
     icons::draw(screen, icons::Icon::Wifi, width - 74, 6, 15, TEXT());
@@ -4789,6 +4789,11 @@ fn draw_app(
         // Full-screen app surface: a hint lighter than the wallpaper so the page
         // reads as its own place instead of cards floating on black.
         screen.fill(x, 0, width - x, height, crate::theme::PANEL());
+    } else {
+        // Repaint the shell strip above the app every frame. The status bar
+        // floats over it, and repainting only the body would leave the previous
+        // minute's digits showing through the new ones.
+        screen.fill(x, 0, width - x, 93, BLACK());
     }
 
     // Compact floating header: a round back chip and a large title, with no
