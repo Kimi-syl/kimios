@@ -1,13 +1,14 @@
 #include <windows.h>
 
-/* CreateProcessA is a kernel32 export we deliberately do not provide: the
- * loader must list it as an unresolved import. */
+/* WaitForDebugEvent is a real kernel32 export that this layer deliberately
+ * does not provide, so the loader must report it as an unresolved import.
+ * (CreateProcessA used to be the example here; it now has a shim, which is
+ * the point of the busybox work, so the fixture moved to a name that stays
+ * honest - if this test ever fails, a shim was added for it.) */
 int main(void)
 {
-    STARTUPINFOA si;
-    PROCESS_INFORMATION pi;
+    DEBUG_EVENT ev;
 
-    si.cb = sizeof(si);
-    CreateProcessA(NULL, "x", NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+    WaitForDebugEvent(&ev, 0);
     return 0;
 }

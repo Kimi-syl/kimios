@@ -164,7 +164,7 @@ check_contains "missing_module diagnostic" "d3d11" "$(cat "$work/stderr")"
 out=$(run "$bin/missing_name.exe")
 rc=$?
 check_rc "missing_name exit code" 1 $rc
-check_contains "missing_name diagnostic" "CreateProcessA" "$(cat "$work/stderr")"
+check_contains "missing_name diagnostic" "WaitForDebugEvent" "$(cat "$work/stderr")"
 
 # 13. CRT surface: snprintf, atexit, environment, exit code
 out=$(run "$bin/crt.exe")
@@ -363,6 +363,125 @@ out=$(run --concurrent "$bin/hello.exe" "$work/c1.txt" "$bin/fmt.exe" "$work/c2.
 check_rc "concurrent runs exit code" 0 $?
 check "concurrent hello capture" "hello from windows" "$(cat "$work/c1.txt" 2>/dev/null)"
 check_contains "concurrent fmt capture" "d=-42" "$(cat "$work/c2.txt" 2>/dev/null)"
+
+# 39. heap reuse: free() followed by an allocation on the same address used to
+#     leave a stale block in the heap registry, so realloc() copied zero bytes
+#     and emptied the payload.  busybox sort showed it as blank lines.
+out=$(run "$bin/heap_reuse.exe")
+check_rc "heap_reuse exit code" 0 $?
+check "heap_reuse payloads" "shrink=banana
+grow=xxxxxxx
+again=kept" "$out"
+
+# 40. stdio streams: guests address stdout through __acrt_iob_func(1) and
+#     __iob_func()+1, i.e. through a 48-byte _iobuf whose stride the layer must
+#     match exactly, and each %s/%c pair needs its own vararg slot.
+out=$(run "$bin/stdio_paths.exe")
+check_rc "stdio_paths exit code" 0 $?
+check "stdio_paths output" "banana
+fputs-line
+fwrite-line
+4x|y|z|tmp=round
+fileno(stdout)=1" "$out"
+
+# 41. _ctime64 takes only the time pointer and returns a CRT-owned buffer; the
+#     old (time, buf) signature returned NULL and busybox ls -l crashed on it.
+out=$(run "$bin/ctime64.exe")
+check_rc "ctime64 exit code" 0 $?
+check "ctime64 line" "len=25 newline=1 year=1" "$out"
+
+# 42. socket descriptors: _open_osfhandle(SOCKET) must produce a descriptor that
+#     write()/read()/fdopen() can use; busybox wget goes through this path.
+out=$(run "$bin/sock_fd.exe")
+check_rc "sock_fd exit code" 0 $?
+check "sock_fd round trip" "fd>=3=1 handle-kept=1
+recv=4 ping
+read=4 pong
+fdopen=line" "$out"
+
+# 43. qsort over string pointers and 16-byte records, plus the "%s%c" print
+#     shape busybox sort uses (a slot-counting bug used to print "banana0").
+out=$(run "$bin/sortqsort.exe")
+check_rc "sortqsort exit code" 0 $?
+check_contains "sortqsort words" "w0=apple
+w1=apple
+w2=banana
+w3=cherry" "$out"
+check_contains "sortqsort records" "l0=apple(5)" "$out"
+check_contains "sortqsort records tail" "l3=cherry(6)" "$out"
+check_contains "sortqsort ints" "n0=-7" "$out"
+check_contains "sortqsort ints tail" "n5=9" "$out"
+check_contains "sortqsort string+char" "sc1=[banana
+]" "$out"
+
+# 44. directory enumeration through forward-slash paths, the spelling busybox
+#     ls actually uses; splitting the pattern on '\\' only made it EINVAL.
+mkdir -p "$work/dirsub"
+printf 'one\n' >"$work/dirsub/alpha.txt"
+printf 'two two\n' >"$work/dirsub/beta.txt"
+out=$(run "$bin/dir_enum.exe" "Z:$work/dirsub")
+check_rc "dir_enum exit code" 0 $?
+check "dir_enum listing" "found=2 names=alpha+beta err=18
+attrs=file size=4
+dir-only=dir" "$out"
+
+# 45. a 32-bit PE must be refused with an explicit message, not a generic
+#     machine error: the loader is x86-64 only.
+python3 "$here/make_pe32.py" "$bin/hello.exe" "$work/pe32.exe" >/dev/null
+out=$(run "$work/pe32.exe")
+rc=$?
+check_rc "pe32 exit code" 1 $rc
+check_contains "pe32 diagnostic" "32-bit PE unsupported" "$(cat "$work/stderr")"
+
+# 46. the import tracer must not disturb the guest: it saves the Win64
+#     non-volatile registers across its logger, so a traced run is identical.
+out=$(KIMI_WIN32_TRACE=1 run "$bin/hello.exe")
+check_rc "traced hello exit code" 0 $?
+check "traced hello output" "hello from windows" "$out"
+
+# 47. busybox-w32 smoke tests: the real-world guest this work targeted.  The
+#     binary is not part of the repo, so the section is skipped cleanly when it
+#     is missing.
+if [ -x "$bin/busybox.exe" ] || [ -f "$bin/busybox.exe" ]; then
+    mkdir -p "$work/bb"
+    printf 'banana\napple\ncherry\napple\n' >"$work/bb/fruit.txt"
+    out=$(run "$bin/busybox.exe" uname -a)
+    check_rc "busybox uname exit code" 0 $?
+    check_contains "busybox uname" "Windows_NT" "$out"
+    out=$(run "$bin/busybox.exe" md5sum "Z:$work/bb/fruit.txt")
+    check_rc "busybox md5sum exit code" 0 $?
+    check_contains "busybox md5sum" "763c338aa6f038f8ef266c493c28b213" "$out"
+    out=$(run "$bin/busybox.exe" sort "Z:$work/bb/fruit.txt")
+    check_rc "busybox sort exit code" 0 $?
+    check "busybox sort output" "apple
+apple
+banana
+cherry" "$out"
+    out=$(run "$bin/busybox.exe" wc -l "Z:$work/bb/fruit.txt")
+    check_rc "busybox wc exit code" 0 $?
+    check_contains "busybox wc count" "4 Z:" "$out"
+    out=$(run "$bin/busybox.exe" cat "Z:$work/bb/fruit.txt")
+    check_rc "busybox cat exit code" 0 $?
+    check_contains "busybox cat" "cherry" "$out"
+    out=$(run "$bin/busybox.exe" ls -l "Z:$work/bb")
+    check_rc "busybox ls exit code" 0 $?
+    check_contains "busybox ls long" "fruit.txt" "$out"
+    out=$(printf 'hi\n' | ( cd "$work" && KIMI_WIN32_BLOCK_BASE=1 "$bin/host" "$bin/busybox.exe" wc -c 2>/dev/null ))
+    check "busybox stdin pipe" "3" "$out"
+else
+    echo "SKIP  busybox smoke (tools/win32/bin/busybox.exe not present)"
+fi
+
+# 48. pipes: CreatePipe handles must work through WriteFile/ReadFile and through
+#     CRT descriptors (_open_osfhandle + write/read), and PeekNamedPipe must
+#     report the queued byte count.  This is the primitive `a | b` is built
+#     from, even though spawning the second guest is still unsupported.
+out=$(run "$bin/pipe_fd.exe")
+check_rc "pipe_fd exit code" 0 $?
+check "pipe_fd round trips" "handle=hello
+descriptor=12345
+peek=3
+drain=abc" "$out"
 
 echo
 echo "== $pass passed, $fail failed"

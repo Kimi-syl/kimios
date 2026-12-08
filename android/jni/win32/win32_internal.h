@@ -119,10 +119,42 @@ typedef struct kimi_region {
 
 #define KIMI_MAX_REGIONS 256
 
-/* FILE* emulation handed to the guest (see win32_msvcrt.c). */
+/* FILE* emulation handed to the guest (see win32_msvcrt.c).
+ *
+ * The first eight fields mirror the MSVC/mingw x64 `struct _iobuf`, because
+ * the guest's inlined stdio helpers read the buffer through them directly:
+ *   _fgetc_nolock(f) == (--f->_cnt >= 0 ? *f->_ptr++ : _filbuf(f))
+ * so `_ptr` must sit at offset 0 and `_cnt` at offset 8 or a plain getc()
+ * inside the guest dereferences our bookkeeping as a pointer and faults.
+ * `_cnt` is the number of unread bytes currently held in `_base`.
+ *
+ * The size of this prefix is load-bearing too: a guest reaches stdout with
+ * `__iob_func() + 1`, i.e. it advances by ITS `struct _iobuf` size.  On x64
+ * that is 48 bytes, so the array __iob_func() returns must be an array of
+ * 48-byte elements - a `kimi_file` (which carries a layer-private tail) is
+ * too big to be that array's element type.  Hence two types: kimi_guest_file
+ * is exactly what the guest indexes, kimi_file is the full internal object
+ * whose first 48 bytes are the same layout. */
 #define KIMI_FILE_MAGIC 0x4B494D46u /* "KIMF" */
+#define KIMI_STREAM_BUFSIZ 4096
+
+#define KIMI_FILE_PREFIX_FIELDS                                                \
+    char *ptr;      /* _ptr: next unread buffered byte              */         \
+    int32_t cnt;    /* _cnt: unread bytes in base, 0 when empty     */         \
+    char *base;     /* _base: buffer owned by the layer             */         \
+    int32_t flag;   /* _flag: 0x0001 read, 0x0002 write, _IOEOF ... */         \
+    int32_t file;   /* _file: CRT descriptor (mirrors fd)           */         \
+    int32_t charbuf;                                                         \
+    int32_t bufsiz; /* _bufsiz                                      */         \
+    char *tmpfname;
+
+typedef struct {
+    KIMI_FILE_PREFIX_FIELDS
+} kimi_guest_file;
 
 typedef struct kimi_file {
+    KIMI_FILE_PREFIX_FIELDS
+    /* Layer-private tail (invisible to the guest). */
     uint32_t magic;
     int kind; /* KIMI_FILE_STDIN / STDOUT / STDERR / DISK */
     FILE *fp; /* host stream for DISK, NULL otherwise            */
@@ -132,14 +164,22 @@ typedef struct kimi_file {
     int append;
     int fd;    /* small CRT file descriptor, -1 when not one     */
     int refs;  /* handle duplication count (DuplicateHandle)     */
+    w32_handle sock; /* socket handle when kind == KIMI_FILE_SOCKET */
     struct kimi_file *next;
 } kimi_file;
+
+typedef char kimi_file_prefix_size_check
+    [(sizeof(kimi_guest_file) == 48) ? 1 : -1];
 
 enum {
     KIMI_FILE_STDIN = 1,
     KIMI_FILE_STDOUT = 2,
     KIMI_FILE_STDERR = 3,
-    KIMI_FILE_DISK = 4
+    KIMI_FILE_DISK = 4,
+    /* A Winsock handle that a guest turned into a CRT descriptor with
+     * _open_osfhandle().  busybox-w32 does exactly this for every socket it
+     * opens, so descriptor-shaped socket access has to work. */
+    KIMI_FILE_SOCKET = 5
 };
 
 typedef struct kimi_w32_ctx {
@@ -178,10 +218,13 @@ typedef struct kimi_w32_ctx {
     uint32_t tid;
     int tty; /* out is a terminal (affects nothing today, kept for shims) */
 
-    /* Guest-allocated CRT streams (fopen results).  iob[0..2] are stdin, stdout
- * and stderr and live in the guest data arena so guests see valid pointers. */
+    /* Guest-allocated CRT streams (fopen results).  Guest code indexes the
+     * standard streams itself (`__iob_func() + 1`), so iob must be an array
+     * of exactly the 48-byte guest-visible type; std_files holds the layer's
+     * real state for the same three streams. */
     kimi_file *files;
-    kimi_file *iob; /* array of 3 */
+    kimi_guest_file *iob; /* array of 3, guest-visible */
+    kimi_file *std_files; /* array of 3, layer state   */
 
     /* Termination plumbing. */
     sigjmp_buf jb;
@@ -362,8 +405,28 @@ void kimi_crt_term(kimi_w32_ctx *c);
 /* Allocate a guest-visible kimi_file, or resolve a guest FILE* to its host
  * stream.  kimi_stream_fp returns NULL for an invalid guest pointer. */
 kimi_file *kimi_stream_new(kimi_w32_ctx *c, FILE *fp, int kind);
+void kimi_stream_bind(kimi_file *f, FILE *fp, int kind, int fd);
+int kimi_stream_fill(kimi_file *f);
+int kimi_stream_filbuf(kimi_file *f);
 FILE *kimi_stream_fp(kimi_w32_ctx *c, w32_ptr stream);
+/* Guest-visible pointer to standard stream `idx` (0 stdin, 1 stdout, 2 stderr)
+ * and the reverse mapping: -1 when p is not one of those three pointers. */
+w32_ptr kimi_iob_ptr(kimi_w32_ctx *c, int idx);
+int kimi_iob_index(kimi_w32_ctx *c, w32_ptr p);
+/* Resolve any guest FILE* (standard or fopened) to the layer's record, or
+ * NULL when the pointer is not a stream this layer handed out. */
+kimi_file *kimi_stream_resolve(kimi_w32_ctx *c, w32_ptr stream);
 void kimi_stream_close(kimi_w32_ctx *c, kimi_file *f);
+/* Socket handles that a guest converted to CRT descriptors (_open_osfhandle).
+ * kimi_stream_socket returns the (creating if needed) record for a socket
+ * handle; kimi_stream_socket_handle maps a descriptor back to its handle,
+ * returning 0 when fd is not a socket descriptor. */
+kimi_file *kimi_stream_socket(kimi_w32_ctx *c, w32_handle h);
+w32_handle kimi_stream_socket_handle(kimi_w32_ctx *c, int fd);
+/* Non-zero when `h` is a Winsock handle this layer handed out. */
+int kimi_ws2_is_socket(w32_handle h);
+/* Host descriptor behind a SOCKET handle, or -1 when it is not a live socket. */
+int kimi_ws2_host_fd(w32_handle h);
 int kimi_stream_write(kimi_w32_ctx *c, w32_ptr stream, const char *data, size_t len);
 int kimi_stream_read(kimi_w32_ctx *c, w32_ptr stream, char *data, size_t len);
 

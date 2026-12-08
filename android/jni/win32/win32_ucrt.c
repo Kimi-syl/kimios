@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -523,22 +524,37 @@ static kimi_file *fd_file(kimi_w32_ctx *c, int fd)
 
 static FILE *fd_stream(kimi_w32_ctx *c, int fd)
 {
-    kimi_file *f;
+    kimi_file *f = fd_file(c, fd);
 
+    /* A redirect (dup2 onto 0/1/2) replaces the std stream's host FILE behind
+     * the guest's _iobuf, so the record wins over the built-in fallback. */
+    if (f && f->fp)
+        return f->fp;
     if (fd == 0)
         return stdin;
     if (fd == 1 || fd == 2)
         return c->out;
-    f = fd_file(c, fd);
-    return f ? f->fp : NULL;
+    return NULL;
 }
 
 KIMI_WINAPI int32_t shim__read(int32_t fd, void *buf, w32_dword count)
 {
     kimi_w32_ctx *c = kimi_ctx();
+    kimi_file *rec = fd_file(c, fd);
     FILE *fp = fd_stream(c, fd);
     size_t got;
 
+    /* A socket wrapped by _open_osfhandle/_fdopen still reads through the
+     * descriptor: busybox does exactly that in its wget/ftpget applets. */
+    if (rec && rec->kind == KIMI_FILE_SOCKET) {
+        int sock = kimi_ws2_host_fd(kimi_stream_socket_handle(c, fd));
+        long n;
+
+        if (sock < 0 || (!buf && count))
+            return -1;
+        n = recv(sock, buf, count, 0);
+        return n < 0 ? -1 : (int32_t)n;
+    }
     if (!fp || !buf)
         return -1;
     got = fread(buf, 1, count, fp);
@@ -550,8 +566,20 @@ KIMI_WINAPI int32_t shim__read(int32_t fd, void *buf, w32_dword count)
 KIMI_WINAPI int32_t shim__write(int32_t fd, const void *buf, w32_dword count)
 {
     kimi_w32_ctx *c = kimi_ctx();
+    kimi_file *rec = fd_file(c, fd);
     FILE *fp = fd_stream(c, fd);
 
+    if (rec && rec->kind == KIMI_FILE_SOCKET) {
+        int sock = kimi_ws2_host_fd(kimi_stream_socket_handle(c, fd));
+        long n;
+
+        if (sock < 0 || (!buf && count))
+            return -1;
+        if (count == 0)
+            return 0;
+        n = send(sock, buf, count, 0);
+        return n < 0 ? -1 : (int32_t)n;
+    }
     if (!fp || (!buf && count))
         return -1;
     if (count == 0)
@@ -691,6 +719,7 @@ KIMI_WINAPI char *shim_fgets(char *buf, int32_t size, void *stream)
 {
     kimi_w32_ctx *c = kimi_ctx();
     int i = 0;
+    int trace = getenv("KIMI_WIN32_IOTRACE") != NULL;
 
     if (!buf || size <= 0)
         return NULL;
@@ -703,6 +732,8 @@ KIMI_WINAPI char *shim_fgets(char *buf, int32_t size, void *stream)
         if (ch == '\n')
             break;
     }
+    if (trace)
+        fprintf(stderr, "[fgets] buf=%p size=%d got=%d\n", buf, size, i);
     if (i == 0)
         return NULL;
     buf[i] = 0;
@@ -733,12 +764,8 @@ KIMI_WINAPI void *shim__fdopen(int32_t fd, const char *mode)
     kimi_file *f;
 
     (void)mode;
-    if (fd == 0)
-        return &c->iob[0];
-    if (fd == 1)
-        return &c->iob[1];
-    if (fd == 2)
-        return &c->iob[2];
+    if (fd >= 0 && fd <= 2)
+        return kimi_iob_ptr(c, fd);
     f = fd_file(c, fd);
     return f;
 }
@@ -1001,7 +1028,45 @@ KIMI_WINAPI void shim_qsort(void *base, w32_size n, w32_size width,
 {
     if (!base || !cmp)
         return;
+    if (getenv("KIMI_WIN32_IOTRACE")) {
+        size_t k;
+
+        fprintf(stderr, "[qsort] base=%p n=%llu width=%llu\n", base,
+                (unsigned long long)n, (unsigned long long)width);
+        if (width == sizeof(void *) && n < 64) {
+            for (k = 0; k < n; k++) {
+                const char *sp = ((const char *const *)base)[k];
+
+                fprintf(stderr, "  str[%zu]=%p '%.16s'", k, (const void *)sp,
+                        sp ? sp : "");
+                if (sp) {
+                    fprintf(stderr, " [");
+                    for (int q = 0; q < 8; q++)
+                        fprintf(stderr, " %02x", (unsigned char)sp[q]);
+                    fprintf(stderr, " ]");
+                }
+                fprintf(stderr, "\n");
+            }
+        }
+        for (k = 0; k < n && k < 6 && width <= 64; k++) {
+            fprintf(stderr, "  [%zu] ", k);
+            for (size_t b = 0; b < width; b++)
+                fprintf(stderr, "%02x", ((const uint8_t *)base)[k * width + b]);
+            fprintf(stderr, "\n");
+        }
+    }
     heapsort_bytes((uint8_t *)base, n, width, cmp);
+    if (getenv("KIMI_WIN32_IOTRACE")) {
+        size_t k;
+
+        fprintf(stderr, "[qsort-after]\n");
+        for (k = 0; k < n && k < 6 && width <= 64; k++) {
+            fprintf(stderr, "  <%zu> ", k);
+            for (size_t b = 0; b < width; b++)
+                fprintf(stderr, "%02x", ((const uint8_t *)base)[k * width + b]);
+            fprintf(stderr, "\n");
+        }
+    }
 }
 
 KIMI_WINAPI void *shim_bsearch(const void *key, const void *base, w32_size n, w32_size width,

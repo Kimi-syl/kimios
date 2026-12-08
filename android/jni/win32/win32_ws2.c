@@ -329,6 +329,40 @@ static w32_handle ws2_add_socket(int fd)
     }
 }
 
+/* A guest may name a socket either by its SOCKET handle or by the CRT
+ * descriptor it obtained from _open_osfhandle().  busybox-w32 uses the second
+ * form for everything it does after connecting, so every socket entry point
+ * normalises its argument here before looking the handle up. */
+static w32_handle kimi_ws2_sock(kimi_w32_ctx *c, w32_handle s)
+{
+    w32_handle h;
+
+    if (ws2_sock_index(NULL, s) >= 0)
+        return s;
+    if (s != (w32_handle)-1 && s < 0x10000) {
+        h = kimi_stream_socket_handle(c, (int)s);
+        if (h)
+            return h;
+    }
+    return s;
+}
+
+int kimi_ws2_is_socket(w32_handle h)
+{
+    return ws2_sock_index(NULL, h) >= 0;
+}
+
+/* Host descriptor behind a SOCKET, for the stdio layer when a guest wraps a
+ * socket in a CRT descriptor (-1 when the handle is not a live socket). */
+int kimi_ws2_host_fd(w32_handle h)
+{
+    const ws2_sock_slot *slot;
+
+    if (ws2_sock_index(&slot, h) < 0)
+        return -1;
+    return slot->fd;
+}
+
 static int ws2_event_index(const ws2_event_slot **out, w32_handle h)
 {
     uint64_t idx;
@@ -527,6 +561,9 @@ KIMI_WINAPI w32_handle shim_ws2_socket(int32_t af, int32_t type, int32_t proto)
     int hf, ht, hp, fd;
     w32_handle h;
 
+    if (getenv("KIMI_WIN32_IOTRACE"))
+        fprintf(stderr, "[socket] af=%d type=%d proto=%d ready=%d\n", (int)af,
+                (int)type, (int)proto, ws2_ready(c));
     if (!ws2_ready(c))
         return WS2_INVALID_SOCKET;
     if (af == 2) hf = AF_INET;
@@ -548,11 +585,15 @@ KIMI_WINAPI w32_handle shim_ws2_socket(int32_t af, int32_t type, int32_t proto)
         close(fd);
         ws2_set_error(c, WSAENOBUFS);
     }
+    if (getenv("KIMI_WIN32_IOTRACE"))
+        fprintf(stderr, "[socket] host_fd=%d -> handle=%llx errno=%d\n", fd,
+                (unsigned long long)h, errno);
     return h;
 }
 
 KIMI_WINAPI int32_t shim_ws2_bind(w32_handle s, const void *addr, int32_t len)
 {
+    s = kimi_ws2_sock(WS2_CX(), s);
     kimi_w32_ctx *c = WS2_CX();
     const ws2_sock_slot *slot;
     struct sockaddr_storage ss;
@@ -569,6 +610,7 @@ KIMI_WINAPI int32_t shim_ws2_bind(w32_handle s, const void *addr, int32_t len)
 
 KIMI_WINAPI int32_t shim_ws2_connect(w32_handle s, const void *addr, int32_t len)
 {
+    s = kimi_ws2_sock(WS2_CX(), s);
     kimi_w32_ctx *c = WS2_CX();
     ws2_sock_slot *slot;
     struct sockaddr_storage ss;
@@ -597,6 +639,7 @@ KIMI_WINAPI int32_t shim_ws2_connect(w32_handle s, const void *addr, int32_t len
 
 KIMI_WINAPI int32_t shim_ws2_listen(w32_handle s, int32_t backlog)
 {
+    s = kimi_ws2_sock(WS2_CX(), s);
     kimi_w32_ctx *c = WS2_CX();
     ws2_sock_slot *slot;
 
@@ -610,6 +653,7 @@ KIMI_WINAPI int32_t shim_ws2_listen(w32_handle s, int32_t backlog)
 
 KIMI_WINAPI w32_handle shim_ws2_accept(w32_handle s, void *addr, int32_t *addrlen)
 {
+    s = kimi_ws2_sock(WS2_CX(), s);
     kimi_w32_ctx *c = WS2_CX();
     const ws2_sock_slot *slot;
     struct sockaddr_storage ss;
@@ -642,6 +686,7 @@ KIMI_WINAPI w32_handle shim_ws2_accept(w32_handle s, void *addr, int32_t *addrle
 KIMI_WINAPI int32_t shim_ws2_send(w32_handle s, const void *buf, int32_t len,
                                   int32_t flags)
 {
+    s = kimi_ws2_sock(WS2_CX(), s);
     kimi_w32_ctx *c = WS2_CX();
     const ws2_sock_slot *slot;
     ssize_t n;
@@ -659,6 +704,7 @@ KIMI_WINAPI int32_t shim_ws2_send(w32_handle s, const void *buf, int32_t len,
 KIMI_WINAPI int32_t shim_ws2_recv(w32_handle s, void *buf, int32_t len,
                                   int32_t flags)
 {
+    s = kimi_ws2_sock(WS2_CX(), s);
     kimi_w32_ctx *c = WS2_CX();
     const ws2_sock_slot *slot;
     ssize_t n;
@@ -676,6 +722,7 @@ KIMI_WINAPI int32_t shim_ws2_recv(w32_handle s, void *buf, int32_t len,
 KIMI_WINAPI int32_t shim_ws2_sendto(w32_handle s, const void *buf, int32_t len,
                                     int32_t flags, const void *to, int32_t tolen)
 {
+    s = kimi_ws2_sock(WS2_CX(), s);
     kimi_w32_ctx *c = WS2_CX();
     const ws2_sock_slot *slot;
     struct sockaddr_storage ss;
@@ -700,6 +747,7 @@ KIMI_WINAPI int32_t shim_ws2_sendto(w32_handle s, const void *buf, int32_t len,
 KIMI_WINAPI int32_t shim_ws2_recvfrom(w32_handle s, void *buf, int32_t len,
                                       int32_t flags, void *from, int32_t *fromlen)
 {
+    s = kimi_ws2_sock(WS2_CX(), s);
     kimi_w32_ctx *c = WS2_CX();
     const ws2_sock_slot *slot;
     struct sockaddr_storage ss;
@@ -725,6 +773,7 @@ KIMI_WINAPI int32_t shim_ws2_recvfrom(w32_handle s, void *buf, int32_t len,
 
 KIMI_WINAPI int32_t shim_ws2_shutdown(w32_handle s, int32_t how)
 {
+    s = kimi_ws2_sock(WS2_CX(), s);
     kimi_w32_ctx *c = WS2_CX();
     const ws2_sock_slot *slot;
     int h;
@@ -741,6 +790,7 @@ KIMI_WINAPI int32_t shim_ws2_shutdown(w32_handle s, int32_t how)
 
 KIMI_WINAPI int32_t shim_ws2_closesocket(w32_handle s)
 {
+    s = kimi_ws2_sock(WS2_CX(), s);
     kimi_w32_ctx *c = WS2_CX();
     ws2_sock_slot *slot;
     int idx = ws2_sock_index((const ws2_sock_slot **)(const void *)&slot, s);
@@ -759,6 +809,7 @@ KIMI_WINAPI int32_t shim_ws2_closesocket(w32_handle s)
 
 KIMI_WINAPI int32_t shim_ws2_getsockname(w32_handle s, void *addr, int32_t *addrlen)
 {
+    s = kimi_ws2_sock(WS2_CX(), s);
     kimi_w32_ctx *c = WS2_CX();
     const ws2_sock_slot *slot;
     struct sockaddr_storage ss;
@@ -782,6 +833,7 @@ KIMI_WINAPI int32_t shim_ws2_getsockname(w32_handle s, void *addr, int32_t *addr
 
 KIMI_WINAPI int32_t shim_ws2_getpeername(w32_handle s, void *addr, int32_t *addrlen)
 {
+    s = kimi_ws2_sock(WS2_CX(), s);
     kimi_w32_ctx *c = WS2_CX();
     const ws2_sock_slot *slot;
     struct sockaddr_storage ss;
@@ -838,6 +890,7 @@ static int ws2_opt_to_host(int32_t level, int32_t opt, int *hlevel, int *hopt)
 KIMI_WINAPI int32_t shim_ws2_getsockopt(w32_handle s, int32_t level, int32_t opt,
                                         void *val, int32_t *len)
 {
+    s = kimi_ws2_sock(WS2_CX(), s);
     kimi_w32_ctx *c = WS2_CX();
     const ws2_sock_slot *slot;
     int hlevel, hopt, v = 0;
@@ -861,6 +914,7 @@ KIMI_WINAPI int32_t shim_ws2_getsockopt(w32_handle s, int32_t level, int32_t opt
 KIMI_WINAPI int32_t shim_ws2_setsockopt(w32_handle s, int32_t level, int32_t opt,
                                         const void *val, int32_t len)
 {
+    s = kimi_ws2_sock(WS2_CX(), s);
     kimi_w32_ctx *c = WS2_CX();
     const ws2_sock_slot *slot;
     int hlevel, hopt, v = 0;
@@ -882,6 +936,7 @@ KIMI_WINAPI int32_t shim_ws2_setsockopt(w32_handle s, int32_t level, int32_t opt
 
 KIMI_WINAPI int32_t shim_ws2_ioctlsocket(w32_handle s, int32_t cmd, w32_ulong *argp)
 {
+    s = kimi_ws2_sock(WS2_CX(), s);
     kimi_w32_ctx *c = WS2_CX();
     const ws2_sock_slot *slot;
     w32_ulong arg = 0;
@@ -1121,6 +1176,7 @@ KIMI_WINAPI w32_bool shim_ws2_WSAResetEvent(w32_handle ev)
 KIMI_WINAPI int32_t shim_ws2_WSAEventSelect(w32_handle s, w32_handle ev,
                                              int32_t mask)
 {
+    s = kimi_ws2_sock(WS2_CX(), s);
     kimi_w32_ctx *c = WS2_CX();
     ws2_sock_slot *slot;
     int flags;
@@ -1147,6 +1203,7 @@ KIMI_WINAPI int32_t shim_ws2_WSAEventSelect(w32_handle s, w32_handle ev,
 KIMI_WINAPI int32_t shim_ws2_WSAEnumNetworkEvents(w32_handle s, w32_handle ev,
                                                   void *ne)
 {
+    s = kimi_ws2_sock(WS2_CX(), s);
     kimi_w32_ctx *c = WS2_CX();
     const ws2_sock_slot *slot;
     ws2_event_slot *eslot;
@@ -1303,6 +1360,7 @@ KIMI_WINAPI int32_t shim_ws2_WSAIoctl(w32_handle s, w32_dword code, void *inbuf,
                                       w32_dword outlen, w32_dword *bytes,
                                       void *ov, void *cb)
 {
+    s = kimi_ws2_sock(WS2_CX(), s);
     kimi_w32_ctx *c = WS2_CX();
     const ws2_sock_slot *slot;
 
@@ -1350,6 +1408,7 @@ KIMI_WINAPI int32_t shim_ws2_WSAIoctl(w32_handle s, w32_dword code, void *inbuf,
 
 KIMI_WINAPI w32_bool shim_ws2___WSAFDIsSet(w32_handle s, void *set)
 {
+    s = kimi_ws2_sock(WS2_CX(), s);
     const ws2_fd_set *fs = (const ws2_fd_set *)set;
     uint32_t i;
 

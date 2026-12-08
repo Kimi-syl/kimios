@@ -18,6 +18,7 @@
 #endif
 
 #define IMAGE_FILE_MACHINE_AMD64 0x8664u
+#define IMAGE_FILE_MACHINE_I386 0x014cu
 #define IMAGE_NT_OPTIONAL_HDR64_MAGIC 0x20Bu
 #define IMAGE_SUBSYSTEM_WINDOWS_GUI 2u
 #define IMAGE_SUBSYSTEM_WINDOWS_CUI 3u
@@ -114,7 +115,7 @@ int kimi_pe_load(kimi_w32_ctx *c, const char *path, kimi_pe_image *img)
 {
     uint8_t *file = NULL;
     size_t file_len = 0, hdr_off, opt_off, sec_off, i;
-    uint32_t lfanew, nsec, opt_size;
+    uint32_t lfanew, nsec, opt_size, machine;
     uint64_t image_base, span, map_len, off;
     uint8_t *map = NULL;
     int rc, mapped_at_preferred = 0;
@@ -136,11 +137,24 @@ int kimi_pe_load(kimi_w32_ctx *c, const char *path, kimi_pe_image *img)
         goto fail;
     }
     hdr_off = lfanew + 4;
-    if (rd16(file + hdr_off) != IMAGE_FILE_MACHINE_AMD64) {
-        kimi_err(c, KIMI_W32_ERR_FORMAT,
-                 "'%s' is not an AMD64 image (machine 0x%04x); only PE32+ "
-                 "x86_64 executables are supported\n",
-                 path, rd16(file + hdr_off));
+    machine = rd16(file + hdr_off);
+    if (machine != IMAGE_FILE_MACHINE_AMD64) {
+        if (machine == IMAGE_FILE_MACHINE_I386) {
+            kimi_err(c, KIMI_W32_ERR_FORMAT,
+                     "'%s' is a 32-bit PE (machine 0x%04x): 32-bit PE unsupported, "
+                     "only PE32+ x86_64 executables can run here\n",
+                     path, machine);
+        } else if (machine == 0x01c0u || machine == 0xaa64u) {
+            kimi_err(c, KIMI_W32_ERR_FORMAT,
+                     "'%s' is an ARM image (machine 0x%04x): ARM binaries are not "
+                     "supported, only PE32+ x86_64 executables can run here\n",
+                     path, machine);
+        } else {
+            kimi_err(c, KIMI_W32_ERR_FORMAT,
+                     "'%s' is not an AMD64 image (machine 0x%04x); only PE32+ "
+                     "x86_64 executables are supported\n",
+                     path, machine);
+        }
         goto fail;
     }
     nsec = rd16(file + hdr_off + 2);

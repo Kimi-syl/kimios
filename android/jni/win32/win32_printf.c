@@ -182,7 +182,10 @@ static void fmt_wide_char_to_utf8(sbuf *b, uint32_t ch)
 
 /* Convert one Windows printf directive.  `args` points at the first vararg
  * slot; returns how many slots were consumed. */
-static int convert_one(sbuf *b, const char *fmt, size_t *pos, char *args)
+/* Converts one %-directive.  *slotp is the running argument index across the
+ * whole format string: a directive with '*' consumes one argument before its
+ * value, so the caller has to carry the index between conversions. */
+static int convert_one(sbuf *b, const char *fmt, size_t *pos, char *args, int *slotp)
 {
     size_t i = *pos + 1; /* skip '%' */
     char flags[8];
@@ -192,7 +195,7 @@ static int convert_one(sbuf *b, const char *fmt, size_t *pos, char *args)
     char conv;
     char hf[48];
     char tmp[512];
-    int slots = 0;
+    int slots = *slotp;
 
     memset(flags, 0, sizeof(flags));
     if (fmt[i] == '%') {
@@ -347,6 +350,9 @@ static int convert_one(sbuf *b, const char *fmt, size_t *pos, char *args)
             fmt_wide_char_to_utf8(b, ch);
         } else {
             ch = (uint32_t)(uint8_t)slot_at(args, slots++);
+            if (getenv("KIMI_WIN32_IOTRACE"))
+                fprintf(stderr, "[c] slot=%d raw=%llx ch=%x\n", slots - 1,
+                        (unsigned long long)slot_at(args, slots - 1), ch);
             {
                 char c1 = (char)ch;
 
@@ -365,6 +371,15 @@ static int convert_one(sbuf *b, const char *fmt, size_t *pos, char *args)
         const void *p = (const void *)(uintptr_t)slot_at(args, slots++);
         int wide = (lenmod == 1 || lenmod == 8 || lenmod == 9);
 
+        if (!wide && p && getenv("KIMI_WIN32_IOTRACE")) {
+            const unsigned char *s = p;
+            size_t q;
+
+            fprintf(stderr, "[s] p=%p bytes:", p);
+            for (q = 0; q < 24; q++)
+                fprintf(stderr, " %02x", s[q]);
+            fprintf(stderr, "\n");
+        }
         fmt_string(b, p, wide, width, prec, flags);
         break;
     }
@@ -399,6 +414,7 @@ static int convert_one(sbuf *b, const char *fmt, size_t *pos, char *args)
         break;
     }
     }
+    *slotp = slots;
     return slots;
 }
 
@@ -406,7 +422,13 @@ int kimi_format_run(char **out, size_t *out_len, const char *fmt, char *args)
 {
     sbuf b;
     size_t i = 0;
+    int slotc = 0;
 
+    if (fmt && args && getenv("KIMI_WIN32_IOTRACE"))
+        fprintf(stderr, "[fmt] \"%.90s\" args=%p %llx %llx %llx %llx %llx\n", fmt,
+                (void *)args, (unsigned long long)slot_at(args, 0),
+                (unsigned long long)slot_at(args, 1), (unsigned long long)slot_at(args, 2),
+                (unsigned long long)slot_at(args, 3), (unsigned long long)slot_at(args, 4));
     sb_init(&b);
     sb_reserve(&b, 64);
     if (!fmt) {
@@ -425,7 +447,7 @@ int kimi_format_run(char **out, size_t *out_len, const char *fmt, char *args)
             sb_put(&b, fmt + start, i - start);
             continue;
         }
-        convert_one(&b, fmt, &i, args);
+        convert_one(&b, fmt, &i, args, &slotc);
         if (b.oom)
             break;
     }
@@ -456,6 +478,14 @@ static int32_t emit(kimi_w32_ctx *c, w32_ptr stream, const char *fmt, char *args
         return -1;
     if (kimi_format_run(&text, &len, fmt, args) != 0)
         return -1;
+    if (getenv("KIMI_WIN32_IOTRACE")) {
+        size_t k;
+
+        fprintf(stderr, "[emit] len=%zu text:", len);
+        for (k = 0; k < len && k < 32; k++)
+            fprintf(stderr, " %02x", (unsigned char)text[k]);
+        fprintf(stderr, "\n");
+    }
     if (kimi_stream_write(c, stream, text, len) != 0) {
         free(text);
         return -1;
@@ -472,7 +502,7 @@ int32_t kimi_do_printf(char *args)
 
     if (!c || !c->iob)
         return -1;
-    out = (w32_ptr)(uintptr_t)&c->iob[1];
+    out = kimi_iob_ptr(c, 1);
     return emit(c, out, (const char *)(uintptr_t)slot_at(args, 0), args + 8);
 }
 
@@ -601,7 +631,7 @@ KIMI_WINAPI int32_t shim_vprintf(const char *fmt, char *va)
 
     if (!c || !c->iob)
         return -1;
-    out = (w32_ptr)(uintptr_t)&c->iob[1];
+    out = kimi_iob_ptr(c, 1);
     return emit(c, out, fmt, va);
 }
 
@@ -653,12 +683,12 @@ KIMI_WINAPI w32_ptr shim___acrt_iob_func(uint32_t index)
      * every fputc/fwrite a program performs on "stdout". */
     if (!c || !c->iob || index > 2)
         return NULL;
-    return (w32_ptr)(uintptr_t)&c->iob[index];
+    return kimi_iob_ptr(c, index);
 }
 
 KIMI_WINAPI w32_ptr shim___iob_func(void)
 {
     kimi_w32_ctx *c = CX();
 
-    return c ? (w32_ptr)(uintptr_t)c->iob : NULL;
+    return c ? kimi_iob_ptr(c, 0) : NULL;
 }

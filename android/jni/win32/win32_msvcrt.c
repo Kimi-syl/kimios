@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -25,20 +26,73 @@ static kimi_w32_ctx *CX(void)
     return kimi_ctx();
 }
 
-/* Standard streams handed out by __acrt_iob_func / __iob_func. */
-static w32_ptr std_stream(kimi_w32_ctx *c, int idx)
+/* Standard streams handed out by __acrt_iob_func / __iob_func.
+ *
+ * These three records are the guest-visible 48-byte `struct _iobuf` layout:
+ * a guest computes the address of stdout itself as `__iob_func() + 1`, so the
+ * array has to be indexed with the guest's own element size.  The layer's
+ * real state for the same stream (host FILE, kind, eof/err flags) lives in
+ * c->std_files[idx]; kimi_iob_ptr()/kimi_iob_index() translate between the
+ * two views. */
+w32_ptr kimi_iob_ptr(kimi_w32_ctx *c, int idx)
 {
-    if (!c || !c->iob)
-        return NULL;
+    if (!c || !c->iob || idx < 0 || idx > 2)
+        return 0;
     return (w32_ptr)(uintptr_t)&c->iob[idx];
 }
 
+int kimi_iob_index(kimi_w32_ctx *c, w32_ptr p)
+{
+    uintptr_t base;
+    uintptr_t off;
+
+    if (!c || !c->iob || !p)
+        return -1;
+    base = (uintptr_t)c->iob;
+    if ((uintptr_t)p < base)
+        return -1;
+    off = (uintptr_t)p - base;
+    if (off % sizeof(kimi_guest_file) != 0)
+        return -1;
+    if (off / sizeof(kimi_guest_file) > 2)
+        return -1;
+    return (int)(off / sizeof(kimi_guest_file));
+}
+
+static w32_ptr std_stream(kimi_w32_ctx *c, int idx)
+{
+    return kimi_iob_ptr(c, idx);
+}
+
 /* -------------------------------------------------------------- streams */
+
+/* Wire the MSVC `struct _iobuf` header.  The guest runs inlined getc/putc
+ * helpers that only understand this layout, so the buffer must be real and
+ * reachable: it is a plain host allocation, which the guest can read because
+ * guests share our address space. */
+void kimi_stream_bind(kimi_file *f, FILE *fp, int kind, int fd)
+{
+    if (!f)
+        return;
+    f->magic = KIMI_FILE_MAGIC;
+    f->kind = kind;
+    f->fp = fp;
+    f->fd = fd;
+    f->file = fd;
+    f->ungot = -1;
+    f->refs = 1;
+    f->bufsiz = KIMI_STREAM_BUFSIZ;
+    f->base = (char *)calloc(1, (size_t)f->bufsiz);
+    f->ptr = f->base;
+    f->cnt = 0;
+    f->flag = (kind == KIMI_FILE_STDIN) ? 0x0001 : 0x0002;
+}
 
 kimi_file *kimi_stream_new(kimi_w32_ctx *c, FILE *fp, int kind)
 {
     static int next_fd = 3;
     kimi_file *f;
+    int fd;
 
     if (!c)
         return NULL;
@@ -46,29 +100,94 @@ kimi_file *kimi_stream_new(kimi_w32_ctx *c, FILE *fp, int kind)
     if (!f)
         return NULL;
     memset(f, 0, sizeof(*f));
-    f->magic = KIMI_FILE_MAGIC;
-    f->kind = kind;
-    f->fp = fp;
-    f->ungot = -1;
-    f->refs = 1;
-    f->fd = (kind == KIMI_FILE_DISK) ? __atomic_fetch_add(&next_fd, 1, __ATOMIC_RELAXED) : -1;
+    fd = (kind == KIMI_FILE_DISK || kind == KIMI_FILE_SOCKET)
+             ? __atomic_fetch_add(&next_fd, 1, __ATOMIC_RELAXED)
+             : -1;
+    kimi_stream_bind(f, fp, kind, fd);
     f->next = c->files;
     c->files = f;
     return f;
 }
 
-static kimi_file *stream_lookup(kimi_w32_ctx *c, w32_ptr stream)
+/* A socket handle only becomes a CRT descriptor when the guest asks for one
+ * with _open_osfhandle(); busybox-w32 does that for every socket before it
+ * connects, so the descriptor has to exist and lead back to the handle.  The
+ * descriptor shares the counter with file streams: a guest uses one descriptor
+ * space for both, and two live objects must never answer to the same number. */
+kimi_file *kimi_stream_socket(kimi_w32_ctx *c, w32_handle h)
 {
     kimi_file *f;
 
+    if (!c || h == 0 || h == (w32_handle)-1)
+        return NULL;
+    for (f = c->files; f; f = f->next) {
+        if (f->magic == KIMI_FILE_MAGIC && f->kind == KIMI_FILE_SOCKET &&
+            f->sock == h)
+            return f;
+    }
+    f = kimi_stream_new(c, NULL, KIMI_FILE_SOCKET);
+    if (!f)
+        return NULL;
+    f->sock = h;
+    f->file = f->fd;
+    /* Socket descriptors are not stdio streams: no guest-visible buffer, so
+     * the guest's inlined getc falls through to _filbuf, which the layer can
+     * route to recv(). */
+    free(f->base);
+    f->base = NULL;
+    f->bufsiz = 0;
+    f->ptr = NULL;
+    f->cnt = 0;
+    f->flag = 0x0002;
+    return f;
+}
+
+w32_handle kimi_stream_socket_handle(kimi_w32_ctx *c, int fd)
+{
+    kimi_file *f;
+
+    if (!c || fd < 0)
+        return 0;
+    for (f = c->files; f; f = f->next) {
+        if (f->magic == KIMI_FILE_MAGIC && f->kind == KIMI_FILE_SOCKET &&
+            f->fd == fd)
+            return f->sock;
+    }
+    return 0;
+}
+
+static kimi_file *stream_lookup(kimi_w32_ctx *c, w32_ptr stream)
+{
+    kimi_file *f;
+    int idx;
+
     if (!c || !stream)
         return NULL;
+    /* The three standard streams are addressed through the guest-visible
+     * 48-byte array; translate that pointer to the layer's own record.  Their
+     * MSVC buffer counters are kept at zero on purpose: the guest must fall
+     * through to _filbuf/_read for every byte, because only the layer's record
+     * knows the host stream. */
+    idx = kimi_iob_index(c, stream);
+    if (idx >= 0) {
+        if (!c->std_files)
+            return NULL;
+        f = &c->std_files[idx];
+        f->cnt = 0;
+        f->ptr = f->base;
+        return f;
+    }
     if (!kimi_ptr_ok((const void *)(uintptr_t)stream, sizeof(kimi_file)))
         return NULL;
     f = (kimi_file *)stream;
     if (f->magic != KIMI_FILE_MAGIC)
         return NULL;
     return f;
+}
+
+kimi_file *kimi_stream_resolve(kimi_w32_ctx *c, w32_ptr stream)
+{
+    return stream_lookup(c, stream);
 }
 
 FILE *kimi_stream_fp(kimi_w32_ctx *c, w32_ptr stream)
@@ -90,13 +209,47 @@ FILE *kimi_stream_fp(kimi_w32_ctx *c, w32_ptr stream)
 
 int kimi_stream_write(kimi_w32_ctx *c, w32_ptr stream, const char *data, size_t len)
 {
-    FILE *fp = kimi_stream_fp(c, stream);
+    FILE *fp;
     kimi_file *f = stream_lookup(c, stream);
 
-    if (!fp)
+    if (!f)
         return -1;
+    /* A socket descriptor is written with send(), not fwrite(): the guest got
+     * the descriptor from _open_osfhandle() and the layer never creates a host
+     * FILE for it. */
+    if (f->kind == KIMI_FILE_SOCKET) {
+        int fd = kimi_ws2_host_fd(f->sock);
+        size_t done = 0;
+
+        if (fd < 0)
+            return -1;
+        while (done < len) {
+            ssize_t n = send(fd, data + done, len - done, 0);
+
+            if (n <= 0)
+                return -1;
+            done += (size_t)n;
+        }
+        f->eof = 0;
+        return 0;
+    }
+    fp = kimi_stream_fp(c, stream);
+    if (!fp) {
+        fprintf(stderr, "[warn] stream_write: stream=%p iob=%p kind=%d\n",
+                (void *)(uintptr_t)stream, c ? (void *)c->iob : NULL,
+                f ? f->kind : -1);
+        return -1;
+    }
     if (len == 0)
         return 0;
+    if (getenv("KIMI_WIN32_IOTRACE")) {
+        size_t show = len < 24 ? len : 24;
+
+        fprintf(stderr, "[write] %zu bytes:", len);
+        for (size_t k = 0; k < show; k++)
+            fprintf(stderr, " %02x", (unsigned char)data[k]);
+        fprintf(stderr, "\n");
+    }
     if (fwrite(data, 1, len, fp) != len) {
         if (f)
             f->err = 1;
@@ -107,28 +260,162 @@ int kimi_stream_write(kimi_w32_ctx *c, w32_ptr stream, const char *data, size_t 
     return 0;
 }
 
-int kimi_stream_read(kimi_w32_ctx *c, w32_ptr stream, char *data, size_t len)
+/* Refill the MSVC-visible read buffer.  Returns 0 when bytes are available
+ * (f->cnt > 0), -1 on EOF/error. */
+int kimi_stream_fill(kimi_file *f)
 {
-    FILE *fp = kimi_stream_fp(c, stream);
-    kimi_file *f = stream_lookup(c, stream);
     size_t n;
 
+    if (!f || !f->fp) {
+        if (f)
+            f->eof = 1;
+        return -1;
+    }
+    if (!f->base) {
+        f->bufsiz = KIMI_STREAM_BUFSIZ;
+        f->base = (char *)calloc(1, (size_t)f->bufsiz);
+        f->ptr = f->base;
+        f->cnt = 0;
+        if (!f->base)
+            return -1;
+    }
+    n = fread(f->base, 1, (size_t)f->bufsiz, f->fp);
+    if (getenv("KIMI_WIN32_IOTRACE"))
+        fprintf(stderr, "[fill] fp=%p n=%zu first=%02x\n", (void *)f->fp, n,
+                n ? (unsigned char)f->base[0] : 0);
+    if (n == 0) {
+        f->ptr = f->base;
+        f->cnt = 0;
+        if (feof(f->fp))
+            f->eof = 1;
+        if (ferror(f->fp))
+            f->err = 1;
+        return -1;
+    }
+    f->eof = 0;
+    f->ptr = f->base;
+    f->cnt = (int)n;
+    return 0;
+}
+
+/* msvcrt's _filbuf: called by inlined getc() when the guest's buffer is
+ * empty.  Standard streams are never buffered by the layer (their guest-visible
+ * _cnt stays 0), so they read one byte straight from the host stream. */
+int kimi_stream_filbuf(kimi_file *f)
+{
+    int ch;
+
+    if (!f)
+        return -1;
+    if (f->kind == KIMI_FILE_SOCKET) {
+        int fd = kimi_ws2_host_fd(f->sock);
+        unsigned char byte;
+        ssize_t n;
+
+        if (fd < 0) {
+            f->err = 1;
+            return -1;
+        }
+        n = recv(fd, &byte, 1, 0);
+        if (n == 1) {
+            f->eof = 0;
+            return (int)byte;
+        }
+        if (n == 0)
+            f->eof = 1;
+        else
+            f->err = 1;
+        return -1;
+    }
+    if (f->kind != KIMI_FILE_DISK) {
+        if (!f->fp) {
+            f->eof = 1;
+            return -1;
+        }
+        ch = fgetc(f->fp);
+        if (ch == EOF) {
+            if (feof(f->fp))
+                f->eof = 1;
+            else
+                f->err = 1;
+            return -1;
+        }
+        f->eof = 0;
+        return ch;
+    }
+    if (f->cnt <= 0 && kimi_stream_fill(f) != 0)
+        return -1;
+    f->cnt--;
+    ch = (unsigned char)*f->ptr++;
+    return ch;
+}
+
+int kimi_stream_read(kimi_w32_ctx *c, w32_ptr stream, char *data, size_t len)
+{
+    kimi_file *f = stream_lookup(c, stream);
+    size_t done = 0;
+    FILE *fp;
+
+    if (!f)
+        return -1;
+    if (f->kind == KIMI_FILE_SOCKET) {
+        int fd = kimi_ws2_host_fd(f->sock);
+        size_t got = 0;
+
+        if (fd < 0)
+            return -1;
+        while (got < len) {
+            ssize_t n = recv(fd, data + got, len - got, 0);
+
+            if (n <= 0) {
+                if (n == 0)
+                    f->eof = 1;
+                else
+                    f->err = 1;
+                break;
+            }
+            got += (size_t)n;
+        }
+        return (int)got;
+    }
+    fp = kimi_stream_fp(c, stream);
     if (!fp)
         return -1;
-    if (f && f->ungot >= 0 && len > 0) {
-        data[0] = (char)f->ungot;
+    if (f->ungot >= 0 && len > 0) {
+        data[done++] = (char)f->ungot;
         f->ungot = -1;
-        n = 1 + fread(data + 1, 1, len - 1, fp);
-    } else {
-        n = fread(data, 1, len, fp);
+        f->eof = 0;
     }
-    if (n < len && f) {
-        if (feof(fp))
-            f->eof = 1;
-        if (ferror(fp))
-            f->err = 1;
+    if (f->kind != KIMI_FILE_DISK) {
+        size_t n;
+
+        if (done == len)
+            return (int)done;
+        n = fread(data + done, 1, len - done, fp);
+        if (n == 0) {
+            if (feof(fp))
+                f->eof = 1;
+            else
+                f->err = 1;
+        } else {
+            f->eof = 0;
+        }
+        return (int)(done + n);
     }
-    return (int)n;
+    while (done < len) {
+        size_t take;
+
+        if (f->cnt <= 0 && kimi_stream_fill(f) != 0)
+            break;
+        take = (size_t)f->cnt;
+        if (take > len - done)
+            take = len - done;
+        memcpy(data + done, f->ptr, take);
+        f->ptr += take;
+        f->cnt -= (int)take;
+        done += take;
+    }
+    return (int)done;
 }
 
 void kimi_stream_close(kimi_w32_ctx *c, kimi_file *f)
@@ -151,22 +438,41 @@ void kimi_crt_init(kimi_w32_ctx *c)
         return;
     if (c->iob)
         return;
-    c->iob = (kimi_file *)kimi_guest_alloc(c, sizeof(kimi_file) * 3, 8);
-    if (!c->iob)
+    /* Two parallel views of the standard streams: the guest-visible array the
+     * guest itself indexes (__iob_func() + 1 must land on stdout) and our
+     * state records. */
+    c->iob = (kimi_guest_file *)kimi_guest_alloc(c, sizeof(kimi_guest_file) * 3, 8);
+    c->std_files = (kimi_file *)kimi_guest_alloc(c, sizeof(kimi_file) * 3, 8);
+    if (!c->iob || !c->std_files) {
+        c->iob = NULL;
+        c->std_files = NULL;
         return;
-    memset(c->iob, 0, sizeof(kimi_file) * 3);
-    for (i = 0; i < 3; i++) {
-        kimi_file *f = &c->iob[i];
-
-        f->magic = KIMI_FILE_MAGIC;
-        f->kind = (i == 0) ? KIMI_FILE_STDIN : (i == 1 ? KIMI_FILE_STDOUT : KIMI_FILE_STDERR);
-        f->fd = i;
-        f->ungot = -1;
-        f->refs = 1;
     }
-    c->iob[0].fp = stdin;
-    c->iob[1].fp = c->out;
-    c->iob[2].fp = c->out;
+    memset(c->iob, 0, sizeof(kimi_guest_file) * 3);
+    memset(c->std_files, 0, sizeof(kimi_file) * 3);
+    for (i = 0; i < 3; i++) {
+        kimi_file *f = &c->std_files[i];
+        kimi_guest_file *g = &c->iob[i];
+        int kind = (i == 0) ? KIMI_FILE_STDIN : (i == 1 ? KIMI_FILE_STDOUT : KIMI_FILE_STDERR);
+
+        kimi_stream_bind(f, (i == 0) ? stdin : c->out, kind, i);
+        /* Standard streams are never buffered by the layer: the guest reads
+         * them through _filbuf and writes through our fwrite/fputc shims. */
+        free(f->base);
+        f->base = NULL;
+        f->bufsiz = 0;
+        f->ptr = NULL;
+        f->cnt = 0;
+        /* The guest's inlined getc/putc only ever sees this prefix; keeping
+         * _cnt at 0 forces it through _filbuf, where the layer is in charge. */
+        g->file = i;
+        g->flag = (i == 0) ? 0x0001 : 0x0002;
+        g->bufsiz = 0;
+        g->base = NULL;
+        g->ptr = NULL;
+        g->cnt = 0;
+    }
+    kimi_compat_data_init(c);
 }
 
 void kimi_crt_term(kimi_w32_ctx *c)
@@ -365,33 +671,67 @@ KIMI_WINAPI int32_t shim_fclose(w32_ptr stream)
     return 0;
 }
 
-KIMI_WINAPI int32_t shim_fseek(w32_ptr stream, w32_long off, int32_t whence)
+static int64_t stream_tell(kimi_w32_ctx *c, w32_ptr stream)
 {
-    kimi_w32_ctx *c = CX();
     FILE *fp = kimi_stream_fp(c, stream);
+    kimi_file *f = stream_lookup(c, stream);
+    int64_t pos;
 
     if (!fp)
         return -1;
-    return fseek(fp, (long)off, whence) == 0 ? 0 : -1;
+#if defined(_WIN32)
+    pos = (int64_t)_ftelli64(fp);
+#else
+    pos = (int64_t)ftello(fp);
+#endif
+    if (pos < 0)
+        return -1;
+    /* The host stream runs ahead of the logical position by whatever is
+     * still sitting unread in the guest-visible buffer. */
+    if (f && f->cnt > 0)
+        pos -= f->cnt;
+    return pos;
 }
 
 KIMI_WINAPI w32_long shim_ftell(w32_ptr stream)
 {
+    return (w32_long)stream_tell(CX(), stream);
+}
+
+static void stream_drop_buffer(kimi_file *f)
+{
+    if (!f)
+        return;
+    f->ptr = f->base;
+    f->cnt = 0;
+    f->eof = 0;
+    f->err = 0;
+    f->ungot = -1;
+}
+
+KIMI_WINAPI int32_t shim_fseek(w32_ptr stream, w32_long off, int32_t whence)
+{
     kimi_w32_ctx *c = CX();
+    kimi_file *f = stream_lookup(c, stream);
     FILE *fp = kimi_stream_fp(c, stream);
 
     if (!fp)
         return -1;
-    return (w32_long)ftell(fp);
+    if (f)
+        stream_drop_buffer(f);
+    return fseek(fp, (long)off, whence) == 0 ? 0 : -1;
 }
 
 KIMI_WINAPI int32_t shim__fseeki64(w32_ptr stream, int64_t off, int32_t whence)
 {
     kimi_w32_ctx *c = CX();
+    kimi_file *f = stream_lookup(c, stream);
     FILE *fp = kimi_stream_fp(c, stream);
 
     if (!fp)
         return -1;
+    if (f)
+        stream_drop_buffer(f);
 #if defined(_WIN32)
     return _fseeki64(fp, off, whence) == 0 ? 0 : -1;
 #else
@@ -401,16 +741,7 @@ KIMI_WINAPI int32_t shim__fseeki64(w32_ptr stream, int64_t off, int32_t whence)
 
 KIMI_WINAPI int64_t shim__ftelli64(w32_ptr stream)
 {
-    kimi_w32_ctx *c = CX();
-    FILE *fp = kimi_stream_fp(c, stream);
-
-    if (!fp)
-        return -1;
-#if defined(_WIN32)
-    return _ftelli64(fp);
-#else
-    return (int64_t)ftello(fp);
-#endif
+    return stream_tell(CX(), stream);
 }
 
 KIMI_WINAPI void shim_rewind(w32_ptr stream)
@@ -422,11 +753,9 @@ KIMI_WINAPI void shim_rewind(w32_ptr stream)
     if (fp)
         rewind(fp);
     if (f) {
-        f->eof = 0;
-        f->err = 0;
+        stream_drop_buffer(f);
     }
 }
-
 KIMI_WINAPI w32_bool shim_feof(w32_ptr stream)
 {
     kimi_w32_ctx *c = CX();
@@ -434,7 +763,9 @@ KIMI_WINAPI w32_bool shim_feof(w32_ptr stream)
 
     if (!f)
         return 0;
-    return (w32_bool)(f->eof || (f->fp && feof(f->fp)));
+    /* Only the layer knows: the host stream may already be at EOF while the
+     * guest-visible buffer still holds unread bytes. */
+    return (w32_bool)(f->eof != 0);
 }
 
 KIMI_WINAPI w32_bool shim_ferror(w32_ptr stream)
@@ -524,8 +855,13 @@ KIMI_WINAPI w32_intptr shim__get_osfhandle(int32_t fd)
     if (fd >= 0 && fd <= 2)
         return (w32_intptr)(intptr_t)(-10 - fd);
     for (f = c->files; f; f = f->next) {
-        if (f->magic == KIMI_FILE_MAGIC && f->fd == fd)
+        if (f->magic == KIMI_FILE_MAGIC && f->fd == fd) {
+            /* A socket descriptor hands the guest back the SOCKET, which is
+             * what the Windows CRT does and what busybox-w32 expects. */
+            if (f->kind == KIMI_FILE_SOCKET)
+                return (w32_intptr)(intptr_t)f->sock;
             return (w32_intptr)(intptr_t)f;
+        }
     }
     return -1;
 }
@@ -927,6 +1263,9 @@ KIMI_WINAPI w32_long shim___CxxFrameHandler3(void *info, w32_dword code, void *e
 
 KIMI_WINAPI void *shim_memcpy(void *dst, const void *src, w32_size n)
 {
+    if (getenv("KIMI_WIN32_IOTRACE"))
+        fprintf(stderr, "[memcpy] dst=%p src=%p n=%llu\n", dst, src,
+                (unsigned long long)n);
     return memcpy(dst, src, n);
 }
 
@@ -963,6 +1302,13 @@ KIMI_WINAPI w32_size shim_wcslen(const uint16_t *s)
 
 KIMI_WINAPI int32_t shim_strcmp(const char *a, const char *b)
 {
+    if (!a || !b) {
+        fprintf(stderr, "[warn] strcmp a=%p b=%p\n", (const void *)a,
+                (const void *)b);
+        if (!a && !b)
+            return 0;
+        return a ? 1 : -1;
+    }
     return strcmp(a, b);
 }
 
@@ -1190,7 +1536,11 @@ KIMI_WINAPI int32_t shim__crt_at_quick_exit(void *fn)
 
 KIMI_WINAPI void *shim_malloc(w32_size size)
 {
-    return kimi_heap_alloc((size_t)size, 16);
+    void *p = kimi_heap_alloc((size_t)size, 16);
+
+    if (getenv("KIMI_WIN32_IOTRACE"))
+        fprintf(stderr, "[malloc] size=%llu -> %p\n", (unsigned long long)size, p);
+    return p;
 }
 
 KIMI_WINAPI void *shim_calloc(w32_size count, w32_size size)
@@ -1203,12 +1553,29 @@ KIMI_WINAPI void *shim_calloc(w32_size count, w32_size size)
     p = kimi_heap_alloc(total, 16);
     if (p)
         memset(p, 0, total);
+    if (getenv("KIMI_WIN32_IOTRACE"))
+        fprintf(stderr, "[calloc] %llu x %llu -> %p\n",
+                (unsigned long long)count, (unsigned long long)size, p);
     return p;
 }
 
 KIMI_WINAPI void *shim_realloc(void *ptr, w32_size size)
 {
-    return kimi_heap_realloc(ptr, (size_t)size);
+    void *p;
+    size_t old = 0;
+    unsigned char b0 = 0, b1 = 0;
+
+    if (getenv("KIMI_WIN32_IOTRACE") && ptr) {
+        old = kimi_heap_size(ptr);
+        b0 = ((const unsigned char *)ptr)[0];
+        b1 = ((const unsigned char *)ptr)[1];
+    }
+    p = kimi_heap_realloc(ptr, (size_t)size);
+    if (getenv("KIMI_WIN32_IOTRACE"))
+        fprintf(stderr, "[realloc] ptr=%p old=%llu first=%02x,%02x size=%llu -> %p first=%02x\n",
+                ptr, (unsigned long long)old, b0, b1, (unsigned long long)size, p,
+                p ? ((const unsigned char *)p)[0] : 0);
+    return p;
 }
 
 KIMI_WINAPI void shim_free(void *ptr)
@@ -1251,6 +1618,9 @@ KIMI_WINAPI char *shim__strdup(const char *s)
     p = (char *)kimi_heap_alloc(n, 16);
     if (p)
         memcpy(p, s, n);
+    if (getenv("KIMI_WIN32_IOTRACE"))
+        fprintf(stderr, "[strdup] src=%p len=%llu dst=%p first=%02x\n", s,
+                (unsigned long long)n, p, p ? (unsigned char)p[0] : 0);
     return p;
 }
 

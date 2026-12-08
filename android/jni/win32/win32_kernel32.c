@@ -265,8 +265,19 @@ static size_t hblk_lower_bound(uintptr_t a)
 
 static int hblk_track(uintptr_t lo, uintptr_t hi)
 {
-    size_t at;
+    size_t at = hblk_lower_bound(lo);
 
+    /* Reusing the address of a block that was freed earlier: refresh the
+     * existing interval instead of inserting a duplicate.  Duplicates used to
+     * shadow each other (the stale copy has used == 0 and sits after the live
+     * one), which made kimi_heap_owns() reject a perfectly good block and in
+     * turn made realloc() believe the old size was zero, silently dropping the
+     * payload - that is what emptied every second line busbox's sort read. */
+    if (at < g_nhblk && g_hblk[at].lo == lo && !g_hblk[at].used) {
+        g_hblk[at].hi = hi;
+        g_hblk[at].used = 1;
+        return 1;
+    }
     if (!g_hblk || g_nhblk == g_chblk) {
         size_t want = g_chblk ? g_chblk * 2 : 64;
         heap_blk *p = (heap_blk *)realloc(g_hblk, want * sizeof(*p));
@@ -290,7 +301,9 @@ static int hblk_untrack(uintptr_t lo)
     size_t at = hblk_lower_bound(lo);
 
     if (at < g_nhblk && g_hblk[at].lo == lo) {
-        g_hblk[at].used = 0;
+        memmove(&g_hblk[at], &g_hblk[at + 1],
+                (g_nhblk - at - 1) * sizeof(*g_hblk));
+        g_nhblk--;
         return 1;
     }
     return 0;
@@ -565,7 +578,16 @@ KIMI_WINAPI w32_handle shim_FindFirstFileW(const uint16_t *pattern, void *data)
         return (fail(c, ERROR_INVALID_PARAMETER), W32_INVALID_HANDLE);
 
     base = utf8;
+    /* Windows accepts forward slashes in FindFirstFile patterns, and the
+     * guest CLI (busybox ash) passes them through verbatim, so both
+     * separators have to split the directory from the file name here. */
     slash = strrchr(utf8, '\\');
+    {
+        char *fwd = strrchr(utf8, '/');
+
+        if (fwd && (!slash || fwd > slash))
+            slash = fwd;
+    }
     if (slash)
         base = slash + 1;
     if (!*base)
@@ -717,11 +739,27 @@ KIMI_WINAPI w32_bool shim_SetStdHandle(w32_dword which, w32_handle h)
  * such as curl degrade to non-console output instead of spinning. */
 KIMI_WINAPI w32_bool shim_GetConsoleScreenBufferInfo(w32_handle h, void *info)
 {
+    uint8_t *p = (uint8_t *)info;
     kimi_w32_ctx *c = CX();
 
     (void)h;
-    (void)info;
-    return fail(c, ERROR_INVALID_HANDLE);
+    if (!c || !p || !kimi_ptr_ok(p, 22))
+        return fail(c, ERROR_INVALID_PARAMETER);
+    /* There is no real console: report a plain 80x25 text buffer with the
+     * default grey-on-black attribute.  busybox and curl probe this to pick
+     * a line width, and a hard failure makes them assume "piped output". */
+    *(int16_t *)(p + 0) = 80;   /* dwSize.X */
+    *(int16_t *)(p + 2) = 25;   /* dwSize.Y */
+    *(int16_t *)(p + 4) = 0;    /* dwCursorPosition.X */
+    *(int16_t *)(p + 6) = 24;   /* dwCursorPosition.Y */
+    *(uint16_t *)(p + 8) = 7;   /* wAttributes */
+    *(int16_t *)(p + 10) = 0;   /* srWindow.Left */
+    *(int16_t *)(p + 12) = 0;   /* srWindow.Top */
+    *(int16_t *)(p + 14) = 79;  /* srWindow.Right */
+    *(int16_t *)(p + 16) = 24;  /* srWindow.Bottom */
+    *(int16_t *)(p + 18) = 80;  /* dwMaximumWindowSize.X */
+    *(int16_t *)(p + 20) = 25;  /* dwMaximumWindowSize.Y */
+    return 1;
 }
 
 /* Translate a Windows path to a host path, resolving special console names.
@@ -1714,6 +1752,9 @@ KIMI_WINAPI void *shim_GetProcAddress(w32_handle mod, const char *name)
 
     if (!name || !kimi_ptr_ok(name, 1))
         return (fail(c, ERROR_INVALID_PARAMETER), NULL);
+    if (getenv("KIMI_WIN32_IOTRACE"))
+        fprintf(stderr, "[GetProcAddress] mod=%p name=%.48s\n",
+                (void *)(uintptr_t)m, (const char *)name);
     switch (m) {
     case (uintptr_t)H_MODULE_KERNEL32:
         key = "kernel32";

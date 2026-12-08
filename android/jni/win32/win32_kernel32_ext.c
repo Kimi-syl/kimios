@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <time.h>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -927,18 +928,26 @@ KIMI_WINAPI w32_bool shim_PeekNamedPipe(w32_handle h, void *buffer, w32_dword bu
 {
     kimi_w32_ctx *c = kimi_ctx();
     kimi_file *f = (kimi_file *)(uintptr_t)h;
+    int avail = 0;
+    int host_fd;
 
     (void)buffer;
     (void)buffer_size;
-    (void)available;
     if (read && kimi_ptr_ok(read, 4))
         *read = 0;
     if (left && kimi_ptr_ok(left, 4))
         *left = 0;
     if (!f || !kimi_ptr_ok(f, sizeof(*f)) || f->magic != KIMI_FILE_MAGIC)
         return ext_fail(c, ERROR_INVALID_HANDLE);
-    /* Every handle this layer creates is a console or a regular file.  Windows
-     * reports ERROR_INVALID_HANDLE for those too; no pipes are implemented. */
+    /* CreatePipe() hands out ordinary kimi_file streams, so ask the host pipe
+     * how many bytes are queued.  A regular file or console answers EINVAL,
+     * which Windows also reports as an invalid handle for peek. */
+    if (f->fp && (host_fd = fileno(f->fp)) >= 0 &&
+        ioctl(host_fd, FIONREAD, &avail) == 0) {
+        if (available && kimi_ptr_ok(available, 4))
+            *available = (w32_dword)avail;
+        return 1;
+    }
     return ext_fail(c, ERROR_INVALID_HANDLE);
 }
 

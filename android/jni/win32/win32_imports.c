@@ -10,8 +10,10 @@
 #include "win32_internal.h"
 #include "win32_shims.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 
 #define X(mod, name, fn) {#mod, #name, (void *)(fn), 0},
 #define O(mod, ord, name, fn) {#mod, #name, (void *)(fn), (uint16_t)(ord)},
@@ -20,6 +22,193 @@ const kimi_shim kimi_shims[] = {KIMI_W32_SHIMS(X) KIMI_W32_ORDINALS(O)};
 #undef O
 
 const size_t kimi_shim_count = sizeof(kimi_shims) / sizeof(kimi_shims[0]);
+
+/* ------------------------------------------------------ optional tracing
+ *
+ * KIMI_WIN32_TRACE=1 rewrites every imported IAT slot to point at a small
+ * trampoline that logs "module!name" and then jumps to the real shim.  This
+ * is how a real binary that dies deep inside its own startup gets attributed
+ * to a specific API: the last lines printed before the failure name it.
+ *
+ * The trampoline saves the four register arguments (rcx, rdx, r8, r9) and the
+ * four vector arguments (xmm0-3), calls the logger with a table index,
+ * restores them and tail-jumps to the shim, so behaviour is unchanged.
+ * Tracing is a debugging aid, but it must not perturb the guest: busybox, for
+ * instance, takes a different path when a float argument is clobbered.
+ */
+static uint8_t *g_tramp;
+static size_t g_tramp_used;
+static size_t g_tramp_cap;
+/* Pools are never freed or moved while a guest runs: IAT slots already point
+ * into them, so growing must append a fresh chunk, never realloc/munmap the
+ * old one.  (busybox imports ~300 names, which overflows a single 64 KiB
+ * pool.) */
+#define TRAMP_POOL_MAX 32
+static struct {
+    uint8_t *mem;
+    size_t cap;
+} g_pools[TRAMP_POOL_MAX];
+static size_t g_pool_count;
+static struct {
+    const char *module;
+    const char *name;
+} *g_trace_names;
+static size_t g_trace_count;
+static size_t g_trace_cap;
+static int g_trace_state = -1;
+
+void kimi_trace_hit(uint32_t idx);
+
+static int trace_enabled(void)
+{
+    if (g_trace_state < 0) {
+        const char *v = getenv("KIMI_WIN32_TRACE");
+
+        g_trace_state = (v && *v && strcmp(v, "0") != 0);
+    }
+    return g_trace_state;
+}
+
+void kimi_trace_hit(uint32_t idx)
+{
+    if ((size_t)idx >= g_trace_count)
+        return;
+    fprintf(stderr, "[trace] %s!%s\n", g_trace_names[idx].module,
+            g_trace_names[idx].name);
+    fflush(stderr);
+}
+
+static void trace_patch(uint64_t *slot, void *fn, const char *module,
+                        const char *name)
+{
+    #define TRAMP_CODE_MAX 448
+    uint8_t code[TRAMP_CODE_MAX];
+    uint8_t *p = code;
+    uint32_t idx;
+    uint32_t k;
+    uint64_t target = (uint64_t)(uintptr_t)fn;
+    uint64_t logger = (uint64_t)(uintptr_t)(void (*)(void))kimi_trace_hit;
+
+    if (!trace_enabled()) {
+        *slot = (uint64_t)(uintptr_t)fn;
+        return;
+    }
+    if ((g_trace_count + 1) * sizeof(g_trace_names[0]) > g_trace_cap) {
+        size_t want = g_trace_cap ? g_trace_cap * 2 : 256 * sizeof(*g_trace_names);
+        void *n = realloc(g_trace_names, want);
+
+        if (!n) {
+            *slot = (uint64_t)(uintptr_t)fn;
+            return;
+        }
+        g_trace_names = n;
+        g_trace_cap = want;
+    }
+    if (g_tramp_used + TRAMP_CODE_MAX > g_tramp_cap) {
+        size_t want = 262144;
+        uint8_t *n;
+
+        if (g_pool_count == TRAMP_POOL_MAX) {
+            *slot = (uint64_t)(uintptr_t)fn;
+            return;
+        }
+        n = mmap(NULL, want, PROT_READ | PROT_WRITE | PROT_EXEC,
+                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (n == MAP_FAILED) {
+            *slot = (uint64_t)(uintptr_t)fn;
+            return;
+        }
+        g_pools[g_pool_count].mem = n;
+        g_pools[g_pool_count].cap = want;
+        g_pool_count++;
+        g_tramp = n;
+        g_tramp_cap = want;
+        g_tramp_used = 0;
+    }
+    idx = (uint32_t)g_trace_count++;
+    g_trace_names[idx].module = module;
+    g_trace_names[idx].name = name;
+
+#define EMIT(...)                                                              \
+    do {                                                                       \
+        static const uint8_t bytes[] = {__VA_ARGS__};                          \
+        memcpy(p, bytes, sizeof(bytes));                                       \
+        p += sizeof(bytes);                                                    \
+    } while (0)
+/* movdqu with a disp32: the frame is bigger than the 8-bit displacement
+ * range, so every vector access uses mod=10 addressing.  xmm8-xmm15 need the
+ * REX.R bit (prefix 0x44), so the caller passes the real register number. */
+#define EMIT_XMM(op, xr, off)                                                  \
+    do {                                                                       \
+        uint8_t b[10];                                                         \
+        size_t n = 0;                                                          \
+        b[n++] = 0xF3;                                                         \
+        if ((xr) >= 8)                                                         \
+            b[n++] = 0x44;                                                     \
+        b[n++] = 0x0F;                                                         \
+        b[n++] = (op);                                                         \
+        b[n++] = (uint8_t)(0x84 | (((xr) & 7) << 3));                          \
+        b[n++] = 0x24;                                                         \
+        b[n++] = (uint8_t)((off) & 0xFF);                                      \
+        b[n++] = (uint8_t)(((off) >> 8) & 0xFF);                               \
+        b[n++] = (uint8_t)(((off) >> 16) & 0xFF);                              \
+        b[n++] = (uint8_t)(((off) >> 24) & 0xFF);                              \
+        memcpy(p, b, n);                                                       \
+        p += n;                                                                \
+    } while (0)
+
+    /* 0x108 is a multiple of 8 but not 16, which turns the guest's
+     * "rsp ≡ 8 (mod 16) at function entry" into 16-byte alignment for the
+     * SysV logger call. */
+    EMIT(0x48, 0x81, 0xEC, 0x08, 0x01, 0x00, 0x00); /* sub rsp, 0x108 */
+    EMIT(0x48, 0x89, 0x0C, 0x24);             /* mov [rsp], rcx */
+    EMIT(0x48, 0x89, 0x54, 0x24, 0x08);       /* mov [rsp+8], rdx */
+    EMIT(0x4C, 0x89, 0x44, 0x24, 0x10);       /* mov [rsp+16], r8 */
+    EMIT(0x4C, 0x89, 0x4C, 0x24, 0x18);       /* mov [rsp+24], r9 */
+    EMIT(0x48, 0x89, 0x5C, 0x24, 0x20);       /* mov [rsp+0x20], rbx */
+    EMIT(0x48, 0x89, 0x6C, 0x24, 0x28);       /* mov [rsp+0x28], rbp */
+    EMIT(0x48, 0x89, 0x7C, 0x24, 0x30);       /* mov [rsp+0x30], rdi */
+    EMIT(0x48, 0x89, 0x74, 0x24, 0x38);       /* mov [rsp+0x38], rsi */
+    EMIT(0x4C, 0x89, 0x64, 0x24, 0x40);       /* mov [rsp+0x40], r12 */
+    EMIT(0x4C, 0x89, 0x6C, 0x24, 0x48);       /* mov [rsp+0x48], r13 */
+    EMIT(0x4C, 0x89, 0x74, 0x24, 0x50);       /* mov [rsp+0x50], r14 */
+    EMIT(0x4C, 0x89, 0x7C, 0x24, 0x58);       /* mov [rsp+0x58], r15 */
+    for (k = 0; k < 10; k++)
+        EMIT_XMM(0x7F, 6 + k, 0x60 + 16 * k); /* movdqu [rsp+off], xmm6+k */
+    EMIT(0xBF);                               /* mov edi, idx (SysV arg1) */
+    *p++ = (uint8_t)(idx & 0xFF);
+    *p++ = (uint8_t)((idx >> 8) & 0xFF);
+    *p++ = (uint8_t)((idx >> 16) & 0xFF);
+    *p++ = (uint8_t)((idx >> 24) & 0xFF);
+    EMIT(0x48, 0xB8);                         /* movabs rax, logger */
+    memcpy(p, &logger, 8);
+    p += 8;
+    EMIT(0xFF, 0xD0);                         /* call rax */
+    for (k = 0; k < 10; k++)
+        EMIT_XMM(0x6F, 6 + k, 0x60 + 16 * k); /* movdqu xmm6+k, [rsp+off] */
+    EMIT(0x4C, 0x8B, 0x7C, 0x24, 0x58);       /* mov r15, [rsp+0x58] */
+    EMIT(0x4C, 0x8B, 0x74, 0x24, 0x50);       /* mov r14, [rsp+0x50] */
+    EMIT(0x4C, 0x8B, 0x6C, 0x24, 0x48);       /* mov r13, [rsp+0x48] */
+    EMIT(0x4C, 0x8B, 0x64, 0x24, 0x40);       /* mov r12, [rsp+0x40] */
+    EMIT(0x48, 0x8B, 0x74, 0x24, 0x38);       /* mov rsi, [rsp+0x38] */
+    EMIT(0x48, 0x8B, 0x7C, 0x24, 0x30);       /* mov rdi, [rsp+0x30] */
+    EMIT(0x48, 0x8B, 0x6C, 0x24, 0x28);       /* mov rbp, [rsp+0x28] */
+    EMIT(0x48, 0x8B, 0x5C, 0x24, 0x20);       /* mov rbx, [rsp+0x20] */
+    EMIT(0x48, 0x8B, 0x0C, 0x24);             /* mov rcx, [rsp] */
+    EMIT(0x48, 0x8B, 0x54, 0x24, 0x08);       /* mov rdx, [rsp+8] */
+    EMIT(0x4C, 0x8B, 0x44, 0x24, 0x10);       /* mov r8, [rsp+16] */
+    EMIT(0x4C, 0x8B, 0x4C, 0x24, 0x18);       /* mov r9, [rsp+24] */
+    EMIT(0x48, 0x81, 0xC4, 0x08, 0x01, 0x00, 0x00); /* add rsp, 0x108 */
+    EMIT(0x48, 0xB8);                         /* movabs rax, fn */
+    memcpy(p, &target, 8);
+    p += 8;
+    EMIT(0xFF, 0xE0);                         /* jmp rax */
+#undef EMIT
+#undef EMIT_XMM
+    memcpy(g_tramp + g_tramp_used, code, (size_t)(p - code));
+    *slot = (uint64_t)(uintptr_t)(g_tramp + g_tramp_used);
+    g_tramp_used += sizeof(code); /* fixed stride keeps trampolines apart */
+}
 
 /* ---------------------------------------------------------- table lookup */
 
@@ -147,6 +336,12 @@ typedef struct missing_list {
 static void add_missing(missing_list *m, const char *module, const char *name,
                         unsigned ordinal)
 {
+    /* Trace every one of them, even past the buffer that goes into the error
+     * text: the cap is for the human-readable message, not for diagnosis. */
+    if (name)
+        kimi_dbg("unresolved %s!%s\n", module, name);
+    else
+        kimi_dbg("unresolved %s!#%u\n", module, ordinal);
     if (m->count >= 48) {
         m->overflow = 1;
         return;
@@ -232,6 +427,17 @@ int kimi_import_resolve(kimi_w32_ctx *c, kimi_pe_image *img)
                                     (unsigned)j, dll_name);
                 }
                 import_name = (const char *)(img->base + rva + 2);
+                /* A data import names a variable, not a function: patch the
+                 * slot with the variable's address.  __argv, _environ and
+                 * _timezone are the ones real CRTs export. */
+                {
+                    void *data = kimi_w32_data_find(key, import_name);
+
+                    if (data) {
+                        iat[j] = (uint64_t)(uintptr_t)data;
+                        continue;
+                    }
+                }
                 shim = kimi_shim_find(key, import_name);
                 /* msvcrt.dll is the pre-UCRT C runtime; ucrtbase.dll inherits
                  * most of its exports.  Both import spellings land in the same
@@ -244,7 +450,7 @@ int kimi_import_resolve(kimi_w32_ctx *c, kimi_pe_image *img)
                     add_missing(&missing, key, import_name, 0);
             }
             if (shim)
-                iat[j] = (uint64_t)(uintptr_t)shim->fn;
+                trace_patch(&iat[j], shim->fn, shim->module, shim->name);
             else if (kimi_module_linked_stub(key)) {
                 /* Debug-visible: a program that silently takes a different
                  * path because an API is stubbed is the hardest failure to
