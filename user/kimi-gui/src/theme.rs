@@ -8,7 +8,7 @@
 
 #![allow(non_snake_case)]
 
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 
 use crate::font_data::{self, Font};
 use libkimi as k;
@@ -244,8 +244,31 @@ pub fn ui_font() -> &'static Font {
 const CFG: &str = "/disk/config.cfg";
 const CUSTOM_CFG: &str = "/disk/theme_custom.cfg";
 
+/// Home/lock wallpaper style (0..=3), persisted next to the theme so a chosen
+/// wallpaper survives a reboot. Defaults to the aurora gradient.
+pub static WALLPAPER: AtomicU8 = AtomicU8::new(1);
+
+/// Whether scene changes animate. Persisted for the same reason.
+pub static ANIMATIONS: AtomicBool = AtomicBool::new(true);
+
+pub fn wallpaper() -> u8 {
+    WALLPAPER.load(Ordering::Relaxed)
+}
+
+pub fn set_wallpaper(style: u8) {
+    WALLPAPER.store(style.min(3), Ordering::Relaxed);
+}
+
+pub fn animations() -> bool {
+    ANIMATIONS.load(Ordering::Relaxed)
+}
+
+pub fn set_animations(on: bool) {
+    ANIMATIONS.store(on, Ordering::Relaxed);
+}
+
 pub fn save() {
-    let mut buf = [0u8; 48];
+    let mut buf = [0u8; 96];
     let mut n = 0usize;
     n = put(&mut buf, n, b"theme=");
     if is_custom() {
@@ -258,6 +281,10 @@ pub fn save() {
     n = put_dec(&mut buf, n, FONT.load(Ordering::Relaxed));
     n = put(&mut buf, n, b"\npetsize=");
     n = put_dec(&mut buf, n, pet_size());
+    n = put(&mut buf, n, b"\nwallpaper=");
+    n = put_dec(&mut buf, n, wallpaper() as usize);
+    n = put(&mut buf, n, b"\nanimations=");
+    n = put_dec(&mut buf, n, if animations() { 1 } else { 0 });
     n = put(&mut buf, n, b"\n");
     if let Some(h) = k::create(CFG) {
         k::write_file(h, 0, &buf[..n]);

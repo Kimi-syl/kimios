@@ -29,6 +29,7 @@ mod icons;
 mod wallpaper;
 mod maps;
 mod photos;
+mod files_app;
 
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -806,6 +807,14 @@ impl Ui {
         }
     }
 
+    /// Pull the persisted shell preferences (wallpaper style, motion) into the
+    /// in-memory settings. `Settings::new` is a `const fn`, so it cannot read
+    /// the atomics that `theme::load` fills in.
+    fn sync_persisted_settings(&mut self) {
+        self.settings.wallpaper = theme::wallpaper();
+        self.settings.animations = theme::animations();
+    }
+
     fn push_recent(&mut self, app: AppKind) {
         let mut pos = self.recent_count;
         for i in 0..self.recent_count {
@@ -853,6 +862,7 @@ fn gui_run() -> ! {
     INSTR.store(k::instr_map().unwrap_or(0), Ordering::Relaxed);
     while k::input_poll().is_some() {}
     let mut ui = Ui::new(screen.width(), screen.height());
+    ui.sync_persisted_settings();
     k::kplugin::start_services();
     // Pick up a VRoid Hub token from an earlier run, if one was stored.
     oauthflow::init();
@@ -5297,6 +5307,11 @@ fn toggle_settings(settings: &mut Settings, row: usize) {
             5 => settings.pet = !settings.pet,
         row => settings.wallpaper = (row.clamp(6, 9) - 6) as u8,
     }
+    // Motion and wallpaper are shell preferences, not session state: write them
+    // through to /disk/config.cfg so the next boot starts where the user left it.
+    theme::set_animations(settings.animations);
+    theme::set_wallpaper(settings.wallpaper);
+    theme::save();
 }
 
 fn draw_placeholder(screen: &Screen, app: AppKind, x_offset: i64) {
