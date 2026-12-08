@@ -62,18 +62,45 @@ TAU = 2.0 * math.pi
 # after the glTF +Y-up conversion it faces +Z (the glTF/Vulkan front convention).
 # Bone *directions* match the previous humanoid rig so the runtime's procedural
 # posing keeps working; only the proportions moved to chibi.
+# The rest pose is a relaxed A-pose -- arms 42 degrees down from the shoulder --
+# not a T-pose. The runtime only ever plays a procedural bob/sway on top of the
+# rest pose, so whatever the rest pose is, that is what the user sees standing
+# on the home screen; a T-pose reads as an unposed mannequin. The mesh stations
+# and the six arm bones are rotated about the same shoulder pivot so the
+# distance-based skin weights stay consistent with the geometry.
+ARM_PIVOT = (0.130, 1.005)      # shoulder joint in Blender (x, z)
+ARM_TILT = math.radians(42.0)
+
+
+def arm_rest(x, z):
+    """Swing an arm rest-space point down about the shoulder pivot (A-pose)."""
+    dx, dz = x - ARM_PIVOT[0], z - ARM_PIVOT[1]
+    ca, sa = math.cos(ARM_TILT), math.sin(ARM_TILT)
+    return (ARM_PIVOT[0] + dx * ca + dz * sa,
+            ARM_PIVOT[1] - dx * sa + dz * ca)
+
+
+_ARM_JOINTS = [(0.140, 1.005), (0.385, 1.005), (0.585, 1.005), (0.735, 1.005)]
+_ARM_REST = [arm_rest(x, z) for x, z in _ARM_JOINTS]
+
+
+def _arm_pt(side, i):
+    x, z = _ARM_REST[i]
+    return (side * x, 0.0, z)
+
+
 BONES = [
     ("hips", None, (0.0, 0.0, 0.605), (0.0, 0.0, 0.725)),
     ("spine", "hips", (0.0, 0.0, 0.725), (0.0, 0.0, 0.865)),
     ("chest", "spine", (0.0, 0.0, 0.865), (0.0, 0.0, 1.005)),
     ("neck", "chest", (0.0, 0.0, 1.005), (0.0, 0.0, 1.090)),
     ("head", "neck", (0.0, 0.0, 1.090), (0.0, 0.0, 1.455)),
-    ("leftUpperArm", "chest", (0.140, 0.0, 1.005), (0.385, 0.0, 1.005)),
-    ("leftLowerArm", "leftUpperArm", (0.385, 0.0, 1.005), (0.585, 0.0, 1.005)),
-    ("leftHand", "leftLowerArm", (0.585, 0.0, 1.005), (0.735, 0.0, 1.005)),
-    ("rightUpperArm", "chest", (-0.140, 0.0, 1.005), (-0.385, 0.0, 1.005)),
-    ("rightLowerArm", "rightUpperArm", (-0.385, 0.0, 1.005), (-0.585, 0.0, 1.005)),
-    ("rightHand", "rightLowerArm", (-0.585, 0.0, 1.005), (-0.735, 0.0, 1.005)),
+    ("leftUpperArm", "chest", _arm_pt(1, 0), _arm_pt(1, 1)),
+    ("leftLowerArm", "leftUpperArm", _arm_pt(1, 1), _arm_pt(1, 2)),
+    ("leftHand", "leftLowerArm", _arm_pt(1, 2), _arm_pt(1, 3)),
+    ("rightUpperArm", "chest", _arm_pt(-1, 0), _arm_pt(-1, 1)),
+    ("rightLowerArm", "rightUpperArm", _arm_pt(-1, 1), _arm_pt(-1, 2)),
+    ("rightHand", "rightLowerArm", _arm_pt(-1, 2), _arm_pt(-1, 3)),
     ("leftUpperLeg", "hips", (0.085, 0.0, 0.620), (0.085, 0.0, 0.350)),
     ("leftLowerLeg", "leftUpperLeg", (0.085, 0.0, 0.350), (0.085, 0.0, 0.100)),
     ("leftFoot", "leftLowerLeg", (0.085, 0.0, 0.100), (0.085, -0.135, 0.045)),
@@ -102,42 +129,46 @@ PART_BONES = {
 # sRGB 0..255. A soft mint/coral/navy palette: warm skin and hair that read
 # against the light GUI backdrop, one saturated accent (coral) for the ribbon,
 # socks trim and shoes, and a deep navy for the skirt so the silhouette reads.
+# These are painted at *intended* brightness; the runtime's fixed ~1.185x
+# front-face shade is divided back out by EXPOSURE in the material (see
+# build_character), which is exported as baseColorFactor. Do not "pre-dim" the
+# artwork to fight the shading model -- that just desaturates the character.
 C = {
-    "skin":       (255, 224, 199),
-    "skin_hi":    (255, 238, 221),
-    "skin_lo":    (241, 196, 172),
-    "skin_deep":  (219, 162, 140),
-    "blush":      (255, 146, 146),
-    "nose":       (230, 166, 146),
-    "hair":       (116, 196, 194),
-    "hair_lo":    (64, 140, 142),
-    "hair_deep":  (42, 106, 110),
-    "hair_hi":    (174, 228, 227),
-    "hair_shine": (226, 246, 248),
-    "sclera":     (253, 252, 255),
-    "sclera_lo":  (206, 219, 238),
-    "lash":       (48, 32, 44),
-    "iris_hi":    (255, 202, 92),
-    "iris_mid":   (224, 138, 44),
-    "iris_deep":  (150, 68, 24),
-    "iris_ring":  (84, 38, 14),
-    "pupil":      (34, 18, 10),
+    "skin":       (252, 224, 202),
+    "skin_hi":    (255, 240, 226),
+    "skin_lo":    (236, 196, 176),
+    "skin_deep":  (214, 168, 148),
+    "blush":      (248, 142, 144),
+    "nose":       (216, 158, 140),
+    "hair":       (128, 206, 204),
+    "hair_lo":    (72, 150, 152),
+    "hair_deep":  (46, 110, 114),
+    "hair_hi":    (178, 228, 228),
+    "hair_shine": (212, 240, 242),
+    "sclera":     (250, 250, 254),
+    "sclera_lo":  (204, 216, 236),
+    "lash":       (44, 30, 42),
+    "iris_hi":    (252, 204, 104),
+    "iris_mid":   (222, 138, 48),
+    "iris_deep":  (150, 66, 24),
+    "iris_ring":  (78, 34, 12),
+    "pupil":      (30, 16, 8),
     "white":      (255, 255, 255),
-    "cream":      (247, 240, 228),
-    "cream_lo":   (224, 214, 200),
-    "navy":       (58, 70, 110),
-    "navy_lo":    (38, 46, 80),
-    "navy_hi":    (82, 96, 142),
-    "coral":      (242, 121, 107),
-    "coral_hi":   (255, 158, 144),
-    "coral_lo":   (203, 86, 74),
-    "sock":       (250, 250, 248),
-    "sock_lo":    (211, 218, 231),
-    "sole":       (246, 238, 224),
-    "mouth_in":   (122, 46, 56),
-    "mouth_dark": (84, 26, 36),
-    "teeth":      (255, 247, 241),
-    "tongue":     (231, 116, 128),
+    "cream":      (224, 230, 236),
+    "cream_lo":   (196, 204, 214),
+    "navy":       (64, 76, 120),
+    "navy_lo":    (40, 48, 84),
+    "navy_hi":    (98, 114, 158),
+    "coral":      (242, 124, 112),
+    "coral_hi":   (252, 158, 146),
+    "coral_lo":   (206, 90, 78),
+    "sock":       (228, 234, 242),
+    "sock_lo":    (198, 206, 220),
+    "sole":       (226, 218, 204),
+    "mouth_in":   (118, 44, 54),
+    "mouth_dark": (80, 24, 34),
+    "teeth":      (246, 238, 230),
+    "tongue":     (226, 116, 128),
 }
 
 # --------------------------------------------------------------------------- atlas
@@ -272,39 +303,51 @@ def paint_face(u, v):
 
 
 def paint_eye(u, v):
+    """One atlas cell shared by both eyes, drawn to read at ~11 device pixels.
+
+    At pet scale the whole eye is about 11x15 physical px on the emulator, so
+    the only cues that survive are: a thick dark upper lash, a big iris whose
+    mass is *dark* amber, a soft pupil and one small catch-light. The first
+    version painted a wide paper-white sclera ring and a highlight covering
+    ~27% of the cell, which at 11 px collapsed into a glowing white eye with a
+    white bar across it (see the 5x device crop).
+    """
     ex, ey = (u - 0.5) * 2.0, (v - 0.5) * 2.0
     d = math.hypot(ex, ey)
     if d > 1.02:
         return C["skin"]
-    # sclera, shaded under the upper lid
-    c = _mix(C["sclera"], C["sclera_lo"], _sstep(0.40, 1.0, v) * 0.85)
-    c = _mix(c, C["sclera_lo"], _sstep(0.16, 0.0, v) * 0.35)
-    # iris: vertical amber gradient with a dark limbal ring
-    ix, iy = (u - 0.5) / 0.385, (v - 0.555) / 0.380
+    # sclera: cream, never paper white, shaded towards the upper lid
+    c = _mix(C["sclera"], C["sclera_lo"], _sstep(0.35, 1.0, v) * 0.85)
+    c = _mix(c, C["sclera_lo"], _sstep(0.18, 0.0, v) * 0.40)
+    # iris fills the eye: its top tucks under the lash, bounce light at the base.
+    # The x radius deliberately exceeds the cell (0.52 > 0.5) so the iris is
+    # clipped by the eye's own outline on the sides -- that kills the pale ring
+    # that made the eye read as a sticker at 1x.
+    ix, iy = (u - 0.5) / 0.520, (v - 0.545) / 0.460
     di = math.hypot(ix, iy)
     if di < 1.06:
-        t = (v - 0.180) / 0.755
-        ic = _grad([(0.0, C["iris_hi"]), (0.34, C["iris_mid"]),
-                    (0.74, C["iris_deep"]), (1.0, C["iris_deep"])], t)
-        ic = _mix(ic, C["iris_ring"], _sstep(0.84, 1.03, di))
-        # a warm crescent of bounced light at the bottom of the iris
-        ic = _mix(ic, C["iris_hi"], 0.55 * math.exp(
-            -(((u - 0.5) / 0.22) ** 2 + ((v - 0.30) / 0.11) ** 2) * 2.0))
-        c = _mix(c, ic, 1.0)
-    # pupil
-    dp = math.hypot((u - 0.5) / 0.165, (v - 0.555) / 0.190)
-    c = _mix(c, C["pupil"], _sstep(1.05, 0.90, dp))
-    # two hard white highlights (the classic anime catch-light)
-    for (hu, hv, hr) in ((0.392, 0.700, 0.108), (0.618, 0.440, 0.054)):
+        t = (v - 0.090) / 0.910
+        ic = _grad([(0.0, C["iris_hi"]), (0.20, C["iris_mid"]),
+                    (0.62, C["iris_mid"]), (1.0, C["iris_deep"])], t)
+        ic = _mix(ic, C["iris_ring"], _sstep(0.74, 1.02, di))
+        # warm crescent of bounced light low in the iris
+        ic = _mix(ic, C["iris_hi"], 0.60 * math.exp(
+            -(((u - 0.5) / 0.24) ** 2 + ((v - 0.26) / 0.12) ** 2) * 1.9))
+        c = _mix(c, ic, _sstep(1.06, 0.96, di))
+    # pupil: soft-edged, a bit under half the iris so amber stays dominant
+    dp = math.hypot((u - 0.5) / 0.168, (v - 0.545) / 0.196)
+    c = _mix(c, C["pupil"], _sstep(1.05, 0.84, dp))
+    # catch-light: one clear dot plus a small secondary (the only near-white)
+    for (hu, hv, hr) in ((0.400, 0.740, 0.082), (0.606, 0.402, 0.042)):
         dd = math.hypot((u - hu) / hr, (v - hv) / hr)
-        c = _mix(c, C["white"], _sstep(1.0, 0.80, dd))
-        if dd < 1.0:
-            c = C["white"]
-    # upper lash line: thick arc that follows the eye top
-    th = 0.742 + 0.020 * (abs(ex) ** 2)
-    c = _mix(c, C["lash"], _sstep(th, th + 0.040, v))
-    # thin dark rim all around so the eye never reads as a sticker
-    c = _mix(c, C["lash"], _sstep(0.955, 1.02, d) * 0.72)
+        c = _mix(c, C["white"], _sstep(1.0, 0.72, dd))
+    # upper lash: thick across the middle, tapering into both corners
+    th = 0.694 + 0.072 * (abs(ex) ** 2.0)
+    c = _mix(c, C["lash"], _sstep(th, th + 0.045, v))
+    # faint lower lid line so the eye sits in the face instead of on it
+    c = _mix(c, C["skin_deep"], _sstep(0.16, 0.02, v) * 0.35)
+    # dark rim all round
+    c = _mix(c, C["lash"], _sstep(0.930, 1.010, d) * 0.88)
     return c
 
 
@@ -754,8 +797,12 @@ HC_RX, HC_RY, HC_RZ = 0.248, 0.244, 0.290
 HC_TOP = 1.605
 HC_SIDES = 24
 HC_ROWS = (0.10, 0.40, 0.72, 1.0)
-HC_HAIRLINE_FRONT, HC_HAIRLINE_BACK = 1.462, 1.118
-HC_TOOTH = 0.034
+# The fringe must sit low: at 1.462 the forehead was a ~6 cm band of bare skin
+# above the brows and the character read bald-headed in the front view. At 1.418
+# the tooth tips land level with the top of the eye (1.386) and the notches just
+# clear the brows (1.398).
+HC_HAIRLINE_FRONT, HC_HAIRLINE_BACK = 1.418, 1.118
+HC_TOOTH = 0.016
 
 
 def hair_cap_radii(z):
@@ -772,6 +819,10 @@ def hairline_z(a):
     if front > 0.0:
         i = int(round((a % TAU) / TAU * HC_SIDES)) % HC_SIDES
         base -= (HC_TOOTH if i % 2 == 0 else 0.0) * front
+        # hang the fringe lowest at the centre and add a slight side-sweep, so it
+        # reads as bangs rather than as a symmetric crown of teeth
+        base += 0.014 * front * math.sin(a)
+        base -= 0.011 * front * math.cos(a)
     return base
 
 
@@ -785,9 +836,14 @@ def build_hair_cap(b):
             z = HC_TOP + (hairline_z(a) - HC_TOP) * s
             ex, ey = hair_cap_radii(z)
             hx, hy = head_rx_ry(z)
-            w = _sstep(0.55, 1.0, s)
-            rx = ex * (1.0 - w) + (hx + 0.008) * w
-            ry = ey * (1.0 - w) + (hy + 0.008) * w
+            # Lower rows must hug the skull. The dome ellipsoid (HC_*) collapses
+            # far faster than the head does: at the temple (z~1.30) it is 0.04
+            # wide against a 0.20 head, so an unblended shell vanished inside the
+            # scalp and the fringe read as a crown-shaped skullcap with bare
+            # temples. Blending to head radius + a hair thickness fixes that.
+            w = _sstep(0.25, 0.90, s)
+            rx = ex * (1.0 - w) + (hx + 0.013) * w
+            ry = ey * (1.0 - w) + (hy + 0.013) * w
             ring.append((b.vert((rx * math.cos(a), ry * math.sin(a), z), "head"), a, 1.0 - s))
         cols.append(ring)
     for k in range(len(cols) - 1):
@@ -975,14 +1031,17 @@ LEG_STATIONS = [
     (0.060, 0.048),
 ]
 LEG_X = 0.085
-# flatter and longer than a circle, so it reads as a little shoe on the ground
+# flatter and longer than a circle, so it reads as a little shoe on the ground.
+# The cuff wraps up to z ~ 0.10 so the shoe has a vertical face to catch light:
+# at 1x on device the previous 7 cm shoe was almost entirely bottom-facing, so
+# it shaded out to a dark stump under the white sock.
 SHOE_STATIONS = [
-    (0.052, 0.034, 0.046, 0.034),
-    (0.004, 0.037, 0.055, 0.037),
-    (-0.076, 0.034, 0.055, 0.034),
-    (-0.128, 0.028, 0.045, 0.028),
+    (0.050, 0.047, 0.049, 0.047),
+    (0.006, 0.051, 0.059, 0.051),
+    (-0.072, 0.047, 0.059, 0.047),
+    (-0.126, 0.036, 0.049, 0.036),
 ]
-SHOE_TIP = (-0.165, 0.024)
+SHOE_TIP = (-0.169, 0.030)
 LEG_Z0, LEG_Z1 = 0.060, 0.705
 
 
@@ -1062,11 +1121,13 @@ def build_arms(b):
         stations = []
         for k, (x, r) in enumerate(ARM_STATIONS):
             z = 1.005 + 0.004 * math.sin(k * 1.1)   # a whisper of arm curve
+            px, pz = arm_rest(x, z)                 # A-pose: swing it down
             v = 1.0 - (x - ARM_STATIONS[0][0]) / (ARM_TIP - ARM_STATIONS[0][0])
-            stations.append((Vector((sx * x, 0.0, z)), r, r * 1.04, v))
+            stations.append((Vector((sx * px, 0.0, pz)), r, r * 1.04, v))
+        tx, tz = arm_rest(ARM_TIP, 1.005)
         sweep(b, stations, part, 8, lambda k: "arm",
               ref_dir=Vector((0.0, -1.0, 0.0)), cap_start=False,
-              tip_end=(sx * ARM_TIP, 0.0, 1.005))
+              tip_end=(sx * tx, 0.0, tz))
 
 
 def build_legs(b):
@@ -1074,7 +1135,10 @@ def build_legs(b):
         part = "leg_" + side
         stations = []
         for (z, r) in LEG_STATIONS:
-            v = 1.0 - (z - LEG_Z0) / (LEG_Z1 - LEG_Z0)
+            # v = 1 at the hip, 0 at the ankle -- paint_leg's convention. This
+            # used to be inverted, which put the sock texture on the thigh and
+            # left the shins bare (it read as white shorts under the skirt).
+            v = (z - LEG_Z0) / (LEG_Z1 - LEG_Z0)
             stations.append((Vector((sx * LEG_X, 0.0, z)), r, r * 1.02, v))
         sweep(b, stations, part, 8, lambda k: "leg",
               ref_dir=Vector((0.0, -1.0, 0.0)), cap_start=False, cap_end=False)
@@ -1381,7 +1445,21 @@ def build_character(atlas_image):
     tex = nt.nodes.new("ShaderNodeTexImage")
     tex.image = atlas_image
     tex.location = (-320, 260)
-    nt.links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
+    # Atlas colours are painted at their intended brightness; this Mix node (RGBA,
+    # MULTIPLY, Factor 1) divides the runtime's fixed ~1.185x front-face shade back
+    # out. The glTF exporter recognises exactly this shape and writes it as
+    # materials[].pbrMetallicRoughness.baseColorFactor -- the runtime multiplies
+    # texel by base_color (k3d/raster.rs:510), so exposure is compensated on
+    # device instead of by dimming the artwork. (ShaderNodeMixRGB, the legacy
+    # node, is NOT recognised: it exports factor 1.0 -- verified by probe.)
+    expo = nt.nodes.new("ShaderNodeMix")
+    expo.data_type = 'RGBA'
+    expo.blend_type = 'MULTIPLY'
+    expo.inputs["Factor"].default_value = 1.0
+    expo.inputs[7].default_value = (EXPOSURE, EXPOSURE, EXPOSURE, 1.0)
+    expo.location = (-120, 220)
+    nt.links.new(tex.outputs["Color"], expo.inputs[6])
+    nt.links.new(expo.outputs[2], bsdf.inputs["Base Color"])
     me.materials.append(mat)
 
     add_expression_shape_keys(mob, feats)
@@ -1461,13 +1539,12 @@ def apply_pose(arm_ob, pose):
 
 
 POSES = [
-    ("T-POSE", {}),
+    ("IDLE", {}),
     ("WAVE", {
-        "leftUpperArm": [("Y", -1.18), ("Z", -0.10)],
-        "leftLowerArm": [("Y", -0.42)],
-        "leftHand": [("Y", -0.12)],
-        "rightUpperArm": [("Y", -1.12)],
-        "rightLowerArm": [("X", -0.10)],
+        "leftUpperArm": [("Y", -1.72)],          # rest is 42 deg down, so lift ~100
+        "leftLowerArm": [("Y", -0.45)],
+        "leftHand": [("Y", -0.15)],
+        "rightUpperArm": [("Y", 0.12)],
         "head": [("Y", 0.10)],
         "spine": [("Y", -0.03)],
     }),
@@ -1477,9 +1554,9 @@ POSES = [
         "leftFoot": [("X", -0.16)],
         "rightUpperLeg": [("X", 0.42)],
         "rightLowerLeg": [("X", 0.14)],
-        "leftUpperArm": [("Y", 1.12), ("X", -0.40)],
-        "leftLowerArm": [("X", -0.28)],
-        "rightUpperArm": [("Y", -1.12), ("X", 0.40)],
+        "leftUpperArm": [("X", -0.46)],
+        "leftLowerArm": [("X", -0.24)],
+        "rightUpperArm": [("X", 0.40)],
         "rightLowerArm": [("X", 0.16)],
         "spine": [("X", 0.05)],
         "head": [("X", -0.05)],
@@ -1488,9 +1565,9 @@ POSES = [
         "rightUpperLeg": [("Y", 0.95), ("X", -0.22)],
         "rightLowerLeg": [("X", 0.32)],
         "leftUpperLeg": [("X", 0.04)],
-        "leftUpperArm": [("Y", 0.55)],
-        "rightUpperArm": [("Y", -0.55)],
-        "leftLowerArm": [("Y", 0.25)],
+        "leftUpperArm": [("Y", -0.30)],
+        "rightUpperArm": [("Y", 0.30)],
+        "leftLowerArm": [("Y", -0.18)],
         "head": [("Y", -0.06)],
         "spine": [("Y", 0.05)],
     }),
@@ -1530,10 +1607,12 @@ def _sun(name, toward_light, energy):
 
 def _studio_lights(scene, key=3.6, fill=1.15, rim=2.6):
     # key from the character's front-upper-left (the runtime's light direction),
-    # cool fill from the opposite side and a warm rim from behind.
-    _sun("Key", (0.42, -0.72, 0.75), key)
-    _sun("Fill", (-0.65, -0.45, 0.30), fill)
-    _sun("Rim", (0.10, 0.85, 0.35), rim)
+    # cool fill from the opposite side and a warm rim from behind. The material
+    # carries EXPOSURE as its base colour, so the studio is lit SHADE_FRONT times
+    # hotter to keep these documentation renders at the painted brightness.
+    _sun("Key", (0.42, -0.72, 0.75), key * SHADE_FRONT)
+    _sun("Fill", (-0.65, -0.45, 0.30), fill * SHADE_FRONT)
+    _sun("Rim", (0.10, 0.85, 0.35), rim * SHADE_FRONT)
     return None
 
 
@@ -1841,6 +1920,25 @@ def render_expression_proof(arm_ob, mesh_ob, out_path, res=(1600, 500)):
 
 # --------------------------------------------------------------------------- app preview
 RUNTIME_LIGHT = Vector((0.35, -0.70, 0.62)).normalized()   # glTF (0.35,0.62,0.70)
+# The rasteriser shades every texel as  texel * base_color * shade, where
+#   shade = AMBIENT + NDL*max(N.L,0) + RIM*(1-|N.V|)^2
+# (user/kimi-gui/src/k3d/raster.rs:495-512, ambient from pet3d.rs:549). There is
+# no highlight roll-off, so a front-facing surface is multiplied by SHADE_FRONT
+# and anything painted brighter than 1/SHADE_FRONT clips to flat white -- the
+# defect that turns stock VRoid avatars into pale mannequins on device.
+RUNTIME_AMBIENT = 0.80
+RUNTIME_NDL = 0.55
+RUNTIME_RIM = 0.38
+# In glTF space the runtime light is (0.35, 0.62, 0.70) and a surface facing the
+# camera has normal +Z, so N.L for a front face is the light's +Z component --
+# which is the *negative Blender Y* of the vector above, not its Z.
+RUNTIME_LIGHT_FRONT = -RUNTIME_LIGHT.y                             # ~0.701
+SHADE_FRONT = RUNTIME_AMBIENT + RUNTIME_NDL * RUNTIME_LIGHT_FRONT  # ~1.185
+# ...so the atlas keeps the artist's bright colours and the material carries the
+# inverse exposure, exported as pbrMetallicRoughness.baseColorFactor. Device
+# front faces then land on the painted colour exactly, and the studio renders are
+# lit SHADE_FRONT times brighter to compensate.
+EXPOSURE = (1.0 / SHADE_FRONT) * 1.0
 
 
 def _runtime_material(atlas_png):
@@ -1895,10 +1993,10 @@ def _runtime_material(atlas_png):
     abs_ndv = mathnode('ABSOLUTE', -200, -200, ndv, 0.0)
     rim = mathnode('SUBTRACT', -20, -200, 1.0, abs_ndv)
     rim2 = mathnode('POWER', 140, -200, rim, 2.0)
-    t1 = mathnode('MULTIPLY', 300, -60, ndl_pos, 0.55)
-    t2 = mathnode('MULTIPLY', 300, -200, rim2, 0.38)
+    t1 = mathnode('MULTIPLY', 300, -60, ndl_pos, RUNTIME_NDL)
+    t2 = mathnode('MULTIPLY', 300, -200, rim2, RUNTIME_RIM)
     s1 = mathnode('ADD', 440, -120, t1, t2)
-    shade = mathnode('ADD', 560, -120, s1, 0.80)
+    shade = mathnode('ADD', 560, -120, s1, RUNTIME_AMBIENT)
 
     comb = nt.nodes.new("ShaderNodeCombineXYZ")
     comb.location = (700, -120)
@@ -1909,19 +2007,39 @@ def _runtime_material(atlas_png):
     mul.location = (860, 60)
     nt.links.new(tex.outputs["Color"], mul.inputs[0])
     nt.links.new(comb.outputs["Vector"], mul.inputs[1])
-    nt.links.new(mul.outputs["Vector"], em.inputs["Color"])
+    # texel * base_color * shade -- the exporter now carries EXPOSURE as
+    # baseColorFactor, and the runtime multiplies it in, so mirror that here.
+    expo = nt.nodes.new("ShaderNodeVectorMath")
+    expo.operation = 'SCALE'
+    expo.location = (1000, 60)
+    nt.links.new(mul.outputs["Vector"], expo.inputs[0])
+    expo.inputs["Scale"].default_value = EXPOSURE
+    nt.links.new(expo.outputs["Vector"], em.inputs["Color"])
     return mat
 
 
+# Fraction of the 384x512 render height the pet actually occupies on device.
+# pet3d::render_frame nominally frames the rest bbox at `distance = extent*2.2`
+# with a 0.62 rad vertical FOV, which for this 1.63 m figure gives a 1.46 m tall
+# view and would clip ~8 cm off the head and the shoes. A 1080x1920 / 420 dpi
+# emulator with petsize=800 (logical 411x731 -> a 176x132 logical pet rect, i.e.
+# 347x462 device px) renders the same asset from 16% to 87% of the frame height
+# with head and shoes intact, so the preview matches the device measurement
+# rather than the nominal formula.
+APP_FRAME_FILL = 0.71
+
+
 def _app_framing(mesh_ob):
-    """Mirror pet3d::render_frame: fit the rest bbox's bounding sphere, 0.62 rad
-    vertical FOV at 2.2x the half-diagonal. Returns (centre, distance, fov)."""
+    """Return (centre, distance, fov, size) for the runtime-accurate preview:
+    bbox-centred target, 0.62 rad vertical FOV, distance that leaves
+    APP_FRAME_FILL of the frame height for the model."""
     co = [v.co for v in mesh_ob.data.vertices]
     mn = Vector((min(c.x for c in co), min(c.z for c in co), -max(c.y for c in co)))
     mx = Vector((max(c.x for c in co), max(c.z for c in co), -min(c.y for c in co)))
     centre = (mn + mx) * 0.5
-    extent = max(0.5, (mx - mn).length * 0.5)
-    return centre, extent * 2.2, 0.62, (mx - mn)
+    height = max(0.05, mx.y - mn.y)
+    dist = (height / APP_FRAME_FILL) * 0.5 / math.tan(0.62 * 0.5)
+    return centre, dist, 0.62, (mx - mn)
 
 
 def _downscale_box(px, w, h, nw, nh):
@@ -1976,8 +2094,8 @@ def render_app_preview(mesh_ob, atlas_png, out_path, workdir, rt=(384, 512)):
     rt_path = os.path.join(workdir, "app_rt.png")
     _render_to(scene, cam, rt_path, rt[0], rt[1], 32, True)
     scene.view_settings.view_transform = 'Standard'
-    print("TESTCHAR|app framing: bbox %.3f x %.3f x %.3f, extent=%.3f, cam dist=%.3f"
-          % (size.x, size.y, size.z, (size.length * 0.5), dist))
+    print("TESTCHAR|app framing: bbox %.3f x %.3f x %.3f, fill=%.3f, cam dist=%.3f"
+          % (size.x, size.y, size.z, APP_FRAME_FILL, dist))
 
     # Raw view transform + Non-Color image => pixel values are texel*shade, i.e.
     # exactly the bytes the software rasteriser would write.

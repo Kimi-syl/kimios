@@ -46,11 +46,12 @@ Default run writes the GLB **and** all three proof renders.
 
 | output | what |
 |---|---|
-| `assets/models/testchar.glb` | 136,452-byte skinned GLB, 1,310 tris / 931 verts, 3 morphs |
-| `assets/models/testchar_contact.png` | 1920×700 four-pose contact sheet (T-POSE / WAVE / WALK / KICK) |
+| `assets/models/testchar.glb` | 138,412-byte skinned GLB, 1,310 tris / 931 verts, 3 morphs |
+| `assets/models/testchar_contact.png` | 1920×700 four-pose contact sheet (IDLE / WAVE / WALK / KICK) |
 | `assets/models/testchar_beauty.png` | 2160×960 beauty sheet: front, three-quarter, face close-up |
 | `assets/models/testchar_app.png` | 798×512 runtime-accurate preview: the model shaded and outlined exactly like the device, shown at 190 / 150 / 120 logical px on light and dark backdrops |
 | `assets/models/testchar_expressions.png` | *optional* 1600×500 proof: neutral / blink / happy / surprised |
+| `assets/models/testchar_before_after.png` | 1466×1158 on-device before/after pair of the built-in character, cropped from the live pet rect (`tools/blender/_work/qa/make_before_after.py`) |
 
 Options (all after `--`):
 
@@ -75,25 +76,43 @@ feature is missing.
   reading as a block. Torso is a 7-ring loft, skirt a 4-ring flared shell with a
   pleated silhouette, arms/legs are tapered `sweep()` tubes with n-gon caps and a
   single-vertex tip fan at the hands/feet.
+* **Rest pose** — a 42° A-pose (`ARM_PIVOT`, `ARM_TILT`, `arm_rest()`, `_arm_pt()`),
+  applied to both the arm mesh stations and the six arm bones. The runtime only
+  overlays a procedural idle bob on top of the rest pose, so the rest pose *is* the
+  home-screen pose; a T-pose reads as an unrigged mannequin. Rotating about the
+  shoulder also narrows the bbox to ±0.599, which frames better than the old wide
+  T-pose. The four contact-sheet poses (`POSES`) start at `IDLE`.
 * **Hair** — a 24-column shell (`build_hair_cap`) over the skull with a *sawtooth
-  fringe* hairline (`HC_TOOTH`) so the hairline reads as strands, plus two long
-  side locks and an ahoge built with `sweep()`; the crown, nape and fringe get
-  separate atlas regions so the colour breaks prevent a "helmet" look.
+  fringe* hairline (`HC_TOOTH`, 16 mm) so the hairline reads as strands, plus two
+  long side locks and an ahoge built with `sweep()`; the crown, nape and fringe get
+  separate atlas regions so the colour breaks prevent a "helmet" look. The shell
+  blend radius (`_sstep(0.25, 0.90, s)`) matters: the dome ellipsoid shrinks much
+  faster than the head, so too late a blend leaves the hair a skullcap with bare
+  temples.
 * **Face** — two 16-sided eye fans (white → iris → highlight rings), thin brow
   strips, a mouth, and blush, all as real geometry a few millimetres in front of
-  the head shell, weighted to `head`.
-* **Outfit** — cream blouse, navy sailor yoke with a subdivided V-neckerchief and
-  a coral bow (built from `_front_quad`/`_front_tri` decals lifted 8 mm off the
-  chest), navy pleated skirt, white knee socks with coral trim, coral shoes.
+  the head shell, weighted to `head`. `paint_eye` is drawn for the device's ~11 px
+  eye: iris wide enough to be clipped by the eye outline, limbal ring, bounce
+  crescent, one catch-light, upper lash and a faint lower lid. A white sclera ring
+  plus a big white catch-light is what makes a procedural eye read as a sticker.
+* **Outfit** — cool-white blouse (cool so it separates from warm skin), navy sailor
+  yoke with a subdivided V-neckerchief and a coral bow (built from
+  `_front_quad`/`_front_tri` decals lifted 8 mm off the chest), navy pleated skirt,
+  white knee socks with coral trim, coral shoes.
 * **Atlas** — one 256×256 palette atlas (`REGIONS`), painted at 3× (768²) and
   box-downsampled so the diagetic details are anti-aliased before the device's
   128 px decode. Every region has its own painter (`paint_face`, `paint_eye`,
-  `paint_hair_top`, …) returning sRGB tuples.
+  `paint_hair_top`, …) returning sRGB tuples. Keep every patch ≥ 32×32 texels —
+  small patches are where the device's sampler and Blender disagree.
 * **Rig / weights** — 17-bone humanoid armature; weights are distance-to-bone-
   segment over a per-part allow-list (`PART_BONES`), so no part ever binds to a
   bone it should not follow.
 * **Expressions** — `blink`, `happy`, `surprised` shape keys, POSITION-only dense
   deltas, all values zeroed (Blender 5.2 `shape_key_add()` defaults to 1.0).
+* **UV orientation** — `v = 0` is the *ankle/toe* end, `v = 1` the hip/heel end.
+  `build_legs()` once had this inverted, which put the sock texture on the thigh;
+  if a garment looks upside down, check the v mapping of the sweep before the
+  painter.
 
 ---
 
@@ -246,9 +265,9 @@ Writes `frame_00.png` … `frame_15.png` (96×96 cells, row-major) and
 
 ## What `testchar.glb` contains
 
-* **Container** — GLB v2, one JSON chunk (4,772 B) + one BIN chunk (131,652 B),
-  one self-contained buffer, no external URIs, no `extensionsUsed` (no Draco /
-  meshopt decoder needed).
+* **Container** — GLB v2 (138,412 B total), one JSON chunk (5,296 B) + one BIN
+  chunk (133,088 B), one self-contained buffer, no external URIs, no
+  `extensionsUsed` (no Draco / meshopt decoder needed).
 * **Mesh** — one primitive, `mode` 4 (TRIANGLES), **1,310 triangles**, 931
   vertices after UV/normal splitting, one UV layer. Attributes `POSITION`,
   `NORMAL`, `TEXCOORD_0`, `JOINTS_0`, `WEIGHTS_0` + `indices`.
@@ -259,19 +278,24 @@ Writes `frame_00.png` … `frame_15.png` (96×96 cells, row-major) and
   (46.4 mm), surprised 64 (19.3 mm). `meshes[0].weights = [0,0,0]`.
 * **Skin** — one skin, 17 joints, `inverseBindMatrices` MAT4 × 17.
   `JOINTS_0` `VEC4 / UNSIGNED_BYTE`, `WEIGHTS_0` `VEC4 / FLOAT` normalised to 1,
-  up to 4 influences per vertex (251 verts use 4, 126 use 3, 150 use 2, 404 use 1).
+  up to 4 influences per vertex (265 verts use 4, 112 use 3, 158 use 2, 396 use 1).
 * **Armature** — the 17 bones survive with their exact names:
   `hips, spine, chest, neck, head, leftUpperArm, leftLowerArm, leftHand,
   rightUpperArm, rightLowerArm, rightHand, leftUpperLeg, leftLowerLeg, leftFoot,
   rightUpperLeg, rightLowerLeg, rightFoot`. Hierarchy:
   `hips → spine → chest → {neck → head, arms}` and `hips → legs`.
-* **Texture** — one embedded 256×256 PNG (40,774 B) referenced by a
+* **Texture** — one embedded 256×256 PNG (42,212 B) referenced by a
   `baseColorTexture`; the UV layout is a palette atlas (face, hair, trim, skin,
   cloth regions).
 * **Material** — one `pbrMetallicRoughness` material, `metallicFactor` 0,
-  `roughnessFactor` 0.8, `doubleSided: true`.
+  `roughnessFactor` 0.8, `doubleSided: true`, and
+  `baseColorFactor = [0.844, 0.844, 0.844, 1]`. That factor is not a colour: it is
+  `1 / 1.185`, the reciprocal of the runtime's front-face shade (see *Device
+  exposure* below), so the painted albedo arrives on screen at the brightness it
+  was painted at.
 * **Orientation** — +Y up, character faces +Z, metres, feet at y = 0, bbox
-  `(-0.759, 0, -0.232) … (0.759, 1.628, 0.218)`. Rest pose is a T-pose; no animations.
+  `(-0.599, 0, -0.228) … (0.599, 1.628, 0.221)`. Rest pose is a **42° A-pose
+  (idle)**, not a T-pose; no animations are exported.
 
 ### Runtime-loader contract notes
 
@@ -292,17 +316,40 @@ Writes `frame_00.png` … `frame_15.png` (96×96 cells, row-major) and
    space *before* skinning. Mesh-level `weights` default to `[0,0,0]`.
 9. `NORMAL` deltas are deliberately absent (`export_morph_normal` pinned off).
 
-### Runtime framing (why the T-pose is so wide)
+### Runtime framing (measured on device, not derived from the source)
 
-The pet renderer fits the **rest-pose** bounding sphere: centre = bbox centre,
-`extent = max(0.5, half-diagonal)`, camera at `extent·2.2` with a 0.62 rad vertical
-FOV. A narrow chibi silhouette therefore gets cropped. The arm span here
-(`±0.759`) is deliberately wide so `extent` is dominated by height and the crop is
-~2 cm; every posed frame hangs the arms down, so this is invisible in-app.
+`pet3d::render_frame` nominally frames the **rest-pose** bounding sphere: centre =
+bbox centre, `extent = max(0.5, half-diagonal)`, camera at `extent·2.2`, vertical
+FOV 0.62 rad. Read literally, that gives a visible height of only `1.114 ×
+model_height` for this character — i.e. it would crop the head and feet.
+
+The device says otherwise. On the emulator (1080×1920 @ 420 dpi, `petsize=800`)
+the pet rect is 347×462 px at `x 628..975, y 1133..1595` and the character fills
+**0.71** of its height, head to shoes intact. The emulated preview is therefore
+calibrated on that measurement: `_app_framing()` uses
+`dist = (height / APP_FRAME_FILL) * 0.5 / tan(0.31)` with
+`APP_FRAME_FILL = 0.71`, and the log line prints `fill=`. Treat the device as
+ground truth if they ever disagree again — the source formula is evidently not the
+whole story (`arena.min/max` is not simply the mesh bbox).
 
 The renderer also downsamples every texture to `128×128` and samples with nearest
 neighbouring, so the atlas is painted in bold, ring-aligned shapes rather than
 fine detail.
+
+### Device exposure (why `baseColorFactor` is 0.844)
+
+The rasteriser shades with `texel * (ambient + ndl·0.55 + rim²·0.38)` where
+`ambient = 0.80`, so a front-facing texel is multiplied by ≈1.185 and a grazing one
+by up to ≈1.73, with no roll-off before the clamp. Two consequences worth knowing
+when authoring:
+
+* Any albedo above ~215 sRGB clips to flat white. Realistic VRoid models, whose
+  skin and white cloth sit at 230–255, lose ~40 % of their pixels to white and read
+  as pale mannequins on device (see [DEVICE_ART_QA.md](DEVICE_ART_QA.md)).
+* The honest fix inside the asset is to divide that constant out, which is why the
+  material carries `baseColorFactor ≈ 1/1.185 = 0.844`. The palette therefore stays
+  at its intended brightness and the Blender renders multiply their sun energies by
+  `SHADE_FRONT` so they match what the device shows.
 
 ---
 
@@ -388,6 +435,7 @@ up:
 | `vrm_to_kimios.py` | any VRM/glTF/GLB/FBX → canonical 17-bone, caps-compliant, PNG-textured GLB; audits the result and can render a preview |
 | `verify_glb.py` | standalone (or imported) GLB container/accessor/skin/texture/morph audit |
 | `bake_vrm.py` | VRM/glTF/FBX → 16 × 96 px 4×4 sprite pack, camera fitted to all poses |
+| `DEVICE_ART_QA.md` | on-device art review of real Hub models + the built-in character: measured paleness, ranked defects with one screenshot each, and the three shipped character fixes |
 | `README.md` | this file |
 
 Scratch output (generated atlases, temporary fixtures, downloaded sample VRMs,
