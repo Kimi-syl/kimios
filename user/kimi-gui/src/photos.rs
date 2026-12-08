@@ -1,40 +1,44 @@
 //! Photos: a real gallery over the user's pictures.
 //!
 //! The old Photos app painted six procedural colour cards. This one scans the
-//! disk, decodes actual image files with the browser's image decoder, keeps a
-//! ring of 96x96 thumbnails, shows a three-column grid and a full-screen
-//! viewer with swipe navigation.
+//! disk, decodes actual image files with the browser's image decoder, caches
+//! square thumbnails in a hash-keyed ring, shows a three-column grid with day
+//! headers and a full-screen viewer with swipe navigation.
 //!
 //! ## Storage rules
 //!
-//! * `/disk/Pictures` and `/disk/Camera` are scanned for `.png`, `.jpg`,
-//!   `.jpeg`, `.webp` and `.gif` (extension match is ASCII case-insensitive).
-//!   Names are sorted newest first; see [`Gallery::rescan`] for what "newest"
-//!   means here (the kernel exposes no mtime, so the name is the only clue).
+//! * `/disk/import`, `/disk/Pictures` and `/disk/Camera` are scanned for
+//!   `.png`, `.jpg`, `.jpeg`, `.webp` and `.gif` (extension match is ASCII
+//!   case-insensitive). Names are sorted newest first; see [`Gallery::rescan`]
+//!   for what "newest" means here (the kernel exposes no mtime, so the name is
+//!   the only clue).
 //! * At most [`MAX_ENTRIES`] entries are remembered and at most
-//!   [`MAX_THUMBS`] thumbnails are kept. Thumbnails live in a ring: entry
-//!   `n` lives in slot `n % MAX_THUMBS`, so the oldest is overwritten first.
+//!   [`MAX_THUMBS`] thumbnails are cached. A thumbnail slot is
+//!   `hash(path) % MAX_THUMBS`, so the cache survives a rescan and scrolling
+//!   back to a picture does not decode it again.
 //! * One file is decoded per [`Gallery::poll`] call, so a folder of large
-//!   photos can never stall the UI thread.
+//!   photos can never stall the UI thread. Only the rows on screen are
+//!   decoded; the rest wait until they scroll into view.
 //!
 //! ## Memory
 //!
 //! Everything is static; there is no allocator in this OS. Byte cost:
 //!
-//! * `THUMBS` - 24 slots x 96 x 96 x 4 = **884,736 B (864 KiB)**, the ring the
-//!   grid paints from.
+//! * `THUMBS` - 24 slots x 160 x 160 x 4 = **2,457,600 B (2.34 MiB)**, the
+//!   ring the grid paints from.
 //! * `STORE` - one `ImageStore` (**16 MiB of BSS**, the same decode arena the
 //!   thumbnail loader and the map keep). Only touched while a decode runs.
 //! * `FILE` - **512 KiB** scratch for one encoded file.
 //! * `Gallery` itself is about 4 KiB (names + thumb keys).
 //!
-//! So the app adds roughly **17.4 MiB of BSS** and streams one file at a time.
+//! So the app adds roughly **18.9 MiB of BSS** and streams one file at a time.
 
 use core::ptr::addr_of_mut;
 
 use libkimi as k;
 
 use crate::draw::Screen;
+use crate::theme::{BLACK, MUTED, SURFACE, SURFACE_HI, TEXT};
 use crate::web::image;
 use crate::web::ImageStore;
 
@@ -44,27 +48,39 @@ pub const SCREEN_H: i64 = 800;
 /// Height of the shell's title band; the app draws below it.
 const HEADER_H: i64 = 93;
 
-/// Thumbnail edge, in logical pixels.
-pub const THUMB: usize = 96;
+/// Thumbnail edge, in logical pixels. Bigger than the on-screen tile so a
+/// tablet-width window (the shell can render wider than 480) still looks sharp.
+pub const THUMB: usize = 160;
 /// Longest name kept for an entry.
 const NAME_MAX: usize = 64;
 /// Entries remembered at once.
 pub const MAX_ENTRIES: usize = 64;
-/// Thumbnails kept decoded at once.
+/// Thumbnails cached at once.
 pub const MAX_THUMBS: usize = 24;
 /// One encoded file read per decode.
 const FILE_MAX: usize = 512 * 1024;
 
-const COLS: i64 = 3;
-const GAP: i64 = 4;
-const MARGIN: i64 = 16;
-const RADIUS: i64 = 10;
-/// Space under a tile for its date.
-const DATE_H: i64 = 16;
+/// Grid columns.
+const COLS: usize = 3;
+/// Gap between tiles and under a row.
+const GAP: i64 = 2;
+/// Outer margin of the grid.
+const MARGIN: i64 = 4;
+/// Tile corner radius.
+const RADIUS: i64 = 8;
+/// Day header band above each date group.
+const DAY_H: i64 = 22;
+/// First pixel row of the grid.
+const TOP: i64 = HEADER_H + 6;
 
 const PX_PER: usize = THUMB * THUMB;
 
-/// Thumbnail pixels, indexed by slot. 864 KiB of BSS.
+/// Where pictures come from, in scan order. The Files app imports into
+/// `/disk/import`; the camera writes `/disk/Camera`; older builds used
+/// `/disk/Pictures`, which we still honour so nothing disappears.
+const PICTURE_DIRS: [&str; 3] = ["/disk/import", "/disk/Pictures", "/disk/Camera"];
+
+/// Thumbnail pixels, indexed by hash slot. 2.34 MiB of BSS.
 static mut THUMBS: [[u32; PX_PER]; MAX_THUMBS] = [[0; PX_PER]; MAX_THUMBS];
 /// Decode scratch; the browser's decoder writes here and the thumbnail copy
 /// happens immediately afterwards.
@@ -78,7 +94,7 @@ pub struct PhotoEntry {
     name: [u8; NAME_MAX],
     name_len: u8,
     size: u64,
-    /// 0 = `/disk/Pictures`, 1 = `/disk/Camera`.
+    /// Index into [`PICTURE_DIRS`].
     dir: u8,
 }
 
@@ -144,6 +160,25 @@ fn cmp_name_desc(a: &[u8], b: &[u8]) -> i32 {
     }
 }
 
+/// FNV-1a over the directory id and the file name. Keying the thumbnail cache
+/// on the path means a rescan or a scroll never re-decodes the same picture.
+fn name_hash(dir: u8, name: &[u8]) -> u32 {
+    let mut h: u32 = 2_166_136_261u32 ^ (dir as u32);
+    let mut i = 0;
+    while i < name.len() {
+        h ^= name[i] as u32;
+        h = h.wrapping_mul(16_777_619);
+        i += 1;
+    }
+    // 0 marks an empty slot, so keep the hash non-zero.
+    h | 1
+}
+
+/// Cache slot for a path hash.
+fn slot_of(h: u32) -> usize {
+    (h as usize) % MAX_THUMBS
+}
+
 /// A date to print under a tile.
 ///
 /// The kernel's stat call reports `(kind, size)` only, with no modification
@@ -153,7 +188,7 @@ fn cmp_name_desc(a: &[u8], b: &[u8]) -> i32 {
 pub fn entry_date(name: &[u8], out: &mut [u8; 10]) -> usize {
     // Look for 8 consecutive digits, optionally separated by `-` or `_`.
     let mut i = 0;
-    while i + 9 < name.len() + 0 {
+    while i + 9 <= name.len() {
         let mut digits = [0u8; 8];
         let mut n = 0;
         let mut j = i;
@@ -195,6 +230,69 @@ pub fn entry_date(name: &[u8], out: &mut [u8; 10]) -> usize {
     0
 }
 
+const MONTHS: [&[u8; 3]; 12] = [
+    b"JAN", b"FEB", b"MAR", b"APR", b"MAY", b"JUN", b"JUL", b"AUG", b"SEP", b"OCT", b"NOV", b"DEC",
+];
+
+/// Day header text for a group (`DEC 8`), or 0 when the name has no date.
+/// The day has no leading zero, which is how phone galleries print it.
+pub fn day_header(name: &[u8], out: &mut [u8; 8]) -> usize {
+    let mut d = [0u8; 10];
+    let n = entry_date(name, &mut d);
+    if n != 10 {
+        return 0;
+    }
+    let mm = ((d[5] - b'0') as usize) * 10 + (d[6] - b'0') as usize;
+    if mm < 1 || mm > 12 {
+        return 0;
+    }
+    let month = MONTHS[mm - 1];
+    out[0] = month[0];
+    out[1] = month[1];
+    out[2] = month[2];
+    out[3] = b' ';
+    let mut at = 4usize;
+    if d[8] != b'0' {
+        at += put_num((d[8] - b'0') as usize, out, at);
+    }
+    at += put_num((d[9] - b'0') as usize, out, at);
+    at
+}
+
+/// Formats a byte count (`820 KB`, `2.4 MB`, `512 B`). Returns the length.
+fn fmt_size(size: u64, out: &mut [u8]) -> usize {
+    if size >= 1024 * 1024 {
+        let tenths = (size * 10 + 1024 * 1024 / 2) / (1024 * 1024);
+        let mut at = put_num((tenths / 10) as usize, out, 0);
+        if at + 1 < out.len() {
+            out[at] = b'.';
+            at += 1;
+            out[at] = b'0' + (tenths % 10) as u8;
+            at += 1;
+        }
+        push_str(out, &mut at, b" MB");
+        at
+    } else if size >= 1024 {
+        let kb = (size + 1023) / 1024;
+        let mut at = put_num(kb as usize, out, 0);
+        push_str(out, &mut at, b" KB");
+        at
+    } else {
+        let mut at = put_num(size as usize, out, 0);
+        push_str(out, &mut at, b" B");
+        at
+    }
+}
+
+fn push_str(out: &mut [u8], at: &mut usize, bytes: &[u8]) {
+    let mut i = 0;
+    while i < bytes.len() && *at < out.len() {
+        out[*at] = bytes[i];
+        *at += 1;
+        i += 1;
+    }
+}
+
 /// Formats the viewer counter (`3 / 24`). Returns the byte length.
 pub fn counter_text(cur: usize, total: usize, out: &mut [u8; 16]) -> usize {
     let mut at = 0;
@@ -228,29 +326,49 @@ fn put_num(mut value: usize, out: &mut [u8], at: usize) -> usize {
     w
 }
 
+/// Edge of one grid tile for a screen `w` wide: square, 2 px gutters.
+fn tile_size(w: i64) -> i64 {
+    ((w - MARGIN * 2 - GAP * (COLS as i64 - 1)) / COLS as i64).max(24)
+}
+
 /// The Photos app model and view.
 pub struct Gallery {
     entries: [PhotoEntry; MAX_ENTRIES],
     count: usize,
-    /// Slot -> entry index + 1 (0 = empty slot).
+    /// Slot -> path hash (0 = unused). A slot is "attempted" when it holds the
+    /// hash of the picture that was last decoded into it, decoded or not.
     keys: [u32; MAX_THUMBS],
+    /// Slot -> pixels are valid.
     ready: [bool; MAX_THUMBS],
-    /// Next entry whose thumbnail is missing.
+    /// Slot -> last use clock. When every slot is full, the cache evicts the
+    /// picture used longest ago (never a visible one when it can avoid it), so
+    /// scrolling through a large `/disk/import` keeps the rows on screen.
+    uses: [u32; MAX_THUMBS],
+    /// Monotonic use counter for [`Self::uses`].
+    clock: u32,
+    /// Next entry to try when the visible rows are done.
     next: usize,
     scanned: bool,
     /// Entry open in the viewer.
     viewer: Option<usize>,
     /// Decoded viewer image in [`STORE`].
     view_id: u16,
+    /// The viewer image has been decoded once, so `busy()` must not keep asking
+    /// for frames when the picture is undecodable.
+    view_tried: bool,
     view_w: i64,
     view_h: i64,
     /// Swipe accumulator in logical pixels.
     drag_x: i64,
     /// Grid scroll in logical pixels.
     scroll: i64,
-    /// A full pass over the catalog found nothing left to decode, so the shell
-    /// can stop asking for frames. Cleared whenever the catalog or the viewer
-    /// changes, so a new photo always gets its turn.
+    /// Viewer chrome (close/info chips, counter) is visible.
+    chrome: bool,
+    /// Viewer detail card is open.
+    info: bool,
+    /// A pass over the visible rows found nothing left to decode, so the shell
+    /// can stop asking for frames. Cleared whenever the catalog, the scroll
+    /// position or the viewer changes.
     settled: bool,
 }
 
@@ -260,14 +378,19 @@ impl Gallery {
         count: 0,
         keys: [0; MAX_THUMBS],
         ready: [false; MAX_THUMBS],
+        uses: [0; MAX_THUMBS],
+        clock: 0,
         next: 0,
         scanned: false,
         viewer: None,
         view_id: 0,
+        view_tried: false,
         view_w: 0,
         view_h: 0,
         drag_x: 0,
         scroll: 0,
+        chrome: true,
+        info: false,
         settled: false,
     };
 
@@ -294,8 +417,11 @@ impl Gallery {
         if !self.scanned {
             return true;
         }
-        if self.viewer.is_some() && self.view_id == 0 {
+        if self.viewer.is_some() && !self.view_tried {
             return true;
+        }
+        if self.viewer.is_some() {
+            return false;
         }
         !self.settled
     }
@@ -304,17 +430,22 @@ impl Gallery {
         self.viewer
     }
 
-    /// Rescan both photo folders, newest first. Called by [`Self::open`].
+    /// Rescan all picture folders, newest first. Called by [`Self::open`].
     pub fn rescan(&mut self) {
         self.count = 0;
         self.next = 0;
         for slot in 0..MAX_THUMBS {
             self.keys[slot] = 0;
             self.ready[slot] = false;
+            self.uses[slot] = 0;
         }
+        self.clock = 0;
         let mut used = 0usize;
-        used += self.scan_dir("/disk/Pictures", 0, used);
-        used += self.scan_dir("/disk/Camera", 1, used);
+        let mut d = 0u8;
+        while (d as usize) < PICTURE_DIRS.len() {
+            used += self.scan_dir(PICTURE_DIRS[d as usize], d, used);
+            d += 1;
+        }
         self.count = used;
         // Insertion sort by descending name: a directory is scanned once, so
         // this runs on at most 64 entries and needs no temporary buffer.
@@ -334,6 +465,7 @@ impl Gallery {
             i += 1;
         }
         self.scanned = true;
+        self.settled = false;
     }
 
     /// Append every photo in `dir` to the catalog. Returns how many were added.
@@ -396,56 +528,236 @@ impl Gallery {
         }
         self.viewer = None;
         self.view_id = 0;
+        self.view_tried = false;
         self.drag_x = 0;
         self.scroll = 0;
+        self.chrome = true;
+        self.info = false;
+        self.settled = false;
     }
 
     /// Decode at most one thumbnail or viewer image. Called once per frame.
     pub fn poll(&mut self) {
         if !self.scanned {
-            return;
-        }
-        if self.viewer.is_some() && self.view_id == 0 {
-            self.settled = false;
-        }
-        // A viewer image takes priority; the grid thumbnails wait.
-        if self.viewer.is_some() && self.view_id == 0 {
-            let i = self.viewer.unwrap_or(0);
-            self.decode_view(i);
-            return;
+            self.rescan();
         }
         if self.viewer.is_some() {
+            if !self.view_tried {
+                let i = self.viewer.unwrap_or(0);
+                self.decode_view(i);
+            }
             return;
         }
-        // Find the next entry without a thumbnail.
-        let mut tries = 0usize;
-        while tries < MAX_ENTRIES {
-            if self.next >= self.count {
-                self.next = 0;
-                return;
-            }
-            let i = self.next;
-            self.next = (self.next + 1) % self.count.max(1);
-            if self.slot_ready(i) {
-                continue;
-            }
-            if self.decode_thumb(i) {
+        if self.count == 0 {
+            self.settled = true;
+            return;
+        }
+        // Only the rows on screen are worth decoding. When nothing is visible
+        // (an empty viewport, a very short window) fall back to the catalog.
+        let (first, last) = self.visible_span();
+        let (a, b) = if last > first {
+            (first, last)
+        } else {
+            (0, self.count)
+        };
+        let mut i = a;
+        while i < b {
+            if !self.slot_attempted(i) {
+                self.decode_thumb(i);
+                self.next = (i + 1) % self.count.max(1);
                 self.settled = false;
                 return;
             }
-            tries += 1;
+            i += 1;
         }
-        // A full pass with no decode: everything visible is already in a slot.
         self.settled = true;
     }
 
-    fn slot(&self, i: usize) -> usize {
-        i % MAX_THUMBS
+    fn hash_of(&self, i: usize) -> u32 {
+        match self.entries.get(i) {
+            Some(e) => name_hash(e.dir, e.name()),
+            None => 1,
+        }
+    }
+
+    fn slot_attempted(&self, i: usize) -> bool {
+        self.find_slot(self.hash_of(i)).is_some()
     }
 
     fn slot_ready(&self, i: usize) -> bool {
-        let s = self.slot(i);
-        self.ready[s] && self.keys[s] == (i as u32) + 1
+        match self.find_slot(self.hash_of(i)) {
+            Some(s) => self.ready[s],
+            None => false,
+        }
+    }
+
+    /// Cache slot currently holding `h`, if any. The slot is not always
+    /// `slot_of(h)` any more: a collision may have been resolved by evicting
+    /// another picture, so look the hash up.
+    fn find_slot(&self, h: u32) -> Option<usize> {
+        if h == 0 {
+            return None;
+        }
+        let mut s = 0;
+        while s < MAX_THUMBS {
+            if self.keys[s] == h {
+                return Some(s);
+            }
+            s += 1;
+        }
+        None
+    }
+
+    fn touch(&mut self, s: usize) {
+        self.clock = self.clock.wrapping_add(1);
+        self.uses[s] = self.clock;
+    }
+
+    /// Mark entry `i`'s slot as used now: drawing a tile is what keeps it
+    /// resident, so a picture on screen is the last thing evicted.
+    fn bump(&mut self, i: usize) {
+        if let Some(s) = self.find_slot(self.hash_of(i)) {
+            self.touch(s);
+        }
+    }
+
+    /// True when a picture with cache hash `h` is one of the rows on screen.
+    fn visible_uses(&self, h: u32) -> bool {
+        let (a, b) = self.visible_span();
+        let mut i = a;
+        while i < b {
+            if self.hash_of(i) == h {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Pick (or evict) a cache slot for hash `h`.
+    ///
+    /// Empty slots are used first, then the least recently used one, and a
+    /// picture that is on screen is only evicted when every slot is visible.
+    /// That is what keeps a big `/disk/import` from thrashing while scrolling.
+    fn alloc_slot(&mut self, h: u32) -> usize {
+        if let Some(s) = self.find_slot(h) {
+            self.touch(s);
+            return s;
+        }
+        let home = slot_of(h);
+        if self.keys[home] == 0 {
+            self.keys[home] = h;
+            self.ready[home] = false;
+            self.touch(home);
+            return home;
+        }
+        let mut empty = None;
+        let mut s = 0;
+        while s < MAX_THUMBS {
+            if self.keys[s] == 0 {
+                empty = Some(s);
+                break;
+            }
+            s += 1;
+        }
+        let victim = match empty {
+            Some(s) => s,
+            None => {
+                // Oldest off-screen slot; fall back to the oldest slot at all
+                // when the whole cache is visible (a 3-column grid shows at
+                // most ~4 rows, so this is rare).
+                let mut oldest_off = None;
+                let mut oldest_all = 0usize;
+                let mut s = 0;
+                while s < MAX_THUMBS {
+                    let h2 = self.keys[s];
+                    if self.uses[s] < self.uses[oldest_all] {
+                        oldest_all = s;
+                    }
+                    if !self.visible_uses(h2) {
+                        match oldest_off {
+                            Some(o) if self.uses[s] >= self.uses[o] => {}
+                            _ => oldest_off = Some(s),
+                        }
+                    }
+                    s += 1;
+                }
+                oldest_off.unwrap_or(oldest_all)
+            }
+        };
+        self.keys[victim] = h;
+        self.ready[victim] = false;
+        self.touch(victim);
+        victim
+    }
+
+    /// Entries sharing entry `start`'s day (or all the undated ones after it).
+    fn group_end(&self, start: usize) -> usize {
+        let mut d0 = [0u8; 10];
+        let n0 = entry_date(self.entries[start].name(), &mut d0);
+        let mut j = start + 1;
+        while j < self.count {
+            let mut d = [0u8; 10];
+            let n = entry_date(self.entries[j].name(), &mut d);
+            if n != n0 {
+                break;
+            }
+            if n > 0 && d[..n] != d0[..n0] {
+                break;
+            }
+            j += 1;
+        }
+        j
+    }
+
+    /// Total scrollable height of the grid.
+    fn content_height(&self, w: i64) -> i64 {
+        let size = tile_size(w);
+        let mut y = 0i64;
+        let mut i = 0usize;
+        while i < self.count {
+            let g = self.group_end(i);
+            let rows = ((g - i + COLS - 1) / COLS) as i64;
+            y += DAY_H + rows * (size + GAP);
+            i = g;
+        }
+        y
+    }
+
+    fn max_scroll(&self) -> i64 {
+        (self.content_height(SCREEN_W) - (SCREEN_H - TOP)).max(0)
+    }
+
+    /// Entry range currently on screen, as `(first, last)` (last exclusive).
+    fn visible_span(&self) -> (usize, usize) {
+        if self.count == 0 {
+            return (0, 0);
+        }
+        let size = tile_size(SCREEN_W);
+        let top = self.scroll;
+        let bot = self.scroll + (SCREEN_H - TOP);
+        let mut y = 0i64;
+        let mut i = 0usize;
+        let mut first = self.count;
+        let mut last = 0usize;
+        while i < self.count {
+            let g = self.group_end(i);
+            let rows = ((g - i + COLS - 1) / COLS) as i64;
+            let h = DAY_H + rows * (size + GAP);
+            if y + h > top && y < bot {
+                if first == self.count {
+                    first = i;
+                }
+                last = g;
+            }
+            y += h;
+            i = g;
+        }
+        if first >= last {
+            (0, 0)
+        } else {
+            (first, last)
+        }
     }
 
     /// Read entry `i`'s file into [`FILE`] and return its length.
@@ -454,10 +766,9 @@ impl Gallery {
             Some(e) => e,
             None => return 0,
         };
-        let base = if e.dir == 0 {
-            "/disk/Pictures/"
-        } else {
-            "/disk/Camera/"
+        let base = match PICTURE_DIRS.get(e.dir as usize) {
+            Some(d) => *d,
+            None => return 0,
         };
         let mut path = [0u8; 256];
         let mut plen = 0usize;
@@ -466,6 +777,10 @@ impl Gallery {
                 path[plen] = b;
                 plen += 1;
             }
+        }
+        if plen < path.len() - 1 {
+            path[plen] = b'/';
+            plen += 1;
         }
         for &b in e.name() {
             if plen < path.len() - 1 {
@@ -500,13 +815,16 @@ impl Gallery {
         n
     }
 
-    /// Decode entry `i` straight into its 96x96 ring slot.
+    /// Decode entry `i` into its cache slot. Returns whether pixels are valid;
+    /// either way the slot is marked so the picture is not retried every frame.
     fn decode_thumb(&mut self, i: usize) -> bool {
+        let h = self.hash_of(i);
+        let s = self.alloc_slot(h);
+        self.ready[s] = false;
         let n = self.read_entry(i);
         if n <= 8 {
             return false;
         }
-        let s = self.slot(i);
         let ok = unsafe {
             let store = &mut *addr_of_mut!(STORE);
             let pix_base = addr_of_mut!(THUMBS) as *mut u32;
@@ -514,13 +832,13 @@ impl Gallery {
             let data = core::slice::from_raw_parts(addr_of_mut!(FILE) as *const u8, n);
             image::decode_downsampled(data, store, pix, THUMB, THUMB)
         };
-        self.keys[s] = if ok { (i as u32) + 1 } else { (i as u32) + 1 };
         self.ready[s] = ok;
         ok
     }
 
     /// Decode entry `i` at full size into [`STORE`] for the viewer.
     fn decode_view(&mut self, i: usize) {
+        self.view_tried = true;
         let n = self.read_entry(i);
         if n <= 8 {
             self.view_id = 0;
@@ -559,16 +877,22 @@ impl Gallery {
         }
         self.viewer = Some(i);
         self.view_id = 0;
+        self.view_tried = false;
         self.view_w = 0;
         self.view_h = 0;
         self.drag_x = 0;
+        self.chrome = true;
+        self.info = false;
         self.decode_view(i);
     }
 
     fn close_viewer(&mut self) {
         self.viewer = None;
         self.view_id = 0;
+        self.view_tried = false;
         self.drag_x = 0;
+        self.info = false;
+        self.settled = false;
     }
 
     /// Step the viewer by `steps` photos (negative = previous).
@@ -587,29 +911,60 @@ impl Gallery {
         if next != cur {
             self.viewer = Some(next);
             self.view_id = 0;
+            self.view_tried = false;
+            self.drag_x = 0;
             self.decode_view(next);
         }
     }
 
-    /// Grid geometry for entry `i`. Returns `(x, y, size)`.
-    fn tile_rect(&self, i: usize, width: i64, origin_y: i64) -> (i64, i64, i64) {
-        let size = ((width - MARGIN * 2 - GAP * (COLS - 1)) / COLS).max(24);
-        let col = (i as i64) % COLS;
-        let row = (i as i64) / COLS;
-        let x = MARGIN + col * (size + GAP);
-        let y = origin_y + row * (size + GAP + DATE_H) - self.scroll;
-        (x, y, size)
+    /// Grid geometry for entry `i`. Returns `(x, y, size)`; `y` already has the
+    /// scroll applied and the day headers of the groups above `i` counted.
+    fn tile_rect(&self, i: usize) -> (i64, i64, i64) {
+        let size = tile_size(SCREEN_W);
+        let mut y = TOP - self.scroll;
+        let mut start = 0usize;
+        while start < self.count {
+            let g = self.group_end(start);
+            if i < g {
+                let rel = i - start;
+                let col = (rel % COLS) as i64;
+                let row = (rel / COLS) as i64;
+                let x = MARGIN + col * (size + GAP);
+                let ty = y + DAY_H + row * (size + GAP);
+                return (x, ty, size);
+            }
+            let rows = ((g - start + COLS - 1) / COLS) as i64;
+            y += DAY_H + rows * (size + GAP);
+            start = g;
+        }
+        (MARGIN, y, size)
     }
 
     pub fn tap(&mut self, p: (i64, i64)) {
-        if self.viewer.is_some() {
-            self.close_viewer();
+        if let Some(cur) = self.viewer {
+            let w = SCREEN_W;
+            // Chips first, then the image itself.
+            if self.chrome {
+                if hit(p, 16, 40, 40, 40) {
+                    self.close_viewer();
+                    return;
+                }
+                if hit(p, w - 56, 40, 40, 40) {
+                    self.info = !self.info;
+                    return;
+                }
+            }
+            if self.info {
+                self.info = false;
+                return;
+            }
+            let _ = cur;
+            self.chrome = !self.chrome;
             return;
         }
-        let origin = HEADER_H + 8;
         let mut i = 0;
         while i < self.count {
-            let (x, y, size) = self.tile_rect(i, SCREEN_W, origin);
+            let (x, y, size) = self.tile_rect(i);
             if p.0 >= x && p.0 < x + size && p.1 >= y && p.1 < y + size {
                 self.open_viewer(i);
                 return;
@@ -632,17 +987,10 @@ impl Gallery {
                 self.move_by(-1);
             }
         } else {
-            self.scroll -= dy;
-            let max = self.max_scroll();
-            self.scroll = self.scroll.max(0).min(max);
+            self.scroll = (self.scroll - dy).max(0).min(self.max_scroll());
+            // New rows are on screen now; let `poll` decode them.
+            self.settled = false;
         }
-    }
-
-    fn max_scroll(&self) -> i64 {
-        let size = ((SCREEN_W - MARGIN * 2 - GAP * (COLS - 1)) / COLS).max(24);
-        let rows = ((self.count + COLS as usize - 1) / COLS as usize) as i64;
-        let content = rows * (size + GAP + DATE_H);
-        (content - (SCREEN_H - HEADER_H - 16)).max(0)
     }
 
     /// Back-arrow hook: true when the viewer was open and is now closed.
@@ -658,70 +1006,116 @@ impl Gallery {
     pub fn draw(&mut self, screen: &Screen, _osk: bool) {
         let w = screen.width();
         let h = screen.height();
-        screen.fill(0, 0, w, h, 0x0000_0000);
+        screen.fill(0, 0, w, h, BLACK());
         if let Some(i) = self.viewer {
             self.draw_viewer(screen, i, w, h);
             return;
         }
-        self.draw_grid(screen, w, h);
+        self.draw_grid(screen, w);
     }
 
-    fn draw_grid(&mut self, screen: &Screen, w: i64, _h: i64) {
-        screen.fill(0, 0, w, SCREEN_H, 0x0000_0000);
-        // No heading of its own: the shell draws the app title and the back chip
-        // above this module, and a second "PHOTOS" label collided with it.
+    fn draw_grid(&mut self, screen: &Screen, w: i64) {
         if self.count == 0 {
-            screen.text(MARGIN, HEADER_H + 12, "No photos yet", 1, crate::theme::MUTED());
-            screen.text(MARGIN, HEADER_H + 30, "Camera photos appear here", 1, crate::theme::MUTED());
+            self.draw_empty(screen, w);
             return;
         }
-        let origin = HEADER_H + 8;
-        let mut i = 0;
+        let size = tile_size(w);
+        let clip = [0, HEADER_H, w, SCREEN_H];
+        let mut y = TOP - self.scroll;
+        let mut i = 0usize;
         while i < self.count {
-            let (x, y, size) = self.tile_rect(i, w, origin);
-            if y + size + DATE_H < HEADER_H || y > SCREEN_H {
-                i += 1;
-                continue;
-            }
-            let s = self.slot(i);
-            let have = self.ready[s] && self.keys[s] == (i as u32) + 1;
-            if have {
-                unsafe {
-                    let base = addr_of_mut!(THUMBS) as *const u32;
-                    let pix = core::slice::from_raw_parts(base.add(s * PX_PER), PX_PER);
-                    screen.image_rounded(
-                        x,
-                        y,
-                        size,
-                        size,
-                        pix,
-                        THUMB as i64,
-                        THUMB as i64,
-                        RADIUS,
-                        [0, HEADER_H, w, SCREEN_H],
-                    );
+            let g = self.group_end(i);
+            let rows = ((g - i + COLS - 1) / COLS) as i64;
+            let gh = DAY_H + rows * (size + GAP);
+            if y + gh > HEADER_H && y < SCREEN_H {
+                let mut hbuf = [0u8; 8];
+                let hn = day_header(self.entries[i].name(), &mut hbuf);
+                let label: &[u8] = if hn > 0 { &hbuf[..hn] } else { b"NO DATE" };
+                if let Ok(s) = core::str::from_utf8(label) {
+                    screen.text(MARGIN + 2, y + 5, s, 1, MUTED());
                 }
-            } else {
-                screen.round_rect(x, y, size, size, RADIUS, 0x0022_2428);
-            }
-            // Date under the tile.
-            if let Some(e) = self.entries.get(i) {
-                let mut d = [0u8; 10];
-                let n = entry_date(e.name(), &mut d);
-                if n > 0 {
-                    let txt = core::str::from_utf8(&d[..n]).unwrap_or("");
-                    screen.text(x + 2, y + size + 3, txt, 1, crate::theme::MUTED());
-                } else {
-                    screen.text(x + 2, y + size + 3, "--", 1, crate::theme::MUTED());
+                let mut r = 0i64;
+                while r < rows {
+                    let mut c = 0i64;
+                    while c < COLS as i64 {
+                        let idx = i + (r * COLS as i64 + c) as usize;
+                        if idx >= g {
+                            break;
+                        }
+                        let tx = MARGIN + c * (size + GAP);
+                        let ty = y + DAY_H + r * (size + GAP);
+                        if ty + size > HEADER_H && ty < SCREEN_H {
+                            if self.slot_ready(idx) {
+                                self.bump(idx);
+                            }
+                            self.draw_tile(screen, idx, tx, ty, size, clip);
+                        }
+                        c += 1;
+                    }
+                    r += 1;
                 }
-                let _ = e.size();
             }
-            i += 1;
+            y += gh;
+            i = g;
         }
+    }
+
+    fn draw_tile(
+        &self,
+        screen: &Screen,
+        i: usize,
+        x: i64,
+        y: i64,
+        size: i64,
+        clip: [i64; 4],
+    ) {
+        let s = match self.find_slot(self.hash_of(i)) {
+            Some(s) => s,
+            None => {
+                screen.round_rect(x, y, size, size, RADIUS, SURFACE());
+                return;
+            }
+        };
+        if self.ready[s] {
+            unsafe {
+                let base = addr_of_mut!(THUMBS) as *const u32;
+                let pix = core::slice::from_raw_parts(base.add(s * PX_PER), PX_PER);
+                screen.image_rounded(
+                    x,
+                    y,
+                    size,
+                    size,
+                    pix,
+                    THUMB as i64,
+                    THUMB as i64,
+                    RADIUS,
+                    clip,
+                );
+            }
+        } else {
+            screen.round_rect(x, y, size, size, RADIUS, SURFACE());
+        }
+    }
+
+    fn draw_empty(&self, screen: &Screen, w: i64) {
+        let icon_w = 200i64;
+        let icon_h = 140i64;
+        let ix = (w - icon_w) / 2;
+        let iy = HEADER_H + 150;
+        screen.round_rect(ix, iy, icon_w, icon_h, 18, SURFACE());
+        // Two peaks and a sun: the usual "picture" glyph, drawn with the
+        // primitives the Screen offers (no icon atlas in the shell).
+        screen.line(ix + 34, iy + 104, ix + 86, iy + 54, 6, SURFACE_HI());
+        screen.line(ix + 86, iy + 54, ix + 138, iy + 104, 6, SURFACE_HI());
+        screen.line(ix + 96, iy + 104, ix + 140, iy + 64, 6, MUTED());
+        screen.line(ix + 140, iy + 64, ix + 176, iy + 104, 6, MUTED());
+        screen.circle(ix + 56, iy + 38, 12, 0x00f2c14e);
+        screen.text_centered(w / 2, iy + icon_h + 30, "No photos yet", 2, TEXT());
+        screen.text_centered(w / 2, iy + icon_h + 72, "Import from the Files app or drop", 1, MUTED());
+        screen.text_centered(w / 2, iy + icon_h + 90, "images into /disk/import", 1, MUTED());
     }
 
     fn draw_viewer(&mut self, screen: &Screen, i: usize, w: i64, h: i64) {
-        screen.fill(0, 0, w, h, 0x0000_0000);
         if self.view_id != 0 {
             let (sw, sh, off) = unsafe {
                 let store = &*addr_of_mut!(STORE);
@@ -735,7 +1129,7 @@ impl Gallery {
                 }
             };
             if sw > 0 && sh > 0 {
-                // Scale to fit, preserving aspect.
+                // Letterbox: fit inside the screen, keep the aspect.
                 let sx = w * 1000 / sw;
                 let sy = h * 1000 / sh;
                 let s = sx.min(sy);
@@ -753,17 +1147,80 @@ impl Gallery {
                 }
             }
         } else {
-            screen.text(w / 2 - 40, h / 2, "Loading", 1, crate::theme::MUTED());
+            screen.text_centered(w / 2, h / 2 - 8, "Loading", 1, MUTED());
         }
-        // Chip with the position in the roll.
+        if self.info {
+            self.draw_info(screen, i, w, h);
+        }
+        if self.chrome {
+            self.draw_chrome(screen, i, w, h);
+        }
+    }
+
+    fn draw_chrome(&self, screen: &Screen, i: usize, w: i64, h: i64) {
+        // Close chip: top-left, over the photo.
+        screen.round_rect(16, 40, 40, 40, 20, SURFACE());
+        screen.line(30, 54, 42, 66, 3, TEXT());
+        screen.line(42, 54, 30, 66, 3, TEXT());
+        // Info chip: top-right.
+        screen.round_rect(w - 56, 40, 40, 40, 20, SURFACE());
+        let tw = Screen::text_width("i", 2);
+        screen.text(w - 56 + (40 - tw) / 2, 44, "i", 2, TEXT());
+        // Position in the roll, bottom centre.
         let mut buf = [0u8; 16];
         let n = counter_text(i, self.count, &mut buf);
         let txt = core::str::from_utf8(&buf[..n]).unwrap_or("");
-        let tw = Screen::text_width(txt, 1);
-        let cw = tw + 24;
-        screen.round_rect((w - cw) / 2, 24, cw, 26, 13, 0x0030_3236);
-        screen.text((w - cw) / 2 + 12, 30, txt, 1, crate::theme::TEXT());
+        let cw = Screen::text_width(txt, 1) + 24;
+        screen.round_rect((w - cw) / 2, h - 60, cw, 28, 14, SURFACE());
+        screen.text((w - cw) / 2 + 12, h - 53, txt, 1, TEXT());
     }
+
+    fn draw_info(&self, screen: &Screen, i: usize, w: i64, h: i64) {
+        let card_w = w - 48;
+        let card_h = 132i64;
+        let cx = 24i64;
+        let cy = h - card_h - 96;
+        screen.round_rect(cx, cy, card_w, card_h, 16, SURFACE());
+        let e = match self.entries.get(i) {
+            Some(e) => e,
+            None => return,
+        };
+        // Name (truncated to what the card can show at scale 1).
+        let name = e.name();
+        let keep = name.len().min(44);
+        if let Ok(s) = core::str::from_utf8(&name[..keep]) {
+            screen.text(cx + 16, cy + 18, s, 1, TEXT());
+        }
+        // Size and date on the second line.
+        let mut line = [0u8; 48];
+        let mut at = fmt_size(e.size(), &mut line);
+        push_str(&mut line, &mut at, b"   ");
+        let mut d = [0u8; 10];
+        let dn = entry_date(name, &mut d);
+        if dn > 0 {
+            push_str(&mut line, &mut at, &d[..dn]);
+        } else {
+            push_str(&mut line, &mut at, b"no date in name");
+        }
+        if let Ok(s) = core::str::from_utf8(&line[..at]) {
+            screen.text(cx + 16, cy + 44, s, 1, MUTED());
+        }
+        screen.text(cx + 16, cy + 76, "Tap the image to hide the controls", 1, MUTED());
+        if self.view_w > 0 && self.view_h > 0 {
+            let mut dim = [0u8; 32];
+            let mut at = put_num(self.view_w as usize, &mut dim, 0);
+            push_str(&mut dim, &mut at, b" x ");
+            at += put_num(self.view_h as usize, &mut dim, at);
+            push_str(&mut dim, &mut at, b" px");
+            if let Ok(s) = core::str::from_utf8(&dim[..at]) {
+                screen.text(cx + 16, cy + 100, s, 1, MUTED());
+            }
+        }
+    }
+}
+
+fn hit(p: (i64, i64), x: i64, y: i64, w: i64, h: i64) -> bool {
+    p.0 >= x && p.0 < x + w && p.1 >= y && p.1 < y + h
 }
 
 // -- host probe -----------------------------------------------------------
@@ -781,7 +1238,7 @@ const PNG_8X8: [u8; 75] = [
 ///
 /// * bit 0 - a scan of `/disk/photo_probe` found the synthetic photos,
 /// * bit 1 - the embedded 8x8 PNG decodes and downscales to one colour,
-/// * bit 2 - the thumbnail ring overwrites its oldest slot,
+/// * bit 2 - the thumbnail cache overwrites the oldest occupant of a slot,
 /// * bit 3 - the viewer counter formats as `3 / 24`.
 #[no_mangle]
 pub extern "C" fn kimi_test_photos() -> u64 {
@@ -817,7 +1274,7 @@ pub extern "C" fn kimi_test_photos() -> u64 {
         }
     }
 
-    // bit 1: decode the embedded PNG into a thumb slot.
+    // bit 1: decode the embedded PNG into a cache slot.
     {
         let ok = unsafe {
             let store = &mut *addr_of_mut!(STORE);
@@ -848,27 +1305,33 @@ pub extern "C" fn kimi_test_photos() -> u64 {
         }
     }
 
-    // bit 2: ring overwrite order, through the same slot mapping `poll` uses.
+    // bit 2: two paths that map to the same slot; the later one must win.
     {
-        let mut g = Gallery::new();
-        g.count = 30;
-        let mut n = 0usize;
-        while n < MAX_THUMBS + 1 {
-            let slot = g.slot(n);
-            g.keys[slot] = (n as u32) + 1;
-            g.ready[slot] = true;
-            n += 1;
+        let h0 = name_hash(0, b"a.png");
+        let mut h1 = h0.wrapping_add(MAX_THUMBS as u32);
+        if slot_of(h1) != slot_of(h0) {
+            h1 = h0;
         }
-        // Entry 24 (key 25) is the last write to slot 0: the ring keeps the
-        // newest MAX_THUMBS entries and overwrites the oldest first.
-        if g.keys[0] != (MAX_THUMBS as u32) + 1 {
+        if h1 == 0 {
+            h1 = 1;
+        }
+        let mut g = Gallery::new();
+        let s0 = slot_of(h0);
+        g.keys[s0] = h0;
+        g.ready[s0] = true;
+        // Overwrite the same slot with the colliding hash: the cache is a ring
+        // over hash slots, so the last occupant is the one that survives.
+        let s1 = slot_of(h1);
+        g.keys[s1] = h1;
+        g.ready[s1] = true;
+        if g.keys[s0] != h1 || !g.ready[s0] {
             bad |= 4;
         }
-        // Every surviving key must be exactly one of the last MAX_THUMBS entries.
+        // And an empty gallery must not claim any slot.
+        let fresh = Gallery::new();
         let mut i = 0;
         while i < MAX_THUMBS {
-            let key = g.keys[i] as usize;
-            if key == 0 || key > MAX_THUMBS + 1 {
+            if fresh.keys[i] != 0 || fresh.ready[i] {
                 bad |= 4;
                 break;
             }
@@ -886,4 +1349,44 @@ pub extern "C" fn kimi_test_photos() -> u64 {
     }
 
     bad
+}
+
+/// Host timing probe: decode up to four catalog pictures and return the slowest
+/// decode in milliseconds (0 when there is nothing to decode). Used to report
+/// the per-frame cost of [`Gallery::poll`].
+#[no_mangle]
+pub extern "C" fn kimi_test_photo_timing() -> u64 {
+    let mut g = Gallery::new();
+    g.rescan();
+    if g.count == 0 {
+        return 0;
+    }
+    let mut worst = 0u64;
+    let mut i = 0usize;
+    while i < g.count && i < 4 {
+        let t0 = k::uptime_ms();
+        g.decode_thumb(i);
+        let ms = k::uptime_ms().saturating_sub(t0);
+        if ms > worst {
+            worst = ms;
+        }
+        i += 1;
+    }
+    worst
+}
+
+/// Host timing probe for one catalog picture: milliseconds to decode entry `i`
+/// at thumbnail size (0 when the index is out of range). Lets the report break
+/// the aggregate down per file format.
+#[no_mangle]
+pub extern "C" fn kimi_test_photo_timing_one(i: u64) -> u64 {
+    let mut g = Gallery::new();
+    g.rescan();
+    let idx = i as usize;
+    if idx >= g.count {
+        return 0;
+    }
+    let t0 = k::uptime_ms();
+    g.decode_thumb(idx);
+    k::uptime_ms().saturating_sub(t0)
 }

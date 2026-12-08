@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Build the scratch static library that includes `mod maps;`, then compile and
-# run tools/host/map_bugs.c — the interaction regressions found on the device
+# run tools/host/map_bugs.c ??the interaction regressions found on the device
 # (double tap, tap arming/cancel, recentre following the OS fix, edge taps,
 # and `busy` reporting owed work).
 #
-# Expected: `[map_bugs] checks=14 passed=14`, `HARNESS_EXIT=0`. The runner is
+# Expected: `[map_bugs] checks=21 passed=21`, `HARNESS_EXIT=0`. The runner is
 set -e
 REPO=/mnt/c/Users/Siu/Documents/kimios
 SCRATCH=$HOME/kimios-m/use

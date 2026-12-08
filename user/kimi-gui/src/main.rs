@@ -713,9 +713,29 @@ struct Drag {
     hover_ms: u64,
 }
 
-struct Ui {
-    scene: Scene,
+/// Two-finger gesture state for the app that consumes it (Maps).
+#[derive(Clone, Copy)]
+struct PinchState {
+    /// Finger separation, in logical pixels, when the gesture began.
+    start_dist: f64,
+}
+
+/// Hand a pinch to the app under the fingers. Today only Maps zooms, and it
+/// exposes `pinch()` for exactly this; every other scene ignores the gesture.
+fn pinch_maps(ui: &mut Ui, delta_pct: i64, cx: i64, cy: i64) {
+    if let Scene::App(AppKind::Maps) = ui.scene {
+        ui.apps.maps.pinch(delta_pct, cx, cy);
+    }
+}
+
+struct Ui {    scene: Scene,
     touch: (i64, i64),
+    /// Second finger, when two are down (Maps pinch). None while one is.
+    touch2: Option<(i64, i64)>,
+    /// Start of the current two-finger gesture: separation and what the app
+    /// looked like at that moment, so the pinch is measured from the start
+    /// rather than from the previous frame.
+    pinch: Option<PinchState>,
     press: Option<(i64, i64)>,
     calc: Calculator,
     settings: Settings,
@@ -768,6 +788,8 @@ impl Ui {
         Self {
             scene: Scene::Lock,
             touch: (width / 2, height / 2),
+            touch2: None,
+            pinch: None,
             press: None,
             calc: Calculator::new(),
             settings: Settings::new(),
@@ -2822,6 +2844,41 @@ fn handle(screen: &Screen, ui: &mut Ui, event: k::InputEvent, clock: [u64; 7]) -
     let (width, height) = (screen.width(), screen.height());
 
     match (event.kind, event.code) {
+        (k::EV_ABS, k::ABS_MT_X) => {
+            ui.touch2 = Some((scale(event.value, width), ui.touch2.map_or(ui.touch.1, |p| p.1)));
+            false
+        }
+        (k::EV_ABS, k::ABS_MT_Y) => {
+            ui.touch2 = Some((ui.touch2.map_or(ui.touch.0, |p| p.0), scale(event.value, height)));
+            false
+        }
+        // The bridge reports how many fingers are down once per frame, after the
+        // positions, so the pinch is measured on a complete pair.
+        (k::EV_ABS, k::ABS_MT_SLOT) => {
+            if event.value >= 2 {
+                if let Some((ax, ay)) = ui.touch2 {
+                    let dx = ax - ui.touch.0;
+                    let dy = ay - ui.touch.1;
+                    let dist = Screen::isqrt((dx * dx + dy * dy) as u64).max(1) as f64;
+                    let cx = (ax + ui.touch.0) / 2;
+                    let cy = (ay + ui.touch.1) / 2;
+                    let start = match ui.pinch {
+                        Some(p) => p.start_dist,
+                        None => {
+                            ui.pinch = Some(PinchState { start_dist: dist });
+                            dist
+                        }
+                    };
+                    let pct = ((dist / start - 1.0) * 100.0) as i64;
+                    pinch_maps(ui, pct, cx, cy);
+                    render(screen, ui, clock);
+                }
+            } else {
+                ui.touch2 = None;
+                ui.pinch = None;
+            }
+            true
+        }
         (k::EV_ABS, k::ABS_X) => {
             ui.touch.0 = scale(event.value, width);
             // Dragging the pet rotates it: horizontal travel maps to yaw.
@@ -4798,8 +4855,15 @@ fn draw_app_icon(screen: &Screen, app: AppKind, cx: i64, cy: i64, size: i64, pre
         } else {
             0
         };
-        let lift = if row < lit {
-            18 - 18 * row / lit.max(1)
+        // Ramp the sheen in over the first few rows instead of peaking on the
+        // very top row: at small tile sizes the corner arcs jump inwards by
+        // several pixels per row, and a maximum-brightness strip up there read
+        // as a stepped notch rather than a light source.
+        let ramp = (lit * 15 / 100).max(1);
+        let lift = if row < ramp {
+            18 * row / ramp
+        } else if row < lit {
+            18 - 18 * (row - ramp) / (lit - ramp).max(1)
         } else {
             0
         };

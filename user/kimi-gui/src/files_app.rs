@@ -5,23 +5,37 @@
 //!
 //! ## What it does
 //!
-//! * **Roots.** The app opens at `/disk` and offers a chip row for the roots
-//!   that exist: `/disk`, `/disk/pet` and `/sdcard` (dropped from the row when
-//!   `stat` cannot see it). A root is as far up as [`FilesApp::back`] goes.
-//! * **Listing.** [`libkimi::listdir`] returns NUL-separated names where a
-//!   directory ends in `/`, which is how directories are recognised without a
-//!   second syscall; files get one `stat` for their size. Dotfiles are hidden.
-//!   Rows are sorted directories-first, then case-insensitively by name.
+//! * **Roots.** The app opens at `/disk`; `/sdcard` is used instead when
+//!   `stat` can see it. Either is as far up as [`FilesApp::back`] goes, so a
+//!   host path can never be reached by climbing out of the mount.
+//! * **Listing.** [`libkimi::listdir`] returns NUL-separated names; a
+//!   directory normally ends in `/`, and every entry gets one `stat` so a
+//!   directory is also recognised by its stat kind (the host harness prints
+//!   bare names) and a file reports its size. Dotfiles are hidden.
+//! * **Rows.** A row is glyph + name + a right-aligned `size` (or `Folder`) at
+//!   scale 1. The glyph comes from [`icon_for`]: folder/file, image, archive,
+//!   terminal, music and video. Directories always sort before files.
+//! * **Sort header.** The line under the breadcrumb reads
+//!   "N items \u{b7} sorted by name|size|date"; tapping it cycles the order.
+//!   The choice is persisted as `filesort=` in `/disk/files.cfg` \u{2014}
+//!   `theme::save` rewrites `/disk/config.cfg` wholesale, so a key there would
+//!   not survive a theme change.
+//! * **Empty state.** An empty folder draws a centred glyph, "This folder is
+//!   empty" and where imported files land, instead of a blank list.
+//! * **Breadcrumb.** The shell's title strip is redrawn as
+//!   "Home / import / img", trailing segment in `TEXT()` and the rest
+//!   `MUTED()`; tapping it goes up one level (same as the back chip). The
+//!   separator is ASCII on purpose: the UI font has no `\u{203a}` glyph and
+//!   drew it as `?`.
+//! * **Dates.** `libkimi::stat` reports `(kind, size)` only, so the kernel has
+//!   no modification time; the date shown under a name is parsed out of the
+//!   filename exactly as `photos.rs` does, and names without one simply have
+//!   no date line. Sorting by date orders those last.
 //! * **Selection and viewing.** Tapping a row selects it; tapping the selected
 //!   row again opens it. A directory opens in place. An image becomes a
 //!   full-area picture ([`crate::web::image`] decode, aspect preserved), a
 //!   text file becomes a wrapped, pageable mono view. The first tap on any
 //!   file draws a small card with its name, byte size and kind.
-//! * **Dates.** `libkimi::stat` reports `(kind, size)` only ??the kernel has no
-//!   modification time ??so the subtitle parses a date out of the file name,
-//!   exactly as `photos.rs` does (`IMG_20240117_101500.jpg` ??`2024-01-17`),
-//!   and prints `--` when the name carries none. That is the honest limit of
-//!   the current syscall set, not a placeholder.
 //!
 //! ## Decode discipline
 //!
@@ -34,12 +48,12 @@
 //!
 //! Everything is static; there is no allocator.
 //!
-//! * `STORE` ??one `ImageStore` (**16 MiB**), the same decode arena
+//! * `STORE` - one `ImageStore` (**16 MiB**), the same decode arena
 //!   `photos.rs` and `maps.rs` each keep. BSS is virtual until touched, and a
 //!   viewer image is the only thing that touches it.
-//! * `FILE` ??512 KiB, the encoded image currently being decoded.
-//! * `TEXT` ??64 KiB, the largest text file the viewer reads.
-//! * `NAMES` ??4 KiB, one directory listing.
+//! * `FILE` - 512 KiB, the encoded image currently being decoded.
+//! * `TEXT` - 64 KiB, the largest text file the viewer reads.
+//! * `NAMES` - 4 KiB, one directory listing.
 //!
 //! `FilesApp` itself is about 25 KiB of BSS (128 entries x ~112 bytes, a
 //! 512-byte path, and the view state).
@@ -77,10 +91,19 @@ pub const TEXT_MAX: usize = 64 * 1024;
 pub const WRAP_COLS: usize = 72;
 /// Line advance in the text viewer.
 const LINE_H: i64 = 20;
-/// Height of the roots chip row at the top of the area.
-const CHIP_H: i64 = 44;
-/// Gap between chips.
-const CHIP_GAP: i64 = 8;
+/// Height of the count/sort header line at the top of `area`.
+const HEADER_H: i64 = 26;
+/// Height of the shell's title strip, redrawn with the breadcrumb.
+const STRIP_H: i64 = 36;
+/// Where `filesort=` lives. Its own file because `theme::save` rewrites
+/// `/disk/config.cfg` with only the theme keys.
+const SORT_CFG: &str = "/disk/files.cfg";
+/// Read second, so a future theme-owned key still wins.
+const CONFIG_CFG: &str = "/disk/config.cfg";
+/// Sort orders, in cycle order.
+const SORT_NAME: u8 = 0;
+const SORT_SIZE: u8 = 1;
+const SORT_DATE: u8 = 2;
 
 /// Text that the viewer can show.
 const TEXT_EXTS: [&[u8]; 6] = [b".txt", b".md", b".json", b".cfg", b".log", b".toml"];
@@ -89,6 +112,14 @@ const IMAGE_EXTS: [&[u8]; 6] = [b".png", b".jpg", b".jpeg", b".webp", b".gif", b
 /// Extensions that get the terminal glyph.
 const CODE_EXTS: [&[u8]; 8] = [
     b".sh", b".rs", b".c", b".h", b".py", b".js", b".kt", b".java",
+];
+/// Extensions that get the music glyph.
+const MUSIC_EXTS: [&[u8]; 5] = [b".mp3", b".ogg", b".flac", b".wav", b".m4a"];
+/// Extensions that get the camera (video) glyph.
+const VIDEO_EXTS: [&[u8]; 5] = [b".mp4", b".mkv", b".webm", b".mov", b".avi"];
+/// Extensions that get the package (archive) glyph.
+const ARCHIVE_EXTS: [&[u8]; 7] = [
+    b".zip", b".tar", b".gz", b".xz", b".7z", b".apk", b".tgz",
 ];
 
 /// Decoded-bitmap arena; see the module docs for the cost.
@@ -121,6 +152,12 @@ fn ends_with_ci(name: &[u8], ext: &[u8]) -> bool {
 pub fn icon_for(name: &[u8]) -> Icon {
     if IMAGE_EXTS.iter().any(|e| ends_with_ci(name, e)) {
         Icon::Photos
+    } else if MUSIC_EXTS.iter().any(|e| ends_with_ci(name, e)) {
+        Icon::Music
+    } else if VIDEO_EXTS.iter().any(|e| ends_with_ci(name, e)) {
+        Icon::Camera
+    } else if ARCHIVE_EXTS.iter().any(|e| ends_with_ci(name, e)) {
+        Icon::Market
     } else if TEXT_EXTS.iter().any(|e| ends_with_ci(name, e)) {
         Icon::Notes
     } else if CODE_EXTS.iter().any(|e| ends_with_ci(name, e)) {
@@ -128,6 +165,19 @@ pub fn icon_for(name: &[u8]) -> Icon {
     } else {
         Icon::Files
     }
+}
+
+/// The date a name carries as `YYYYMMDD` digits, or 0 when it carries none.
+fn date_of(name: &[u8]) -> u32 {
+    let mut d = [0u8; 10];
+    let n = crate::photos::entry_date(name, &mut d);
+    let mut v = 0u32;
+    for &b in &d[..n] {
+        if b.is_ascii_digit() {
+            v = v.saturating_mul(10).saturating_add((b - b'0') as u32);
+        }
+    }
+    v
 }
 
 /// True when the name opens in the image viewer.
@@ -181,6 +231,8 @@ struct Entry {
     len: u8,
     dir: bool,
     size: u64,
+    /// Parsed out of the name; 0 = none (sorts last under by-date).
+    date: u32,
 }
 
 impl Entry {
@@ -189,6 +241,7 @@ impl Entry {
         len: 0,
         dir: false,
         size: 0,
+        date: 0,
     };
 
     fn name(&self) -> &[u8] {
@@ -201,10 +254,18 @@ impl Entry {
     }
 }
 
-/// Directories first, then case-insensitive by name, then raw bytes.
-pub fn cmp_entries(a: &Entry, b: &Entry) -> i32 {
+/// Directories first, then by the active order (`SORT_NAME`/`SIZE`/`DATE`),
+/// with the case-insensitive name and raw bytes as deterministic tie-breaks.
+/// Size and date sort descending, which is what a browser does.
+fn cmp_rows(a: &Entry, b: &Entry, mode: u8) -> i32 {
     if a.dir != b.dir {
         return if a.dir { -1 } else { 1 };
+    }
+    if mode == SORT_SIZE && a.size != b.size {
+        return if a.size > b.size { -1 } else { 1 };
+    }
+    if mode == SORT_DATE && a.date != b.date {
+        return if a.date > b.date { -1 } else { 1 };
     }
     let c = cmp_ci(a.name(), b.name());
     if c != 0 {
@@ -226,12 +287,12 @@ pub fn cmp_entries(a: &Entry, b: &Entry) -> i32 {
 
 /// Insertion sort over the first `n` entries: n is at most `MAX_ENTRIES`, so
 /// an in-place sort costs nothing and needs no scratch buffer.
-pub fn sort_entries(entries: &mut [Entry], n: usize) {
+fn sort_entries(entries: &mut [Entry], n: usize, mode: u8) {
     let n = n.min(entries.len());
     let mut i = 1;
     while i < n {
         let mut j = i;
-        while j > 0 && cmp_entries(&entries[j - 1], &entries[j]) > 0 {
+        while j > 0 && cmp_rows(&entries[j - 1], &entries[j], mode) > 0 {
             entries.swap(j - 1, j);
             j -= 1;
         }
@@ -395,8 +456,127 @@ pub fn next_line(text: &[u8], start: usize, cols: usize) -> (usize, usize) {
     (j, j)
 }
 
-/// The roots offered as chips, in order.
-const ROOTS: [&str; 3] = ["/disk", "/disk/pet", "/sdcard"];
+/// Split a guest path into breadcrumb labels: `/disk` becomes `Home` and
+/// empty segments are dropped. Returns the label count (at most the array).
+pub fn crumb_labels<'a>(path: &'a [u8], out: &mut [&'a [u8]; 8]) -> usize {
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < path.len() && n < out.len() {
+        while i < path.len() && path[i] == b'/' {
+            i += 1;
+        }
+        let start = i;
+        while i < path.len() && path[i] != b'/' {
+            i += 1;
+        }
+        if i > start {
+            out[n] = &path[start..i];
+            n += 1;
+        }
+    }
+    if n > 0 && out[0] == b"disk" {
+        out[0] = b"Home";
+    }
+    n
+}
+
+/// "N items \u{b7} sorted by name|size|date". Returns the byte length.
+pub fn header_text(count: usize, sort: u8, out: &mut [u8; 64]) -> usize {
+    let mut n = put_u64_into(count as u64, out, 0);
+    let tail: &[u8] = if count == 1 {
+        b" item \xc2\xb7 sorted by "
+    } else {
+        b" items \xc2\xb7 sorted by "
+    };
+    n = put_bytes(out, n, tail);
+    let order: &[u8] = match sort {
+        SORT_SIZE => b"size",
+        SORT_DATE => b"date",
+        _ => b"name",
+    };
+    put_bytes(out, n, order)
+}
+
+/// Decimal digits of `value` into `out` at `at`; returns the new offset.
+fn put_u64_into(mut value: u64, out: &mut [u8], at: usize) -> usize {
+    let mut buf = [0u8; 20];
+    let mut n = 0usize;
+    loop {
+        buf[n] = b'0' + (value % 10) as u8;
+        value /= 10;
+        n += 1;
+        if value == 0 || n == buf.len() {
+            break;
+        }
+    }
+    let mut at = at;
+    for k in (0..n).rev() {
+        if at < out.len() {
+            out[at] = buf[k];
+            at += 1;
+        }
+    }
+    at
+}
+
+fn put_bytes(out: &mut [u8], at: usize, s: &[u8]) -> usize {
+    let mut at = at;
+    for &b in s {
+        if at < out.len() {
+            out[at] = b;
+            at += 1;
+        }
+    }
+    at
+}
+
+/// The integer after `key` in a `key=value` file, or `None`.
+fn cfg_value(data: &[u8], key: &[u8]) -> Option<usize> {
+    let mut i = 0usize;
+    while i + key.len() <= data.len() {
+        if &data[i..i + key.len()] == key {
+            let mut v = 0usize;
+            let mut digits = 0usize;
+            let mut j = i + key.len();
+            while j < data.len() && data[j].is_ascii_digit() && digits < 6 {
+                v = v * 10 + (data[j] - b'0') as usize;
+                j += 1;
+                digits += 1;
+            }
+            return if digits > 0 { Some(v) } else { None };
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The width of a byte label at `scale`, 0 when it is not UTF-8.
+fn label_width(b: &[u8], scale: i64) -> i64 {
+    match core::str::from_utf8(b) {
+        Ok(s) => Screen::text_width(s, scale),
+        Err(_) => 0,
+    }
+}
+
+/// A `&str` prefix of `s` that fits `width` at `scale`. Widths are monotonic
+/// in length, so a backwards scan is exact.
+pub fn truncate_to<'a>(s: &'a str, scale: i64, width: i64) -> &'a str {
+    if Screen::text_width(s, scale) <= width {
+        return s;
+    }
+    let mut end = s.len();
+    while end > 0 {
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        let cut = &s[..end];
+        if Screen::text_width(cut, scale) <= width {
+            return cut;
+        }
+        end -= 1;
+    }
+    ""
+}
 
 /// What the app is showing.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -420,6 +600,8 @@ pub struct FilesApp {
     sel: i32,
     /// First row drawn (list scrolling).
     top: usize,
+    /// `SORT_NAME` / `SORT_SIZE` / `SORT_DATE`.
+    sort: u8,
 
     view: View,
     /// Image viewer state.
@@ -448,6 +630,7 @@ impl FilesApp {
             count: 0,
             sel: -1,
             top: 0,
+            sort: SORT_NAME,
             view: View::Dir,
             img_id: 0,
             img_w: 0,
@@ -461,28 +644,60 @@ impl FilesApp {
         };
         app.set_path("/disk");
         app.ensure_sdcard();
+        app.load_sort();
         app.rescan();
         app
+    }
+
+    /// Restore `filesort=`; a missing or malformed value keeps by-name.
+    fn load_sort(&mut self) {
+        let mut buf = [0u8; 64];
+        for file in [SORT_CFG, CONFIG_CFG] {
+            let Some((_, size)) = k::stat(file) else { continue };
+            let Some(h) = k::open(file) else { continue };
+            let want = (size as usize).min(buf.len());
+            let got = k::read_file(h, 0, &mut buf[..want]);
+            k::close(h);
+            if let Some(v) = cfg_value(&buf[..got], b"filesort=") {
+                self.sort = (v % 3) as u8;
+                return;
+            }
+        }
+    }
+
+    /// Write `filesort=N`; the file is tiny, so it is rewritten whole.
+    fn save_sort(&self) {
+        let mut buf = [0u8; 16];
+        let mut n = put_bytes(&mut buf, 0, b"filesort=");
+        if n < buf.len() {
+            buf[n] = b'0' + self.sort;
+            n += 1;
+        }
+        if n < buf.len() {
+            buf[n] = b'\n';
+            n += 1;
+        }
+        if let Some(h) = k::create(SORT_CFG) {
+            k::write_file(h, 0, &buf[..n]);
+            k::close(h);
+        }
+    }
+
+    /// Cycle name -> size -> date -> name, persist, and re-sort in place.
+    fn cycle_sort(&mut self) {
+        self.sort = match self.sort {
+            SORT_NAME => SORT_SIZE,
+            SORT_SIZE => SORT_DATE,
+            _ => SORT_NAME,
+        };
+        self.save_sort();
+        self.rescan();
     }
 
     fn ensure_sdcard(&mut self) {
         if !self.sdcard_checked {
             self.sdcard_checked = true;
             self.sdcard = k::stat("/sdcard").is_some();
-        }
-    }
-
-    fn root_count(&mut self) -> usize {
-        self.ensure_sdcard();
-        2 + usize::from(self.sdcard)
-    }
-
-    fn root_at(&mut self, i: usize) -> &'static str {
-        self.ensure_sdcard();
-        match i {
-            0 => ROOTS[0],
-            1 => ROOTS[1],
-            _ => ROOTS[2],
         }
     }
 
@@ -493,11 +708,11 @@ impl FilesApp {
         let mut pb = [0u8; PATH_MAX];
         let pl = self.path_copy(&mut pb);
         let here = &pb[..pl];
-        if here == ROOTS[0].as_bytes() {
+        if here == b"/disk" {
             return true;
         }
         self.ensure_sdcard();
-        if self.sdcard && here == ROOTS[2].as_bytes() {
+        if self.sdcard && here == b"/sdcard" {
             return true;
         }
         false
@@ -551,32 +766,34 @@ impl FilesApp {
                 continue;
             }
             let mut e = Entry::EMPTY;
-            let (name, dir) = if raw.last() == Some(&b'/') {
-                (&raw[..raw.len() - 1], true)
-            } else {
-                (raw, false)
-            };
+            let mut dir = raw.last() == Some(&b'/');
+            let name = if dir { &raw[..raw.len() - 1] } else { raw };
             if name.is_empty() {
                 continue;
             }
             let keep = name.len().min(NAME_MAX - 1);
             e.name[..keep].copy_from_slice(&name[..keep]);
             e.len = keep as u8;
-            e.dir = dir;
-            if !dir {
-                let child = core::str::from_utf8(name).unwrap_or("");
-                let mut buf = [0u8; PATH_MAX];
-                let l = join_path(self.path_str(), child, &mut buf);
-                if let Ok(p) = core::str::from_utf8(&buf[..l]) {
-                    if let Some((_, size)) = k::stat(p) {
-                        e.size = size;
+            let child = core::str::from_utf8(name).unwrap_or("");
+            let mut buf = [0u8; PATH_MAX];
+            let l = join_path(self.path_str(), child, &mut buf);
+            if let Ok(p) = core::str::from_utf8(&buf[..l]) {
+                if let Some((kind, size)) = k::stat(p) {
+                    if kind == 2 {
+                        dir = true;
                     }
+                    e.size = size;
                 }
+            }
+            e.dir = dir;
+            e.date = if dir { 0 } else { date_of(name) };
+            if dir {
+                e.size = 0;
             }
             self.entries[self.count] = e;
             self.count += 1;
         }
-        sort_entries(&mut self.entries, self.count);
+        sort_entries(&mut self.entries, self.count, self.sort);
     }
 
     /// Enter a directory by name.
@@ -741,45 +958,19 @@ impl FilesApp {
             View::Image => self.draw_image(screen, area),
             View::Text => self.draw_text(screen, area),
             View::Dir => {
-                self.draw_chips(screen, area);
+                self.draw_chrome(screen, area);
                 self.draw_rows(screen, area);
                 self.draw_card(screen, area);
             }
         }
     }
 
-    fn chip_count(&self) -> usize {
-        2 + usize::from(self.sdcard)
-    }
-
-    fn draw_chips(&self, screen: &Screen, area: (i64, i64, i64, i64)) {
-        let (ax, ay, aw, _) = area;
-        let mut x = ax + 8;
-        let n = self.chip_count();
-        let mut i = 0;
-        while i < n {
-            let label = ROOTS[i];
-            let tw = Screen::text_width(label, 1);
-            let cw = tw + 24;
-            if x + cw > ax + aw {
-                break;
-            }
-            let here = self.path_str() == label;
-            let bg = if here { theme::SURFACE_HI() } else { theme::SURFACE() };
-            screen.round_rect(x, ay + 6, cw, 30, 15, bg);
-            let ink = if here { theme::TEXT() } else { theme::MUTED() };
-            screen.text(x + 12, ay + 14, label, 1, ink);
-            x += cw + CHIP_GAP;
-            i += 1;
-        }
-    }
-
     fn draw_rows(&self, screen: &Screen, area: (i64, i64, i64, i64)) {
         let (ax, ay, aw, ah) = area;
-        let top = ay + CHIP_H;
+        let top = ay + HEADER_H;
         let bottom = ay + ah;
         if self.count == 0 {
-            screen.text(ax + 16, top + 24, "Empty folder", 1, theme::MUTED());
+            self.draw_empty(screen, area);
             return;
         }
         let first = self.top.min(self.count.saturating_sub(1));
@@ -792,65 +983,129 @@ impl FilesApp {
             }
             let icon_x = ax + 18;
             let icon_y = y + (ROW_H - ICON_SIZE) / 2;
-            icons::draw(screen, icon_for(e.name()), icon_x, icon_y, ICON_SIZE, theme::TEXT());
+            let glyph = if e.dir { Icon::Files } else { icon_for(e.name()) };
+            icons::draw(screen, glyph, icon_x, icon_y, ICON_SIZE, theme::TEXT());
+            // Right column: the byte size, or the word "Folder".
+            let mut meta = [0u8; 16];
+            let mlen = if e.dir {
+                meta[..6].copy_from_slice(b"Folder");
+                6
+            } else {
+                let mut hs = [0u8; 16];
+                let hn = human_size(e.size, &mut hs);
+                meta[..hn].copy_from_slice(&hs[..hn]);
+                hn
+            };
+            let mut mw = 0i64;
+            if let Ok(ms) = core::str::from_utf8(&meta[..mlen]) {
+                mw = Screen::text_width(ms, 1);
+                screen.text(ax + aw - 16 - mw, y + 26, ms, 1, theme::MUTED());
+            }
             let text_x = ax + 52;
-            let avail = aw - 60;
+            let avail = (aw - 60 - mw - 8).max(24);
             let name = self.truncated(e.text(), 2, avail);
             screen.text(text_x, y + 14, name, 2, theme::TEXT());
-            let mut sub = [0u8; 64];
-            let n = self.subtitle(e, &mut sub);
-            if let Ok(s) = core::str::from_utf8(&sub[..n]) {
-                screen.text(text_x, y + 42, s, 1, theme::MUTED());
+            // The date parsed out of the name (the kernel exposes no mtime).
+            if !e.dir && e.date != 0 {
+                let mut d = [0u8; 10];
+                let dn = crate::photos::entry_date(e.name(), &mut d);
+                if let Ok(ds) = core::str::from_utf8(&d[..dn]) {
+                    screen.text(text_x, y + 42, ds, 1, theme::MUTED());
+                }
             }
             y += ROW_H;
             i += 1;
         }
     }
 
-    /// `size · date` (or `folder · date`).
-    fn subtitle(&self, e: &Entry, out: &mut [u8; 64]) -> usize {
-        let mut n = 0usize;
-        if e.dir {
-            for &b in b"folder" {
-                out[n] = b;
-                n += 1;
-            }
-        } else {
-            let mut hs = [0u8; 16];
-            let hn = human_size(e.size, &mut hs);
-            for &b in &hs[..hn] {
-                if n + 1 < out.len() {
-                    out[n] = b;
-                    n += 1;
-                }
-            }
+    /// The shell's 36 px title strip (breadcrumb) plus the count/sort line.
+    /// The strip is above `area`; filling it keeps the shell's own title text
+    /// (drawn before this) out of the way, so the app owns its header.
+    fn draw_chrome(&self, screen: &Screen, area: (i64, i64, i64, i64)) {
+        let (ax, ay, aw, _) = area;
+        let strip_y = ay - STRIP_H;
+        if strip_y >= 0 && aw > 0 {
+            screen.fill(ax, strip_y, aw, STRIP_H, theme::SURFACE());
+            self.draw_breadcrumb(screen, ax + 16, strip_y + 9, aw - 32);
         }
-        for &b in b" | " {
-            if n + 1 < out.len() {
-                out[n] = b;
-                n += 1;
-            }
+        let mut line = [0u8; 64];
+        let n = header_text(self.count, self.sort, &mut line);
+        if let Ok(s) = core::str::from_utf8(&line[..n]) {
+            screen.text(ax + 16, ay + 8, s, 1, theme::MUTED());
         }
-        let mut d = [0u8; 10];
-        let dn = crate::photos::entry_date(e.name(), &mut d);
-        if dn > 0 {
-            for &b in &d[..dn] {
-                if n + 1 < out.len() {
-                    out[n] = b;
-                    n += 1;
-                }
-            }
-        } else if n + 2 <= out.len() {
-            out[n] = b'-';
-            out[n + 1] = b'-';
-            n += 2;
+    }
+
+    /// "Home / import / img": everything but the tail is muted.
+    fn draw_breadcrumb(&self, screen: &Screen, x0: i64, y: i64, avail: i64) {
+        let mut segs: [&[u8]; 8] = [b""; 8];
+        let n = crumb_labels(&self.path[..self.path_len], &mut segs);
+        if n == 0 {
+            return;
         }
-        n
+        const SEP: &str = " / ";
+        let sw = Screen::text_width(SEP, 2);
+        let mut w = 0i64;
+        let mut i = 0usize;
+        while i < n {
+            if i > 0 {
+                w += sw;
+            }
+            w += label_width(segs[i], 2);
+            i += 1;
+        }
+        let mut start = 0usize;
+        while w > avail && start + 1 < n {
+            w -= label_width(segs[start], 2) + sw;
+            start += 1;
+        }
+        let mut x = x0;
+        i = start;
+        while i < n {
+            if i > start {
+                screen.text(x, y, SEP, 2, theme::MUTED());
+                x += sw;
+            }
+            let ink = if i + 1 == n { theme::TEXT() } else { theme::MUTED() };
+            let s = core::str::from_utf8(segs[i]).unwrap_or("?");
+            let budget = (avail - (x - x0)).max(16);
+            let shown = truncate_to(s, 2, budget);
+            screen.text(x, y, shown, 2, ink);
+            x += Screen::text_width(shown, 2);
+            i += 1;
+        }
+    }
+
+    /// Centred "this folder is empty" state under the header line.
+    fn draw_empty(&self, screen: &Screen, area: (i64, i64, i64, i64)) {
+        let (ax, ay, aw, ah) = area;
+        let top = ay + HEADER_H;
+        let bottom = ay + ah;
+        let mid = top + (bottom - top) / 2;
+        let icon = 72i64;
+        icons::draw(
+            screen,
+            Icon::Files,
+            ax + (aw - icon) / 2,
+            mid - 96,
+            icon,
+            theme::MUTED(),
+        );
+        let line = "This folder is empty";
+        let w = Screen::text_width(line, 2);
+        screen.text(ax + (aw - w) / 2, mid - 8, line, 2, theme::TEXT());
+        let hint = "Files you import land in /disk/import";
+        let hw = Screen::text_width(hint, 1);
+        screen.text(ax + (aw - hw) / 2, mid + 28, hint, 1, theme::MUTED());
     }
 
     /// A `&str` prefix of `s` that fits `width` at `scale`. Widths are
     /// monotonic in length, so a backwards scan is exact.
     fn truncated<'a>(&self, s: &'a str, scale: i64, width: i64) -> &'a str {
+        truncate_to(s, scale, width)
+    }
+
+    #[allow(dead_code)]
+    fn truncated_old<'a>(&self, s: &'a str, scale: i64, width: i64) -> &'a str {
         if Screen::text_width(s, scale) <= width {
             return s;
         }
@@ -1019,6 +1274,11 @@ impl FilesApp {
         }
         let rx = p.0 - ax;
         let ry = p.1 - ay;
+        // The breadcrumb strip sits above `area`; tapping it pops one level.
+        if self.view == View::Dir && p.1 >= ay - STRIP_H && p.1 < ay && p.0 >= ax && p.0 < ax + aw {
+            let _ = self.pop();
+            return true;
+        }
         if rx < 0 || ry < 0 || rx >= aw || ry >= ah {
             return false;
         }
@@ -1043,24 +1303,11 @@ impl FilesApp {
                 false
             }
             View::Dir => {
-                if ry < CHIP_H {
-                    let mut x = 8i64;
-                    let n = self.chip_count();
-                    let mut i = 0;
-                    while i < n {
-                        let label = ROOTS[i];
-                        let cw = Screen::text_width(label, 1) + 24;
-                        if rx >= x && rx < x + cw {
-                            self.set_path(label);
-                            self.rescan();
-                            return true;
-                        }
-                        x += cw + CHIP_GAP;
-                        i += 1;
-                    }
-                    return false;
+                if ry < HEADER_H {
+                    self.cycle_sort();
+                    return true;
                 }
-                let top = ay + CHIP_H;
+                let top = ay + HEADER_H;
                 let row = ((p.1 - top) / ROW_H).max(0) as usize;
                 let idx = self.top + row;
                 if idx >= self.count {
@@ -1103,7 +1350,7 @@ impl FilesApp {
             return false;
         }
         let (_, _, _, ah) = self.area.get();
-        let rows = (((ah - CHIP_H) / ROW_H).max(1)) as usize;
+        let rows = (((ah - HEADER_H) / ROW_H).max(1)) as usize;
         let step = dy / ROW_H;
         if step == 0 {
             return false;
@@ -1121,7 +1368,7 @@ impl FilesApp {
         self.view == View::Dir
             && p.0 >= ax
             && p.0 < ax + aw
-            && p.1 >= ay + CHIP_H
+            && p.1 >= ay + HEADER_H
             && p.1 < ay + ah
     }
 
@@ -1152,7 +1399,15 @@ impl FilesApp {
 ///   [`WRAP_COLS`] and loses no bytes,
 /// * bit 3 - `human_size` is right for 0, 999, 1024 and 1_048_576,
 /// * bit 4 - `join_path` neither drops nor doubles a slash,
-/// * bit 5 - `back()` at the root wrongly reports it can pop.
+/// * bit 5 - `back()` at the root wrongly reports it can pop,
+/// * bit 6 - by-size sorts descending with directories still first,
+/// * bit 7 - by-date sorts newest first and leaves undated files last,
+/// * bit 8 - the breadcrumb maps `/disk` to `Home` and keeps subdirectories,
+/// * bit 9 - the header line counts items and names the active order,
+/// * bit 10 - tapping the breadcrumb strip pops one directory,
+/// * bit 11 - tapping the header row cycles the sort order,
+/// * bit 12 - a directory is recognised from its stat kind even when the
+///   name carries no trailing `/`.
 #[no_mangle]
 pub extern "C" fn kimi_test_files() -> u64 {
     let mut bad = 0u64;
@@ -1174,7 +1429,7 @@ pub extern "C" fn kimi_test_files() -> u64 {
             list[i].dir = d;
             i += 1;
         }
-        sort_entries(&mut list, 4);
+        sort_entries(&mut list, 4, SORT_NAME);
         let order: [&[u8]; 4] = [b"Apple/", b"Beta/", b"alpha.txt", b"zeta.txt"];
         let mut seen_file = false;
         let mut i = 0;
@@ -1301,6 +1556,126 @@ pub extern "C" fn kimi_test_files() -> u64 {
         let _ = app.tap((0, 0));
         let _ = app.poll();
         let _ = app.busy();
+    }
+
+    // bit 6: by size, biggest first, directories still first.
+    {
+        let mut list = [Entry::EMPTY; 3];
+        let names: [&[u8]; 3] = [b"small.bin", b"big.bin", b"dir/"];
+        let sizes = [100u64, 5000, 0];
+        let mut i = 0;
+        while i < 3 {
+            list[i].name[..names[i].len()].copy_from_slice(names[i]);
+            list[i].len = names[i].len() as u8;
+            list[i].dir = i == 2;
+            list[i].size = sizes[i];
+            i += 1;
+        }
+        sort_entries(&mut list, 3, SORT_SIZE);
+        if list[0].name() != b"dir/" || list[1].name() != b"big.bin" || list[2].name() != b"small.bin" {
+            bad |= 64;
+        }
+    }
+
+    // bit 7: by date, newest first, undated last, directories still first.
+    {
+        let mut list = [Entry::EMPTY; 4];
+        let names: [&[u8]; 4] = [b"old_20230102.txt", b"new_20240506.txt", b"nodate.txt", b"z/"];
+        let dates = [20230102u32, 20240506, 0, 0];
+        let mut i = 0;
+        while i < 4 {
+            list[i].name[..names[i].len()].copy_from_slice(names[i]);
+            list[i].len = names[i].len() as u8;
+            list[i].dir = i == 3;
+            list[i].date = dates[i];
+            i += 1;
+        }
+        sort_entries(&mut list, 4, SORT_DATE);
+        if list[0].name() != b"z/"
+            || list[1].name() != b"new_20240506.txt"
+            || list[2].name() != b"old_20230102.txt"
+            || list[3].name() != b"nodate.txt"
+        {
+            bad |= 128;
+        }
+    }
+
+    // bit 8: breadcrumb labels.
+    {
+        let mut out: [&[u8]; 8] = [b""; 8];
+        let n = crumb_labels(b"/disk", &mut out);
+        if n != 1 || out[0] != b"Home" {
+            bad |= 256;
+        }
+        let n = crumb_labels(b"/disk/import/img", &mut out);
+        if n != 3 || out[0] != b"Home" || out[1] != b"import" || out[2] != b"img" {
+            bad |= 256;
+        }
+        let n = crumb_labels(b"/sdcard/a", &mut out);
+        if n != 2 || out[0] != b"sdcard" || out[1] != b"a" {
+            bad |= 256;
+        }
+        if crumb_labels(b"/", &mut out) != 0 {
+            bad |= 256;
+        }
+    }
+
+    // bit 9: header line.
+    {
+        let mut buf = [0u8; 64];
+        let n = header_text(3, SORT_NAME, &mut buf);
+        if &buf[..n] != b"3 items \xc2\xb7 sorted by name" {
+            bad |= 512;
+        }
+        let n = header_text(1, SORT_DATE, &mut buf);
+        if &buf[..n] != b"1 item \xc2\xb7 sorted by date" {
+            bad |= 512;
+        }
+        let n = header_text(12, SORT_SIZE, &mut buf);
+        if &buf[..n] != b"12 items \xc2\xb7 sorted by size" {
+            bad |= 512;
+        }
+    }
+
+    // bit 10: tapping the breadcrumb strip pops one level.
+    {
+        let mut app = FilesApp::new();
+        app.set_path_bytes(b"/disk/photos");
+        app.rescan();
+        app.area.set((0, 129, 480, 600));
+        if !app.tap((100, 110)) || app.path_str() != "/disk" {
+            bad |= 1024;
+        }
+    }
+
+    // bit 11: tapping the header row cycles the sort order.
+    {
+        let mut app = FilesApp::new();
+        app.area.set((0, 129, 480, 600));
+        let before = app.sort;
+        if !app.tap((20, 135)) || app.sort != (before + 1) % 3 {
+            bad |= 2048;
+        }
+    }
+
+    // bit 12: a directory is recognised from the stat kind even when listdir
+    // printed it without the trailing '/'.
+    {
+        let mut app = FilesApp::new();
+        app.set_path_bytes(b"/disk");
+        app.rescan();
+        let mut i = 0;
+        let mut saw_dir = false;
+        while i < app.count {
+            let e = &app.entries[i];
+            if e.name() == b"Beta" {
+                saw_dir = e.dir;
+            }
+            i += 1;
+        }
+        if !saw_dir {
+            bad |= 4096;
+        }
     }
 
     bad

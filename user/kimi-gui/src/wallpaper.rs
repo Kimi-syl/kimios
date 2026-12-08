@@ -2,16 +2,18 @@
 //!
 //! The shell painted flat black behind everything, which is a large part of why
 //! it read as a window manager rather than an OS. This module gives it a real
-//! surface: a vertical gradient with two soft radial glows and, on the graphite
-//! style, a faint grid. Everything is drawn with the renderer's own primitives,
-//! allocates nothing and needs no floats -- glows are composited as 4-pixel
-//! tiles whose alpha comes from an integer radial falloff, cheap enough to run
-//! every frame and smooth enough that the tiling is invisible at these alphas.
+//! surface: a vertical gradient with two or three soft radial glows and, on the
+//! graphite style, a faint grid. Everything is drawn with the renderer's own
+//! primitives, allocates nothing and needs no floats -- glows are composited as
+//! 2-pixel tiles whose alpha comes from a smoothstep radial falloff, quantised to
+//! 16 levels and dithered with a Bayer matrix so neither banding nor tiling is
+//! visible at these alphas.
 //!
 //! Styles:
 //!   0 `deep indigo` -- indigo to near-black, violet and teal glows
 //!   1 `aurora`      -- teal and violet, the most saturated of the four
-//!   2 `dusk`        -- amber and rose over slate
+//!   2 `dusk`        -- amber and rose, and the one style that follows the theme:
+//!                     pale warm sky on a light theme, embers on a dark one
 //!   3 `graphite`    -- neutral, almost monochrome, plus a faint grid
 //!
 //! [`scrim`] is the darkening wash the shell puts behind status bars and text so
@@ -36,13 +38,20 @@ fn mix(a: u32, b: u32, t: i64) -> u32 {
 }
 
 /// A soft radial glow clipped to the vertical band `y0..y1`. `r` is the radius
-/// in logical pixels and `peak` the alpha at the centre; alpha falls off
-/// quadratically so the edge never shows a seam.
+/// in logical pixels and `peak` the alpha at the centre.
+///
+/// Two things were wrong with the first version: the falloff was quadratic from
+/// the centre, which leaves a visible rim where it hits zero, and the alpha went
+/// straight to the compositor at 8-bit precision, which the device rounds into
+/// bands -- the "faint seams" on the aurora style. This one uses a smoothstep
+/// (zero slope at both ends, so overlapping glows and the band edge never show a
+/// line), paints 2-px tiles instead of 4-px ones, and quantises the alpha to 16
+/// levels with a 4x4 Bayer dither so what is left reads as noise, not banding.
 fn glow(screen: &Screen, cx: i64, cy: i64, r: i64, color: u32, peak: i64, y0: i64, y1: i64) {
     if r <= 0 || peak <= 0 {
         return;
     }
-    const TILE: i64 = 4;
+    const TILE: i64 = 2;
     let r2 = r * r;
     let top = (cy - r).max(y0);
     let bottom = (cy + r).min(y1);
@@ -55,16 +64,50 @@ fn glow(screen: &Screen, cx: i64, cy: i64, r: i64, color: u32, peak: i64, y0: i6
             let d2 = dx * dx + dy * dy;
             if d2 < r2 && ty >= y0 {
                 let d = Screen::isqrt(d2 as u64) as i64;
-                let f = r - d;
-                let a = peak * f * f / (r * r);
+                let f = ((r - d) * 255 / r).clamp(0, 255);
+                // smoothstep(f): 3f^2 - 2f^3 in 0..=255.
+                let smooth = f * f * (3 * 255 - 2 * f) / (255 * 255);
+                let a = peak * smooth / 255;
                 if a > 0 {
-                    screen.fill_blend(tx, ty, TILE, TILE, color, a as u32);
+                    screen.fill_blend(tx, ty, TILE, TILE, color, dither16(a, tx, ty));
                 }
             }
             tx += TILE;
         }
         ty += TILE;
     }
+}
+
+/// 4x4 ordered-dither matrix, values 0..=15 (Bayer).
+const BAYER4: [i64; 16] = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
+
+/// Quantise an 8-bit alpha to 16 levels, then dither.
+///
+/// The compositor works in 8 bits, but the eye resolves far fewer levels across
+/// a 700-pixel radial falloff; rounding to 16 evenly spaced steps (multiples of
+/// 15 in 0..=255) and offsetting each pixel by the Bayer threshold keeps the
+/// gradient from collapsing into visible rings.
+fn dither16(a: i64, x: i64, y: i64) -> u32 {
+    if a <= 0 {
+        return 0;
+    }
+    if a >= 255 {
+        return 255;
+    }
+    let scaled = a * 16;
+    let base = scaled / 255;
+    let frac = scaled - base * 255;
+    let t = BAYER4[(((y & 3) * 4) + (x & 3)) as usize];
+    let level = if frac * 16 >= (t + 1) * 255 { base + 1 } else { base };
+    (level * 255 / 16) as u32
+}
+
+/// Perceived brightness of an 0xRRGGBB colour, 0..=255.
+fn lum(c: u32) -> i64 {
+    let r = ((c >> 16) & 0xff) as i64;
+    let g = ((c >> 8) & 0xff) as i64;
+    let b = (c & 0xff) as i64;
+    (r * 299 + g * 587 + b * 114) / 1000
 }
 
 /// `glow` behind the NO_GLOW switch, so the two-statement call sites stay a
@@ -134,56 +177,86 @@ fn band(screen: &Screen, style: u8, y0: i64, y1: i64) {
             let top = mix(theme::PANEL(), 0x072026, 240);
             let bottom = mix(theme::PANEL(), 0x03060e, 240);
             screen.gradient(0, y0, w, bh, top, bottom);
+            // Three low-frequency falloffs rather than small bright circles:
+            // each one covers over half the screen, so the sum has no edge to
+            // catch the eye and the quantiser has little work to hide.
             maybe_glow(glows, screen,
                 w * 72 / 100,
-                y0 + bh * 10 / 100,
-                h * 34 / 100,
+                y0 + bh * 8 / 100,
+                h * 52 / 100,
                 0x22e0c0,
-                72,
+                58,
                 y0,
                 y1,
             );
             maybe_glow(glows, screen,
                 w * 18 / 100,
-                y0 + bh * 50 / 100,
-                h * 38 / 100,
+                y0 + bh * 46 / 100,
+                h * 58 / 100,
                 0x8a52e8,
-                64,
+                50,
                 y0,
                 y1,
             );
             maybe_glow(glows, screen,
-                w * 55 / 100,
-                y0 + bh * 90 / 100,
-                h * 28 / 100,
+                w * 54 / 100,
+                y0 + bh * 88 / 100,
+                h * 46 / 100,
                 0x186a8c,
-                40,
+                34,
                 y0,
                 y1,
             );
         }
         2 => {
-            let top = mix(theme::PANEL(), 0x341c28, 240);
-            let bottom = mix(theme::PANEL(), 0x08070c, 240);
-            screen.gradient(0, y0, w, bh, top, bottom);
-            maybe_glow(glows, screen,
-                w * 82 / 100,
-                y0 + bh * 24 / 100,
-                h * 32 / 100,
-                0xf0a050,
-                60,
-                y0,
-                y1,
-            );
-            maybe_glow(glows, screen,
-                w * 12 / 100,
-                y0 + bh * 76 / 100,
-                h * 36 / 100,
-                0xd0507e,
-                52,
-                y0,
-                y1,
-            );
+            // Dusk is the one style that also has to work behind a light theme,
+            // so it follows the palette instead of being hard-coded dark: pale
+            // warm sky with dark ink on the light theme, embers on the dark one.
+            if lum(theme::PANEL()) > 128 {
+                let top = mix(theme::PANEL(), 0xfff1e2, 235);
+                let bottom = mix(theme::PANEL(), 0xd9b3a6, 220);
+                screen.gradient(0, y0, w, bh, top, bottom);
+                maybe_glow(glows, screen,
+                    w * 84 / 100,
+                    y0 + bh * 16 / 100,
+                    h * 54 / 100,
+                    0xffb060,
+                    58,
+                    y0,
+                    y1,
+                );
+                maybe_glow(glows, screen,
+                    w * 16 / 100,
+                    y0 + bh * 74 / 100,
+                    h * 50 / 100,
+                    0xe0879a,
+                    42,
+                    y0,
+                    y1,
+                );
+            } else {
+                let top = mix(theme::PANEL(), 0x4a2a2e, 235);
+                let bottom = mix(theme::PANEL(), 0x140c0e, 245);
+                screen.gradient(0, y0, w, bh, top, bottom);
+                maybe_glow(glows, screen,
+                    w * 84 / 100,
+                    y0 + bh * 20 / 100,
+                    h * 52 / 100,
+                    0xf0a050,
+                    60,
+                    y0,
+                    y1,
+                );
+                maybe_glow(glows, screen,
+                    w * 14 / 100,
+                    y0 + bh * 74 / 100,
+                    h * 50 / 100,
+                    0xd0507e,
+                    44,
+                    y0,
+                    y1,
+                );
+            }
         }
         _ => {
             let top = mix(theme::PANEL(), 0x24242a, 240);
@@ -321,17 +394,27 @@ pub extern "C" fn kimi_test_wallpapers(dst: u64) -> u64 {
 fn draw_sheet(screen: &Screen) {
     screen.fill(0, 0, 480, 800, theme::BLACK());
     screen.text(18, 10, "KIMIOS WALLPAPERS", 1, theme::TEXT());
-    // Four bands of 186 px: style name, the real backdrop, and a scrim strip
-    // with sample text so the wash can be judged at the same time.
+    // Five bands: the four styles on the active (dark) theme, then dusk again on
+    // the light theme, since that combination is the one it has to survive.
     let mut s = 0i64;
-    while s < 4 {
-        let y = 30 + s * 192;
-        band(screen, s as u8, y, y + 186);
-        screen.fill(0, y + 185, 480, 1, theme::OUTLINE());
-        screen.text(16, y + 6, STYLE_NAMES[s as usize], 1, theme::TEXT());
-        scrim(screen, y + 148, 34, 190);
-        screen.text(16, y + 156, "12:41", 1, theme::TEXT());
-        screen.text(300, y + 156, "battery 82%", 1, theme::MUTED());
+    while s < 5 {
+        let y = 26 + s * 152;
+        let light = s == 4;
+        let saved = theme::active_theme();
+        if light {
+            theme::apply_theme(1);
+        }
+        band(screen, if light { 2 } else { s as u8 }, y, y + 146);
+        theme::apply_theme(saved);
+        screen.fill(0, y + 145, 480, 1, theme::OUTLINE());
+        if light {
+            screen.text(16, y + 6, "dusk / light theme", 1, theme::TEXT());
+        } else {
+            screen.text(16, y + 6, STYLE_NAMES[s as usize], 1, theme::TEXT());
+        }
+        scrim(screen, y + 110, 34, 190);
+        screen.text(16, y + 118, "12:41", 1, theme::TEXT());
+        screen.text(300, y + 118, "battery 82%", 1, theme::MUTED());
         s += 1;
     }
 }

@@ -2,6 +2,7 @@ use crate::draw::Screen;
 use crate::AppKind;
 use core::sync::atomic::Ordering;
 use libkimi as k;
+use crate::icons::Icon;
 use crate::theme::{BLACK, SURFACE, SURFACE_HI, SURFACE_MAX, OUTLINE, TEXT, MUTED, RED, RED_DIM, GREEN};
 
 
@@ -181,23 +182,72 @@ pub struct Terminal {
 }
 
 const WEB_X0: i64 = 20;
-const WEB_Y0: i64 = 196;
+/// Top of the page viewport. The address bar owns 100..148, so the page starts
+/// eight px under it: a phone browser gives the page everything above the
+/// toolbar, and the old 196 left a dead band where the Back/Next/Reload text row
+/// used to be.
+const WEB_Y0: i64 = 156;
 const WEB_X1: i64 = 460;
-const WEB_Y1: i64 = 700;
+/// Bottom of the page viewport: the status row (698) and the toolbar (720) sit
+/// below it.
+const WEB_Y1: i64 = 694;
 /// Height of one scroll row. The shared drag/keyboard helpers work in rows;
 /// the page itself scrolls in pixels and stays in sync with this.
 const BROWSER_ROW: usize = 14;
+/// Address bar pill.
+const URL_X: i64 = 16;
+const URL_Y: i64 = 100;
+const URL_W: i64 = 448;
+const URL_H: i64 = 48;
+/// Leading globe, at 22 px.
+const URL_ICON: i64 = 22;
+const URL_ICON_X: i64 = 32;
+const URL_ICON_Y: i64 = 113;
+/// The address text starts after the globe and stops before the reload glyph.
+const URL_TEXT_X: i64 = 64;
+const URL_TEXT_Y: i64 = 114;
+const URL_TEXT_MAX: i64 = 336;
+/// Reload glyph, centred in a 30 px hit box at the pill's right end.
+const RELOAD_CX: i64 = 428;
+const RELOAD_CY: i64 = 124;
+const RELOAD_BOX: i64 = 30;
+
+/// Bottom toolbar: one pill, five glyph-only buttons, 88 px apart.
+const BAR_X: i64 = 16;
+const BAR_Y: i64 = 720;
+const BAR_W: i64 = 448;
+const BAR_H: i64 = 64;
+const BAR_CY: i64 = 752;
+const BAR_ICON: i64 = 26;
+/// Centre of button `i` in the toolbar, left to right.
+/// The zoom pills and the status line share the strip between the page and the
+/// toolbar; three short buttons fit there without stealing room from the page.
+const ZOOM_Y: i64 = 697;
+const ZOOM_H: i64 = 20;
+const ZOOM_W: i64 = 40;
+const ZOOM_OUT_X: i64 = 16;
+const ZOOM_IN_X: i64 = 60;
+
+fn bar_button_x(i: i64) -> i64 {
+    BAR_X + 48 + i * 88
+}
+const BAR_BACK: usize = 0;
+const BAR_FWD: usize = 1;
+const BAR_HOME: usize = 2;
+const BAR_TABS: usize = 3;
+const BAR_MENU: usize = 4;
+
+/// Tab sheet geometry: two columns of 200x150 cards, three rows.
+const TAB_MAX: usize = 8;
+const TAB_GRID: usize = 6;
+const TAB_CARD_W: i64 = 200;
+const TAB_CARD_H: i64 = 104;
+const TAB_CARD_X0: i64 = 24;
+const TAB_CARD_X1: i64 = 256;
+const TAB_CARD_Y0: i64 = 176;
+const TAB_CARD_PITCH: i64 = 120;
 /// Navigation row: `Back`/`Next`/`Reload` sized for their scale-2 labels
 /// (a 60 px pill could not hold "Reload" without the text spilling out).
-const NAV_Y: i64 = 152;
-const NAV_H: i64 = 36;
-const NAV_BACK_X: i64 = 20;
-const NAV_BACK_W: i64 = 64;
-const NAV_NEXT_X: i64 = 90;
-const NAV_NEXT_W: i64 = 64;
-const NAV_RELOAD_X: i64 = 160;
-const NAV_RELOAD_W: i64 = 88;
-const NAV_TITLE_X: i64 = 256;
 const BROWSER_ROWS_VISIBLE: usize = 34;
 const BROWSER_HISTORY: usize = 8;
 const BROWSER_HOME: &str = "example.com";
@@ -215,9 +265,47 @@ const WEB_START: [(&str, &str); 6] = [
     ("Example", "https://example.com/"),
 ];
 /// Start-page chip geometry, shared by the painter and the tap handler.
-const START_TOP: i64 = 300;
+const START_TOP: i64 = 210;
 const START_PITCH: i64 = 68;
 const START_H: i64 = 56;
+
+/// One tab's saved identity. There is no engine snapshot to restore -- the
+/// page engine holds exactly one document -- so a tab is the URL and title the
+/// browser should show when it is next loaded (see [`Browser::tab_select`]).
+#[derive(Clone, Copy)]
+struct Tab {
+    url: [u8; 128],
+    url_len: usize,
+    title: [u8; 64],
+    title_len: usize,
+}
+
+impl Tab {
+    const EMPTY: Tab = Tab {
+        url: [0u8; 128],
+        url_len: 0,
+        title: [0u8; 64],
+        title_len: 0,
+    };
+
+    fn url_str(&self) -> &str {
+        core::str::from_utf8(&self.url[..self.url_len]).unwrap_or("")
+    }
+
+    fn title_str(&self) -> &str {
+        core::str::from_utf8(&self.title[..self.title_len]).unwrap_or("")
+    }
+}
+
+/// Fill `tab` from two string slices, trimming to the fixed arrays.
+fn tab_seed(tab: &mut Tab, url: &str, title: &str) {
+    let u = url.len().min(tab.url.len());
+    tab.url[..u].copy_from_slice(&url.as_bytes()[..u]);
+    tab.url_len = u;
+    let t = title.len().min(tab.title.len());
+    tab.title[..t].copy_from_slice(&title.as_bytes()[..t]);
+    tab.title_len = t;
+}
 
 pub struct Browser {
     url: [u8; 128],
@@ -253,6 +341,18 @@ pub struct Browser {
     /// bar and types ends up appending to the old address, which is the one
     /// thing every other browser gets right.
     url_sel: bool,
+    /// Tabs, and which one is showing. The active tab's URL and title are
+    /// mirrored into `url`/`title`, so the address bar always reads from one
+    /// place.
+    tabs: [Tab; TAB_MAX],
+    tab_count: usize,
+    tab_at: usize,
+    /// The tab switcher sheet is up.
+    show_tabs: bool,
+    show_menu: bool,
+    /// No page has been asked for: draw the start page instead of the engine,
+    /// which still holds whatever the previous tab rendered.
+    start: bool,
 }
 
 impl Browser {
@@ -289,8 +389,15 @@ impl Browser {
             pending_push: false,
             field_focus: false,
             url_sel: false,
+            tabs: [Tab::EMPTY; TAB_MAX],
+            tab_count: 1,
+            tab_at: 0,
+            show_tabs: false,
+        show_menu: false,
+            start: true,
         };
         browser.set_url(BROWSER_HOME);
+        browser.tab_store();
         browser
     }
 
@@ -376,6 +483,7 @@ impl Browser {
     /// cannot freeze the UI.
     fn load_url(&mut self, url: &str, push_history: bool) {
         self.set_status("Loading...");
+        self.start = false;
         self.scroll = 0;
         self.scroll_px = 0;
         let mut norm = [0u8; 512];
@@ -635,6 +743,7 @@ impl Browser {
         }
         self.scroll = (self.scroll_px / BROWSER_ROW as i64) as usize;
         engine.vp.scroll_y = self.scroll_px as i32;
+        self.tab_store();
     }
 
     /// Test hook: is a page control currently holding the keyboard focus?
@@ -741,6 +850,129 @@ impl Browser {
             self.load_url(text, false);
         }
     }
+
+    /// Copy the live URL and title into the active tab, so the sheet and the
+    /// address bar can never disagree about what this tab is showing.
+    fn tab_store(&mut self) {
+        if self.tab_at >= self.tab_count {
+            self.tab_at = self.tab_count.saturating_sub(1);
+        }
+        let tab = &mut self.tabs[self.tab_at];
+        let n = self.url_len.min(tab.url.len());
+        tab.url[..n].copy_from_slice(&self.url[..n]);
+        tab.url_len = n;
+        let m = self.title_len.min(tab.title.len());
+        tab.title[..m].copy_from_slice(&self.title[..m]);
+        tab.title_len = m;
+    }
+
+    /// Open a fresh tab on the start page. Returns false when the tab limit is
+    /// reached, so the caller can leave the sheet open instead of pretending.
+    fn tab_new(&mut self) -> bool {
+        if self.tab_count >= TAB_MAX {
+            return false;
+        }
+        self.tab_store();
+        let index = self.tab_count;
+        self.tabs[index] = Tab::EMPTY;
+        self.tab_count += 1;
+        self.tab_at = index;
+        self.set_url(BROWSER_HOME);
+        self.tab_store();
+        self.loaded = false;
+        self.web_ok = false;
+        self.pending = false;
+        self.editing = false;
+        self.url_sel = false;
+        self.start = true;
+        self.show_tabs = false;
+        self.scroll = 0;
+        self.scroll_px = 0;
+        self.set_status("New tab");
+        true
+    }
+
+    /// Show tab `index`.
+    ///
+    /// The page engine holds one document and there is no snapshot of it, so a
+    /// switch restores what a tab actually owns here -- its URL, its title and
+    /// its scroll position -- and does *not* push a history entry. The page is
+    /// fetched the next time this tab is loaded (reload, or typing a new
+    /// address), which is what `pending_push = false` is for.
+    fn tab_select(&mut self, index: usize) {
+        if index >= self.tab_count || index == self.tab_at {
+            self.show_tabs = false;
+            return;
+        }
+        self.tab_store();
+        self.tab_at = index;
+        let tab = self.tabs[index];
+        let mut copy = [0u8; 128];
+        let n = tab.url_len.min(copy.len());
+        copy[..n].copy_from_slice(&tab.url[..n]);
+        if let Ok(text) = core::str::from_utf8(&copy[..n]) {
+            self.set_url(text);
+        }
+        let mut title = [0u8; 64];
+        let m = tab.title_len.min(title.len());
+        title[..m].copy_from_slice(&tab.title[..m]);
+        self.title[..m].copy_from_slice(&title[..m]);
+        self.title_len = m;
+        self.editing = false;
+        self.url_sel = false;
+        self.pending = false;
+        self.pending_push = false;
+        self.show_tabs = false;
+        self.set_status("Switched tab");
+    }
+
+    /// Close tab `index`, keeping at least one tab alive.
+    fn tab_close(&mut self, index: usize) {
+        if index >= self.tab_count {
+            return;
+        }
+        if self.tab_count <= 1 {
+            // Never leave the browser tab-less: closing the last one clears it
+            // back to the start page instead.
+            self.tabs[0] = Tab::EMPTY;
+            self.tab_at = 0;
+            self.set_url(BROWSER_HOME);
+            self.tab_store();
+            self.start = true;
+            self.loaded = false;
+            self.web_ok = false;
+            self.show_tabs = false;
+            return;
+        }
+        let mut i = index;
+        while i + 1 < self.tab_count {
+            self.tabs[i] = self.tabs[i + 1];
+            i += 1;
+        }
+        self.tab_count -= 1;
+        self.tabs[self.tab_count] = Tab::EMPTY;
+        if self.tab_at > index {
+            self.tab_at -= 1;
+        } else if self.tab_at == index {
+            self.tab_at = if index >= self.tab_count {
+                self.tab_count - 1
+            } else {
+                index
+            };
+            let tab = self.tabs[self.tab_at];
+            let mut copy = [0u8; 128];
+            let n = tab.url_len.min(copy.len());
+            copy[..n].copy_from_slice(&tab.url[..n]);
+            if let Ok(text) = core::str::from_utf8(&copy[..n]) {
+                self.set_url(text);
+            }
+            self.title_len = tab.title_len.min(self.title.len());
+            let m = self.title_len;
+            self.title[..m].copy_from_slice(&tab.title[..m]);
+            self.pending_push = false;
+            self.start = true;
+        }
+    }
 }
 
 fn in_web_content(point: (i64, i64)) -> bool {
@@ -827,6 +1059,12 @@ fn start_chip_at(point: (i64, i64)) -> Option<usize> {
 }
 
 pub fn browser_touch_down(apps: &mut Apps, point: (i64, i64)) -> bool {
+    // The tab sheet and the overflow menu are modal: while either is up the page
+    // under it must not start a scroll drag, and the scrim tap that dismisses it
+    // must not also land on a link.
+    if apps.browser.show_tabs || apps.browser.show_menu {
+        return true;
+    }
     if !in_web_content(point) {
         return false;
     }
@@ -3046,7 +3284,7 @@ pub fn keycode_for_char(byte: u8) -> Option<(u16, bool)> {
 /// Whether the app currently has a focused text field (OSK visibility gate).
 pub fn text_focused(apps: &Apps, app: AppKind) -> bool {
     match app {
-        AppKind::Notes => apps.notes.editing(),
+        AppKind::Notes => apps.notes.editing() || apps.notes.searching(),
         AppKind::Terminal => !apps.terminal.tui,
         AppKind::AiStudio => true,
         AppKind::OpenCode => true,
@@ -3061,8 +3299,10 @@ pub fn text_focused(apps: &Apps, app: AppKind) -> bool {
 pub fn field_hit(apps: &Apps, app: AppKind, point: (i64, i64), _osk: bool) -> bool {
     match app {
         AppKind::Notes => {
-            apps.notes.editing()
-                && point.0 >= 20 && point.0 <= 460 && point.1 >= 129 && point.1 <= 720
+            (apps.notes.editing()
+                && point.0 >= 20 && point.0 <= 460 && point.1 >= 129 && point.1 <= 720)
+                || (apps.notes.searching()
+                    && point.0 >= 20 && point.0 <= 460 && point.1 >= 150 && point.1 <= 186)
         }
         AppKind::Terminal => !apps.terminal.tui && point.1 > 96 && point.1 < 770,
         AppKind::AiStudio => point.1 > 420 && point.1 < 452,
@@ -3095,7 +3335,7 @@ pub fn key(apps: &mut Apps, app: AppKind, code: u16, shift: bool) -> bool {
         AppKind::OpenCode => oc_key(apps, code, shift),
         AppKind::Market => market_key(apps, code, shift),
         AppKind::Notes => {
-            if !apps.notes.editing() {
+            if !apps.notes.editing() && !apps.notes.searching() {
                 return false;
             }
             match key_event(code, shift) {
@@ -3339,6 +3579,7 @@ pub fn tap(screen: &Screen, apps: &mut Apps, app: AppKind, point: (i64, i64), os
 pub fn drag_scroll(apps: &mut Apps, app: AppKind, dy_app: i64, accum: &mut i64) -> bool {
     let tab = apps.market.tab;
     let market_count = apps.market.tab_count(tab);
+    let notes_count = apps.notes.visible_count();
     if app == AppKind::Files {
         return apps.files.drag(-dy_app);
     }
@@ -3347,7 +3588,7 @@ pub fn drag_scroll(apps: &mut Apps, app: AppKind, dy_app: i64, accum: &mut i64) 
         AppKind::Plugins => (&mut apps.plugins.scroll, apps.plugins.count, PLUGIN_ROWS, PLG_ROW_H),
         AppKind::Market => (&mut apps.market.scroll[tab], market_count, 6, 96),
         AppKind::Music => (&mut apps.music.scroll, apps.music.count, 4, 52),
-        AppKind::Notes => (&mut apps.notes.scroll, apps.notes.count, 10, 56),
+        AppKind::Notes => (&mut apps.notes.scroll, notes_count, 10, 56),
         AppKind::Browser => (&mut apps.browser.scroll, apps.browser.line_count, 34, 14),
         _ => return false,
     };
@@ -3635,6 +3876,11 @@ fn draw_files(screen: &Screen, files: &crate::files_app::FilesApp, _osk: bool) {
 }
 
 fn draw_photos(screen: &Screen, ui_photos: &mut Photos) {
+    // The shell paints this app only while it is busy or its input is dirty,
+    // so the decode pump rides on the draw pass: one picture per frame, and
+    // `busy()` keeps the shell asking for frames until the visible rows are
+    // done.
+    ui_photos.poll();
     ui_photos.draw(screen, false);
 }
 
@@ -3788,68 +4034,288 @@ fn draw_ai(screen: &Screen, ai: &crate::ai::Ai, osk: bool) {
     crate::chat::draw_body(screen, &ai.chat, 196, max_y, osk, "Start the server, then type below");
 }
 
-fn nav_button(screen: &Screen, x: i64, y: i64, width: i64, height: i64, label: &str, enabled: bool) {
-    let fill = if enabled { SURFACE_HI() } else { SURFACE() };
-    let text = if enabled { TEXT() } else { MUTED() };
-    screen.round_rect(x, y, width, height, 12, fill);
-    screen.text_centered(x + width / 2, y + 10, label, 2, text);
+// --- browser chrome ------------------------------------------------------
+
+/// `text` cut to `max_px` at `scale`, never splitting a UTF-8 char.
+fn fit_text(text: &str, scale: i64, max_px: i64) -> &str {
+    if Screen::text_width(text, scale) <= max_px {
+        return text;
+    }
+    let mut n = text.len();
+    while n > 0 && Screen::text_width(&text[..n], scale) > max_px {
+        n -= 1;
+    }
+    while n > 0 && !text.is_char_boundary(n) {
+        n -= 1;
+    }
+    &text[..n]
+}
+
+/// The longest char-boundary prefix of `text` that fits `max_px` at `scale`.
+fn fit_len(text: &str, scale: i64, max_px: i64) -> usize {
+    let mut n = text.len();
+    while n > 0 {
+        if text.is_char_boundary(n) && Screen::text_width(&text[..n], scale) <= max_px {
+            return n;
+        }
+        n -= 1;
+    }
+    0
+}
+
+/// The part of `text` that fits `max_px` at `scale`, and the width of the "..."
+/// that has to follow it (0 when nothing was cut). A cut lands on a word
+/// boundary when that keeps most of the available room, so "News - Example"
+/// elides as "News - Examp..." rather than a mid-word stub.
+fn elide(text: &str, scale: i64, max_px: i64) -> (&str, i64) {
+    if Screen::text_width(text, scale) <= max_px {
+        return (text, 0);
+    }
+    let dots = Screen::text_width("...", scale);
+    if dots >= max_px {
+        return (&text[..fit_len(text, scale, max_px)], 0);
+    }
+    let mut n = fit_len(text, scale, max_px - dots);
+    if let Some(sp) = text[..n].rfind(' ') {
+        if sp * 10 >= n * 7 {
+            n = sp;
+            while n > 0 && text.as_bytes()[n - 1] == b' ' {
+                n -= 1;
+            }
+        }
+    }
+    (&text[..n], dots)
+}
+
+/// Draw `text` elided to `max_px`, returning the width actually painted so a
+/// caret or selection can be placed after it.
+fn text_elided(
+    screen: &Screen,
+    x: i64,
+    y: i64,
+    text: &str,
+    scale: i64,
+    max_px: i64,
+    color: u32,
+) -> i64 {
+    let (head, dots) = elide(text, scale, max_px);
+    let head_w = Screen::text_width(head, scale);
+    screen.text(x, y, head, scale, color);
+    if dots > 0 {
+        screen.text(x + head_w, y, "...", scale, color);
+    }
+    head_w + dots
+}
+/// One glyph-only toolbar button, dimmed when its action is unavailable.
+fn bar_glyph(screen: &Screen, slot: usize, kind: crate::icons::Icon, enabled: bool) {
+    let cx = bar_button_x(slot as i64);
+    let color = if enabled { TEXT() } else { MUTED() };
+    crate::icons::draw(
+        screen,
+        kind,
+        cx - BAR_ICON / 2,
+        BAR_CY - BAR_ICON / 2,
+        BAR_ICON,
+        color,
+    );
+}
+
+/// Which toolbar slot `point` is over, if any. The whole pill is hit-testable so
+/// a thumb that lands between glyphs still gets a button.
+fn bar_button_at(point: (i64, i64)) -> Option<usize> {
+    if point.1 < BAR_Y || point.1 >= BAR_Y + BAR_H {
+        return None;
+    }
+    let mut i = 0usize;
+    while i < 5 {
+        let cx = bar_button_x(i as i64);
+        if point.0 >= cx - 44 && point.0 < cx + 44 {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn reload_hit(point: (i64, i64)) -> bool {
+    (point.0 - RELOAD_CX).abs() <= RELOAD_BOX / 2 && (point.1 - RELOAD_CY).abs() <= RELOAD_BOX / 2
+}
+
+/// 0 outside the zoom pills, 1 for A-, 2 for A+.
+fn zoom_hit(point: (i64, i64)) -> u8 {
+    if point.1 < ZOOM_Y || point.1 >= ZOOM_Y + ZOOM_H {
+        return 0;
+    }
+    if point.0 >= ZOOM_OUT_X && point.0 < ZOOM_OUT_X + ZOOM_W {
+        return 1;
+    }
+    if point.0 >= ZOOM_IN_X && point.0 < ZOOM_IN_X + ZOOM_W {
+        return 2;
+    }
+    0
+}
+
+/// Overflow panel rows.
+const MENU_ROWS: usize = 3;
+const MENU_W: i64 = 208;
+const MENU_ROW_H: i64 = 44;
+const MENU_X: i64 = 480 - 20 - MENU_W;
+const MENU_Y: i64 = 540;
+
+fn menu_row_at(point: (i64, i64)) -> Option<usize> {
+    let h = MENU_ROWS as i64 * MENU_ROW_H + 12;
+    if point.0 < MENU_X || point.0 >= MENU_X + MENU_W || point.1 < MENU_Y || point.1 >= MENU_Y + h {
+        return None;
+    }
+    let row = (point.1 - MENU_Y - 6) / MENU_ROW_H;
+    if row < 0 || row >= MENU_ROWS as i64 {
+        return None;
+    }
+    Some(row as usize)
+}
+
+/// The tab card under `point`, and whether the close box was hit. An index equal
+/// to `tab_count` is the "New tab" card.
+fn tab_card_at(browser: &Browser, point: (i64, i64)) -> Option<(usize, bool)> {
+    let mut i = 0usize;
+    while i <= browser.tab_count && i < TAB_GRID {
+        let col = (i % 2) as i64;
+        let row = (i / 2) as i64;
+        let x = if col == 0 { TAB_CARD_X0 } else { TAB_CARD_X1 };
+        let y = TAB_CARD_Y0 + row * TAB_CARD_PITCH;
+        if point.0 >= x && point.0 < x + TAB_CARD_W && point.1 >= y && point.1 < y + TAB_CARD_H {
+            let close = point.0 >= x + TAB_CARD_W - 34
+                && point.0 < x + TAB_CARD_W - 6
+                && point.1 >= y + 6
+                && point.1 < y + 34;
+            return Some((i, close));
+        }
+        i += 1;
+    }
+    None
 }
 
 fn browser_tap(apps: &mut Apps, point: (i64, i64), osk: bool) {
-    let width = 480i64;
-    let zy = if osk { 452 } else { 702 };
-    if point.1 >= zy && point.1 <= zy + 34 {
-        let engine = crate::web::engine::engine();
-        if point.0 >= width - 124 && point.0 < width - 76 {
+    // The tab sheet is modal: it owns every tap while it is up.
+    if apps.browser.show_tabs {
+        let hit = tab_card_at(&apps.browser, point);
+        match hit {
+            Some((index, on_close)) => {
+                if index >= apps.browser.tab_count {
+                    if !apps.browser.tab_new() {
+                        apps.browser.set_status("Tab limit reached");
+                    }
+                } else if on_close {
+                    apps.browser.tab_close(index);
+                } else {
+                    apps.browser.tab_select(index);
+                }
+            }
+            None => apps.browser.show_tabs = false,
+        }
+        apps.browser.sync_engine();
+        return;
+    }
+
+    if apps.browser.show_menu {
+        match menu_row_at(point) {
+            Some(0) => {
+                apps.browser.show_menu = false;
+                apps.browser.start = true;
+                apps.browser.set_url(BROWSER_HOME);
+                apps.browser.tab_store();
+                apps.browser.set_status("Home");
+            }
+            Some(1) => {
+                apps.browser.show_menu = false;
+                apps.browser.reload();
+            }
+            Some(2) => {
+                apps.browser.show_menu = false;
+                if !apps.browser.tab_new() {
+                    apps.browser.set_status("Tab limit reached");
+                }
+            }
+            Some(_) => {}
+            None => apps.browser.show_menu = false,
+        }
+        apps.browser.sync_engine();
+        return;
+    }
+
+    if !osk {
+        if let Some(slot) = bar_button_at(point) {
+            match slot {
+                BAR_BACK => {
+                    if apps.browser.can_back {
+                        apps.browser.back();
+                    }
+                }
+                BAR_FWD => {
+                    if apps.browser.can_fwd {
+                        apps.browser.forward();
+                    }
+                }
+                BAR_HOME => {
+                    apps.browser.start = true;
+                    apps.browser.set_url(BROWSER_HOME);
+                    apps.browser.tab_store();
+                    apps.browser.set_status("Home");
+                }
+                BAR_TABS => {
+                    apps.browser.tab_store();
+                    apps.browser.show_tabs = true;
+                }
+                _ => apps.browser.show_menu = true,
+            }
+            apps.browser.sync_engine();
+            return;
+        }
+    }
+
+    match zoom_hit(point) {
+        1 => {
+            let engine = crate::web::engine::engine();
             engine.set_zoom(engine.zoom() - 100);
             apps.browser.sync_engine();
             apps.browser.set_status("Zoom out");
             return;
         }
-        if point.0 >= width - 68 && point.0 < width - 20 {
+        2 => {
+            let engine = crate::web::engine::engine();
             engine.set_zoom(engine.zoom() + 100);
             apps.browser.sync_engine();
             apps.browser.set_status("Zoom in");
             return;
         }
+        _ => {}
     }
-    if point.0 >= width - 84 && point.0 <= width - 20 && point.1 >= 104 && point.1 <= 148 {
-        browser_go(apps);
-        return;
-    }
-    let browser = &mut apps.browser;
-    if point.0 >= 20 && point.0 < width - 90 && point.1 >= 104 && point.1 <= 148 {
-        // Touching the address bar takes the keyboard away from any page
-        // control: otherwise every keystroke keeps going into the form field
-        // the reader last touched and the URL never changes.
-        if browser.field_focus {
-            browser.field_focus = false;
-            crate::web::engine::engine().clear_focus();
-        }
-        browser.editing = true;
-        browser.url_sel = true;
-        return;
-    }
-    if point.1 >= NAV_Y && point.1 <= NAV_Y + NAV_H + 4 {
-        if point.0 >= NAV_BACK_X && point.0 <= NAV_BACK_X + NAV_BACK_W {
-            browser.back();
+
+    if point.1 >= URL_Y && point.1 < URL_Y + URL_H {
+        if reload_hit(point) {
+            apps.browser.reload();
             return;
         }
-        if point.0 >= NAV_NEXT_X && point.0 <= NAV_NEXT_X + NAV_NEXT_W {
-            browser.forward();
-            return;
-        }
-        if point.0 >= NAV_RELOAD_X && point.0 <= NAV_RELOAD_X + NAV_RELOAD_W {
-            browser.reload();
+        if point.0 >= URL_X && point.0 < URL_X + URL_W {
+            // Touching the address bar takes the keyboard away from any page
+            // control: otherwise every keystroke keeps going into the form field
+            // the reader last touched and the URL never changes.
+            if apps.browser.field_focus {
+                apps.browser.field_focus = false;
+                crate::web::engine::engine().clear_focus();
+            }
+            apps.browser.editing = true;
+            apps.browser.url_sel = true;
             return;
         }
     }
+
     // A page control keeps the keyboard; a tap on the page background
     // clears the address-bar focus only.
-    if !browser.field_focus {
-        browser.editing = false;
+    if !apps.browser.field_focus {
+        apps.browser.editing = false;
     }
-    browser.sync_engine();
+    apps.browser.sync_engine();
 }
 
 fn browser_go(apps: &mut Apps) {
@@ -3980,15 +4446,14 @@ pub(crate) fn search_url<'a>(text: &str, out: &'a mut [u8; 320]) -> Option<&'a s
 
 fn draw_browser(screen: &Screen, browser: &mut Browser, osk: bool) {
     let width = screen.width();
-    screen.fill(0, 93, width, screen.height() - 93, BLACK());
+    let height = screen.height();
+    screen.fill(0, 93, width, height - 93, BLACK());
     browser.sync_engine();
 
-    // Address bar.
-    screen.round_rect(20, 104, width - 110, 44, 22, SURFACE_HI());
-    // Fit the URL into the pill: scale 2 while it fits, scale 1 for long ones so
-    // a search query or a deep link stays readable instead of being cut at an
-    // arbitrary character count.
-    let avail = width - 110 - 32;
+    // --- address pill -----------------------------------------------------
+    screen.round_rect(URL_X, URL_Y, URL_W, URL_H, 24, SURFACE());
+    crate::icons::draw(screen, Icon::Globe, URL_ICON_X, URL_ICON_Y, URL_ICON, MUTED());
+
     // While the field is being edited the raw text is shown, so a decode/encode
     // round trip can never swallow something the user just typed.
     let mut decoded = [0u8; 512];
@@ -3998,69 +4463,61 @@ fn draw_browser(screen: &Screen, browser: &mut Browser, osk: bool) {
         let n = display_url(&browser.url[..browser.url_len], &mut decoded);
         slice_str(&decoded[..n])
     };
-    let url_scale = if Screen::text_width(shown_text, 2) <= avail { 2 } else { 1 };
-    let mut shown = shown_text.len();
-    while shown > 0 && Screen::text_width(&shown_text[..shown], url_scale) > avail {
-        shown -= 1;
-    }
-    while shown > 0 && !shown_text.is_char_boundary(shown) {
-        shown -= 1;
-    }
-    if shown == 0 {
-        screen.text(36, 116, "search or address", 2, 0x0050_505a);
+    let url_scale = if Screen::text_width(shown_text, 2) <= URL_TEXT_MAX {
+        2
     } else {
-        let y = if url_scale == 2 { 116 } else { 122 };
+        1
+    };
+    if shown_text.is_empty() {
+        screen.text(URL_TEXT_X, URL_TEXT_Y, "search or address", 2, MUTED());
+    } else {
+        let y = if url_scale == 2 { URL_TEXT_Y } else { URL_TEXT_Y + 6 };
+        let ink = if browser.editing { TEXT() } else { MUTED() };
+        let (head, dots) = elide(shown_text, url_scale, URL_TEXT_MAX);
+        let text_w = Screen::text_width(head, url_scale) + dots;
         // A freshly tapped address bar highlights its text, so a reader can see
         // that the next key replaces the address instead of extending it.
         if browser.editing && browser.url_sel {
-            let text_w = Screen::text_width(&shown_text[..shown], url_scale);
-            screen.fill(32, y - 4, (text_w + 8).min(avail + 8), url_scale * 11 + 8, 0x0040_6c9a);
+            screen.fill(
+                URL_TEXT_X - 4,
+                y - 4,
+                (text_w + 8).min(URL_TEXT_MAX + 8),
+                url_scale * 11 + 8,
+                SURFACE_HI(),
+            );
         }
-        screen.text(
-            36,
-            y,
-            &shown_text[..shown],
-            url_scale,
-            if browser.editing { TEXT() } else { MUTED() },
-        );
+        text_elided(screen, URL_TEXT_X, y, shown_text, url_scale, URL_TEXT_MAX, ink);
+        if browser.editing && (k::uptime_ms() / 500) % 2 == 0 {
+            let caret_x = URL_TEXT_X + text_w + 2;
+            screen.fill(caret_x, y, 2, url_scale * 10 + 2, TEXT());
+        }
     }
-    screen.round_rect(width - 84, 104, 64, 44, 22, RED());
-    screen.text_centered(width - 52, 116, "GO", 2, TEXT());
-
-    // Navigation row.
-    nav_button(screen, NAV_BACK_X, NAV_Y, NAV_BACK_W, NAV_H, "Back", browser.can_back);
-    nav_button(screen, NAV_NEXT_X, NAV_Y, NAV_NEXT_W, NAV_H, "Next", browser.can_fwd);
-    nav_button(
+    // The reload glyph sits at the pill's right cap; touching it reloads.
+    crate::icons::draw(
         screen,
-        NAV_RELOAD_X,
-        NAV_Y,
-        NAV_RELOAD_W,
-        NAV_H,
-        "Reload",
-        true,
+        Icon::Reload,
+        RELOAD_CX - 13,
+        RELOAD_CY - 13,
+        26,
+        if browser.pending { MUTED() } else { TEXT() },
     );
-    // The title gets whatever the three buttons leave; cut it by width, not by
-    // a fixed character count, so a long page title never runs off the screen.
-    let title = slice_str(&browser.title[..browser.title_len]);
-    let avail = width - NAV_TITLE_X - 8;
-    let mut shown = title.len();
-    while shown > 0 && Screen::text_width(&title[..shown], 1) > avail {
-        shown -= 1;
-        while shown > 0 && !title.is_char_boundary(shown) {
-            shown -= 1;
-        }
-    }
-    if shown > 0 {
-        screen.text(NAV_TITLE_X, 164, &title[..shown], 1, TEXT());
+    if browser.pending {
+        // Indeterminate: a short segment sweeping the pill's lower edge, then
+        // bouncing back, so a slow request never looks like a dead button.
+        let span = URL_W - 80;
+        let seg = 72i64;
+        let t = ((k::uptime_ms() / 9) % (span as u64 * 2)) as i64;
+        let off = if t > span { span * 2 - t } else { t };
+        screen.round_rect(URL_X + 40 + off, URL_Y + URL_H - 4, seg, 3, 2, RED());
     }
 
-    // Page content.
+    // --- page -------------------------------------------------------------
     let rect = browser.content();
-    if browser.web_ok {
-        screen.fill(19, 195, 442, 1, OUTLINE());
-        screen.fill(19, 700, 442, 1, OUTLINE());
-        screen.fill(19, 195, 1, 506, OUTLINE());
-        screen.fill(460, 195, 1, 506, OUTLINE());
+    if browser.web_ok && !browser.start {
+        screen.fill(WEB_X0 - 1, WEB_Y0 - 1, WEB_X1 - WEB_X0 + 2, 1, OUTLINE());
+        screen.fill(WEB_X0 - 1, WEB_Y1, WEB_X1 - WEB_X0 + 2, 1, OUTLINE());
+        screen.fill(WEB_X0 - 1, WEB_Y0 - 1, 1, WEB_Y1 - WEB_Y0 + 2, OUTLINE());
+        screen.fill(WEB_X1, WEB_Y0 - 1, 1, WEB_Y1 - WEB_Y0 + 2, OUTLINE());
         crate::web::engine::engine().draw(screen, rect);
         let max = crate::web::engine::engine().max_scroll() as i64;
         if max > 0 {
@@ -4076,18 +4533,9 @@ fn draw_browser(screen: &Screen, browser: &mut Browser, osk: bool) {
         let st = slice_str(&browser.status[..browser.status_len]);
         let n = st.len().min(44);
         let dots = ["", ".", "..", "..."][((k::uptime_ms() / 350) % 4) as usize];
-        let mut label = [0u8; 16];
-        let mut ln = 0usize;
-        for &b in b"Loading" {
-            label[ln] = b;
-            ln += 1;
-        }
-        for &b in dots.as_bytes() {
-            label[ln] = b;
-            ln += 1;
-        }
-        screen.text_centered(width / 2, 360, slice_str(&label[..ln]), 2, TEXT());
-        screen.text_centered(width / 2, 396, &st[..n], 1, 0x0050_505a);
+        screen.text_centered(width / 2, 360, "Loading", 2, TEXT());
+        screen.text_centered(width / 2, 396, dots, 2, MUTED());
+        screen.text_centered(width / 2, 430, &st[..n], 1, MUTED());
     } else {
         // An empty page is either "you have not typed anything yet" or the
         // report of the last failed navigation; say which.
@@ -4097,11 +4545,11 @@ fn draw_browser(screen: &Screen, browser: &mut Browser, osk: bool) {
             || st.starts_with("Timed out");
         if failed {
             let n = st.len().min(40);
-            screen.text_centered(width / 2, 380, &st[..n], 2, 0x00e0_8a8a);
-            screen.text_centered(width / 2, 412, "Tap the address bar to try again", 1, 0x0050_505a);
+            screen.text_centered(width / 2, 360, &st[..n], 2, 0x00e0_8a8a);
+            screen.text_centered(width / 2, 396, "Tap the address bar to try again", 1, MUTED());
         } else {
-            screen.text(24, 236, "Start", 2, TEXT());
-            screen.text(24, 268, "pick a site, or type an address above", 1, 0x0050_505a);
+            screen.text(24, 176, "Start", 2, TEXT());
+            screen.text(24, 206, "pick a site, or type an address above", 1, MUTED());
             let mut i = 0;
             while i < WEB_START.len() {
                 let row = (i / 2) as i64;
@@ -4112,51 +4560,130 @@ fn draw_browser(screen: &Screen, browser: &mut Browser, osk: bool) {
                 screen.text_centered(x + 100, y + 16, WEB_START[i].0, 2, TEXT());
                 i += 1;
             }
-            screen.text(24, 520, "Content loads over the network.", 1, 0x0050_505a);
+            screen.text(24, 430, "Content loads over the network.", 1, MUTED());
         }
     }
 
-    // Status strip.
-    let status_y = if osk { 452 } else { 706 };
-    if status_y + 18 <= screen.height() {
+    if !osk {
+        // --- status row ---------------------------------------------------
         let status = slice_str(&browser.status[..browser.status_len]);
-        let sn = status.len().min(40);
-        screen.text(20, status_y, &status[..sn], 1, MUTED());
+        let sn = status.len().min(30);
+        screen.text(124, ZOOM_Y + 4, &status[..sn], 1, MUTED());
+
+        let zoom = crate::web::engine::engine().zoom();
+        let mut pct = [0u8; 20];
+        let digits = {
+            let d = unsigned((zoom / 10) as u64, &mut pct);
+            d.len()
+        };
+        pct[digits] = b'%';
+        let pct_text = slice_str(&pct[..digits + 1]);
+        screen.text(
+            width - 24 - Screen::text_width(pct_text, 1),
+            ZOOM_Y + 4,
+            pct_text,
+            1,
+            MUTED(),
+        );
+        screen.round_rect(ZOOM_OUT_X, ZOOM_Y, ZOOM_W, ZOOM_H, 10, SURFACE_HI());
+        // The sign is drawn as strokes: at one-texel scale the `-` and `+`
+        // glyphs are too faint to read on a phone, the strokes are not.
+        let zoom_out_ink = if zoom > crate::web::engine::MIN_ZOOM {
+            TEXT()
+        } else {
+            MUTED()
+        };
+        screen.text_centered(ZOOM_OUT_X + 14, ZOOM_Y + 4, "A", 1, zoom_out_ink);
+        screen.fill(ZOOM_OUT_X + 23, ZOOM_Y + ZOOM_H / 2 - 1, 10, 2, zoom_out_ink);
+        screen.round_rect(ZOOM_IN_X, ZOOM_Y, ZOOM_W, ZOOM_H, 10, SURFACE_HI());
+        let zoom_in_ink = if zoom < crate::web::engine::MAX_ZOOM {
+            TEXT()
+        } else {
+            MUTED()
+        };
+        screen.text_centered(ZOOM_IN_X + 14, ZOOM_Y + 4, "A", 1, zoom_in_ink);
+        screen.fill(ZOOM_IN_X + 23, ZOOM_Y + ZOOM_H / 2 - 1, 10, 2, zoom_in_ink);
+        screen.fill(ZOOM_IN_X + 27, ZOOM_Y + ZOOM_H / 2 - 5, 2, 10, zoom_in_ink);
+
+        // --- bottom toolbar ----------------------------------------------
+        screen.round_rect(BAR_X, BAR_Y, BAR_W, BAR_H, 20, SURFACE());
+        bar_glyph(screen, BAR_BACK, Icon::ArrowLeft, browser.can_back);
+        bar_glyph(screen, BAR_FWD, Icon::ArrowRight, browser.can_fwd);
+        bar_glyph(screen, BAR_HOME, Icon::Home, true);
+        bar_glyph(screen, BAR_TABS, Icon::Tabs, true);
+        bar_glyph(screen, BAR_MENU, Icon::More, true);
+        if browser.tab_count > 1 {
+            // A tab count badge, so the reader knows the sheet has more than
+            // the page they are looking at.
+            let mut buf = [0u8; 20];
+            let count = unsigned(browser.tab_count as u64, &mut buf);
+            let cx = bar_button_x(BAR_TABS as i64);
+            screen.round_rect(cx + 6, BAR_CY - 18, 20, 14, 7, RED());
+            screen.text_centered(cx + 16, BAR_CY - 15, count, 1, TEXT());
+        }
     }
 
-    // A page with no viewport meta tag is laid out 980 CSS px wide and drawn
-    // scaled down, so its text arrives small. Two buttons and the percentage
-    // are the whole zoom UI: a phone has no pinch to spare while the page is
-    // also the only surface that can scroll.
-    let zoom = crate::web::engine::engine().zoom();
-    let zy = if osk { 452 } else { 702 };
-    let mut pct = [0u8; 20];
-    let pct_text = unsigned((zoom / 10) as u64, &mut pct);
-    screen.text(width - 168, zy + 8, pct_text, 1, MUTED());
-    screen.round_rect(width - 124, zy, 48, 30, 15, SURFACE_HI());
-    screen.text_centered(
-        width - 100,
-        zy + 8,
-        "A-",
-        1,
-        if zoom > crate::web::engine::MIN_ZOOM {
-            TEXT()
-        } else {
-            MUTED()
-        },
-    );
-    screen.round_rect(width - 68, zy, 48, 30, 15, SURFACE_HI());
-    screen.text_centered(
-        width - 44,
-        zy + 8,
-        "A+",
-        1,
-        if zoom < crate::web::engine::MAX_ZOOM {
-            TEXT()
-        } else {
-            MUTED()
-        },
-    );
+    // --- tab switcher -----------------------------------------------------
+    if browser.show_tabs {
+        // A solid band across the chrome, so the sheet's heading never sits on
+        // top of the dimmed address bar, then a scrim over the page under it.
+        screen.fill(0, 93, width, TAB_CARD_Y0 - 93 - 10, BLACK());
+        screen.fill_blend(0, TAB_CARD_Y0 - 10, width, height - (TAB_CARD_Y0 - 10), BLACK(), 200);
+        screen.text(24, 110, "Tabs", 2, TEXT());
+        let mut buf = [0u8; 20];
+        let count = unsigned(browser.tab_count as u64, &mut buf);
+        screen.text(width - 28 - Screen::text_width(count, 1), 116, count, 1, MUTED());
+
+        let mut i = 0usize;
+        while i <= browser.tab_count && i < TAB_GRID {
+            let col = (i % 2) as i64;
+            let row = (i / 2) as i64;
+            let x = if col == 0 { TAB_CARD_X0 } else { TAB_CARD_X1 };
+            let y = TAB_CARD_Y0 + row * TAB_CARD_PITCH;
+            let is_new = i >= browser.tab_count;
+            if is_new {
+                screen.round_rect(x, y, TAB_CARD_W, TAB_CARD_H, 14, SURFACE());
+                let cx = x + TAB_CARD_W / 2;
+                let cy = y + TAB_CARD_H / 2 - 8;
+                screen.fill(cx - 12, cy - 1, 24, 3, MUTED());
+                screen.fill(cx - 1, cy - 12, 3, 24, MUTED());
+                screen.text_centered(cx, y + TAB_CARD_H - 40, "New tab", 1, MUTED());
+            } else {
+                let active = i == browser.tab_at;
+                if active {
+                    screen.round_rect(x, y, TAB_CARD_W, TAB_CARD_H, 14, RED_DIM());
+                    screen.round_rect(x + 2, y + 2, TAB_CARD_W - 4, TAB_CARD_H - 4, 12, SURFACE_HI());
+                } else {
+                    screen.round_rect(x, y, TAB_CARD_W, TAB_CARD_H, 14, SURFACE());
+                }
+                let tab = browser.tabs[i];
+                let title = tab.title_str();
+                let title = if title.is_empty() { "Untitled" } else { title };
+                screen.text(x + 16, y + 16, fit_text(title, 2, TAB_CARD_W - 56), 2, TEXT());
+                screen.text(x + 16, y + 46, fit_text(tab.url_str(), 1, TAB_CARD_W - 32), 1, MUTED());
+                // The close box: a small X in the card's top-right corner.
+                crate::icons::draw(screen, Icon::Close, x + TAB_CARD_W - 34, y + 8, 22, MUTED());
+            }
+            i += 1;
+        }
+        screen.text_centered(width / 2, TAB_CARD_Y0 + 3 * TAB_CARD_PITCH + 10, "Tap outside to close", 1, MUTED());
+    }
+
+    // --- overflow menu ----------------------------------------------------
+    if browser.show_menu {
+        let h = MENU_ROWS as i64 * MENU_ROW_H + 12;
+        screen.round_rect(MENU_X, MENU_Y, MENU_W, h, 16, SURFACE_MAX());
+        let labels = ["Home", "Reload", "New tab"];
+        let mut i = 0usize;
+        while i < MENU_ROWS {
+            let y = MENU_Y + 6 + i as i64 * MENU_ROW_H;
+            screen.text(MENU_X + 20, y + 14, labels[i], 2, TEXT());
+            if i + 1 < MENU_ROWS {
+                screen.fill(MENU_X + 16, y + MENU_ROW_H - 1, MENU_W - 32, 1, OUTLINE());
+            }
+            i += 1;
+        }
+    }
 }
 
 fn apk_tap(apps: &mut Apps, point: (i64, i64)) {
@@ -6739,6 +7266,33 @@ pub fn test_seed(apps: &mut Apps, app: AppKind) {
             let browser = &mut apps.browser;
             browser.line_count = 90;
             browser.editing = false;
+            // A loaded page with history, and a second tab, so the gallery shows
+            // the new chrome over content instead of the start page. The host
+            // harness puts a real document into the engine first
+            // (`kimi_test_render_page`), and `sync_engine` then reports the page
+            // as loaded; the seeded second tab keeps a fixed title either way.
+            browser.set_url("news.example.org/2026/12");
+            browser.start = false;
+            browser.hist_at = 1;
+            browser.hist_count = 2;
+            browser.tab_count = 2;
+            browser.tab_at = 0;
+            browser.tab_store();
+            tab_seed(&mut browser.tabs[1], "docs.example.org/guide", "Guide - Docs");
+            // Two extra states for the harness: the tab sheet and the overflow
+            // menu, chosen by a marker file so one gallery run can capture all
+            // three from the same render entry point.
+            #[cfg(not(target_os = "none"))]
+            {
+                let mut marker = [0u8; 16];
+                let n = read_disk_file("/disk/tmp/browser_variant", &mut marker);
+                let mode = &marker[..n];
+                if mode.starts_with(b"tabs") {
+                    browser.show_tabs = true;
+                } else if mode.starts_with(b"menu") {
+                    browser.show_menu = true;
+                }
+            }
         }
         _ => {}
     }

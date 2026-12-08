@@ -45,11 +45,16 @@ pub enum Icon {
     Moon,
     Dnd,
     Lock,
+    Globe,
+    ArrowLeft,
+    ArrowRight,
+    Reload,
+    Tabs,
 }
 
 impl Icon {
     /// Every icon, in the order the contact sheet draws them.
-    pub const ALL: [Icon; 27] = [
+    pub const ALL: [Icon; 32] = [
         Icon::Browser,
         Icon::Market,
         Icon::Photos,
@@ -77,6 +82,11 @@ impl Icon {
         Icon::Moon,
         Icon::Dnd,
         Icon::Lock,
+        Icon::Globe,
+        Icon::ArrowLeft,
+        Icon::ArrowRight,
+        Icon::Reload,
+        Icon::Tabs,
     ];
 
     /// Short name, for legends and accessibility strings.
@@ -109,6 +119,11 @@ impl Icon {
             Icon::Moon => "Moon",
             Icon::Dnd => "Dnd",
             Icon::Lock => "Lock",
+            Icon::Globe => "Globe",
+            Icon::ArrowLeft => "ArrowLeft",
+            Icon::ArrowRight => "ArrowRight",
+            Icon::Reload => "Reload",
+            Icon::Tabs => "Tabs",
         }
     }
 }
@@ -322,6 +337,11 @@ pub fn draw(screen: &Screen, kind: Icon, x: i64, y: i64, size: i64, color: u32) 
         Icon::Moon => moon(&p),
         Icon::Dnd => dnd(&p),
         Icon::Lock => lock(&p),
+        Icon::Globe => globe(&p),
+        Icon::ArrowLeft => arrow_left(&p),
+        Icon::ArrowRight => arrow_right(&p),
+        Icon::Reload => reload(&p),
+        Icon::Tabs => tabs(&p),
     }
 }
 
@@ -596,6 +616,51 @@ fn lock(p: &Pen) {
 fn dnd(p: &Pen) {
     p.ring(120, 120, 84);
     p.line(56, 120, 184, 120);
+}
+
+/// Globe, the browser's identity mark and the address bar's leading icon.
+///
+/// Same geometry as [`browser`], but the set needs a second name for it: the app
+/// tile is the browser, this one means "this text is a web address". At 15-17 px
+/// the meridian ellipse and the equator merge into a blob, so the small variant
+/// is a ring crossed once each way.
+fn globe(p: &Pen) {
+    if p.size <= 18 {
+        p.ring(120, 120, 92);
+        p.line(28, 120, 212, 120);
+        p.seg(120, 28, 120, 212);
+        return;
+    }
+    p.ring(120, 120, 94);
+    p.line(26, 120, 214, 120);
+    p.arc(120, 120, 52, 94, 0, 360);
+}
+
+/// Left arrow with a shaft: the browser toolbar's back button. The bare chevron
+/// (`Back`) sits in list rows; a toolbar wants the arrow, because a chevron next
+/// to a forward chevron and a home reads as a carousel.
+fn arrow_left(p: &Pen) {
+    p.line(210, 120, 62, 120);
+    p.poly(&[(106, 62), (48, 120), (106, 178)]);
+}
+
+/// Right arrow: mirror of [`arrow_left`].
+fn arrow_right(p: &Pen) {
+    p.line(30, 120, 178, 120);
+    p.poly(&[(134, 62), (192, 120), (134, 178)]);
+}
+
+/// Reload: an open circle with an arrowhead in the gap.
+/// The gap is at the top right so the head sits where the eye starts reading.
+fn reload(p: &Pen) {
+    p.arc(120, 126, 82, 82, 20, 320);
+    p.poly(&[(200, 96), (164, 72), (206, 62), (200, 96)]);
+}
+
+/// Tabs: two stacked frames, the front one offset down and right.
+fn tabs(p: &Pen) {
+    p.boxed(44, 52, 176, 180, 0);
+    p.boxed(76, 88, 208, 216, 0);
 }
 
 // --- host contact sheet --------------------------------------------------

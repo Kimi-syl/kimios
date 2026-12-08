@@ -1,10 +1,13 @@
 //! A real slippy map ??no browser, no webview.
 //!
-//! The screen is a Web-Mercator raster map built from standard OpenStreetMap
-//! tiles (`https://tile.openstreetmap.org/{z}/{x}/{y}.png`, 256x256, no key).
-//! Tiles are fetched through the libkimi async fetch slots one at a time, so
-//! the UI thread never blocks on the network, and the PNGs are decoded with
-//! the browser's image decoder.
+//! The screen is a Web-Mercator map whose basemap is satellite imagery
+//! from Esri World Imagery (`.../World_Imagery/MapServer/tile/{z}/{y}/{x}`,
+//! 256x256, no key). If an imagery tile fails (HTTP error or a non-PNG body)
+//! that one tile falls back to the OpenStreetMap raster
+//! (`https://tile.openstreetmap.org/{z}/{x}/{y}.png`), so Maps still shows a
+//! usable map when imagery is blocked. Tiles are fetched through the libkimi
+//! async fetch slots one at a time, so the UI thread never blocks on the
+//! network, and the PNGs are decoded with the browser's image decoder.
 //!
 //! ## Memory
 //!
@@ -31,12 +34,10 @@
 //! This module is self-contained: [`MapApp`] owns all of the state and the
 //! host wiring only has to call `poll`/`draw`/`tap`/`drag`/`busy`.
 //!
-//! Tile policy (OSM's Tile Usage Policy): a descriptive User-Agent is
-//! required. The current `libkimi` fetch syscall has no request-header field
-//! for it (only cookies and a response capture), so the UA has to be set by
-//! the host fetch layer; everything this module can control ??no bulk
-//! scraping, at most a handful of requests in flight, a small cache and a
-//! per-tile retry backoff ??is implemented here.
+//! Tile policy: both servers want sane behaviour, so requests stay few and
+//! cached, imagery has a per-tile retry backoff, and a failing server is
+//! demoted to the raster instead of being hammered. Esri's terms also require
+//! the visible attribution this module paints in the bottom-right corner.
 
 #![allow(static_mut_refs)]
 
@@ -54,7 +55,15 @@ pub const MIN_ZOOM: u8 = 3;
 pub const MAX_ZOOM: u8 = 19;
 
 /// Encoded-tile cache slots.
-const CACHE: usize = 24;
+// Encoded tiles kept. Must hold *two* zoom levels' worth of view: the first
+// draw of a zoom change still has the previous zoom's tiles in the cache, and
+// a 480x853 viewport needs up to ~12 tiles per level, so a cache of 24 meant
+// the oldest tiles of the new level were evicted again as soon as they were
+// stored. `busy()` then saw them as missing and re-requested them, which is
+// exactly the "three corner tiles hammered for ever" storm seen on the device
+// (27 distinct tiles had been fetched, 24 fit, 3 could never stay). 48 covers
+// the live set plus a full previous zoom level.
+const CACHE: usize = 48;
 /// Refuse anything bigger than this (a 256x256 PNG is 5-25 KiB in practice).
 const TILE_BYTES: usize = 48 * 1024;
 /// Decoded tiles kept for painting.
@@ -107,9 +116,18 @@ struct TileEnt {
     fails: u8,
     /// Frames until a failed tile may be tried again.
     retry: u16,
+    /// `Src as u8`: 0 = Esri imagery, 1 = OSM fallback. A tile starts on Esri
+    /// and switches to OSM after one failed imagery request.
+    src: u8,
 }
 
-const EMPTY_ENT: TileEnt = TileEnt { key: 0, len: 0, fails: 0, retry: 0 };
+const EMPTY_ENT: TileEnt = TileEnt {
+    key: 0,
+    len: 0,
+    fails: 0,
+    retry: 0,
+    src: 0,
+};
 
 static mut ENC: [[u8; TILE_BYTES]; CACHE] = [[0; TILE_BYTES]; CACHE];
 static mut META: [TileEnt; CACHE] = [EMPTY_ENT; CACHE];
@@ -122,9 +140,17 @@ struct Dl {
     /// Epoch seconds when the transfer started (0 = clock unavailable).
     started: u64,
     active: bool,
+    src: u8,
 }
 
-const IDLE_DL: Dl = Dl { key: 0, slot: 0, waited: 0, started: 0, active: false };
+const IDLE_DL: Dl = Dl {
+    key: 0,
+    slot: 0,
+    waited: 0,
+    started: 0,
+    active: false,
+    src: 0,
+};
 
 static mut DL: [Dl; SLOTS] = [IDLE_DL; SLOTS];
 
@@ -421,16 +447,44 @@ fn write_str(buf: &mut [u8], at: &mut usize, s: &[u8]) {
     }
 }
 
-/// Build `https://tile.openstreetmap.org/{z}/{x}/{y}.png`.
-fn tile_url(z: u8, x: i64, y: i64, buf: &mut [u8; 96]) -> &str {
+/// Which tile server a request goes to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Src {
+    /// Satellite imagery (Esri World Imagery). Index order is
+    /// `{z}/{y}/{x}`, unlike the OSM scheme.
+    Esri,
+    /// The OSM raster map, used as a fallback when the imagery request fails
+    /// (an HTTP error or a non-PNG body) so the app still shows a usable map.
+    Osm,
+}
+
+/// Build a tile URL for `src`. Esri World Imagery is the default basemap: it
+/// has worldwide satellite imagery with no key and path-style tiles.
+fn tile_url(src: Src, z: u8, x: i64, y: i64, buf: &mut [u8; 128]) -> &str {
     let mut at = 0;
-    write_str(buf, &mut at, b"https://tile.openstreetmap.org/");
-    write_u64(buf, &mut at, z as u64);
-    write_str(buf, &mut at, b"/");
-    write_u64(buf, &mut at, x as u64);
-    write_str(buf, &mut at, b"/");
-    write_u64(buf, &mut at, y as u64);
-    write_str(buf, &mut at, b".png");
+    match src {
+        Src::Esri => {
+            write_str(
+                buf,
+                &mut at,
+                b"https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/",
+            );
+            write_u64(buf, &mut at, z as u64);
+            write_str(buf, &mut at, b"/");
+            write_u64(buf, &mut at, y as u64);
+            write_str(buf, &mut at, b"/");
+            write_u64(buf, &mut at, x as u64);
+        }
+        Src::Osm => {
+            write_str(buf, &mut at, b"https://tile.openstreetmap.org/");
+            write_u64(buf, &mut at, z as u64);
+            write_str(buf, &mut at, b"/");
+            write_u64(buf, &mut at, x as u64);
+            write_str(buf, &mut at, b"/");
+            write_u64(buf, &mut at, y as u64);
+            write_str(buf, &mut at, b".png");
+        }
+    }
     core::str::from_utf8(&buf[..at]).unwrap_or("")
 }
 
@@ -446,6 +500,56 @@ fn cache_slot(key: u64) -> Option<usize> {
             }
         }
         None
+    }
+}
+
+/// Has this tile been given up on? True once it burned its retry budget
+/// without ever producing a cache entry, so the painter can show a hatch
+/// instead of a loading placeholder (a permanently missing tile must not look
+/// like a slow one).
+fn tile_given_up(key: u64) -> bool {
+    unsafe {
+        for i in 0..CACHE {
+            if META[i].key == key {
+                return META[i].len == 0 && META[i].fails >= MAX_FAILS;
+            }
+        }
+        false
+    }
+}
+
+/// Which server a tile prefers right now. Tiles default to the imagery
+/// basemap and switch to the OSM raster after one failed imagery request.
+fn tile_src(key: u64) -> Src {
+    unsafe {
+        for i in 0..CACHE {
+            if META[i].key == key {
+                return if META[i].src == 1 { Src::Osm } else { Src::Esri };
+            }
+        }
+    }
+    Src::Esri
+}
+
+/// Record that `key` must be fetched from `src` next time.
+fn set_tile_src(key: u64, src: Src) {
+    unsafe {
+        for i in 0..CACHE {
+            if META[i].key == key {
+                META[i].src = src as u8;
+                META[i].fails = 0;
+                META[i].retry = RETRY_BASE;
+                return;
+            }
+        }
+        let idx = cache_victim();
+        META[idx] = TileEnt {
+            key,
+            len: 0,
+            fails: 0,
+            retry: RETRY_BASE,
+            src: src as u8,
+        };
     }
 }
 
@@ -548,8 +652,33 @@ fn decode_into_ring(key: u64, enc: &[u8]) -> Option<usize> {
 // The app
 // ---------------------------------------------------------------------------
 
+/// Frames a double-tap / button zoom animates over. The shell repaints while
+/// `busy()` is true, so these are frames, not milliseconds: a wall clock is not
+/// available in the headless harness and a frame counter keeps the animation
+/// deterministic on device too.
+const ZOOM_ANIM_FRAMES: u8 = 8;
+/// Percent of pinch scale per integer zoom step. A pinch that accumulates 25 %
+/// of scale goes up one level, and the remainder keeps the layer scaled under
+/// the fingers so the zoom reads as continuous.
+const PINCH_STEP_PCT: i32 = 25;
+/// Frames without a pinch event after which the pinch scale relaxes to 1.0.
+const PINCH_IDLE_FRAMES: u32 = 20;
+/// Frames the recentre chip glides the view back to the fix over.
+const GLIDE_FRAMES: u8 = 10;
+
+/// A recentre animation: the view eases from the current centre to the
+/// fix/pin instead of jumping.
+#[derive(Clone, Copy)]
+struct Glide {
+    from: (i64, i64),
+    to: (i64, i64),
+    /// Frames elapsed.
+    t: u8,
+}
+
 /// Self-contained slippy map. Host wiring: `new`, then per frame `poll` and
-/// `draw`, plus `tap`/`drag` and `busy` to keep repainting while tiles load.
+/// `draw`, plus `tap`/`drag`/`pinch` and `busy` to keep repainting while tiles
+/// load.
 #[allow(dead_code)]
 pub struct MapApp {
     /// Latitude in 1e-7 degrees (fixed point keeps the struct `Copy`-cheap).
@@ -583,6 +712,18 @@ pub struct MapApp {
     btn_recentre: (i64, i64, i64, i64),
     /// Frame counter (advanced by `poll`).
     frame: u32,
+    /// Render scale for pinch and zoom animation (1.0 = steady), applied around
+    /// `scale_anchor`, so zoom happens under the fingers rather than snapping.
+    scale_from: f64,
+    scale_t: u8,
+    scale_len: u8,
+    scale_anchor: (i64, i64),
+    /// Pinch accumulation in percent inside one integer zoom step, and the
+    /// frame on which the gesture last moved (0 = no pinch yet).
+    pinch_acc: i32,
+    pinch_last: u32,
+    /// Recentre glide from the current centre to the fix/pin.
+    glide: Option<Glide>,
     /// Last tap, for double-tap detection: wall clock (ms) because the shell
     /// repaints on demand, so frame counts are not a reliable time base.
     tap_ms: u64,
@@ -617,6 +758,13 @@ impl MapApp {
             btn_zoom_out: (0, 0, 0, 0),
             btn_recentre: (0, 0, 0, 0),
             frame: 0,
+            scale_from: 1.0,
+            scale_t: 0,
+            scale_len: 0,
+            scale_anchor: (0, 0),
+            pinch_acc: 0,
+            pinch_last: 0,
+            glide: None,
             tap_ms: 0,
             tap_pos: (0, 0),
             had_activity: false,
@@ -660,12 +808,163 @@ impl MapApp {
         self.vy = 0.0;
     }
 
+    /// Change zoom while keeping the geography under `anchor` fixed on screen.
+    /// This is what makes a double tap zoom *at the tapped point* (a pinch
+    /// around the fingers) instead of at the view centre, and it starts the
+    /// scale animation so the layer grows/shrinks into place.
+    fn zoom_at(&mut self, z: u8, anchor: (i64, i64)) {
+        let z = z.clamp(MIN_ZOOM, MAX_ZOOM);
+        let old = self.zoom;
+        if z == old {
+            return;
+        }
+        let (ax, ay, aw, ah) = self.area;
+        if aw > 0 && ah > 0 {
+            // Geographic point under the anchor, before the zoom changes.
+            let wx = self.cx - aw as f64 * 0.5 + (anchor.0 - ax) as f64;
+            let wy = self.cy - ah as f64 * 0.5 + (anchor.1 - ay) as f64;
+            let lat = world_to_lat(wy, old);
+            let lon = world_to_lon(wx, old);
+            self.zoom = z;
+            self.set_center_latlon((lat * E7) as i64, (norm_lon(lon) * E7) as i64);
+            // Put the anchor back where it was under the new scale.
+            let wz = world_size(z);
+            let nwx = lon_to_world(norm_lon(lon), z);
+            let nwy = lat_to_world(lat, z).clamp(0.0, wz);
+            self.cx = wrap_x(nwx + aw as f64 * 0.5 - (anchor.0 - ax) as f64, wz);
+            self.cy = (nwy + ah as f64 * 0.5 - (anchor.1 - ay) as f64).clamp(0.0, wz);
+            self.sync_latlon();
+        } else {
+            let (lat, lon) = self.center_deg();
+            self.zoom = z;
+            self.set_center_deg(lat, lon);
+        }
+        // 2^(old-z): zooming in starts small and grows to 1.0, zooming out
+        // starts large and shrinks, both around the anchor.
+        let delta = old as i64 - z as i64;
+        self.scale_from = f_ldexp(1.0, delta);
+        self.scale_t = 1;
+        self.scale_len = ZOOM_ANIM_FRAMES;
+        self.scale_anchor = anchor;
+        self.pinch_acc = 0;
+        self.pinch_last = 0;
+        self.vx = 0.0;
+        self.vy = 0.0;
+    }
+
+    /// Two-finger pinch step from the host shell. `delta_pct` is the scale
+    /// change since the previous event in percent, `(cx, cy)` the midpoint of
+    /// the fingers on screen. Each accumulated ±25 % changes one integer zoom
+    /// level; the remainder keeps the current tile layer scaled around the
+    /// fingers, so a pinch animates under the gesture instead of snapping.
+    pub fn pinch(&mut self, delta_pct: i64, cx: i64, cy: i64) {
+        let (ax, ay, aw, ah) = self.area;
+        if aw <= 0 || ah <= 0 {
+            return;
+        }
+        // Clamp the midpoint into the map so a finger drifting over the chrome
+        // cannot scale from outside the view.
+        let px = cx.clamp(ax, ax + aw - 1);
+        let py = cy.clamp(ay, ay + ah - 1);
+        self.scale_anchor = (px, py);
+        self.scale_t = 0;
+        self.scale_len = 0;
+        self.pinch_last = self.frame.max(1);
+        let d = delta_pct.clamp(-200, 200) as i32;
+        self.pinch_acc = (self.pinch_acc + d).clamp(-200, 200);
+        while self.pinch_acc >= PINCH_STEP_PCT {
+            let rem = self.pinch_acc - PINCH_STEP_PCT;
+            self.zoom_at(self.zoom + 1, (px, py));
+            // zoom_at resets the pinch bookkeeping; the gesture continues and
+            // the residual delta keeps the layer scaled under the fingers.
+            self.pinch_acc = rem;
+            self.pinch_last = self.frame.max(1);
+            self.scale_t = 0;
+            self.scale_len = 0;
+            self.scale_anchor = (px, py);
+        }
+        while self.pinch_acc <= -PINCH_STEP_PCT {
+            let rem = self.pinch_acc + PINCH_STEP_PCT;
+            self.zoom_at(self.zoom - 1, (px, py));
+            self.pinch_acc = rem;
+            self.pinch_last = self.frame.max(1);
+            self.scale_t = 0;
+            self.scale_len = 0;
+            self.scale_anchor = (px, py);
+        }
+    }
+
+    /// True while the pinch layer is still scaled away from 1.0.
+    fn pinch_active(&self) -> bool {
+        let since = if self.frame >= self.pinch_last {
+            self.frame - self.pinch_last
+        } else {
+            0
+        };
+        self.pinch_last != 0 && since < PINCH_IDLE_FRAMES && self.pinch_acc != 0
+    }
+
+    /// Render scale and the point it is applied around. 1.0 = no scaling.
+    fn render_scale(&self) -> (f64, (i64, i64)) {
+        if self.scale_t > 0 && self.scale_len > 0 {
+            let t = (self.scale_t as f64 / self.scale_len as f64).min(1.0);
+            // smoothstep: slow start, slow end, no visible snap at either edge.
+            let k = t * t * (3.0 - 2.0 * t);
+            return (self.scale_from + (1.0 - self.scale_from) * k, self.scale_anchor);
+        }
+        if self.pinch_active() {
+            let s = 1.0 + self.pinch_acc as f64 / 100.0;
+            return (s.clamp(0.5, 2.0), self.scale_anchor);
+        }
+        (1.0, self.scale_anchor)
+    }
+
+    /// True while an animation wants frames: zoom scale, pinch settle, or the
+    /// recentre glide. `busy` folds this in so the shell keeps repainting.
+    fn animating(&self) -> bool {
+        self.scale_t > 0 || self.glide.is_some() || self.pinch_active()
+    }
+
+    /// Ease the view back to the fix (or the pin) over `GLIDE_FRAMES` frames.
+    /// Called by the recentre chip; `recentre` stays instant for callers that
+    /// want it (tests, and the OS re-centring on a fresh fix).
+    fn glide_home(&mut self) {
+        if let Some((lat, lon)) = self.home.or(self.pin) {
+            self.glide = Some(Glide {
+                from: (self.lat7, self.lon7),
+                to: (lat, lon),
+                t: 0,
+            });
+            self.vx = 0.0;
+            self.vy = 0.0;
+        }
+    }
+
+    fn step_glide(&mut self) {
+        let Some(g) = self.glide else { return };
+        let t = (g.t as f64 / GLIDE_FRAMES as f64).min(1.0);
+        // smoothstep so the chip's recentre starts and stops softly.
+        let k = t * t * (3.0 - 2.0 * t);
+        let lat = g.from.0 as f64 + (g.to.0 as f64 - g.from.0 as f64) * k;
+        let lon = g.from.1 as f64 + (g.to.1 as f64 - g.from.1 as f64) * k;
+        self.set_center_latlon(lat as i64, lon as i64);
+        if g.t + 1 >= GLIDE_FRAMES {
+            self.set_center_latlon(g.to.0, g.to.1);
+            self.glide = None;
+        } else {
+            self.glide = Some(Glide { t: g.t + 1, ..g });
+        }
+    }
+
     /// True while the map still has work to do: a tile request in flight, or a
     /// visible tile that is neither cached nor given up on. The host keeps
     /// repainting while this is true, which is what fills the view in with no
     /// input. Tiles that keep failing stop counting after `MAX_FAILS`, so a
     /// blocked CDN cannot pin the redraw loop at full rate.
     pub fn busy(&self) -> bool {
+        if self.animating() {
+            return true;
+        }
         unsafe {
             if DL.iter().any(|d| d.active) {
                 return true;
@@ -719,6 +1018,10 @@ impl MapApp {
         let lon = (lon7 as f64) / E7;
         self.lat7 = lat7;
         self.lon7 = norm_lon7(lon7);
+        // Keep the legacy 1e-4-degree mirror in step, or `poll`'s adoption of a
+        // host-written centre would undo every pan/glide on the next frame.
+        self.lat = self.lat7 / 1000;
+        self.lon = self.lon7 / 1000;
         self.cx = lon_to_world(lon, z);
         self.cy = lat_to_world(lat, z).clamp(0.0, world_size(z));
     }
@@ -826,6 +1129,13 @@ impl MapApp {
             self.set_center_latlon(self.lat7, self.lon7);
         }
         self.frame = self.frame.wrapping_add(1);
+        self.step_glide();
+        if self.scale_t > 0 {
+            self.scale_t = self.scale_t.saturating_add(1);
+            if self.scale_t > self.scale_len {
+                self.scale_t = 0;
+            }
+        }
         unsafe {
             for i in 0..CACHE {
                 if META[i].retry > 0 {
@@ -867,20 +1177,21 @@ impl MapApp {
                     continue;
                 }
                 let key = DL[s].key;
+                let src = if DL[s].src == 1 { Src::Osm } else { Src::Esri };
                 DL[s].active = false;
                 if done {
-                    if !self.store_download(key, s) {
-                        self.mark_failed(key);
+                    if !self.store_download(key, s, src) {
+                        self.note_failure(key, src);
                     }
                 } else {
-                    self.mark_failed(key);
+                    self.note_failure(key, src);
                 }
             }
         }
     }
 
     /// Read the finished download into the encoded cache.
-    fn store_download(&mut self, key: u64, slot: usize) -> bool {
+    fn store_download(&mut self, key: u64, slot: usize, src: Src) -> bool {
         unsafe {
             let path = TMP[DL[slot].slot];
             let h = match k::open(path) {
@@ -899,10 +1210,13 @@ impl MapApp {
             }
             k::close(h);
             let _ = k::unlink(path);
-            // A real tile starts with the PNG signature; anything else (an
-            // HTML error page, a truncated file) is a failure for this tile.
+            // A real tile is a PNG (OSM) or a baseline JPEG (Esri World
+            // Imagery serves JPEG); anything else (an HTML error page, a
+            // truncated file) is a failure for this tile.
             let head = core::slice::from_raw_parts(buf, n);
-            if n < 64 || !head.starts_with(b"\x89PNG\r\n\x1a\n") {
+            let png = head.starts_with(b"\x89PNG\r\n\x1a\n");
+            let jpeg = n >= 3 && head[0] == 0xFF && head[1] == 0xD8 && head[2] == 0xFF;
+            if n < 64 || !(png || jpeg) {
                 return false;
             }
             let idx = cache_victim();
@@ -914,6 +1228,7 @@ impl MapApp {
                     META[idx].len = n as u32;
                     META[idx].fails = 0;
                     META[idx].retry = 0;
+                    META[idx].src = src as u8;
                     return true;
                 }
             }
@@ -923,7 +1238,18 @@ impl MapApp {
             META[idx].len = n as u32;
             META[idx].fails = 0;
             META[idx].retry = 0;
+            META[idx].src = src as u8;
             true
+        }
+    }
+
+    /// One failed attempt. An imagery (Esri) failure demotes the tile to the OSM
+/// raster and does not consume its retry budget; OSM failures count towards
+/// `MAX_FAILS` so a broken tile eventually stops being requested.
+    fn note_failure(&mut self, key: u64, src: Src) {
+        match src {
+            Src::Esri => set_tile_src(key, Src::Osm),
+            Src::Osm => self.mark_failed(key),
         }
     }
 
@@ -945,6 +1271,7 @@ impl MapApp {
                 len: 0,
                 fails: 1,
                 retry: RETRY_BASE,
+                src: 1,
             };
         }
     }
@@ -1022,8 +1349,9 @@ impl MapApp {
                 let z = key_z(key);
                 let tx = key_x(key);
                 let ty = key_y(key);
-                let mut url_buf = [0u8; 96];
-                let url = tile_url(z, tx, ty, &mut url_buf);
+                let src = tile_src(key);
+                let mut url_buf = [0u8; 128];
+                let url = tile_url(src, z, tx, ty, &mut url_buf);
                 if k::fetch_async_slot(url, TMP[s], "", "", SLOT_ORDER[s] as u64) {
                     DL[s] = Dl {
                         key,
@@ -1031,10 +1359,11 @@ impl MapApp {
                         waited: 0,
                         started: k::local_time().map(|f| f[0]).unwrap_or(0),
                         active: true,
+                        src: src as u8,
                     };
                     started += 1;
                 } else {
-                    self.mark_failed(key);
+                    self.note_failure(key, src);
                 }
             }
         }
@@ -1058,6 +1387,22 @@ impl MapApp {
         let Some(v) = self.visible() else { return };
         let tiles = 1i64 << self.zoom;
         let mut decodes = 0usize;
+        // Pinch / zoom animation: scale the whole tile layer around the gesture
+        // point so the map zooms under the fingers instead of snapping.
+        let (scale, anchor) = self.render_scale();
+        let scaled = (scale - 1.0).abs() > 0.001;
+        let off = |v: i64, c: i64| -> i64 {
+            if scaled {
+                c + f_round((v - c) as f64 * scale) as i64
+            } else {
+                v
+            }
+        };
+        let ts = if scaled {
+            f_round(TILE as f64 * scale).max(1.0) as i64
+        } else {
+            TILE
+        };
         let mut ty = v.ty0;
         while ty <= v.ty1 {
             let mut tx = v.tx0;
@@ -1065,15 +1410,17 @@ impl MapApp {
                 if tx > v.tx1 {
                     break;
                 }
-                let sx = ax + f_round((tx as f64) * (TILE as f64) - v.left) as i64;
-                let sy = ay + f_round((ty as f64) * (TILE as f64) - v.top) as i64;
+                let sx0 = ax + f_round((tx as f64) * (TILE as f64) - v.left) as i64;
+                let sy0 = ay + f_round((ty as f64) * (TILE as f64) - v.top) as i64;
+                let sx = off(sx0, anchor.0);
+                let sy = off(sy0, anchor.1);
                 let key = tile_key(self.zoom, tx.rem_euclid(tiles), ty);
                 let mut painted = false;
                 if let Some(r) = decoded_slot(key) {
                     unsafe {
                         let base = core::ptr::addr_of!(DEC[r]) as *const u32;
                         let pix = core::slice::from_raw_parts(base, TILE_PX);
-                        screen.image_scaled(sx, sy, TILE, TILE, pix, TILE, TILE, clip);
+                        screen.image_scaled(sx, sy, ts, ts, pix, TILE, TILE, clip);
                     }
                     painted = true;
                 } else if decodes < DECODE_PER_FRAME {
@@ -1086,7 +1433,7 @@ impl MapApp {
                                 let r = decoded_slot(key).unwrap_or(0);
                                 let base = core::ptr::addr_of!(DEC[r]) as *const u32;
                                 let pix = core::slice::from_raw_parts(base, TILE_PX);
-                                screen.image_scaled(sx, sy, TILE, TILE, pix, TILE, TILE, clip);
+                                screen.image_scaled(sx, sy, ts, ts, pix, TILE, TILE, clip);
                                 painted = true;
                             } else {
                                 self.mark_failed(key);
@@ -1096,14 +1443,31 @@ impl MapApp {
                 }
                 if !painted {
                     // Flat placeholder, faintly checkered so it reads as
-                    // "loading" rather than "the sea".
-                    let shade = if (tx + ty) & 1 == 0 { 0x00e6_e1d6 } else { 0x00e9_e4da };
+                    // "loading" rather than "the sea". A tile that burned its
+                    // retry budget gets a stippled hatch instead, so a tile
+                    // that will never arrive is visibly different from one
+                    // that is merely slow.
                     let x0 = sx.max(clip[0]);
                     let y0 = sy.max(clip[1]);
-                    let x1 = (sx + TILE).min(clip[2]);
-                    let y1 = (sy + TILE).min(clip[3]);
+                    let x1 = (sx + ts).min(clip[2]);
+                    let y1 = (sy + ts).min(clip[3]);
                     if x0 < x1 && y0 < y1 {
-                        screen.fill(x0, y0, x1 - x0, y1 - y0, shade);
+                        if tile_given_up(key) {
+                            screen.fill(x0, y0, x1 - x0, y1 - y0, 0x00e3_ddd1);
+                            let mut yy = y0;
+                            while yy < y1 {
+                                let mut xx = x0 + (((yy - y0) / 7) % 3) * 2;
+                                while xx < x1 {
+                                    let w = (x1 - xx).min(3);
+                                    screen.fill(xx, yy, w, 1, 0x00c4_bea2);
+                                    xx += 7;
+                                }
+                                yy += 5;
+                            }
+                        } else {
+                            let shade = if (tx + ty) & 1 == 0 { 0x00e6_e1d6 } else { 0x00e9_e4da };
+                            screen.fill(x0, y0, x1 - x0, y1 - y0, shade);
+                        }
                     }
                 }
                 tx += 1;
@@ -1162,12 +1526,68 @@ impl MapApp {
         self.draw_button(screen, self.btn_zoom_in, b"+");
         self.draw_button(screen, self.btn_zoom_out, b"-");
         self.draw_button(screen, self.btn_recentre, b"o");
-        // Attribution (legally required when using OSM tiles).
-        let attr = "\u{a9} OpenStreetMap";
+        // Layer chip: Esri World Imagery is the basemap (OSM raster is only a
+        // per-tile fallback), so name the layer here.
+        let layer = "Satellite";
+        let lw = Screen::text_width(layer, 1) + 16;
+        Self::panel(screen, ax + 10, ay + 10, lw, 18, 9);
+        screen.text(ax + 18, ay + 14, layer, 1, theme::TEXT());
+        // Scale bar, bottom-left: a bar sized to a round metric distance with
+        // the equivalent in feet, which is what makes the screen read as a map.
+        let (metres, bar_px) = self.scale_bar();
+        let mut sbuf = [0u8; 40];
+        let n = scale_label(metres, &mut sbuf);
+        let label = core::str::from_utf8(&sbuf[..n]).unwrap_or("");
+        let sy = ay + ah - 46;
+        if bar_px > 0 && label.len() > 0 {
+            let lw = Screen::text_width(label, 1);
+            let panel_w = bar_px.max(lw) + 12;
+            Self::panel(screen, ax + 6, sy - 20, panel_w, 36, 5);
+            screen.text(ax + 10, sy - 16, label, 1, theme::TEXT());
+            screen.line(ax + 10, sy + 8, ax + 10 + bar_px, sy + 8, 2, theme::TEXT());
+            screen.fill(ax + 10, sy + 3, 2, 8, theme::TEXT());
+            screen.fill(ax + 10 + bar_px - 1, sy + 3, 2, 8, theme::TEXT());
+        }
+        // Imagery attribution is required by Esri's terms; it lives opposite
+        // the scale bar so both are always on screen.
+        let attr = "\u{a9} Esri, Maxar, Earthstar Geographics";
         let tw = Screen::text_width(attr, 1);
         let pad = 4;
-        Self::panel(screen, ax + 6, ay + ah - 20, tw + pad * 2, 14, 4);
-        screen.text(ax + 6 + pad, ay + ah - 18, attr, 1, theme::MUTED());
+        // Sits just above the shell's centre-coordinate chip, which is painted
+        // after the app and would otherwise cover the credits.
+        let axr = ax + aw - tw - pad * 2 - 6;
+        Self::panel(screen, axr, ay + ah - 54, tw + pad * 2, 14, 4);
+        screen.text(axr + pad, ay + ah - 52, attr, 1, theme::MUTED());
+    }
+
+    /// Distance the scale bar represents (metres) and its pixel width, picking
+    /// the largest round distance (1/2/5 × 10^n) that fits in ~96 px at the
+    /// centre latitude.
+    fn scale_bar(&self) -> (i64, i64) {
+        let mpp = self.metres_per_px();
+        if mpp <= 0.0 {
+            return (0, 0);
+        }
+        let mut best = (1i64, 0i64);
+        let mut base = 1i64;
+        for _ in 0..7 {
+            for m in [1i64, 2, 5] {
+                let d = base * m;
+                let px = f_round(d as f64 / mpp) as i64;
+                if px <= 96 && px >= 1 {
+                    best = (d, px);
+                }
+            }
+            base *= 10;
+        }
+        best
+    }
+
+    /// Metres per screen pixel at the view centre (Web-Mercator, 256 px tiles).
+    fn metres_per_px(&self) -> f64 {
+        let lat = (self.lat7 as f64 / E7).clamp(-MAX_LAT, MAX_LAT);
+        let circumference = 40_075_016.686;
+        circumference * f_cos(lat * PI / 180.0) / (TILE as f64 * f_ldexp(1.0, self.zoom as i64))
     }
 
     /// Filled panel with a 1 px outline. `Screen` has no outline primitive,
@@ -1230,19 +1650,20 @@ impl MapApp {
     /// given). Drops the pin, or hits a control, or zooms on double-tap.
     pub fn tap(&mut self, p: (i64, i64)) {
         let (x, y) = p;
+        let (ax, ay, aw, ah) = self.area;
+        let centre = (ax + aw / 2, ay + ah / 2);
         if inside(self.btn_zoom_in, x, y) {
-            self.set_zoom(self.zoom + 1);
+            self.zoom_at(self.zoom + 1, centre);
             return;
         }
         if inside(self.btn_zoom_out, x, y) {
-            self.set_zoom(self.zoom - 1);
+            self.zoom_at(self.zoom - 1, centre);
             return;
         }
         if inside(self.btn_recentre, x, y) {
-            self.recentre();
+            self.glide_home();
             return;
         }
-        let (ax, ay, aw, ah) = self.area;
         if aw <= 0 || ah <= 0 || x < ax || y < ay || x >= ax + aw || y >= ay + ah {
             return;
         }
@@ -1252,7 +1673,8 @@ impl MapApp {
             && (x - self.tap_pos.0).abs() < 28
             && (y - self.tap_pos.1).abs() < 28;
         if double {
-            self.set_zoom(self.zoom + 1);
+            // Zoom under the tapped point, not the view centre.
+            self.zoom_at(self.zoom + 1, (x, y));
             self.tap_ms = 0;
             self.tap_pos = (x, y);
             return;
@@ -1278,6 +1700,9 @@ impl MapApp {
         // A drag is not a tap: drop the armed tap so a quick tap right after a
         // pan cannot turn into a double-tap zoom.
         self.tap_ms = 0;
+        // A drag also ends any pinch scaling: the fingers are panning now.
+        self.pinch_acc = 0;
+        self.pinch_last = 0;
     }
 }
 
@@ -1322,6 +1747,23 @@ fn norm_lon7(v: i64) -> i64 {
         x -= 3_600_000_000;
     }
     x
+}
+
+/// Write the scale-bar label: `500 m / 1640 ft` (km for round kilometres).
+fn scale_label(metres: i64, buf: &mut [u8; 40]) -> usize {
+    let mut at = 0;
+    if metres >= 1000 && metres % 1000 == 0 {
+        write_u64(buf, &mut at, (metres / 1000) as u64);
+        write_str(buf, &mut at, b" km");
+    } else {
+        write_u64(buf, &mut at, metres as u64);
+        write_str(buf, &mut at, b" m");
+    }
+    write_str(buf, &mut at, b" / ");
+    let ft = f_round((metres as f64) * 3.280_839_895) as i64;
+    write_u64(buf, &mut at, ft as u64);
+    write_str(buf, &mut at, b" ft");
+    at
 }
 
 /// Write `lat7` as a signed decimal with four fractional digits.
@@ -1654,8 +2096,8 @@ mod probe {
         }
         }
         // (c) tile URL.
-        let mut ubuf = [0u8; 96];
-        let url = tile_url(14, 13_489, 6_208, &mut ubuf);
+        let mut ubuf = [0u8; 128];
+        let url = tile_url(Src::Osm, 14, 13_489, 6_208, &mut ubuf);
         if url == "https://tile.openstreetmap.org/14/13489/6208.png" {
             bits |= 64;
         }
@@ -1692,7 +2134,7 @@ mod probe {
     /// the right place, and `busy` reporting work that is still owed.
     #[no_mangle]
     pub extern "C" fn kimi_test_map_bugs() -> u64 {
-        let mut ok = [false; 15];
+        let mut ok = [false; 21];
         let area = (0i64, 96i64, 480i64, 704i64);
         let mut app = MapApp::new();
         app.set_location(515_074_000, -1_278_000);
@@ -1793,6 +2235,7 @@ mod probe {
                         len: 8,
                         fails: 0,
                         retry: 0,
+                        src: 0,
                     };
                     seeded += 1;
                 });
@@ -1845,6 +2288,7 @@ mod probe {
                         len: png_len as u32,
                         fails: 0,
                         retry: 0,
+                        src: 0,
                     };
                     planted += 1;
                 });
@@ -1886,6 +2330,82 @@ mod probe {
             && !wants_tile(true, false, 0, 0)
             && !wants_tile(false, true, 0, 0);
 
+        // 16. A tile that burned its retry budget draws a 'tile unavailable'
+        //     hatch instead of the loading checker. The predicate must see the
+        //     empty cache entry with the spent budget, and must not fire for a
+        //     tile that merely has no entry yet.
+        unsafe {
+            let key = tile_key(filling.zoom, 0, 0);
+            META[0] = TileEnt { key, len: 0, fails: MAX_FAILS, retry: 0, src: 1 };
+            ok[15] = tile_given_up(key) && !tile_given_up(tile_key(filling.zoom, 7, 999_999));
+        }
+
+        // 17. Tile URLs: Esri World Imagery is the default basemap and uses the
+        //     ArcGIS `{z}/{y}/{x}` order; the OSM raster fallback keeps
+        //     `{z}/{x}/{y}.png`.
+        let mut eb = [0u8; 128];
+        let mut ob = [0u8; 128];
+        let esri = tile_url(Src::Esri, 13, 658, 1588, &mut eb);
+        let osm = tile_url(Src::Osm, 13, 658, 1588, &mut ob);
+        ok[16] = esri
+            == "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/13/1588/658"
+            && osm == "https://tile.openstreetmap.org/13/658/1588.png";
+
+        // 18. Scale bar: over London at z13 a kilometre is ~84 px, a round
+        //     distance inside the 96 px cap.
+        let mut sb = MapApp::new();
+        sb.set_location(515_074_000, -1_278_000);
+        sb.draw(&screen, area);
+        let (bar_m, bar_px) = sb.scale_bar();
+        ok[17] = bar_m == 1000 && bar_px >= 40 && bar_px <= 96;
+
+        // 19. Pinch: +30 % crosses one integer level and keeps the residual
+        //     scale around the fingers (a jump to 1.0 would snap under them).
+        let mut pz = MapApp::new();
+        pz.set_location(515_074_000, -1_278_000);
+        pz.draw(&screen, area);
+        let pz0 = pz.zoom();
+        pz.pinch(30, cx + 100, cy + 40);
+        let (ps, _) = pz.render_scale();
+        ok[18] = pz.zoom() == pz0 + 1 && ps > 1.0 && ps < 1.2;
+
+        // 20. Animated zoom: starts at half scale (zooming in one level) and
+        //     settles at exactly 1.0 after ZOOM_ANIM_FRAMES polls.
+        let mut az = MapApp::new();
+        az.set_location(515_074_000, -1_278_000);
+        az.draw(&screen, area);
+        az.zoom_at(az.zoom() + 1, (cx, cy));
+        let s_start = az.render_scale().0;
+        for _ in 0..ZOOM_ANIM_FRAMES + 2 {
+            az.poll();
+        }
+        ok[19] = (s_start - 0.5).abs() < 0.2
+            && az.zoom() == 14
+            && (az.render_scale().0 - 1.0).abs() < 1e-9;
+
+        // 21. The recentre chip glides home over GLIDE_FRAMES frames instead of
+        //     teleporting, and lands exactly on the fix.
+        let mut gl = MapApp::new();
+        gl.set_location(515_074_000, -1_278_000);
+        gl.draw(&screen, area);
+        gl.set_location(374_220_000, -1_220_841_000);
+        gl.recentre();
+        gl.drag(300, 200);
+        let before = gl.center();
+        let btn = gl.btn_recentre;
+        gl.tap((btn.0 + btn.2 / 2, btn.1 + btn.3 / 2));
+        let mut moved = false;
+        for _ in 0..GLIDE_FRAMES + 2 {
+            gl.poll();
+            if gl.center() != before {
+                moved = true;
+            }
+        }
+        let gc = gl.center();
+        ok[20] = moved
+            && (gc.0 - 374_220_000).abs() < 1000
+            && (gc.1 + 1_220_841_000).abs() < 1000;
+
         let mut passed = 0u64;
         let mut bits = 0u64;
         for (i, good) in ok.iter().enumerate() {
@@ -1895,7 +2415,7 @@ mod probe {
             }
         }
         unsafe {
-            INFO[0] = 15;
+            INFO[0] = 21;
             INFO[1] = passed;
             INFO[2] = app.zoom() as u64;
             INFO[3] = app.center().0 as u64;

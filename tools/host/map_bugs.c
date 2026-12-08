@@ -1,6 +1,6 @@
 // Host harness for the Maps *interaction* regressions found on the device.
 //
-// Checks the ten behaviours behind `maps::probe::kimi_test_map_bugs`:
+// Checks the fifteen behaviours behind `maps::probe::kimi_test_map_bugs`:
 //   1  double tap zooms in by one level
 //   2  two far-apart taps are not a double tap
 //   3  a drag between taps cancels the armed tap
@@ -11,18 +11,25 @@
 //   8  a tap below the centre is below it in latitude
 //   9  `busy` is false before the map knows its viewport
 //  10  `busy` is true while visible tiles are still owed
+//  11  a tile with no cached bytes keeps `busy` true
+//  12  a tile past its retry budget stops keeping `busy` true
+//  13  fetched tiles reach the decoded ring and `busy` goes quiet
+//  14  a finished transfer hands its host slot back (2/3 are not "owned")
+//  15  no request storm: failed/backed-off tiles are not queued again
+//  16  a spent retry budget draws the "unavailable" hatch
 //
-// Build (after the scratch lib exists — see tools/host/run_maps_bugs.sh):
+// Build (after the scratch lib exists ??see tools/host/run_maps_bugs.sh):
 //   aarch64-linux-gnu-gcc --sysroot=/usr/aarch64-redhat-linux/sys-root/fc44 \
 //     -fno-link-libatomic -O2 -o $HOME/harness-out/map_bugs \
 //     tools/host/map_bugs.c tools/host/rust_eh_stub.c $HOME/lib_maps.a \
 //     -lpthread -lm -static
 //   qemu-aarch64-static $HOME/harness-out/map_bugs
 //
-// Expected: `[map_bugs] checks=10 passed=10`, `HARNESS_EXIT=0`.
+// Expected: `[map_bugs] checks=21 passed=21`, `HARNESS_EXIT=0`.
 
 #include <stdio.h>
 #include <stdint.h>
+#include <stdlib.h>
 
 extern uint64_t kimi_test_map_bugs(void);
 extern uint64_t kimi_test_map_bugs_info(uint64_t *out, uint64_t cap);
@@ -40,6 +47,12 @@ uint64_t kimi_host_syscall(uint64_t n, uint64_t a, uint64_t b, uint64_t c,
         }
         return c;
     }
+    // SYS_EXIT: the guest's `k::exit` only returns when no dispatcher reaps the
+    // thread, and then it spins forever (the panic handler's exit included ??    // that is what pinned a qemu instance at 100 % in earlier runs). A test
+    // harness has no dispatcher, so end the process here instead.
+    if (n == 2) {
+        exit((int)a);
+    }
     (void)a;
     return (uint64_t)-1;
 }
@@ -55,8 +68,8 @@ int main(void) {
            (unsigned long long)info[0], (unsigned long long)info[1],
            (unsigned long long)info[2], (long long)info[3], (long long)info[4],
            (long long)info[5]);
-    printf("[map_bugs] bits=0x%llx (want 0x3fff)\n", (unsigned long long)bits);
-    int ok = info[0] == 14 && info[1] == 14 && (bits & 0x3fff) == 0x3fff;
+    printf("[map_bugs] bits=0x%llx (want 0x1fffff)\n", (unsigned long long)bits);
+    int ok = info[0] == 21 && info[1] == 21 && (bits & 0x1fffff) == 0x1fffff;
     printf("HARNESS_EXIT=%d\n", ok ? 0 : 1);
     return ok ? 0 : 1;
 }
