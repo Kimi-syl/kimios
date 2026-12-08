@@ -19,6 +19,7 @@ public final class KimiBridge {
     public static native void nativeStart();
     public static native void nativeTouch(int x, int y, int down);
     public static native void nativeMove(int x, int y);
+    public static native void nativePointers(int count, int x0, int y0, int x1, int y1);
 
     /** One character from a hardware keyboard (USB/BT or adb input text). */
     public static native void nativeKey(int unicode, int keycode);

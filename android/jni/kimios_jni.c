@@ -323,6 +323,26 @@ static void move(int x, int y) {
     input_push(pack_ev(3, 1, ay));
 }
 
+// Two-finger state for pinch: pointer 0 keeps the plain ABS_X/ABS_Y stream, the
+// second finger rides the multi-touch axes, and ABS_MT_SLOT carries how many
+// fingers are down so the shell only measures a complete pair. `count == 1`
+// ends the gesture.
+static void pointers(int count, int x0, int y0, int x1, int y1) {
+    uint32_t ax0 = (uint32_t)((int64_t)x0 * 32767 / FB_W);
+    uint32_t ay0 = (uint32_t)((int64_t)y0 * 32767 / FB_H);
+    input_push(pack_ev(3, 0, ax0));
+    input_push(pack_ev(3, 1, ay0));
+    if (count >= 2) {
+        uint32_t ax1 = (uint32_t)((int64_t)x1 * 32767 / FB_W);
+        uint32_t ay1 = (uint32_t)((int64_t)y1 * 32767 / FB_H);
+        input_push(pack_ev(3, 0x35, ax1));
+        input_push(pack_ev(3, 0x36, ay1));
+        input_push(pack_ev(3, 0x2f, 2));
+    } else {
+        input_push(pack_ev(3, 0x2f, 1));
+    }
+}
+
 // ===================== display =====================
 static void blit_to_window(void) {
     if (!window) return;
@@ -1700,6 +1720,12 @@ Java_com_kimios_libos_KimiBridge_nativeTouch(JNIEnv *env, jclass cls, jint x, ji
 JNIEXPORT void JNICALL
 Java_com_kimios_libos_KimiBridge_nativeMove(JNIEnv *env, jclass cls, jint x, jint y) {
     (void)env; (void)cls; move(x, y);
+}
+
+JNIEXPORT void JNICALL
+Java_com_kimios_libos_KimiBridge_nativePointers(JNIEnv *env, jclass cls, jint count,
+                                                jint x0, jint y0, jint x1, jint y1) {
+    (void)env; (void)cls; pointers(count, x0, y0, x1, y1);
 }
 
 // Test/bridge entry for SYS_LINUX_RUN (the shell's node/python/alpine path).

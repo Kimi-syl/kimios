@@ -98,6 +98,10 @@ pub const EV_REL: u16 = 2;
 pub const EV_ABS: u16 = 3;
 pub const ABS_X: u16 = 0;
 pub const ABS_Y: u16 = 1;
+/// Multi-touch: the second finger's position, and the finger count.
+pub const ABS_MT_X: u16 = 0x35;
+pub const ABS_MT_Y: u16 = 0x36;
+pub const ABS_MT_SLOT: u16 = 0x2f;
 pub const BTN_LEFT: u16 = 0x110;
 pub const BTN_TOUCH: u16 = 0x14a;
 

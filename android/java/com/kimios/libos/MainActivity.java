@@ -347,10 +347,23 @@ public class MainActivity extends Activity
                 }
                 KimiBridge.nativeTouch(x, y, 1); break;
             case MotionEvent.ACTION_MOVE:
-                KimiBridge.nativeMove(x, y); break;
+                if (ev.getPointerCount() >= 2) {
+                    // Two fingers are a pinch: send both positions plus the
+                    // finger count so the shell measures the pair, and skip the
+                    // single-pointer move so the gesture does not also scroll.
+                    int x1 = clamp((int) (ev.getX(1) / w * 1080), 0, 1079);
+                    int y1 = clamp((int) (ev.getY(1) / h * 1920), 0, 1919);
+                    KimiBridge.nativePointers(2, x, y, x1, y1);
+                } else {
+                    KimiBridge.nativeMove(x, y);
+                }
+                break;
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_POINTER_UP:
             case MotionEvent.ACTION_CANCEL:
+                if (ev.getPointerCount() >= 2) {
+                    KimiBridge.nativePointers(1, x, y, x, y);
+                }
                 KimiBridge.nativeTouch(x, y, 0);
                 // A swipe from the very top (or up from the bottom) makes
                 // Android reveal its transient status/navigation bars over the
