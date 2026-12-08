@@ -50,3 +50,8 @@ tools/host/kimiroot/w/
 # content, fetched with a mobile Chrome user agent (see tools/dev/probe-url.ps1).
 tools/host/pages/mdn.html
 tools/host/kimiroot/static/
+
+# third-party sample avatars (large; keep local for the spring harness)
+/assets/models/*.vrm
+/tools/host/out/
+

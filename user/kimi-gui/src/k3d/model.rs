@@ -38,6 +38,15 @@ pub const MAX_ANIM_CHANNELS: usize = 160;
 /// Total keyframes across every channel.
 pub const MAX_ANIM_KEYS: usize = 8192;
 
+/// Secondary-animation chains (VRM spring bones) retained at once.
+pub const MAX_SPRINGS: usize = 32;
+/// Longest spring chain. VRoid hair/skirt chains are 2-5 joints; 16 is slack.
+pub const MAX_SPRING_JOINTS: usize = 16;
+/// Total joints across every chain.
+pub const MAX_SPRING_JOINT_SLOTS: usize = MAX_SPRINGS * MAX_SPRING_JOINTS;
+/// Collision spheres retained at once.
+pub const MAX_SPRING_COLLIDERS: usize = 32;
+
 /// Which node property an animation channel drives.
 pub const ANIM_TRANSLATION: u8 = 0;
 pub const ANIM_ROTATION: u8 = 1;
@@ -75,6 +84,38 @@ pub struct MorphTarget {
 pub struct MorphEntry {
     pub vertex: u16,
     pub delta: [f32; 3],
+}
+
+/// One joint of a secondary-animation (spring bone) chain.
+///
+/// VRM 0.x stores the tuning values once per bone group, VRM 1.0 stores them
+/// per joint; both are flattened into this per-joint record so the solver only
+/// has one shape to read. `gravity_dir` is a unit-ish vector in model space.
+#[derive(Clone, Copy)]
+pub struct SpringJoint {
+    /// Node index whose local rotation the solver writes.
+    pub node: u16,
+    pub stiffness: f32,
+    pub gravity: f32,
+    pub gravity_dir: [f32; 3],
+    pub drag: f32,
+    /// Collision radius of the joint in model units.
+    pub radius: f32,
+}
+
+/// A chain of `joint_count` consecutive entries in `ModelArena::spring_joints`.
+#[derive(Clone, Copy)]
+pub struct SpringBone {
+    pub first_joint: u16,
+    pub joint_count: u16,
+}
+
+/// A collision sphere attached to a node (VRM 0.x collider / VRM 1.0 sphere).
+#[derive(Clone, Copy)]
+pub struct SpringCollider {
+    pub node: u16,
+    pub offset: [f32; 3],
+    pub radius: f32,
 }
 
 /// One skinned vertex. 56 bytes, so the vertex arena is ~448 KB.
@@ -269,6 +310,14 @@ pub struct ModelArena {
     pub morph_entry_count: usize,
     /// Per-target weights, driven by the expression system each frame.
     pub morph_weights: [f32; MAX_MORPH_TARGETS],
+
+    /// Spring-bone chains (VRM 0.x secondaryAnimation / VRM 1.0 springBone).
+    pub springs: [SpringBone; MAX_SPRINGS],
+    pub spring_count: usize,
+    pub spring_joints: [SpringJoint; MAX_SPRING_JOINT_SLOTS],
+    pub spring_joint_count: usize,
+    pub spring_colliders: [SpringCollider; MAX_SPRING_COLLIDERS],
+    pub spring_collider_count: usize,
     /// Animation channels (node TRS over time), when the file has any.
     pub anim_channels: [AnimChannel; MAX_ANIM_CHANNELS],
     pub anim_channel_count: usize,
@@ -335,6 +384,26 @@ impl ModelArena {
             morph_entries: [MorphEntry { vertex: 0, delta: [0.0; 3] }; MAX_MORPH_ENTRIES],
             morph_entry_count: 0,
             morph_weights: [0.0; MAX_MORPH_TARGETS],
+            springs: [SpringBone {
+                first_joint: 0,
+                joint_count: 0,
+            }; MAX_SPRINGS],
+            spring_count: 0,
+            spring_joints: [SpringJoint {
+                node: 0,
+                stiffness: 1.0,
+                gravity: 0.0,
+                gravity_dir: [0.0, -1.0, 0.0],
+                drag: 0.4,
+                radius: 0.0,
+            }; MAX_SPRING_JOINT_SLOTS],
+            spring_joint_count: 0,
+            spring_colliders: [SpringCollider {
+                node: 0,
+                offset: [0.0; 3],
+                radius: 0.0,
+            }; MAX_SPRING_COLLIDERS],
+            spring_collider_count: 0,
             anim_channels: [AnimChannel {
                 node: 0,
                 path: 0,
@@ -367,6 +436,9 @@ impl ModelArena {
         self.yaw_offset = 0.0;
         self.morph_target_count = 0;
         self.morph_entry_count = 0;
+        self.spring_count = 0;
+        self.spring_joint_count = 0;
+        self.spring_collider_count = 0;
         self.anim_channel_count = 0;
         self.anim_key_count = 0;
         self.anim_duration = 0.0;

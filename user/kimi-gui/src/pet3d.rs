@@ -266,6 +266,9 @@ fn write_load_diag(err: u32) {
         ("textures", m.textures.iter().filter(|t| t.loaded).count() as u32),
         ("morphs", m.morph_target_count as u32),
         ("morph_entries", m.morph_entry_count as u32),
+        ("springs", m.spring_count as u32),
+        ("spring_joints", m.spring_joint_count as u32),
+        ("spring_colliders", m.spring_collider_count as u32),
     ] {
         for &b in label.as_bytes() {
             if n < buf.len() {
@@ -1511,6 +1514,13 @@ pub fn update_pose(state: usize, t_seconds: f32) {
             let sprung = skin::apply_springs(pose, dt);
             *pose = sprung;
         }
+        // VRM secondary animation: hair/skirt/sleeve chains driven by the
+        // model's own spring data. One branch when the asset carries none.
+        if arena.spring_count > 0 {
+            let nodes = &mut *core::ptr::addr_of_mut!(ANIM_NODES);
+            let pose_ref = &*core::ptr::addr_of!(POSE);
+            crate::k3d::spring::step(&*arena, nodes, pose_ref, dt);
+        }
     }
 }
 
@@ -1527,4 +1537,159 @@ pub fn primitive_count() -> usize {
 #[allow(dead_code)]
 fn _keep_no_texture_import() -> u16 {
     NO_TEXTURE
+}
+
+// ---------------------------------------------------------------------------
+// Host harness: VRM secondary animation (spring bones)
+// ---------------------------------------------------------------------------
+
+/// Append s at n; returns the new length.
+#[cfg(not(target_os = "none"))]
+fn push_str(buf: &mut [u8], mut n: usize, s: &[u8]) -> usize {
+    for &b in s {
+        if n < buf.len() {
+            buf[n] = b;
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Append a non-negative float with three decimals (no libm, no formatting machinery).
+#[cfg(not(target_os = "none"))]
+fn push_f3(buf: &mut [u8], mut n: usize, v: f32) -> usize {
+    let v = if v.is_finite() { v.max(0.0) } else { 0.0 };
+    let scaled = (v * 1000.0 + 0.5) as u32;
+    n = push_u32(buf, n, scaled / 1000);
+    n = push_str(buf, n, b".");
+    let frac = scaled % 1000;
+    let d = [b'0' + (frac / 100) as u8, b'0' + ((frac / 10) % 10) as u8, b'0' + (frac % 10) as u8];
+    push_str(buf, n, &d)
+}
+
+/// Load a VRM/GLB, step its spring chains `frames` times at 60 Hz with the idle
+/// bob disabled, and report the outcome.
+///
+/// Bits: 0 loaded, 1 spring chains parsed, 2 joints parsed, 3 colliders parsed,
+/// 4 no NaN across the run, 5 chains stayed inside the cone (rotation deviation
+/// from the authored pose < 90 deg), 6 the chains actually moved, 7 report written.
+#[cfg(not(target_os = "none"))]
+#[no_mangle]
+pub extern "C" fn kimi_test_springs(
+    gp: u64,
+    gl: u64,
+    frames: u32,
+    report: *mut u8,
+    cap: usize,
+) -> u64 {
+    let bytes = unsafe { core::slice::from_raw_parts(gp as *const u8, gl as usize) };
+    let arena = model();
+    if arena.load_from_slice(bytes).is_err() {
+        return 0x100;
+    }
+    let arm_lift = skin::calibrate_arm_lift(arena);
+    let mut bits = 1u64;
+    if arena.spring_count > 0 {
+        bits |= 1 << 1;
+    }
+    if arena.spring_joint_count > 0 {
+        bits |= 1 << 2;
+    }
+    if arena.spring_collider_count > 0 {
+        bits |= 1 << 3;
+    }
+    // Body sway without the idle bob: the head/arm motion is what makes the
+    // springs lag, while `root_y` (the bob) stays zero so the frames differ
+    // only because the chains moved.
+    let mut pose = Pose::default();
+    let nodes = unsafe { &mut *core::ptr::addr_of_mut!(ANIM_NODES) };
+    *nodes = arena.nodes;
+    let total = frames.max(1);
+    let mut nans = 0u32;
+    let mut max_dev: f32 = 0.0;
+    let mut max_speed: f32 = 0.0;
+    let mut f = 0u32;
+    while f < total {
+        skin::procedural_pose(0, f as f32 * (1.0 / 60.0), arm_lift, &mut pose);
+        pose.root_y = 0.0;
+        crate::k3d::spring::step(&*arena, nodes, &pose, 1.0 / 60.0);
+        let (nan, dev, speed) = crate::k3d::spring::diagnostics();
+        nans = nans.saturating_add(nan);
+        if dev > max_dev {
+            max_dev = dev;
+        }
+        if speed > max_speed {
+            max_speed = speed;
+        }
+        f += 1;
+    }
+    if nans == 0 {
+        bits |= 1 << 4;
+    }
+    if max_dev < 0.5 {
+        bits |= 1 << 5;
+    }
+    if max_speed > 1e-4 {
+        bits |= 1 << 6;
+    }
+    if !report.is_null() && cap > 0 {
+        let buf = unsafe { core::slice::from_raw_parts_mut(report, cap) };
+        let mut n = 0usize;
+        n = push_str(buf, n, b"springs=");
+        n = push_u32(buf, n, arena.spring_count as u32);
+        n = push_str(buf, n, b" joints=");
+        n = push_u32(buf, n, arena.spring_joint_count as u32);
+        n = push_str(buf, n, b" colliders=");
+        n = push_u32(buf, n, arena.spring_collider_count as u32);
+        n = push_str(buf, n, b" frames=");
+        n = push_u32(buf, n, total);
+        n = push_str(buf, n, b" maxdev=");
+        n = push_f3(buf, n, max_dev);
+        n = push_str(buf, n, b" maxspeed=");
+        n = push_f3(buf, n, max_speed);
+        n = push_str(buf, n, b" nans=");
+        n = push_u32(buf, n, nans);
+        n = push_str(buf, n, b"\n");
+        bits |= 1 << 7;
+        let _ = n;
+    }
+    bits
+}
+
+/// Load a VRM/GLB, step `frames` at 60 Hz, render one frame with a fixed camera
+/// (no idle bob) and copy the RGBA-ish 0xAARRGGBB pixels into out.
+/// Returns the pixel count written, or the LoadError code in the top byte.
+#[cfg(not(target_os = "none"))]
+#[no_mangle]
+pub extern "C" fn kimi_test_springs_shot(
+    gp: u64,
+    gl: u64,
+    frames: u32,
+    out: *mut u32,
+    cap: usize,
+) -> u64 {
+    let bytes = unsafe { core::slice::from_raw_parts(gp as *const u8, gl as usize) };
+    let arena = model();
+    if arena.load_from_slice(bytes).is_err() {
+        return 0;
+    }
+    let arm_lift = skin::calibrate_arm_lift(arena);
+    let mut pose = Pose::default();
+    let nodes = unsafe { &mut *core::ptr::addr_of_mut!(ANIM_NODES) };
+    *nodes = arena.nodes;
+    let mut f = 0u32;
+    while f < frames {
+        skin::procedural_pose(0, f as f32 * (1.0 / 60.0), arm_lift, &mut pose);
+        pose.root_y = 0.0;
+        crate::k3d::spring::step(&*arena, nodes, &pose, 1.0 / 60.0);
+        f += 1;
+    }
+    render_frame(arena, 0.0, 0.02, 0.0);
+    let color = unsafe { &*core::ptr::addr_of!(COLOR) };
+    let n = (RT_W * RT_H).min(cap / 4);
+    if !out.is_null() {
+        let dst = unsafe { core::slice::from_raw_parts_mut(out, n) };
+        dst.copy_from_slice(&color[..n]);
+    }
+    n as u64
 }

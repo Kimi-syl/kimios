@@ -58,8 +58,10 @@ use core::cell::UnsafeCell;
 
 use super::model::{
     AlphaMode, LoadError, Material, ModelArena, MorphEntry, MorphTarget, Node, Primitive, ReadAt,
-    Skin, Texture, BONE_NONE, MAX_JOINTS, MAX_MATERIALS, MAX_MORPH_ENTRIES, MAX_MORPH_TARGETS,
-    MAX_NODES, MAX_PRIMS, MAX_TEXTURES, MAX_TRIS, MAX_VERTS, NO_TEXTURE, TEX_MAX_DIM,
+    Skin, SpringBone, SpringCollider, SpringJoint, Texture, BONE_NONE, MAX_JOINTS, MAX_MATERIALS,
+    MAX_MORPH_ENTRIES, MAX_MORPH_TARGETS, MAX_NODES, MAX_PRIMS, MAX_SPRING_COLLIDERS,
+    MAX_SPRING_JOINTS, MAX_SPRING_JOINT_SLOTS, MAX_SPRINGS, MAX_TEXTURES, MAX_TRIS, MAX_VERTS,
+    NO_TEXTURE, TEX_MAX_DIM,
 };
 use super::skin::{
     BONE_CHEST, BONE_HEAD, BONE_HIPS, BONE_LEFT_FOOT, BONE_LEFT_HAND, BONE_LEFT_LOWER_ARM,
@@ -241,6 +243,77 @@ static MORPH_BOOK: BookStore = BookStore(UnsafeCell::new(MorphBook::empty()));
 fn morph_book() -> &'static mut MorphBook {
     // SAFETY: see `BookStore`.
     unsafe { &mut *MORPH_BOOK.0.get() }
+}
+
+// ---------------------------------------------------------------------------
+// VRM secondary animation (spring bones): loader-side staging table
+// ---------------------------------------------------------------------------
+
+/// One chain as it appears in the extension JSON, before node validation.
+#[derive(Clone, Copy)]
+struct SpecSpring {
+    /// Index into `SpringBook::nodes`.
+    first: u16,
+    count: u8,
+}
+
+/// A chain joint as authored: `[stiffness, gravity, gx, gy, gz, drag]` plus the
+/// hit radius in a parallel array.
+#[derive(Clone, Copy)]
+struct SpecJoint {
+    node: u16,
+    params: [f32; 6],
+    radius: f32,
+}
+
+const EMPTY_SPEC_JOINT: SpecJoint = SpecJoint {
+    node: 0,
+    params: [1.0, 0.0, 0.0, -1.0, 0.0, 0.4],
+    radius: 0.0,
+};
+
+/// Staging table for VRM 0.x `secondaryAnimation` and VRM 1.0 `VRMC_springBone`.
+///
+/// The arena copy is made after pass 1 (when `arena.node_count` is known) so a
+/// chain that references a missing node is truncated instead of failing the
+/// load. Colliders are flattened across groups: the solver uses every collider,
+/// which is a superset of what each chain names and costs only a few spheres.
+struct SpringBook {
+    springs: [SpecSpring; MAX_SPRINGS],
+    nspring: usize,
+    joints: [SpecJoint; MAX_SPRING_JOINT_SLOTS],
+    njoints: usize,
+    colliders: [SpringCollider; MAX_SPRING_COLLIDERS],
+    ncolliders: usize,
+}
+
+impl SpringBook {
+    const fn empty() -> Self {
+        SpringBook {
+            springs: [SpecSpring { first: 0, count: 0 }; MAX_SPRINGS],
+            nspring: 0,
+            joints: [EMPTY_SPEC_JOINT; MAX_SPRING_JOINT_SLOTS],
+            njoints: 0,
+            colliders: [SpringCollider {
+                node: 0,
+                offset: [0.0; 3],
+                radius: 0.0,
+            }; MAX_SPRING_COLLIDERS],
+            ncolliders: 0,
+        }
+    }
+}
+
+struct SpringStore(UnsafeCell<SpringBook>);
+
+// SAFETY: same single-GUI-thread contract as `BookStore`.
+unsafe impl Sync for SpringStore {}
+
+static SPRING_BOOK: SpringStore = SpringStore(UnsafeCell::new(SpringBook::empty()));
+
+fn spring_book() -> &'static mut SpringBook {
+    // SAFETY: see `SpringStore`.
+    unsafe { &mut *SPRING_BOOK.0.get() }
 }
 
 #[allow(dead_code)]
@@ -1092,6 +1165,9 @@ fn state_store() -> &'static mut State {
 pub fn load(read: &mut dyn ReadAt, size: u64, arena: &mut ModelArena) -> Result<(), LoadError> {
     arena.reset();
     reset_tex_skip();
+    // Secondary-motion particle state belongs to the previous model; a fresh
+    // load must start the chains at their authored rest positions.
+    super::spring::reset();
     if size < 20 {
         return Err(LoadError::BadContainer);
     }
@@ -1107,6 +1183,7 @@ pub fn load(read: &mut dyn ReadAt, size: u64, arena: &mut ModelArena) -> Result<
     // The morph metadata table outlives `load` (the Lead queries it), so start
     // every load from an empty one rather than leaving a previous model's names.
     *morph_book() = MorphBook::empty();
+    *spring_book() = SpringBook::empty();
 
     // Pass 1: index tables (and the humanoid map, which does not need nodes to
     // exist yet because node indices are just integers).
@@ -1116,6 +1193,7 @@ pub fn load(read: &mut dyn ReadAt, size: u64, arena: &mut ModelArena) -> Result<
     }
 
     resolve_parents(&*st, arena)?;
+    apply_spring_book(spring_book(), &*st, arena);
     apply_bones(&*st, arena);
     validate_joints(&*st, arena)?;
     read_ibm(read, &*st, arena, &glb)?;
@@ -1826,6 +1904,9 @@ fn parse_extensions(s: &mut Src, st: &mut State) -> Result<(), LoadError> {
         };
         match &key[..n] {
             b"VRMC_vrm" => parse_vrmc_vrm(s, st)?,
+            // VRM 1.0 keeps secondary animation in its own top-level extension,
+            // siblings to VRMC_vrm, so a file can carry both VRM 0.x and 1.0 data.
+            b"VRMC_springBone" => parse_vrm1_spring(s)?,
             b"VRM" => { st.vrm0 = true; parse_vrm0(s, st)? }
             _ => s.skip_value(MAX_DEPTH)?,
         }
@@ -1926,6 +2007,7 @@ fn parse_vrm0(s: &mut Src, st: &mut State) -> Result<(), LoadError> {
                 }
             }
             b"blendShapeMaster" => parse_vrm0_blendshapes(s, st)?,
+            b"secondaryAnimation" => parse_vrm0_secondary(s)?,
             _ => s.skip_value(MAX_DEPTH)?,
         }
     }
@@ -1960,6 +2042,399 @@ fn parse_vrm0_bone(s: &mut Src, st: &mut State) -> Result<(), LoadError> {
         add_bone(st, node, bone, fallback);
     }
     Ok(())
+}
+
+// --- VRM secondary animation (spring bones) ---------------------------------
+
+/// Append one staged chain. A single-joint VRM 0.x group is kept: its tail is
+/// implicit in the node hierarchy and `apply_spring_book` expands it.
+fn push_spring_chain(book: &mut SpringBook, joints: &[SpecJoint], count: usize) {
+    if book.nspring >= MAX_SPRINGS || count < 1 {
+        return;
+    }
+    let first = book.njoints;
+    let mut k = 0;
+    while k < count && book.njoints < MAX_SPRING_JOINT_SLOTS {
+        book.joints[book.njoints] = joints[k];
+        book.njoints += 1;
+        k += 1;
+    }
+    if k == 0 {
+        book.njoints = first;
+        return;
+    }
+    book.springs[book.nspring] = SpecSpring {
+        first: first as u16,
+        count: k as u8,
+    };
+    book.nspring += 1;
+}
+
+/// `{ "x": .., "y": .., "z": .. }` into `out`; missing components keep `out`.
+fn parse_vec3(s: &mut Src, out: &mut [f32; 3]) -> Result<(), LoadError> {
+    s.expect(b'{')?;
+    let mut key = [0u8; 8];
+    loop {
+        let n = match s.obj_key(&mut key)? {
+            Some(n) => n,
+            None => break,
+        };
+        match &key[..n] {
+            b"x" => out[0] = s.number_f32()?,
+            b"y" => out[1] = s.number_f32()?,
+            b"z" => out[2] = s.number_f32()?,
+            _ => s.skip_value(MAX_DEPTH)?,
+        }
+    }
+    Ok(())
+}
+
+/// VRM 0.x `VRM.secondaryAnimation`.
+fn parse_vrm0_secondary(s: &mut Src) -> Result<(), LoadError> {
+    let book = spring_book();
+    s.expect(b'{')?;
+    let mut key = [0u8; KEY_MAX];
+    loop {
+        let n = match s.obj_key(&mut key)? {
+            Some(n) => n,
+            None => break,
+        };
+        match &key[..n] {
+            b"boneGroups" => {
+                s.expect(b'[')?;
+                while s.arr_next()? {
+                    parse_vrm0_bone_group(s, book)?;
+                }
+            }
+            b"colliderGroups" => {
+                s.expect(b'[')?;
+                while s.arr_next()? {
+                    parse_vrm0_collider_group(s, book)?;
+                }
+            }
+            _ => s.skip_value(MAX_DEPTH)?,
+        }
+    }
+    Ok(())
+}
+
+/// VRM 0.x bone group: `bones[]` of node indices plus group-wide tuning.
+fn parse_vrm0_bone_group(s: &mut Src, book: &mut SpringBook) -> Result<(), LoadError> {
+    let mut joints = [EMPTY_SPEC_JOINT; MAX_SPRING_JOINTS];
+    let mut depth = 0usize;
+    // VRM 0.x defaults (spec: stiffness 1, gravityPower 0, dragForce 0.4).
+    let mut stiffness = 1.0f32;
+    let mut gravity = 0.0f32;
+    let mut gravity_dir = [0.0f32, -1.0, 0.0];
+    let mut drag = 0.4f32;
+    let mut radius = 0.0f32;
+    s.expect(b'{')?;
+    let mut key = [0u8; KEY_MAX];
+    loop {
+        let n = match s.obj_key(&mut key)? {
+            Some(n) => n,
+            None => break,
+        };
+        match &key[..n] {
+            b"bones" => {
+                s.expect(b'[')?;
+                while s.arr_next()? {
+                    let node = s.number_i64()?;
+                    if node >= 0 && node <= u16::MAX as i64 && depth < MAX_SPRING_JOINTS {
+                        joints[depth].node = node as u16;
+                        depth += 1;
+                    }
+                }
+            }
+            b"stiffness" => stiffness = s.number_f32()?,
+            b"gravityPower" => gravity = s.number_f32()?,
+            b"gravityDir" => parse_vec3(s, &mut gravity_dir)?,
+            b"dragForce" => drag = s.number_f32()?,
+            b"hitRadius" => radius = s.number_f32()?,
+            _ => s.skip_value(MAX_DEPTH)?,
+        }
+    }
+    for j in joints[..depth].iter_mut() {
+        j.params = [stiffness, gravity, gravity_dir[0], gravity_dir[1], gravity_dir[2], drag];
+        j.radius = radius;
+    }
+    push_spring_chain(book, &joints, depth);
+    Ok(())
+}
+
+/// VRM 0.x collider group: `{ node, colliders: [{ offset, radius }] }`.
+fn parse_vrm0_collider_group(s: &mut Src, book: &mut SpringBook) -> Result<(), LoadError> {
+    let mut node: i64 = -1;
+    s.expect(b'{')?;
+    let mut key = [0u8; KEY_MAX];
+    loop {
+        let n = match s.obj_key(&mut key)? {
+            Some(n) => n,
+            None => break,
+        };
+        match &key[..n] {
+            b"node" => node = s.number_i64()?,
+            b"colliders" => {
+                s.expect(b'[')?;
+                while s.arr_next()? {
+                    let mut offset = [0.0f32; 3];
+                    let mut radius = 0.0f32;
+                    s.expect(b'{')?;
+                    let mut k2 = [0u8; 16];
+                    loop {
+                        let m = match s.obj_key(&mut k2)? {
+                            Some(m) => m,
+                            None => break,
+                        };
+                        match &k2[..m] {
+                            b"offset" => parse_vec3(s, &mut offset)?,
+                            b"radius" => radius = s.number_f32()?,
+                            _ => s.skip_value(MAX_DEPTH)?,
+                        }
+                    }
+                    if node >= 0 && node <= u16::MAX as i64 && radius > 0.0 && book.ncolliders < MAX_SPRING_COLLIDERS {
+                        book.colliders[book.ncolliders] = SpringCollider {
+                            node: node as u16,
+                            offset,
+                            radius,
+                        };
+                        book.ncolliders += 1;
+                    }
+                }
+            }
+            _ => s.skip_value(MAX_DEPTH)?,
+        }
+    }
+    Ok(())
+}
+
+/// VRM 1.0 `VRMC_springBone`: `springs[]`, `colliders[]`; `colliderGroups` are
+/// skipped because the solver applies every collider to every chain.
+fn parse_vrm1_spring(s: &mut Src) -> Result<(), LoadError> {
+    let book = spring_book();
+    s.expect(b'{')?;
+    let mut key = [0u8; KEY_MAX];
+    loop {
+        let n = match s.obj_key(&mut key)? {
+            Some(n) => n,
+            None => break,
+        };
+        match &key[..n] {
+            b"springs" => {
+                s.expect(b'[')?;
+                while s.arr_next()? {
+                    parse_vrm1_spring_chain(s, book)?;
+                }
+            }
+            b"colliders" => {
+                s.expect(b'[')?;
+                while s.arr_next()? {
+                    parse_vrm1_collider(s, book)?;
+                }
+            }
+            _ => s.skip_value(MAX_DEPTH)?,
+        }
+    }
+    Ok(())
+}
+
+fn parse_vrm1_spring_chain(s: &mut Src, book: &mut SpringBook) -> Result<(), LoadError> {
+    let mut joints = [EMPTY_SPEC_JOINT; MAX_SPRING_JOINTS];
+    let mut depth = 0usize;
+    s.expect(b'{')?;
+    let mut key = [0u8; KEY_MAX];
+    loop {
+        let n = match s.obj_key(&mut key)? {
+            Some(n) => n,
+            None => break,
+        };
+        match &key[..n] {
+            b"joints" => {
+                s.expect(b'[')?;
+                while s.arr_next()? {
+                    if depth < MAX_SPRING_JOINTS {
+                        parse_vrm1_joint(s, &mut joints[depth])?;
+                        depth += 1;
+                    } else {
+                        s.skip_value(MAX_DEPTH)?;
+                    }
+                }
+            }
+            _ => s.skip_value(MAX_DEPTH)?,
+        }
+    }
+    push_spring_chain(book, &joints, depth);
+    Ok(())
+}
+
+fn parse_vrm1_joint(s: &mut Src, out: &mut SpecJoint) -> Result<(), LoadError> {
+    // VRM 1.0 defaults: stiffness 1, gravityPower 0, dragForce 0.4.
+    let mut stiffness = 1.0f32;
+    let mut gravity = 0.0f32;
+    let mut gravity_dir = [0.0f32, -1.0, 0.0];
+    let mut drag = 0.4f32;
+    let mut radius = 0.0f32;
+    let mut node: i64 = -1;
+    s.expect(b'{')?;
+    let mut key = [0u8; KEY_MAX];
+    loop {
+        let n = match s.obj_key(&mut key)? {
+            Some(n) => n,
+            None => break,
+        };
+        match &key[..n] {
+            b"node" => node = s.number_i64()?,
+            b"stiffness" => stiffness = s.number_f32()?,
+            b"gravityPower" => gravity = s.number_f32()?,
+            b"gravityDir" => parse_vec3(s, &mut gravity_dir)?,
+            b"dragForce" => drag = s.number_f32()?,
+            b"hitRadius" => radius = s.number_f32()?,
+            _ => s.skip_value(MAX_DEPTH)?,
+        }
+    }
+    out.node = if node >= 0 && node <= u16::MAX as i64 { node as u16 } else { u16::MAX };
+    out.params = [
+        stiffness,
+        gravity,
+        gravity_dir[0],
+        gravity_dir[1],
+        gravity_dir[2],
+        drag,
+    ];
+    out.radius = radius;
+    Ok(())
+}
+
+/// VRM 1.0 collider. Only the sphere shape is kept; a capsule is approximated by
+/// a sphere at its head offset with the capsule radius (documented limitation).
+fn parse_vrm1_collider(s: &mut Src, book: &mut SpringBook) -> Result<(), LoadError> {
+    let mut node: i64 = -1;
+    let mut offset = [0.0f32; 3];
+    let mut radius = 0.0f32;
+    s.expect(b'{')?;
+    let mut key = [0u8; KEY_MAX];
+    loop {
+        let n = match s.obj_key(&mut key)? {
+            Some(n) => n,
+            None => break,
+        };
+        match &key[..n] {
+            b"node" => node = s.number_i64()?,
+            b"shape" => {
+                s.expect(b'{')?;
+                let mut k2 = [0u8; 16];
+                loop {
+                    let m = match s.obj_key(&mut k2)? {
+                        Some(m) => m,
+                        None => break,
+                    };
+                    match &k2[..m] {
+                        b"sphere" | b"capsule" => {
+                            s.expect(b'{')?;
+                            let mut k3 = [0u8; 16];
+                            loop {
+                                let q = match s.obj_key(&mut k3)? {
+                                    Some(q) => q,
+                                    None => break,
+                                };
+                                match &k3[..q] {
+                                    b"offset" => parse_vec3(s, &mut offset)?,
+                                    b"radius" => radius = s.number_f32()?,
+                                    // capsule.tail: ignored (sphere approximation)
+                                    _ => s.skip_value(MAX_DEPTH)?,
+                                }
+                            }
+                        }
+                        _ => s.skip_value(MAX_DEPTH)?,
+                    }
+                }
+            }
+            _ => s.skip_value(MAX_DEPTH)?,
+        }
+    }
+    if node >= 0 && node <= u16::MAX as i64 && radius > 0.0 && book.ncolliders < MAX_SPRING_COLLIDERS {
+        book.colliders[book.ncolliders] = SpringCollider {
+            node: node as u16,
+            offset,
+            radius,
+        };
+        book.ncolliders += 1;
+    }
+    Ok(())
+}
+
+/// Copy the staged chains into the arena, dropping joints that reference missing
+/// nodes. Called after pass 1, so `arena.node_count` is final.
+fn apply_spring_book(book: &SpringBook, st: &State, arena: &mut ModelArena) {
+    arena.spring_count = 0;
+    arena.spring_joint_count = 0;
+    arena.spring_collider_count = 0;
+    let nodes = arena.node_count;
+    let mut s = 0;
+    while s < book.nspring {
+        let spec = book.springs[s];
+        s += 1;
+        let first = arena.spring_joint_count;
+        let mut k = 0usize;
+        while k < spec.count as usize && arena.spring_joint_count < MAX_SPRING_JOINT_SLOTS {
+            let j = book.joints[spec.first as usize + k];
+            if (j.node as usize) >= nodes || arena.nodes[j.node as usize].parent < 0 {
+                break;
+            }
+            arena.spring_joints[arena.spring_joint_count] = SpringJoint {
+                node: j.node,
+                stiffness: j.params[0],
+                gravity: j.params[1],
+                gravity_dir: [j.params[2], j.params[3], j.params[4]],
+                drag: j.params[5],
+                radius: j.radius,
+            };
+            arena.spring_joint_count += 1;
+            k += 1;
+        }
+        if k == 1 {
+            // VRM 0.x exporters (VRoid) often list only the chain root and
+            // leave the tail implicit: follow single-child descendants so a
+            // one-bone group still becomes a real chain.
+            let mut cur = arena.spring_joints[first].node;
+            while k < MAX_SPRING_JOINTS && arena.spring_joint_count < MAX_SPRING_JOINT_SLOTS {
+                let ci = cur as usize;
+                if ci >= nodes || st.child_num[ci] != 1 {
+                    break;
+                }
+                let child = st.children[st.child_off[ci] as usize];
+                if (child as usize) >= nodes {
+                    break;
+                }
+                let j = arena.spring_joints[first];
+                arena.spring_joints[arena.spring_joint_count] = SpringJoint {
+                    node: child,
+                    ..j
+                };
+                arena.spring_joint_count += 1;
+                k += 1;
+                cur = child;
+            }
+        }
+        if k >= 2 {
+            arena.springs[arena.spring_count] = SpringBone {
+                first_joint: first as u16,
+                joint_count: k as u16,
+            };
+            arena.spring_count += 1;
+        } else {
+            arena.spring_joint_count = first;
+        }
+    }
+    let mut c = 0;
+    while c < book.ncolliders && arena.spring_collider_count < MAX_SPRING_COLLIDERS {
+        let col = book.colliders[c];
+        c += 1;
+        if (col.node as usize) < nodes {
+            arena.spring_colliders[arena.spring_collider_count] = col;
+            arena.spring_collider_count += 1;
+        }
+    }
 }
 
 // --- VRM expressions -> morph target bindings -------------------------------

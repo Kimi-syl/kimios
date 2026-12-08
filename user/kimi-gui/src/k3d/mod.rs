@@ -14,6 +14,7 @@ pub mod gltf;
 pub mod model;
 pub mod raster;
 pub mod skin;
+pub mod spring;
 
 pub use model::{
     LoadError, Material, ModelArena, ReadAt, MAX_JOINTS, MAX_PRIMS, MAX_TRIS, MAX_VERTS,
