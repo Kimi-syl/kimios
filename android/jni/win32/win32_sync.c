@@ -436,6 +436,43 @@ static void thread_finish(kimi_w32_ctx *c, kimi_object *o, uint32_t code, uint64
     (void)c;
 }
 
+/* Windows x64 thread entry: the guest callee expects its parameter in RCX, a
+ * 32-byte shadow area below the return address, and the MS-ABI callee-saved
+ * set preserved (RDI/RSI are caller-saved on Windows, callee-saved on SysV).
+ * The trampoline itself is host C, so the call goes through this shim. */
+#if defined(__x86_64__)
+__attribute__((naked)) static w32_dword w32_guest_thread_entry(void *fn, void *param)
+{
+    __asm__ volatile(
+        "pushq %rbx\n\t"
+        "pushq %rbp\n\t"
+        "pushq %rdi\n\t"
+        "pushq %rsi\n\t"
+        "pushq %r12\n\t"
+        "pushq %r13\n\t"
+        "pushq %r14\n\t"
+        "pushq %r15\n\t"
+        "subq $40, %rsp\n\t"
+        "movq %rsi, %rcx\n\t"
+        "callq *%rdi\n\t"
+        "addq $40, %rsp\n\t"
+        "popq %r15\n\t"
+        "popq %r14\n\t"
+        "popq %r13\n\t"
+        "popq %r12\n\t"
+        "popq %rsi\n\t"
+        "popq %rdi\n\t"
+        "popq %rbp\n\t"
+        "popq %rbx\n\t"
+        "retq\n\t");
+}
+#else
+static w32_dword w32_guest_thread_entry(void *fn, void *param)
+{
+    return ((kimi_thread_fn)fn)(param);
+}
+#endif
+
 static void *thread_trampoline(void *arg)
 {
     kimi_object *o = (kimi_object *)arg;
@@ -451,7 +488,7 @@ static void *thread_trampoline(void *arg)
     g_tls_obj = o;
     teb_set_stack(o->teb);
     if (o->start)
-        code = ((kimi_thread_fn)o->start)(o->param);
+        code = w32_guest_thread_entry(o->start, o->param);
     thread_finish(c, o, code, saved_gs, have_gs);
     g_tls_obj = NULL;
     return NULL;

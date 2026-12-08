@@ -84,5 +84,13 @@ if ($zsz -lt 1000000) { Write-Host "PACKAGE_FAILED (apk only $zsz bytes, dex/so 
 
 Write-Host "[6/6] zipalign + sign"
 & "$BT\zipalign.exe" -f 4 "$out\unsigned.apk" "$out\aligned.apk" 2>&1 | Out-Null
-& "$BT\apksigner.bat" sign --ks "$env:USERPROFILE\Downloads\debug.keystore" --ks-pass pass:android --key-pass pass:android --ks-key-alias androiddebugkey --out "$t\KimiOS-x86_64.apk" "$out\aligned.apk" 2>&1 | Out-Null
-if (Test-Path "$t\KimiOS-x86_64.apk") { "OK: $t\KimiOS-x86_64.apk ($([math]::Round((Get-Item "$t\KimiOS-x86_64.apk").Length/1KB,1)) KB)" } else { "FAILED" }
+if (Test-Path "$t\KimiOS-x86_64.apk") { Remove-Item "$t\KimiOS-x86_64.apk" -Force }
+& "$BT\apksigner.bat" sign --ks "$env:USERPROFILE\Downloads\debug.keystore" --ks-pass pass:android --key-pass pass:android --ks-key-alias androiddebugkey --out "$t\KimiOS-x86_64.apk" "$out\aligned.apk" 2>&1 | Select-String 'error|Exception|ERROR' | Select-Object -First 5
+$signed = Get-Item "$t\KimiOS-x86_64.apk" -ErrorAction SilentlyContinue
+# apksigner can exit 0 without writing anything (for example when the output
+# path still holds a stale zero-length file), so judge the artifact by size.
+if (-not $signed -or $signed.Length -lt 1000000) {
+    Write-Host ("SIGN_FAILED (apksigner exit {0}, output {1} bytes)" -f $LASTEXITCODE, $(if ($signed) { $signed.Length } else { 0 }))
+    exit 1
+}
+"OK: $t\KimiOS-x86_64.apk ($([math]::Round($signed.Length/1KB,1)) KB)"

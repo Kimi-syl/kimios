@@ -9,6 +9,7 @@
 #include <string.h>
 #include <signal.h>
 #include <pthread.h>
+#include <unistd.h>
 
 #include "win32.h"
 #include "win32_internal.h"
@@ -23,6 +24,10 @@
  * writing to and the first program's output is lost.  Serializing here makes
  * each run's capture complete and deterministic. */
 static pthread_mutex_t g_run_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* Working directory saved while the guest runs (see kimi_win32_run). */
+static char g_saved_cwd[1024];
+static int g_cwd_changed;
 
 const char *kimi_win32_strerror(int code)
 {
@@ -56,6 +61,7 @@ int kimi_win32_run(const char *exe, int argc, char **argv, FILE *out, char *err,
                    size_t errlen)
 {
     kimi_w32_ctx *c;
+    char cwd_host[1024];
     char **full = NULL;
     int i, rc = 0;
     long r;
@@ -73,6 +79,23 @@ int kimi_win32_run(const char *exe, int argc, char **argv, FILE *out, char *err,
     c->errlen = errlen;
     kimi_debug_init();
     kimi_env_init();
+
+    /* Windows starts a process with the executable's directory as the initial
+     * working directory; the guest CRT and ordinary console tools open
+     * relative paths there.  The host cwd is the app's own directory, so a
+     * guest that creates a file next to itself would otherwise fail with
+     * "open for write failed" (fileio.exe).  Mirror the Windows launcher and
+     * restore the host cwd when the run finishes. */
+    g_cwd_changed = 0;
+    if (kimi_host_path(exe, cwd_host, sizeof(cwd_host)) == 0) {
+        char *slash = strrchr(cwd_host, '/');
+
+        if (slash && slash != cwd_host) {
+            *slash = '\0';
+            if (getcwd(g_saved_cwd, sizeof(g_saved_cwd)) && chdir(cwd_host) == 0)
+                g_cwd_changed = 1;
+        }
+    }
 
     /* argv[0] for the guest is always the image path. */
     full = (char **)calloc((size_t)argc + 2, sizeof(char *));
@@ -133,6 +156,10 @@ int kimi_win32_run(const char *exe, int argc, char **argv, FILE *out, char *err,
     }
 
 done:
+    if (g_cwd_changed) {
+        chdir(g_saved_cwd);
+        g_cwd_changed = 0;
+    }
     if (c->out)
         fflush(c->out);
     if (rc < 0 && err && errlen && !err[0])
