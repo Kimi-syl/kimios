@@ -288,6 +288,10 @@ int kimi_module_key(const char *dll_name, char *out, size_t cap)
         strcpy(out, "ucrt");
     else if (strcmp(out, "kernelbase") == 0)
         strcpy(out, "kernel32");
+    else if (strcmp(out, "bcryptprimitives") == 0)
+        /* ProcessPrng lives in bcryptprimitives.dll; we implement it once and
+         * bind it under the bcrypt key, like Wine does on older Windows. */
+        strcpy(out, "bcrypt");
 
     /* This function only canonicalises the module name.  Whether the layer
      * actually binds the resulting key is decided in exactly one place,
@@ -301,7 +305,7 @@ int kimi_module_supported(const char *key)
         "kernel32", "msvcrt",  "ucrt",    "ws2",     "bcrypt",
         "crypt32",  "cryptoapi", "iphlpapi", "sspicli", "wldap32",
         "ntdll",    "ulib",    "advapi32", "user32", "version",
-        "shlwapi",
+        "shlwapi",  "userenv",
     };
     size_t i;
 
@@ -377,6 +381,7 @@ int kimi_import_resolve(kimi_w32_ctx *c, kimi_pe_image *img)
         char dll_name[128];
         const uint8_t *thunk;
         uint64_t *iat;
+        int via_dll = 0;
         size_t j;
 
         if (name_rva == 0)
@@ -395,12 +400,11 @@ int kimi_import_resolve(kimi_w32_ctx *c, kimi_pe_image *img)
         kimi_module_key(dll_name, key, sizeof(key));
 
         if (!kimi_module_supported(key)) {
-            /* Report every module the image needs in one pass instead of
-             * dying on the first: a diagnostic that only names one missing
-             * DLL per build/run cycle is useless.  The `!*` suffix marks the
-             * whole module as unsupported rather than a single symbol. */
-            add_missing(&missing, dll_name, "*", 0);
-            continue;
+            /* Not one of the modules with a built-in shim table: it may be a
+             * companion DLL shipped next to the .exe (openssl, vim, sqlite...).
+             * The per-symbol loop below tries to bind each import against the
+             * DLL and only then reports it missing. */
+            via_dll = 1;
         }
 
         thunk = img->base + (oft ? oft : ft);
@@ -410,11 +414,29 @@ int kimi_import_resolve(kimi_w32_ctx *c, kimi_pe_image *img)
             const kimi_shim *shim = NULL;
             const char *import_name = NULL;
 
-            if (!t)
+            if (!t) {
+                /* The descriptor named a module but no symbols: still a
+                 * missing DLL when it was not found on disk. */
+                if (via_dll && j == 0)
+                    add_missing(&missing, dll_name, "*", 0);
                 break;
+            }
             if (t & 0x8000000000000000ull) {
                 unsigned ord = (unsigned)(t & 0xffffu);
 
+                if (via_dll) {
+                    void *addr = NULL;
+                    int drc = kimi_dll_lookup(c, dll_name, NULL, ord, &addr);
+
+                    if (drc < 0)
+                        return drc;
+                    if (drc == 0) {
+                        iat[j] = (uint64_t)(uintptr_t)addr;
+                        continue;
+                    }
+                    add_missing(&missing, dll_name, NULL, ord);
+                    continue;
+                }
                 shim = kimi_shim_find_ordinal(key, ord);
                 if (!shim && !kimi_module_linked_stub(key))
                     add_missing(&missing, key, NULL, ord);
@@ -427,6 +449,19 @@ int kimi_import_resolve(kimi_w32_ctx *c, kimi_pe_image *img)
                                     (unsigned)j, dll_name);
                 }
                 import_name = (const char *)(img->base + rva + 2);
+                if (via_dll) {
+                    void *addr = NULL;
+                    int drc = kimi_dll_lookup(c, dll_name, import_name, 0, &addr);
+
+                    if (drc < 0)
+                        return drc;
+                    if (drc == 0) {
+                        iat[j] = (uint64_t)(uintptr_t)addr;
+                        continue;
+                    }
+                    add_missing(&missing, dll_name, import_name, 0);
+                    continue;
+                }
                 /* A data import names a variable, not a function: patch the
                  * slot with the variable's address.  __argv, _environ and
                  * _timezone are the ones real CRTs export. */

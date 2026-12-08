@@ -1020,6 +1020,54 @@ void kimi_env_refresh(kimi_w32_ctx *c);
     X(ws2, gethostbyaddr, shim_gethostbyaddr) \
     X(ws2, getnameinfo, shim_getnameinfo) \
     X(ws2, WSAAddressToStringA, shim_WSAAddressToStringA) \
+    /* ---- kernel32 wave 2: the surface sqlite3 / vim / rg ask for ----
+     *
+     * These are answered from the host (paths, clock, randomness, stat) or
+     * with the honest synchronous answer; the no-ops are listed in
+     * tools/win32/README.md under "Deliberate no-ops". */ \
+    X(kernel32, SetCurrentDirectoryW, shim_SetCurrentDirectoryW) \
+    X(kernel32, SetEnvironmentVariableW, shim_SetEnvironmentVariableW) \
+    X(kernel32, SetFileAttributesW, shim_SetFileAttributesW) \
+    X(kernel32, GetDiskFreeSpaceW, shim_GetDiskFreeSpaceW) \
+    X(kernel32, GetTimeZoneInformation, shim_GetTimeZoneInformation) \
+    X(kernel32, SystemTimeToTzSpecificLocalTime, shim_SystemTimeToTzSpecificLocalTime) \
+    X(kernel32, LCMapStringW, shim_LCMapStringW) \
+    X(kernel32, EnumSystemLocalesW, shim_EnumSystemLocalesW) \
+    X(kernel32, HeapCompact, shim_HeapCompact) \
+    X(kernel32, InterlockedPushEntrySList, shim_InterlockedPushEntrySList) \
+    X(kernel32, InterlockedFlushSList, shim_InterlockedFlushSList) \
+    X(kernel32, UnlockFileEx, shim_UnlockFileEx) \
+    X(kernel32, GetFileInformationByHandleEx, shim_GetFileInformationByHandleEx) \
+    X(kernel32, SetFileInformationByHandle, shim_SetFileInformationByHandle) \
+    X(kernel32, GetFinalPathNameByHandleW, shim_GetFinalPathNameByHandleW) \
+    X(kernel32, ResumeThread, shim_ResumeThread) \
+    X(kernel32, FreeLibraryAndExitThread, shim_FreeLibraryAndExitThread) \
+    X(kernel32, FlsAlloc, shim_FlsAlloc) \
+    X(kernel32, FlsGetValue, shim_FlsGetValue) \
+    X(kernel32, FlsSetValue, shim_FlsSetValue) \
+    X(kernel32, FlsFree, shim_FlsFree) \
+    X(kernel32, WakeByAddressSingle, shim_WakeByAddressSingle) \
+    X(kernel32, WakeByAddressAll, shim_WakeByAddressAll) \
+    X(kernel32, WaitOnAddress, shim_WaitOnAddress) \
+    X(kernel32, SwitchToThread, shim_SwitchToThread) \
+    X(kernel32, SetThreadStackGuarantee, shim_SetThreadStackGuarantee) \
+    X(kernel32, InitializeProcThreadAttributeList, shim_InitializeProcThreadAttributeList) \
+    X(kernel32, UpdateProcThreadAttribute, shim_UpdateProcThreadAttribute) \
+    X(kernel32, DeleteProcThreadAttributeList, shim_DeleteProcThreadAttributeList) \
+    X(kernel32, AddVectoredExceptionHandler, shim_AddVectoredExceptionHandler) \
+    X(kernel32, RemoveVectoredExceptionHandler, shim_RemoveVectoredExceptionHandler) \
+    X(kernel32, CreateWaitableTimerExW, shim_CreateWaitableTimerExW) \
+    X(kernel32, SetWaitableTimer, shim_SetWaitableTimer) \
+    X(kernel32, ReadFileEx, shim_ReadFileEx) \
+    X(kernel32, WriteFileEx, shim_WriteFileEx) \
+    X(kernel32, CreateNamedPipeW, shim_CreateNamedPipeW) \
+    X(kernel32, CreateProcessW, shim_CreateProcessW) \
+    /* ntdll exports these, but the imports come from kernel32.dll (sqlite3
+     * does exactly this), so the same shim is bound under both keys. */ \
+    X(kernel32, RtlUnwind, shim_RtlUnwind) \
+    X(kernel32, RtlPcToFileHeader, shim_RtlPcToFileHeader) \
+    X(bcrypt, ProcessPrng, shim_ProcessPrng) \
+    X(userenv, GetUserProfileDirectoryW, shim_GetUserProfileDirectoryW) \
     /* ---- honest-failure modules (see win32_unsupported.c) ---- */ \
     X(crypt32, CryptDecodeObjectEx, shim_CryptDecodeObjectEx)  \
     X(crypt32, CertFreeCertificateContext, shim_CertFreeCertificateContext) \
@@ -2116,5 +2164,83 @@ KIMI_WINAPI int32_t shim_getnameinfo(const void *sa, int32_t salen, char *host, 
 KIMI_WINAPI int32_t shim_WSAAddressToStringA(const void *sa, w32_dword salen, const void *info, char *text, w32_dword *textlen);
 int32_t kimi_do_sscanf(char *args);
 void kimi_stub_sscanf(void);
+
+
+/* --------------------------------------------- kernel32 wave 2 (ext5) */
+
+KIMI_WINAPI w32_bool shim_SetCurrentDirectoryW(const uint16_t *path);
+KIMI_WINAPI w32_bool shim_SetEnvironmentVariableW(const uint16_t *name,
+                                                  const uint16_t *value);
+KIMI_WINAPI w32_bool shim_SetFileAttributesW(const uint16_t *path, w32_dword attr);
+KIMI_WINAPI w32_bool shim_GetDiskFreeSpaceW(const uint16_t *root,
+                                            w32_dword *sectors,
+                                            w32_dword *bytes,
+                                            w32_dword *free_clusters,
+                                            w32_dword *total_clusters);
+KIMI_WINAPI w32_dword shim_GetTimeZoneInformation(void *info);
+KIMI_WINAPI w32_bool shim_SystemTimeToTzSpecificLocalTime(const void *tz_info,
+                                                          const void *utc,
+                                                          void *local_out);
+KIMI_WINAPI w32_bool shim_EnumSystemLocalesW(void *callback, w32_dword flags);
+KIMI_WINAPI int32_t shim_LCMapStringW(w32_dword locale, w32_dword flags,
+                                      const uint16_t *src, int32_t srclen,
+                                      uint16_t *dst, int32_t dstlen);
+KIMI_WINAPI w32_dword shim_HeapCompact(w32_handle heap, w32_dword flags);
+KIMI_WINAPI void *shim_InterlockedPushEntrySList(void *header, void *entry);
+KIMI_WINAPI void *shim_InterlockedFlushSList(void *header);
+KIMI_WINAPI w32_bool shim_UnlockFileEx(w32_handle h, w32_dword reserved,
+                                       w32_dword low, w32_dword high,
+                                       void *overlapped);
+KIMI_WINAPI w32_bool shim_GetFileInformationByHandleEx(w32_handle h, int32_t klass,
+                                                       void *buf, w32_dword size);
+KIMI_WINAPI w32_bool shim_SetFileInformationByHandle(w32_handle h, int32_t klass,
+                                                     void *buf, w32_dword size);
+KIMI_WINAPI w32_dword shim_GetFinalPathNameByHandleW(w32_handle h, uint16_t *buf,
+                                                     w32_dword buflen,
+                                                     w32_dword flags);
+KIMI_WINAPI w32_dword shim_ResumeThread(w32_handle thread);
+KIMI_WINAPI void shim_FreeLibraryAndExitThread(w32_handle module, w32_dword code);
+KIMI_WINAPI w32_dword shim_FlsAlloc(void *callback);
+KIMI_WINAPI void *shim_FlsGetValue(w32_dword index);
+KIMI_WINAPI w32_bool shim_FlsSetValue(w32_dword index, void *value);
+KIMI_WINAPI w32_bool shim_FlsFree(w32_dword index);
+KIMI_WINAPI void shim_WakeByAddressSingle(void *addr);
+KIMI_WINAPI void shim_WakeByAddressAll(void *addr);
+KIMI_WINAPI w32_bool shim_WaitOnAddress(void *addr, void *compare,
+                                        size_t size, w32_dword millis);
+KIMI_WINAPI w32_bool shim_SwitchToThread(void);
+KIMI_WINAPI w32_bool shim_SetThreadStackGuarantee(w32_dword *bytes);
+KIMI_WINAPI w32_bool shim_InitializeProcThreadAttributeList(void *list,
+                                                            w32_dword count,
+                                                            w32_dword flags,
+                                                            size_t *size);
+KIMI_WINAPI w32_bool shim_UpdateProcThreadAttribute(void *list, w32_dword flags,
+                                                    size_t attr, void *value,
+                                                    size_t size, void *prev,
+                                                    size_t *ret);
+KIMI_WINAPI void shim_DeleteProcThreadAttributeList(void *list);
+KIMI_WINAPI void *shim_AddVectoredExceptionHandler(w32_dword first, void *handler);
+KIMI_WINAPI w32_dword shim_RemoveVectoredExceptionHandler(void *handle);
+KIMI_WINAPI w32_handle shim_CreateWaitableTimerExW(void *sa, const uint16_t *name,
+                                                   w32_dword flags, w32_dword access);
+KIMI_WINAPI w32_bool shim_SetWaitableTimer(w32_handle timer, const void *due,
+                                           w32_dword period, void *routine,
+                                           void *arg, w32_bool resume);
+KIMI_WINAPI w32_bool shim_ReadFileEx(w32_handle h, void *buf, w32_dword len,
+                                     void *overlapped, void *completion);
+KIMI_WINAPI w32_bool shim_WriteFileEx(w32_handle h, const void *buf, w32_dword len,
+                                      void *overlapped, void *completion);
+KIMI_WINAPI w32_handle shim_CreateNamedPipeW(const uint16_t *name, w32_dword open_mode,
+                                             w32_dword pipe_mode, w32_dword max_inst,
+                                             w32_dword out_size, w32_dword in_size,
+                                             w32_dword timeout, void *sa);
+KIMI_WINAPI w32_bool shim_CreateProcessW(const uint16_t *app, uint16_t *cmdline,
+                                         void *proc_sa, void *thread_sa,
+                                         w32_bool inherit, w32_dword flags,
+                                         void *env, const uint16_t *dir,
+                                         void *startup, void *info);
+KIMI_WINAPI w32_bool shim_ProcessPrng(void *data, size_t len);
+KIMI_WINAPI w32_bool shim_GetUserProfileDirectoryW(w32_handle token,
+                                                   uint16_t *buf, w32_dword *len);
 
 #endif /* KIMI_WIN32_SHIMS_H */

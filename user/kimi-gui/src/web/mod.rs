@@ -34,7 +34,7 @@ use crate::draw::Screen;
 // ---------------------------------------------------------------------------
 
 /// DOM nodes (elements + text runs). One big page is ~2?? thousand nodes.
-pub const MAX_NODES: usize = 16384;
+pub const MAX_NODES: usize = 32768;
 /// Interned document text (tag text, attribute values, `<style>` bodies).
 pub const TEXT_CAP: usize = 1024 * 1024;
 /// Stylesheet rules after parsing.
@@ -440,6 +440,9 @@ pub struct Node {
     pub width: i16,
     pub height: i16,
     pub checked: bool,
+    /// `<details open>`: the body is shown.  Set by the parser so layout can
+    /// collapse a closed `<details>` down to its `<summary>`.
+    pub open: bool,
     /// Presentational hints: legacy attributes such as `bgcolor`, `align`,
     /// `border`, `cellpadding`, `cellspacing` and percentage `width`/`height`.
     /// They enter the cascade below author rules, exactly like a browser.
@@ -494,6 +497,7 @@ impl Node {
         width: 0,
         height: 0,
         checked: false,
+        open: false,
         hint_bg: 0,
         hint_fg: 0,
         flags: 0,
@@ -760,6 +764,11 @@ pub struct Style {
     pub white: WhiteSpace,
     pub margin: Edges,
     pub padding: Edges,
+    /// `padding` declared as percentages: top/right/bottom/left in hundredths
+    /// of the containing block WIDTH (CSS 2.1), 0 = not set.  Layout resolves
+    /// these against the real width; a css.rs-only fix cannot, because the
+    /// percentage is relative to a box it does not know yet.
+    pub padding_pct: [i16; 4],
     pub border: Edges,
     pub border_color: u32,
     pub radius: i16,
@@ -921,6 +930,9 @@ impl Style {
         white: WhiteSpace::Normal,
         margin: Edges::ZERO,
         padding: Edges::ZERO,
+        // Percentage padding, in hundredths of the containing block width
+        // (0 = not set).  Layout resolves it per box; css.rs only fills it.
+        padding_pct: [0; 4],
         border: Edges::ZERO,
         border_color: 0,
         radius: 0,
@@ -981,7 +993,7 @@ impl Style {
     ///
     /// `line_height` holds a percentage of the element's own font size since
     /// the cascade was fixed (0 = `normal`), so this converts it to pixels and
-    /// floors at the same 1.4em that `layout::line_h` uses — keep the two in
+    /// floors at the same 1.4em that `layout::line_h` uses ??keep the two in
     /// step or text spacing will disagree between measurement and paint.
     pub fn line_px(&self) -> i32 {
         if self.line_height > 0 {

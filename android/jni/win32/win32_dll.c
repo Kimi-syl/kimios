@@ -35,6 +35,9 @@ typedef struct kimi_dll {
     int used;
     int resolving;   /* imports of this DLL are being patched right now */
     int initialized; /* DllMain(PROCESS_ATTACH) has run                  */
+    int unloaded;    /* FreeLibrary dropped the last reference           */
+    int datafile;    /* LoadLibraryExA(LOAD_LIBRARY_AS_DATAFILE): no init */
+    int refs;        /* LoadLibrary references                           */
     char name[64];   /* canonical file name, e.g. "hello.dll"            */
     char path[512];
     kimi_pe_image img;
@@ -189,7 +192,7 @@ static int locate_dll(const char *name, char *out, size_t cap)
 static int export_find(const kimi_pe_image *img, const char *symbol,
                        unsigned ordinal, void **addr)
 {
-    uint32_t rva, size, base, nfuncs, nnames, names_rva, ords_rva;
+    uint32_t rva, size, base, nfuncs, nnames, funcs_rva, names_rva, ords_rva;
     const uint8_t *dir;
 
     if (img->dir_count <= 0 || img->dirs[0].rva == 0)
@@ -202,6 +205,7 @@ static int export_find(const kimi_pe_image *img, const char *symbol,
     base = dll_rd32(dir + 16);
     nfuncs = dll_rd32(dir + 20);
     nnames = dll_rd32(dir + 24);
+    funcs_rva = dll_rd32(dir + 28);
     names_rva = dll_rd32(dir + 32);
     ords_rva = dll_rd32(dir + 36);
 
@@ -210,7 +214,7 @@ static int export_find(const kimi_pe_image *img, const char *symbol,
 
         if (i >= nfuncs)
             return 1;
-        rva = dll_rd32(dir + 28 + 4 * i);
+        rva = dll_rd32(img->base + funcs_rva + 4 * i);
         if (rva == 0)
             return 1;
         if (rva >= img->dirs[0].rva && rva < img->dirs[0].rva + size)
@@ -230,7 +234,7 @@ static int export_find(const kimi_pe_image *img, const char *symbol,
         ename = (const char *)(img->base + name_rva);
         if (strcmp(ename, symbol) != 0)
             continue;
-        rva = dll_rd32(dir + 28 + 4 * ord_index);
+        rva = dll_rd32(img->base + funcs_rva + 4 * ord_index);
         if (rva == 0)
             return 1;
         if (rva >= img->dirs[0].rva && rva < img->dirs[0].rva + size)
@@ -282,6 +286,7 @@ static int dll_load(kimi_w32_ctx *c, const char *name)
     if (rc)
         goto fail;
     d->resolving = 0;
+    d->refs = 1;
     return 0;
 
 fail:
@@ -324,6 +329,50 @@ int kimi_dll_lookup(kimi_w32_ctx *c, const char *dll_name, const char *symbol,
     return 1;
 }
 
+/* Static TLS: give the module a slot in the guest's TLS table and run its TLS
+ * callbacks.  The raw TLS template is NOT copied per thread - a guest DLL that
+ * uses __declspec(thread) gets zero-initialised slots (what a freshly attached
+ * thread sees), but a non-zero initialiser is not applied.  That is a
+ * documented limitation; dynamic TlsAlloc/TlsGetValue/TlsSetValue work. */
+static void dll_tls_init(kimi_w32_ctx *c, kimi_dll *d)
+{
+    kimi_pe_image *img = &d->img;
+    int index;
+
+    (void)c;
+    if (!img->has_tls)
+        return;
+    if (img->tls_index_addr) {
+        uint32_t *slot = (uint32_t *)(img->base + img->tls_index_addr);
+
+        index = kimi_tls_alloc();
+        if (index < 0) {
+            kimi_dbg("dll %s: no free TLS slot for its static TLS index\n", d->name);
+        } else {
+            *slot = (uint32_t)index;
+            kimi_dbg("dll %s: static TLS index %d\n", d->name, index);
+        }
+    }
+    if (img->tls_callbacks) {
+        uint64_t *cb = (uint64_t *)(img->base + img->tls_callbacks);
+        int i;
+
+        for (i = 0; i < 64; i++) {
+            typedef void(__attribute__((ms_abi)) * tls_cb)(void *, uint32_t, void *);
+            uint64_t fn = cb[i];
+
+            if (!fn)
+                break;
+            if (fn >= img->preferred && fn < img->preferred + img->size_image)
+                fn = fn - img->preferred + (uintptr_t)img->base;
+            if (!kimi_ptr_ok((void *)(uintptr_t)fn, 1))
+                continue;
+            kimi_dbg("dll %s: TLS callback %p\n", d->name, (void *)(uintptr_t)fn);
+            ((tls_cb)(void *)(uintptr_t)fn)(img->base, 1 /* DLL_PROCESS_ATTACH */, NULL);
+        }
+    }
+}
+
 /* Run DllMain(PROCESS_ATTACH) for every loaded DLL, dependencies first.  The
  * call happens inside the guest entry point's signal guard (kimi_process_enter)
  * because DllMain is guest code: a crash there must unwind to the loader's
@@ -332,16 +381,18 @@ int kimi_dll_init_all(kimi_w32_ctx *c)
 {
     int i;
 
-    (void)c;
     for (i = 0; i < KIMI_DLL_MAX; i++) {
         kimi_dll *d = &g_dlls[i];
         typedef w32_bool(__attribute__((ms_abi)) * dllmain_fn)(void *, uint32_t, void *);
         dllmain_fn fn;
         w32_bool ok;
 
-        if (!d->used || d->initialized || d->img.entry_rva == 0)
+        if (!d->used || d->initialized || d->unloaded || d->datafile)
             continue;
         d->initialized = 1;
+        dll_tls_init(c, d);
+        if (d->img.entry_rva == 0)
+            continue;
         fn = (dllmain_fn)(void *)(d->img.base + d->img.entry_rva);
         kimi_dbg("dll init %s at %p\n", d->name, (void *)fn);
         ok = fn(d->img.base, 1 /* DLL_PROCESS_ATTACH */, NULL);
@@ -351,6 +402,141 @@ int kimi_dll_init_all(kimi_w32_ctx *c)
         }
     }
     return 0;
+}
+
+/* ------------------------------------------------------ module API ------- */
+
+static kimi_dll *dll_by_handle(w32_handle h)
+{
+    uintptr_t m = (uintptr_t)h;
+    int i;
+
+    for (i = 0; i < KIMI_DLL_MAX; i++)
+        if (g_dlls[i].used && !g_dlls[i].unloaded &&
+            (uintptr_t)g_dlls[i].img.base == m)
+            return &g_dlls[i];
+    return NULL;
+}
+
+int kimi_dll_is_handle(w32_handle h)
+{
+    return dll_by_handle(h) != NULL;
+}
+
+/* LoadLibraryA/ExA.  Returns the module base as the handle, or 0 when the
+ * file cannot be located/mapped (c->err carries the loader diagnostic). */
+w32_handle kimi_dll_load_ex(kimi_w32_ctx *c, const char *name, w32_dword flags)
+{
+    kimi_dll *d;
+    int rc;
+
+    if (!name || !kimi_ptr_ok(name, 1))
+        return (kimi_set_last_error(c, 87 /* ERROR_INVALID_PARAMETER */), (w32_handle)0);
+    d = dll_find(name);
+    if (d && !d->unloaded) {
+        d->refs++;
+        return (w32_handle)(uintptr_t)d->img.base;
+    }
+    rc = dll_load(c, name);
+    if (rc < 0)
+        return (w32_handle)0; /* dll_load already filled c->err */
+    if (rc > 0)
+        return (kimi_set_last_error(c, 126 /* ERROR_MOD_NOT_FOUND */), (w32_handle)0);
+    d = dll_find(name);
+    if (!d) {
+        kimi_set_last_error(c, 126);
+        return (w32_handle)0;
+    }
+    /* LOAD_LIBRARY_AS_DATAFILE (0x2): map the image without running its
+     * initialisers, which is what data-file users expect. */
+    d->datafile = (flags & 0x2) ? 1 : 0;
+    return (w32_handle)(uintptr_t)d->img.base;
+}
+
+/* GetProcAddress for a companion DLL.  `symbol` may be a name, "#123" or a
+ * bare ordinal encoded in the low 16 bits of the pointer (what an import
+ * thunk carries).  Forwarded exports return NULL as Windows does. */
+void *kimi_dll_get_proc(kimi_w32_ctx *c, w32_handle mod, const char *symbol)
+{
+    kimi_dll *d = dll_by_handle(mod);
+    void *addr = NULL;
+    unsigned ordinal = 0;
+    const char *name = symbol;
+    int rc;
+
+    if (!d)
+        return NULL;
+    if ((uintptr_t)symbol <= 0xFFFFu) {
+        ordinal = (unsigned)(uintptr_t)symbol;
+        name = NULL;
+    } else if (symbol && symbol[0] == '#' && symbol[1]) {
+        const char *p = symbol + 1;
+
+        while (*p >= '0' && *p <= '9')
+            ordinal = ordinal * 10 + (unsigned)(*p++ - '0');
+        name = NULL;
+    }
+    rc = export_find(&d->img, name, ordinal, &addr);
+    if (rc == 0) {
+        kimi_dbg("GetProcAddress %s!%s -> %p\n", d->name,
+                 name ? name : "(ordinal)", addr);
+        return addr;
+    }
+    if (rc < 0)
+        kimi_dbg("GetProcAddress %s!%s: forwarded export, not bindable\n",
+                 d->name, name ? name : "(ordinal)");
+    kimi_set_last_error(c, 127 /* ERROR_PROC_NOT_FOUND */);
+    return NULL;
+}
+
+/* GetModuleHandleA: only modules that are already loaded, never a load. */
+w32_handle kimi_dll_module_by_name(const char *name)
+{
+    kimi_dll *d = dll_find(name);
+
+    return (d && !d->unloaded) ? (w32_handle)(uintptr_t)d->img.base : 0;
+}
+
+/* GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS). */
+w32_handle kimi_dll_from_address(const void *addr)
+{
+    uintptr_t a = (uintptr_t)addr;
+    int i;
+
+    for (i = 0; i < KIMI_DLL_MAX; i++)
+        if (g_dlls[i].used && !g_dlls[i].unloaded &&
+            a >= (uintptr_t)g_dlls[i].img.base &&
+            a < (uintptr_t)g_dlls[i].img.base + g_dlls[i].img.size_image)
+            return (w32_handle)(uintptr_t)g_dlls[i].img.base;
+    return 0;
+}
+
+/* FreeLibrary: drop the reference and, at zero, run DllMain(DETACH) and mark
+ * the module unloaded.  The mapping itself is deliberately never unmapped: a
+ * stale guest function pointer is far worse than leaked address space, and
+ * real tools keep handles alive after use anyway. */
+int kimi_dll_release(kimi_w32_ctx *c, w32_handle mod)
+{
+    kimi_dll *d = dll_by_handle(mod);
+    typedef w32_bool(__attribute__((ms_abi)) * dllmain_fn)(void *, uint32_t, void *);
+
+    if (!d)
+        return 1; /* pseudo-module handle (kernel32/msvcrt): nothing to do */
+    if (d->refs > 0)
+        d->refs--;
+    if (d->refs > 0)
+        return 1;
+    d->unloaded = 1;
+    if (d->initialized && d->img.entry_rva) {
+        dllmain_fn fn = (dllmain_fn)(void *)(d->img.base + d->img.entry_rva);
+
+        kimi_dbg("dll detach %s\n", d->name);
+        d->initialized = 0;
+        if (!fn(d->img.base, 0 /* DLL_PROCESS_DETACH */, NULL))
+            kimi_dbg("dll %s DllMain(DETACH) returned FALSE\n", d->name);
+    }
+    (void)c;
+    return 1;
 }
 
 /* Number of companion DLLs currently mapped (diagnostics/tests). */

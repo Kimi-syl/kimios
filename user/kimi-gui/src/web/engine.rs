@@ -1057,9 +1057,13 @@ impl Engine {
                 at += 1;
             }
         }
-        let mut tail: [(&[u8], u64); 2] = [
+        let mut tail: [(&[u8], u64); 4] = [
             (b"qlen=", queue_len() as u64),
             (b"bmap=", bmap_len() as u64),
+            // Node-budget pressure: a page whose DOM fills the arena silently
+            // loses its tail, which looks like a truncated document.
+            (b"nodes=", self.dom.count as u64),
+            (b"ncap=", crate::web::MAX_NODES as u64),
         ];
         let mut t = 0;
         while t < tail.len() {

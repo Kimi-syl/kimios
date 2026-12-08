@@ -1701,6 +1701,14 @@ KIMI_WINAPI w32_handle shim_GetModuleHandleA(const char *name)
     }
     if (c->exe_path[0] && strcasecmp(base_name(name), base_name(c->exe_path)) == 0)
         return c->hinstance;
+    /* A companion DLL loaded earlier (explicitly or by an import) is a module
+     * too; GetModuleHandle never loads on its own. */
+    {
+        w32_handle dl = kimi_dll_module_by_name(name);
+
+        if (dl)
+            return dl;
+    }
     return (fail(c, ERROR_MOD_NOT_FOUND), (w32_handle)0);
 }
 
@@ -1750,7 +1758,17 @@ KIMI_WINAPI void *shim_GetProcAddress(w32_handle mod, const char *name)
     const kimi_shim *s;
     const char *key;
 
-    if (!name || !kimi_ptr_ok(name, 1))
+    if (!name)
+        return (fail(c, ERROR_INVALID_PARAMETER), NULL);
+    /* A companion DLL first: its exports are addressed by name, by "#NNN" or
+     * by a bare ordinal in the low 16 bits (the encoding an import thunk
+     * carries), so the pointer check must come after this branch. */
+    if (kimi_dll_is_handle(mod)) {
+        void *fn = kimi_dll_get_proc(c, mod, name);
+
+        return fn ? fn : (fail(c, ERROR_PROC_NOT_FOUND), NULL);
+    }
+    if (!kimi_ptr_ok(name, 1))
         return (fail(c, ERROR_INVALID_PARAMETER), NULL);
     if (getenv("KIMI_WIN32_IOTRACE"))
         fprintf(stderr, "[GetProcAddress] mod=%p name=%.48s\n",
@@ -1792,18 +1810,19 @@ KIMI_WINAPI w32_handle shim_LoadLibraryA(const char *name)
 
     if (!name || !kimi_ptr_ok(name, 1))
         return (fail(c, ERROR_INVALID_PARAMETER), (w32_handle)0);
-    if (kimi_module_key(base_name(name), mod, sizeof(mod)) != 0)
-        return (fail(c, ERROR_MOD_NOT_FOUND), (w32_handle)0);
-    h = module_handle_for_key(mod);
-    if (!h)
-        return (fail(c, ERROR_MOD_NOT_FOUND), (w32_handle)0);
-    return h;
+    if (kimi_module_key(base_name(name), mod, sizeof(mod)) == 0) {
+        h = module_handle_for_key(mod);
+        if (h)
+            return h;
+    }
+    /* A companion DLL next to the .exe: map it (imports included) or fail with
+     * the loader's own diagnostic in c->err. */
+    return kimi_dll_load_ex(c, name, 0);
 }
 
 KIMI_WINAPI w32_bool shim_FreeLibrary(w32_handle mod)
 {
-    (void)mod;
-    return 1;
+    return (w32_bool)kimi_dll_release(CX(), mod);
 }
 
 KIMI_WINAPI void *shim_VirtualAlloc(void *addr, w32_size size, w32_dword type, w32_dword prot)

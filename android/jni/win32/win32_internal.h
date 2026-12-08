@@ -364,6 +364,16 @@ int kimi_dll_lookup(kimi_w32_ctx *c, const char *dll_name, const char *symbol,
 int kimi_dll_init_all(kimi_w32_ctx *c);
 int kimi_dll_count(void);
 
+/* Module API used by LoadLibrary, GetProcAddress, FreeLibrary and
+ * GetModuleHandle.  Handles are the mapped image base, exactly what Windows
+ * exposes. */
+w32_handle kimi_dll_load_ex(kimi_w32_ctx *c, const char *name, w32_dword flags);
+void *kimi_dll_get_proc(kimi_w32_ctx *c, w32_handle mod, const char *symbol);
+w32_handle kimi_dll_module_by_name(const char *name);
+w32_handle kimi_dll_from_address(const void *addr);
+int kimi_dll_release(kimi_w32_ctx *c, w32_handle mod);
+int kimi_dll_is_handle(w32_handle h);
+
 /* Unmap everything kimi_pe_load mapped. */
 void kimi_pe_unload(kimi_pe_image *img);
 

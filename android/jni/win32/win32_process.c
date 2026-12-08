@@ -819,6 +819,16 @@ long kimi_process_enter(kimi_w32_ctx *c)
         sp = (c->stack_top - 0x100) & ~(uint64_t)15;
         *(uint64_t *)(uintptr_t)sp = 0;
         c->in_guest = 1;
+        /* DllMain(PROCESS_ATTACH) runs inside the guest's signal guard: a DLL
+         * that crashes in its initialiser must unwind here like any other
+         * guest fault instead of taking the host down. */
+        if (kimi_dll_init_all(c) != 0) {
+            c->in_guest = 0;
+            kimi_gs_restore(c);
+            altstack_pop();
+            return kimi_err(c, KIMI_W32_ERR_SETUP,
+                            "a companion DLL refused DLL_PROCESS_ATTACH\n");
+        }
         ret = call_guest((uint64_t)(uintptr_t)(c->img.base + c->img.entry_rva), sp);
         c->in_guest = 0;
         kimi_gs_restore(c);

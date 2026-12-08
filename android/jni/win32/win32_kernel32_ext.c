@@ -812,12 +812,20 @@ static w32_handle resolve_library(const char *name, w32_dword flags, kimi_w32_ct
                   LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_USER_DIRS |
                   LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS))
         return (ext_fail(c, ERROR_INVALID_PARAMETER), (w32_handle)0);
-    if (kimi_module_key(ext_base_name(name), mod, sizeof(mod)) != 0)
-        return (ext_fail(c, ERROR_MOD_NOT_FOUND), (w32_handle)0);
-    h = module_handle_for_key(mod);
-    if (!h)
-        return (ext_fail(c, ERROR_MOD_NOT_FOUND), (w32_handle)0);
-    return h;
+    if (kimi_module_key(ext_base_name(name), mod, sizeof(mod)) == 0) {
+        h = module_handle_for_key(mod);
+        if (h)
+            return h;
+    }
+    /* A real file on disk: let the companion-DLL loader map it (and its own
+     * imports) before reporting ERROR_MOD_NOT_FOUND. */
+    {
+        w32_handle dl = kimi_dll_load_ex(c, name, flags);
+
+        if (dl)
+            return dl;
+    }
+    return (ext_fail(c, ERROR_MOD_NOT_FOUND), (w32_handle)0);
 }
 
 KIMI_WINAPI w32_handle shim_LoadLibraryExA(const char *name, void *file, w32_dword flags)
@@ -870,6 +878,14 @@ KIMI_WINAPI w32_bool shim_GetModuleHandleExW(w32_dword flags, const uint16_t *na
                 return 1;
             }
         }
+        {
+            w32_handle dl = kimi_dll_from_address((const void *)addr);
+
+            if (dl) {
+                *(w32_handle *)out = dl;
+                return 1;
+            }
+        }
         return ext_fail(c, ERROR_MOD_NOT_FOUND);
     }
     if (!name || !kimi_ptr_ok(name, 2)) {
@@ -903,6 +919,14 @@ KIMI_WINAPI w32_bool shim_GetModuleHandleExA(w32_dword flags, const char *name, 
             addr < (uintptr_t)c->img.base + c->img.size_image) {
             *(w32_handle *)out = c->hinstance;
             return 1;
+        }
+        {
+            w32_handle dl = kimi_dll_from_address((const void *)addr);
+
+            if (dl) {
+                *(w32_handle *)out = dl;
+                return 1;
+            }
         }
         return ext_fail(c, ERROR_MOD_NOT_FOUND);
     }

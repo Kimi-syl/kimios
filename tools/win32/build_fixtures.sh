@@ -14,6 +14,14 @@ if ! command -v "$cc" >/dev/null 2>&1; then
     exit 1
 fi
 
+# Companion-DLL fixture: add.dll next to dllapp.exe, with an import library so
+# the app binds `add` at load time the way a real tool does.
+if [ -f "$here/fixtures/dll_add.c" ]; then
+    echo "  DLL add.dll"
+    "$cc" -shared -O1 -Wall -o "$out/add.dll" "$here/fixtures/dll_add.c" \
+        "$here/fixtures/dll_add.def" -Wl,--out-implib,"$out/libdlladd.a"
+fi
+
 for src in "$here"/fixtures/*.c; do
     name=$(basename "$src" .c)
     echo "  CC $name.exe"
@@ -40,6 +48,11 @@ for src in "$here"/fixtures/*.c; do
     elif [ "$name" = rng ]; then
         # BCryptGenRandom lives in bcrypt.dll.
         "$cc" -O1 -Wall -o "$out/$name.exe" "$src" -lbcrypt
+    elif [ "$name" = dllapp ]; then
+        # Imports add.dll from beside the executable, like a real tool ships.
+        "$cc" -O1 -Wall -o "$out/$name.exe" "$src" -L"$out" -ldlladd
+    elif [ "$name" = dll_add ]; then
+        : # built above as a DLL, not an .exe
     elif [ "$name" = shadowspace ]; then
         # Its own PE entry point: the CRT is bypassed so the fixture writes the
         # caller shadow space at the exact %rsp the loader hands over.

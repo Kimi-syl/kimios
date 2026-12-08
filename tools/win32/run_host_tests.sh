@@ -561,6 +561,52 @@ else
     echo "SKIP  busybox stdin redirection checks (busybox.exe not present)"
 fi
 
+# 57. companion DLL: add.dll sits beside dllapp.exe and is bound at load time
+#     (import table patched with the DLL's export), then exercised through
+#     GetProcAddress by name, "#2" and bare ordinal, a refcounted FreeLibrary,
+#     GetModuleHandleEx(FROM_ADDRESS) and the missing-DLL path.
+if [ -x "$bin/dllapp.exe" ] && [ -f "$bin/add.dll" ]; then
+    out=$(run "$bin/dllapp.exe")
+    check_rc "dllapp exit code" 0 $?
+    check_contains "dllapp load-time import" "dll-add=5" "$out"
+    check_contains "dllapp DllMain PROCESS_ATTACH" "dll-attach=1" "$out"
+    check_contains "dllapp GetProcAddress by name" "dll-varargs=6:abcdef" "$out"
+    check_contains "dllapp GetProcAddress by ordinal" "dll-ordinal=10" "$out"
+    check_contains "dllapp refcount keeps the module" "dll-refcount-kept=1" "$out"
+    check_contains "dllapp GetModuleHandleEx from address" "dll-moduleex=1" "$out"
+    check_contains "dllapp missing DLL reports 126" "dll-missing=1 err=126" "$out"
+    check_contains "dllapp ran to the end" "dll import ok" "$out"
+
+    # The same exe without its companion DLL must fail with a loader diagnostic,
+    # not a crash: that is what a user sees when a tool ships its DLLs elsewhere.
+    mkdir -p "$work/nodll"
+    cp "$bin/dllapp.exe" "$work/nodll/dllapp.exe"
+    err=$( cd "$work/nodll" && "$bin/host" dllapp.exe 2>&1 >/dev/null )
+    check_rc "dllapp without add.dll exits 1" 1 $?
+    check_contains "dllapp without add.dll names the DLL" "add.dll" "$err"
+else
+    echo "SKIP  companion DLL checks (add.dll/dllapp.exe not built)"
+fi
+
+# 58. the rest of the stdin/stdout shape a shell user expects: `wc` over two
+#     files (the total line) and `cat -` reading a host pipe into guest stdin.
+#     Both are the exact forms used in the device acceptance list.
+if [ -x "$bin/busybox.exe" ]; then
+    printf 'a\nb\n' >"$work/wc1.txt"
+    printf 'c\n' >"$work/wc2.txt"
+    out=$(run "$bin/busybox.exe" wc "Z:$work/wc1.txt" "Z:$work/wc2.txt")
+    check_rc "busybox wc two files exit code" 0 $?
+    # busybox pads its columns, so compare the whitespace-normalised total line.
+    check "busybox wc two files total" "3 3 6 total" \
+        "$(printf '%s' "$out" | tail -1 | awk '{print $1, $2, $3, $4}')"
+    check_contains "busybox wc two files names both files" "wc1.txt" "$out"
+    out=$(printf 'stdin-line\n' | "$bin/host" "$bin/busybox.exe" cat -)
+    check_rc "busybox cat - exit code" 0 $?
+    check_contains "busybox cat - reads stdin" "stdin-line" "$out"
+else
+    echo "SKIP  busybox two-file / cat - checks (busybox.exe not present)"
+fi
+
 echo
 echo "== $pass passed, $fail failed"
 rm -rf "$work"

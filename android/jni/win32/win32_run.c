@@ -85,6 +85,9 @@ int kimi_win32_run(const char *exe, int argc, char **argv, FILE *out, char *err,
     for (i = 0; i < argc; i++)
         full[i + 1] = argv ? argv[i] : NULL;
 
+    /* Companion DLLs are looked up relative to the executable, so the loader
+     * needs the path before the first import is resolved. */
+    kimi_dll_set_exe(exe);
     rc = kimi_pe_load(c, exe, &c->img);
     if (rc)
         goto done;
