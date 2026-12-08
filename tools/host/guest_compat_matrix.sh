@@ -373,6 +373,64 @@ else
     echo "ENV git-https-clone no git" >> "$out"
 fi
 
+# ---- package installation: offline apk from a local repo -------------------
+# The host driver stages /disk/alpine/repo/x86_64/{APKINDEX.tar.gz,*.apk}
+# (real Alpine v3.20 packages, no network involved).  A FAIL here means the
+# loader refuses something apk needs: database locking (flock), unpack
+# (rename/utimensat/chmod/symlink), or the index tar stream.
+if have /sbin/apk; then
+    if [ -f /disk/alpine/repo/x86_64/APKINDEX.tar.gz ]; then
+        /sbin/apk --no-network --repositories-file /dev/null --allow-untrusted \
+            del --no-scripts patch >/dev/null 2>&1
+        rm -f /usr/bin/patch 2>/dev/null
+        timeout 180 /sbin/apk --no-network --repositories-file /dev/null \
+            --allow-untrusted add --no-scripts --arch x86_64 \
+            --repository /disk/alpine/repo patch > /tmp/cm_ap/apk.log 2>&1
+        rc=$?
+        pv=$(/usr/bin/patch --version 2>/dev/null | head -1)
+        dbrow=$(grep -c '^P:patch' /lib/apk/db/installed 2>/dev/null)
+        [ -n "$pv" ] && [ "${dbrow:-0}" -ge 1 ]
+        row $? apk-offline "rc=$rc db=$dbrow bin='$pv'"
+    else
+        envrow apk-offline "no local repo staged at /disk/alpine/repo"
+    fi
+else
+    echo "ENV apk-offline no /sbin/apk" >> "$out"
+fi
+
+# ---- package installation: pip from local wheels ---------------------------
+# Exercises ensurepip (zip import of a wheel), the PEP 668 gate, wheel
+# unpacking (zipfile + rename), record bookkeeping and the installed import.
+if have /usr/bin/python3; then
+    if [ -f /disk/alpine/pkgs/six-1.17.0-py2.py3-none-any.whl ]; then
+        rm -rf /tmp/cm_ap/pw; mkdir -p /tmp/cm_ap/pw
+        if ! /usr/bin/python3 -c 'import pip' >/dev/null 2>&1; then
+            whl=$(ls /usr/lib/python3.*/ensurepip/_bundled/pip-*.whl 2>/dev/null | head -1)
+            if [ -n "$whl" ]; then
+                wn=$(basename "$whl")
+                cp "$whl" /tmp/cm_ap/pw/
+                timeout 180 /usr/bin/python3 -W ignore -c \
+                    "import runpy,sys; sys.path=['/tmp/cm_ap/pw/$wn']+sys.path; sys.argv[1:]=['install','--no-cache-dir','--no-index','--find-links','/tmp/cm_ap/pw','--break-system-packages','pip']; runpy.run_module('pip', run_name='__main__', alter_sys=True)" \
+                    > /tmp/cm_ap/pw/boot.log 2>&1
+            fi
+        fi
+        rm -rf /usr/lib/python3.*/site-packages/six.py \
+               /usr/lib/python3.*/site-packages/six-*.dist-info 2>/dev/null
+        timeout 180 /usr/bin/python3 -m pip install --no-index --find-links /disk/alpine/pkgs \
+            --no-cache-dir --break-system-packages six > /tmp/cm_ap/pw/pip.log 2>&1
+        rc=$?
+        res=$(/usr/bin/python3 -c 'import six; print("six", six.__version__)' 2>&1)
+        case "$res" in
+            "six 1.17"*) row 0 pip-wheel "rc=$rc $res" ;;
+            *) row 1 pip-wheel "rc=$rc $(clean < /tmp/cm_ap/pw/pip.log | tail -1 | cut -c1-60) got='$res'" ;;
+        esac
+    else
+        envrow pip-wheel "no wheels staged at /disk/alpine/pkgs"
+    fi
+else
+    echo "ENV pip-wheel no python3" >> "$out"
+fi
+
 # ---- text tools (busybox applets; patch needs its own package) ----
 rm -rf /tmp/cm_ap/txt; mkdir -p /tmp/cm_ap/txt; cd /tmp/cm_ap/txt
 printf 'alpha 1\nbeta 2\ngamma 3\n' > t.txt
