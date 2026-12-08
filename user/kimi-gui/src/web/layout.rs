@@ -136,10 +136,14 @@
 //!   float it names, including a float placed inside an earlier sibling block:
 //!   the last float bottom on the page is kept in a register that `clear`
 //!   consumes and that every formatting context root (body, float, out-of-flow
-//!   box, table cell) resets. An unpainted block child keeps its full-width box
-//!   and wraps its own lines beside the float line by line; a block that paints
-//!   (background or border) is instead narrowed to sit beside the float so its
-//!   background cannot cover it. A `max-height` clamp is what a float reserves:
+//!   box, table cell) resets. A block child keeps its full-width box even while
+//!   the float is active and only its line boxes are narrowed: CSS never shrinks
+//!   a block box to make room for a float, and the painter draws the float's own
+//!   fragments above in-flow backgrounds, so the block background may run under
+//!   the float exactly like a browser. (A previous version narrowed a block that
+//!   painted a background, which squeezed Wikipedia's white article column into
+//!   a 118 px strip beside a 300 px navbox float - do not bring that back.)
+//!   A `max-height` clamp is what a float reserves:
 //!   content that overflows the clamped box does not push the following flow
 //!   down.
 //! * An `<img>` with no size attribute and no CSS size is laid out at the
@@ -2518,6 +2522,7 @@ fn layout_children(
     // and stay on one line. `flex_box` holds each item's border-box width and
     // `flex_idx` walks it in the child loop below.
     let mut flex_box = [0i32; MAX_FLEX];
+    let mut flex_grow = [0i32; MAX_FLEX];
     let mut flex_n = 0usize;
     // Extra space injected by `justify-content: space-between/around/evenly`
     // (justify 3/4/5): `flex_lead` pads the row start and `flex_gap` goes
@@ -2547,7 +2552,13 @@ fn layout_children(
                 // The item's own explicit width counts too: a flex child with
                 // `width:20px` and no content (a mask glyph span) is 20 px wide,
                 // not 1. `measure_box` only walks its children.
-                let mut own = if cst.width > 0 {
+                let mut own = if cst.flex_basis > 0 {
+                    cst.flex_basis as i32
+                } else if cst.flex_basis < 0 {
+                    // css.rs stores a percentage basis as `-percent` because
+                    // only layout knows the container's content width.
+                    (width.saturating_mul(-(cst.flex_basis as i32)) / 100).max(0)
+                } else if cst.width > 0 {
                     cst.width as i32
                 } else if cst.width_pct > 0 {
                     (width.saturating_mul(cst.width_pct.min(100) as i32)) / 100
@@ -2567,6 +2578,7 @@ fn layout_children(
                     cmax.max(cmin).saturating_add(cedge).max(1)
                 };
                 flex_box[flex_n] = box_w;
+                flex_grow[flex_n] = cst.flex_grow.max(0) as i32;
                 total = total
                     .saturating_add(box_w)
                     .saturating_add(cst.margin.l.max(0) as i32)
@@ -2592,6 +2604,33 @@ fn layout_children(
                     left = left.saturating_sub(flex_box[k]);
                 }
             }
+        }
+        // `flex-grow`: a row that its items do not fill hands the free space to
+        // the items that ask for it, in proportion to their grow factors (CSS
+        // `flex: 1`, `flex: 2`). Without this a single `flex: 1` column stayed
+        // at its declared `width: 50%` and left the rest of the row empty
+        // (debian.org's news column squeezed its text into a ~60 px strip).
+        let mut grow_total = 0i32;
+        for k in 0..flex_n {
+            grow_total = grow_total.saturating_add(flex_grow[k]);
+        }
+        if grow_total > 0 && total < width {
+            let free = width.saturating_sub(total);
+            let mut given = 0i32;
+            let mut last = 0usize;
+            for k in 0..flex_n {
+                if flex_grow[k] > 0 {
+                    let share =
+                        ((free as i64 * flex_grow[k] as i64) / grow_total as i64) as i32;
+                    flex_box[k] = flex_box[k].saturating_add(share.max(0));
+                    given = given.saturating_add(share.max(0));
+                    last = k;
+                }
+            }
+            if given < free {
+                flex_box[last] = flex_box[last].saturating_add(free - given);
+            }
+            total = width;
         }
         // `justify-content: space-between/around/evenly` spreads the free
         // space across the row instead of shifting the packed line.
@@ -2835,19 +2874,15 @@ fn layout_children(
                     || st.border.r > 0
                     || st.border.b > 0
                     || st.border.l > 0;
-                let (bx0, bw0) = if paints && float_side == 1 && flow.y < float_bottom {
-                    let dx = float_x
-                        .saturating_add(float_w)
-                        .saturating_add(FLOAT_GAP)
-                        .saturating_sub(x)
-                        .max(0);
-                    (x.saturating_add(dx), (width - dx).max(1))
-                } else if paints && float_side == 2 && flow.y < float_bottom {
-                    let rx = float_x.saturating_sub(FLOAT_GAP).max(x.saturating_add(1));
-                    (x, (rx - x).max(1))
-                } else {
-                    (x, width)
-                };
+                // A block box keeps the full width of its containing block even
+                // when it starts next to a float: CSS only shortens the line
+                // boxes, and the float's own fragments paint above the block's
+                // background (the painter emits floats after in-flow content).
+                // Shrinking the box here used to keep a background from running
+                // under a float, but it also narrowed every descendant box, so a
+                // 300 px float could squeeze an article into a 118 px column.
+                let _ = (paints, float_side, flow.y, float_bottom, float_x, float_w);
+                let (bx0, bw0) = (x, width);
                 // Collapse adjacent vertical margins (simple max form).
                 let gap = if saw_block { last_mb.max(mt) } else { mt };
                 flow.y = flow.y.saturating_add(gap);
@@ -5085,14 +5120,20 @@ const MAX_GRID_ITEMS: usize = 256;
 /// One parsed `grid-template-columns` track. `kind`: 0 = px (`val` in px),
 /// 1 = percent (`val` in hundredths of a percent), 2 = `fr` (`val` in
 /// hundredths of a fraction), 3 = `auto` (sized from the widest item of the
-/// column).
+/// column). `min` is the lower bound of `minmax(<min>, ...)` in px (0 when the
+/// track has none) and floors the track when it is sized as `fr`.
 #[derive(Clone, Copy)]
 struct GTrack {
     val: i32,
     kind: u8,
+    min: i32,
 }
 
-const GTRACK_AUTO: GTrack = GTrack { val: 0, kind: 3 };
+const GTRACK_AUTO: GTrack = GTrack {
+    val: 0,
+    kind: 3,
+    min: 0,
+};
 
 /// Skip separators between tracks (whitespace, list commas and named-line
 /// groups such as `[sidebar-start]`, which carry no size).
@@ -5213,6 +5254,7 @@ fn gatom(b: &[u8], i: &mut usize, fs: i32) -> Option<GTrack> {
         return Some(GTrack {
             val: n.clamp(0, 100000),
             kind: 1,
+            min: 0,
         });
     }
     let mut unit = [0u8; 4];
@@ -5229,30 +5271,35 @@ fn gatom(b: &[u8], i: &mut usize, fs: i32) -> Option<GTrack> {
         return Some(GTrack {
             val: px.max(0),
             kind: 0,
+            min: 0,
         });
     }
     if ul == 2 && unit[0] == b'p' && unit[1] == b'x' {
         return Some(GTrack {
             val: px.max(0),
             kind: 0,
+            min: 0,
         });
     }
     if ul == 3 && unit[0] == b'r' && unit[1] == b'e' && unit[2] == b'm' {
         return Some(GTrack {
             val: px.saturating_mul(16).max(0),
             kind: 0,
+            min: 0,
         });
     }
     if ul == 2 && unit[0] == b'e' && unit[1] == b'm' {
         return Some(GTrack {
             val: px.saturating_mul(fs.max(1)).max(0),
             kind: 0,
+            min: 0,
         });
     }
     if ul == 2 && unit[0] == b'f' && unit[1] == b'r' {
         return Some(GTrack {
             val: n.clamp(0, 1000000),
             kind: 2,
+            min: 0,
         });
     }
     if ul == 2 && (unit[0] == b'v' && (unit[1] == b'w' || unit[1] == b'h')) {
@@ -5261,6 +5308,7 @@ fn gatom(b: &[u8], i: &mut usize, fs: i32) -> Option<GTrack> {
         return Some(GTrack {
             val: n.clamp(0, 100000),
             kind: 1,
+            min: 0,
         });
     }
     None
@@ -5280,7 +5328,18 @@ fn gminmax(b: &[u8], i: &mut usize, fs: i32) -> Option<GTrack> {
     if *i < b.len() && b[*i] == b')' {
         *i += 1;
     }
-    Some(if upper.kind == 3 { lower } else { upper })
+    // A `minmax()` floor also applies to a `1fr` track: browsers overflow the
+    // container rather than collapse the track to nothing.
+    let mut min = 0i32;
+    if lower.kind == 0 || lower.kind == 1 {
+        min = lower.val.max(0);
+    }
+    let t = if upper.kind == 3 { lower } else { upper };
+    Some(GTrack {
+        val: t.val,
+        kind: t.kind,
+        min: min,
+    })
 }
 
 /// `repeat(<count>, <track-list>)`: expand up to the track cap. Returns false
@@ -5411,7 +5470,27 @@ fn grid_item_max_w(dom: &Dom, styles: &Styles, node: u16, depth: u8) -> i32 {
     w.saturating_add(edge).max(0)
 }
 
-/// Column span of one grid item in tracks (CSS `grid-column: span N`).
+/// Min-content border-box width of one grid item (the shrink floor of an
+/// `auto` track). An item with an explicit width cannot shrink below it, and a
+/// leaf's min-content is its widest word, which is what `Measure` reports.
+fn grid_item_min_w(dom: &Dom, styles: &Styles, node: u16, depth: u8) -> i32 {
+    let st = styles.get(node);
+    let edge = (st.padding.l.max(0) as i32)
+        .saturating_add(st.padding.r.max(0) as i32)
+        .saturating_add(st.border.l.max(0) as i32)
+        .saturating_add(st.border.r.max(0) as i32)
+        .saturating_add(st.margin.l.max(0) as i32)
+        .saturating_add(st.margin.r.max(0) as i32);
+    let w = if st.width > 0 {
+        st.width as i32
+    } else {
+        let mut m = Measure::new();
+        measure_box(dom, styles, node, depth, 0, &mut m);
+        let (_max_w, min_w) = m.finish();
+        min_w
+    };
+    w.saturating_add(edge).max(0)
+}
 ///
 /// `Style.grid_col_span` (user/kimi-gui/src/web/mod.rs) is filled by the
 /// cascade for `grid-column: span N`, `grid-column: A / span B` and the
@@ -5420,6 +5499,183 @@ fn grid_item_max_w(dom: &Dom, styles: &Styles, node: u16, depth: u8) -> i32 {
 /// item box covers the spanned tracks plus the gaps between them.
 fn grid_item_span(styles: &Styles, node: u16) -> usize {
     (styles.get(node).grid_col_span.max(1) as usize).min(MAX_GRID_TRACKS)
+}
+
+/// Hash of a `grid-template-areas` name, FNV-1a over the raw bytes (the same
+/// scheme the SVG code uses for element ids, so no allocation is needed).
+fn grid_word_hash(bytes: &[u8]) -> u32 {
+    let mut h = 0x811c_9dc5u32;
+    let mut i = 0usize;
+    while i < bytes.len() && i < 64 {
+        h ^= bytes[i] as u32;
+        h = h.wrapping_mul(0x0100_0193);
+        i += 1;
+    }
+    h
+}
+
+/// Width/height caps for the `grid-template-areas` map (16 columns x 24 rows,
+/// the same order of magnitude as a real page layout skeleton).
+const MAX_AREA_COLS: usize = 16;
+const MAX_AREA_ROWS: usize = 24;
+
+/// The name map of `grid-template-areas`: one hash per cell, 0 for the `.`
+/// placeholder. Row/column counts come from the widest/longest quoted string.
+#[derive(Clone, Copy)]
+struct AreaMap {
+    names: [[u32; MAX_AREA_COLS]; MAX_AREA_ROWS],
+    rows: usize,
+    cols: usize,
+}
+
+impl AreaMap {
+    const EMPTY: AreaMap = AreaMap {
+        names: [[0; MAX_AREA_COLS]; MAX_AREA_ROWS],
+        rows: 0,
+        cols: 0,
+    };
+
+    /// Parse the raw declaration text. Anything outside the quoted rows is
+    /// skipped, extra columns/rows beyond the caps are dropped, and a broken
+    /// quote simply ends the map (never an index).
+    fn parse(bytes: &[u8]) -> AreaMap {
+        let mut map = AreaMap::EMPTY;
+        let mut i = 0usize;
+        while i < bytes.len() && map.rows < MAX_AREA_ROWS {
+            let quote = bytes[i];
+            if quote != b'"' && quote != b'\'' {
+                i += 1;
+                continue;
+            }
+            i += 1;
+            let mut col = 0usize;
+            while i < bytes.len() && bytes[i] != quote && col < MAX_AREA_COLS {
+                let c = bytes[i];
+                if matches!(c, b' ' | b'\t' | b'\n' | b'\r' | b'\x0c') {
+                    i += 1;
+                    continue;
+                }
+                let start = i;
+                while i < bytes.len() && bytes[i] != quote && i - start < 64 {
+                    let b = bytes[i];
+                    if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'\x0c') {
+                        break;
+                    }
+                    i += 1;
+                }
+                let word = &bytes[start..i];
+                map.names[map.rows][col] = if word.len() == 1 && word[0] == b'.' {
+                    0
+                } else {
+                    grid_word_hash(word)
+                };
+                col += 1;
+            }
+            if col > map.cols {
+                map.cols = col;
+            }
+            map.rows += 1;
+            // Skip the rest of this quoted row (a long name or trailing space).
+            while i < bytes.len() && bytes[i] != quote {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+        }
+        map
+    }
+
+    /// Bounding box of one name: first row/column and exclusive end row/column.
+    fn find(&self, hash: u32) -> Option<(usize, usize, usize, usize)> {
+        if hash == 0 {
+            return None;
+        }
+        let mut r0 = usize::MAX;
+        let mut c0 = usize::MAX;
+        let mut r1 = 0usize;
+        let mut c1 = 0usize;
+        let mut r = 0usize;
+        while r < self.rows {
+            let mut c = 0usize;
+            while c < self.cols {
+                if self.names[r][c] == hash {
+                    if r < r0 {
+                        r0 = r;
+                    }
+                    if c < c0 {
+                        c0 = c;
+                    }
+                    if r + 1 > r1 {
+                        r1 = r + 1;
+                    }
+                    if c + 1 > c1 {
+                        c1 = c + 1;
+                    }
+                }
+                c += 1;
+            }
+            r += 1;
+        }
+        if r0 == usize::MAX {
+            None
+        } else {
+            Some((r0, c0, r1, c1))
+        }
+    }
+}
+
+/// Track index a CSS grid line addresses. `1` is the first line, `-1` is the
+/// last line (the one after the final track), so a positive line is
+/// `line - 1` and a negative line is `ncols + 1 + line`. The result is not
+/// clamped here; callers clamp to the track count.
+fn grid_line_index(line: i16, tracks: usize) -> usize {
+    if line > 0 {
+        (line as usize).saturating_sub(1)
+    } else if line < 0 {
+        let n = tracks as i32;
+        let v = n.saturating_add(1).saturating_add(line as i32);
+        if v <= 0 {
+            0
+        } else {
+            (v as usize).min(tracks)
+        }
+    } else {
+        0
+    }
+}
+
+/// Whether `span` consecutive columns starting at `col` in `row` are free.
+fn grid_cells_free(occ: &[u16; MAX_AREA_ROWS], row: i32, col: usize, span: usize) -> bool {
+    if row < 0 || row as usize >= MAX_AREA_ROWS {
+        return true;
+    }
+    let mut s = 0usize;
+    let bits = occ[row as usize];
+    while s < span {
+        let c = col + s;
+        if c < 16 && bits & (1u16 << c) != 0 {
+            return false;
+        }
+        s += 1;
+    }
+    true
+}
+
+/// Mark `span` columns of `row` as occupied (rows past the map are not tracked,
+/// which only means the cursor cannot avoid them).
+fn grid_mark(occ: &mut [u16; MAX_AREA_ROWS], row: i32, col: usize, span: usize) {
+    if row < 0 || row as usize >= MAX_AREA_ROWS {
+        return;
+    }
+    let mut s = 0usize;
+    while s < span {
+        let c = col + s;
+        if c < 16 {
+            occ[row as usize] |= 1u16 << c;
+        }
+        s += 1;
+    }
 }
 
 /// Lay out a grid container's children and return the used content height
@@ -5450,11 +5706,35 @@ fn layout_grid(
     // `grid_cols` is normally a slice of the document text arena, but the
     // cascade may assemble it at compute time (`var()` expansion); `grid_text`
     // resolves both forms to bytes.
-    let ncols = parse_grid_tracks(
+    // The out-of-flow stack must be left exactly as it was if this container
+    // turns out not to be a usable grid: the block-flow fallback records the
+    // same children, and a leftover entry would lay them out twice.
+    let out_mark = unsafe { OUT_N };
+    let mut ncols = parse_grid_tracks(
         crate::web::css::grid_text(dom, st.grid_cols),
         fs,
         &mut tracks,
     );
+    // Named areas can define the column count on their own. That is how a page
+    // survives `grid-template-columns: var(--undefined)`: the declaration is
+    // invalid at computed-value time, but the area map still describes the
+    // columns, so the container keeps its items instead of dropping them.
+    let areas = AreaMap::parse(crate::web::css::grid_text(dom, st.grid_areas));
+    if ncols == 0 {
+        if areas.cols == 0 {
+            return None;
+        }
+        ncols = areas.cols.min(MAX_GRID_TRACKS);
+    } else if areas.cols > ncols {
+        let mut c = ncols;
+        while c < areas.cols && c < MAX_GRID_TRACKS {
+            tracks[c] = GTRACK_AUTO;
+            c += 1;
+        }
+        if c > ncols {
+            ncols = c;
+        }
+    }
     if ncols == 0 {
         return None;
     }
@@ -5486,35 +5766,84 @@ fn layout_grid(
         }
         child = next;
     }
-    // Row-major auto placement with spans: the cursor walks the tracks and
-    // wraps to the next row when the remaining tracks cannot hold the item.
-    // With `span == 1` everywhere this is `k / ncols` / `k % ncols`, i.e. the
-    // placement the grid path shipped with.
+    // Placement. An item is placed by, in order of precedence: a name from
+    // `grid-template-areas`, explicit grid lines (`grid-column: 2 / 4`,
+    // `grid-row: 2`, the four-line `grid-area` shorthand), the older
+    // `grid-column-start`/`locator` skip, or the row-major auto cursor.
+    // Explicitly placed cells are tracked so the cursor never lands on top of
+    // them.
+    let mut occ = [0u16; MAX_AREA_ROWS];
     let mut cur_row = 0i32;
     let mut cur_col = 0usize;
     let mut kk = 0usize;
     while kk < n_items {
-        let span = grid_item_span(styles, items[kk]).max(1).min(ncols);
-        // Explicit column start (`grid-column-start` / `locator` skips): the
-        // cascade hands us a zero-based track index, 0 meaning "follow the
-        // cursor". An index past the last track is ignored, and a start that
-        // would overlap the cursor only ever moves the cursor forward.
-        let start = styles.get(items[kk]).grid_col_start as usize;
-        if start > 0 && start < ncols && start > cur_col {
-            cur_col = start;
+        let cst = styles.get(items[kk]);
+        let mut row = 0i32;
+        let mut col = 0usize;
+        let mut span = grid_item_span(styles, items[kk]).max(1).min(ncols);
+        let mut placed = false;
+        let name = crate::web::css::grid_text(dom, cst.grid_area);
+        if !name.is_empty() {
+            if let Some((r0, c0, _r1, c1)) = areas.find(grid_word_hash(name)) {
+                row = r0 as i32;
+                col = c0.min(ncols - 1);
+                span = (c1 - c0).max(1).min(ncols - col);
+                placed = true;
+            }
         }
-        if cur_col.saturating_add(span) > ncols {
-            cur_row = cur_row.saturating_add(1);
-            cur_col = 0;
+        if !placed && (cst.grid_col_line != 0 || cst.grid_col_line_end != 0) {
+            // Lines are 1-based and counted from the end when negative; the
+            // end line is exclusive, so `2 / 4` covers tracks 1 and 2.
+            let start = if cst.grid_col_line != 0 {
+                grid_line_index(cst.grid_col_line, ncols)
+            } else {
+                grid_line_index(cst.grid_col_line_end, ncols).saturating_sub(1)
+            };
+            let start = start.min(ncols - 1);
+            let end = if cst.grid_col_line_end != 0 {
+                grid_line_index(cst.grid_col_line_end, ncols)
+            } else {
+                start + 1
+            };
+            let end = end.max(start + 1).min(ncols);
+            col = start;
+            span = end - start;
+            placed = true;
         }
-        item_row[kk] = cur_row;
-        item_col[kk] = cur_col;
+        if !placed && cst.grid_row_line > 0 {
+            // A positive row line pins the row; rows are implicit, so the
+            // value is used as-is (1 = first row).
+            row = (cst.grid_row_line as i32).saturating_sub(1).max(0);
+            placed = true;
+        }
+        if !placed {
+            let skip = cst.grid_col_start as usize;
+            if skip > 0 && skip < ncols && skip > cur_col {
+                cur_col = skip;
+            }
+            // Advance the cursor until the item's cells are free, wrapping to
+            // the next row. The guard keeps a malformed page from spinning.
+            let mut guard = 0usize;
+            while !grid_cells_free(&occ, cur_row, cur_col, span) && guard < MAX_GRID_ITEMS {
+                guard += 1;
+                cur_col += 1;
+                if cur_col + span > ncols {
+                    cur_col = 0;
+                    cur_row = cur_row.saturating_add(1);
+                }
+            }
+            row = cur_row;
+            col = cur_col;
+            cur_col += span;
+            if cur_col >= ncols {
+                cur_col = 0;
+                cur_row = cur_row.saturating_add(1);
+            }
+        }
+        item_row[kk] = row;
+        item_col[kk] = col;
         item_span[kk] = span;
-        cur_col = cur_col.saturating_add(span);
-        if cur_col >= ncols {
-            cur_row = cur_row.saturating_add(1);
-            cur_col = 0;
-        }
+        grid_mark(&mut occ, row, col, span);
         kk += 1;
     }
     let gap = st.gap.max(0) as i32;
@@ -5522,23 +5851,30 @@ fn layout_grid(
     // `auto` tracks take the widest max-content width of the items placed in
     // that column (clamped to the container).
     let mut item_w = [0i32; MAX_GRID_ITEMS];
+    let mut item_min_w = [0i32; MAX_GRID_ITEMS];
     let mut k = 0usize;
     while k < n_items {
         item_w[k] = grid_item_max_w(dom, styles, items[k], depth);
+        item_min_w[k] = grid_item_min_w(dom, styles, items[k], depth);
         k += 1;
     }
     let mut auto_w = [0i32; MAX_GRID_TRACKS];
+    let mut auto_min = [0i32; MAX_GRID_TRACKS];
     k = 0;
     while k < n_items {
         // An item spanning several tracks only needs its share of the width
         // from each of them (the gaps between the tracks are free space).
         let span = item_span[k].max(1);
         let share = (item_w[k] + (span as i32) - 1) / (span as i32);
+        let min_share = (item_min_w[k] + (span as i32) - 1) / (span as i32);
         let mut s = 0usize;
         while s < span && item_col[k] + s < ncols {
             let c = item_col[k] + s;
             if share > auto_w[c] {
                 auto_w[c] = share;
+            }
+            if min_share > auto_min[c] {
+                auto_min[c] = min_share;
             }
             s += 1;
         }
@@ -5579,6 +5915,10 @@ fn layout_grid(
         while c < ncols {
             if tracks[c].kind == 2 {
                 col_w[c] = ((leftover as i64) * (tracks[c].val.max(0) as i64) / (fr_total as i64)) as i32;
+                if tracks[c].min > 0 && col_w[c] < tracks[c].min {
+                    // `minmax(<px>, <fr>)`: the floor wins, the grid overflows.
+                    col_w[c] = tracks[c].min;
+                }
                 if col_w[c] < 1 && leftover > 0 {
                     col_w[c] = 1;
                 }
@@ -5598,6 +5938,102 @@ fn layout_grid(
             }
         }
     }
+    // Auto tracks start at their max-content share, then are sized like a
+    // table's `auto` columns: give every column its min-content and hand the
+    // remaining room out in proportion to how much more it wanted. When even
+    // the min-content widths do not fit, shrink them proportionally. This is
+    // what keeps a long link list beside an article from taking the page over.
+    auto_sum = 0i32;
+    c = 0;
+    while c < ncols {
+        if tracks[c].kind == 3 {
+            auto_sum = auto_sum.saturating_add(col_w[c]);
+        }
+        c += 1;
+    }
+    let room = (inner - fixed - pct_sum).max(0);
+    if auto_sum > room && auto_sum > 0 {
+        let mut total_min = 0i32;
+        c = 0;
+        while c < ncols {
+            if tracks[c].kind == 3 {
+                total_min = total_min.saturating_add(auto_min[c].clamp(8, col_w[c].max(8)));
+            }
+            c += 1;
+        }
+        let total_min = total_min.max(1);
+        if total_min >= room {
+            let mut used = 0i32;
+            let mut last = 0usize;
+            c = 0;
+            while c < ncols {
+                if tracks[c].kind == 3 {
+                    let mn = auto_min[c].clamp(8, col_w[c].max(8));
+                    col_w[c] = ((mn as i64) * (room as i64) / (total_min as i64)) as i32;
+                    if col_w[c] < 8 && room >= 8 {
+                        col_w[c] = 8;
+                    }
+                    used = used.saturating_add(col_w[c]);
+                    last = c;
+                }
+                c += 1;
+            }
+            let extra = room.saturating_sub(used);
+            if extra > 0 {
+                col_w[last] = col_w[last].saturating_add(extra);
+            }
+        } else {
+            let mut want = 0i32;
+            c = 0;
+            while c < ncols {
+                if tracks[c].kind == 3 {
+                    let mn = auto_min[c].clamp(8, col_w[c].max(8));
+                    want = want.saturating_add((col_w[c] - mn).max(0));
+                }
+                c += 1;
+            }
+            let free = room - total_min;
+            let mut used = 0i32;
+            let mut widest = 0usize;
+            let mut widest_w = 0i32;
+            c = 0;
+            while c < ncols {
+                if tracks[c].kind == 3 {
+                    let mn = auto_min[c].clamp(8, col_w[c].max(8));
+                    let extra = if want > 0 {
+                        ((col_w[c] - mn).max(0) as i64 * free as i64 / want as i64) as i32
+                    } else {
+                        0
+                    };
+                    col_w[c] = mn.saturating_add(extra);
+                    if col_w[c] > widest_w {
+                        widest_w = col_w[c];
+                        widest = c;
+                    }
+                    used = used.saturating_add(col_w[c]);
+                }
+                c += 1;
+            }
+            let rest = room.saturating_sub(used);
+            if rest > 0 {
+                col_w[widest] = col_w[widest].saturating_add(rest);
+            }
+        }
+    }
+    // No usable width in any track means this container cannot be a grid (a
+    // template of `0 0 ...`, or an area map that produced nothing): fall back
+    // to block flow and drop the out-of-flow entries recorded for the grid
+    // path so the fallback does not place those children twice.
+    let mut usable = 0i32;
+    c = 0;
+    while c < ncols {
+        usable = usable.saturating_add(col_w[c]);
+        c += 1;
+    }
+    if usable <= 0 {
+        out_truncate(out_mark);
+        return None;
+    }
     let mut col_x = [0i32; MAX_GRID_TRACKS];
     let mut cx = x;
     c = 0;
@@ -5607,62 +6043,90 @@ fn layout_grid(
         c += 1;
     }
     // Rows: every row is as tall as its tallest item (vertical margins do not
-    // collapse inside a grid), then `gap` separates the rows. Items are in
-    // document order and their rows are non-decreasing, so one walk lays out
-    // each row's items back to back.
-    let mut row_y = y;
-    let mut start = 0usize;
-    let mut rows_done = 0usize;
-    while start < n_items && rows_done < MAX_GRID_ITEMS {
-        rows_done += 1;
-        let row = item_row[start];
-        let mut row_h = 0i32;
-        k = start;
-        while k < n_items && item_row[k] == row {
-            let item = items[k];
-            let cst = styles.get(item);
-            let ml = cst.margin.l.max(0) as i32;
-            let mr = cst.margin.r.max(0) as i32;
-            let mt = cst.margin.t.max(0) as i32;
-            let mb = cst.margin.b.max(0) as i32;
-            // Content width of the item box: the spanned tracks plus the gaps
-            // they enclose, minus the item's own side margins.
-            let mut tracks_w = 0i32;
-            let mut s = 0usize;
-            while s < item_span[k] && item_col[k] + s < ncols {
-                tracks_w = tracks_w.saturating_add(col_w[item_col[k] + s]);
-                if s + 1 < item_span[k] && item_col[k] + s + 1 < ncols {
-                    tracks_w = tracks_w.saturating_add(gap);
-                }
-                s += 1;
+    // collapse inside a grid), then `gap` separates the rows. Explicit
+    // placement can put items in any row, so the distinct rows are collected
+    // in ascending order first and each row's items are laid out back to back.
+    let mut row_order = [0i32; MAX_GRID_ITEMS];
+    let mut n_rows = 0usize;
+    k = 0;
+    while k < n_items {
+        let r = item_row[k];
+        let mut j = 0usize;
+        let mut seen = false;
+        while j < n_rows {
+            if row_order[j] == r {
+                seen = true;
+                break;
             }
-            let iw = (tracks_w - ml - mr).max(1);
-            let iy = row_y.saturating_add(mt);
-            let h = layout_block(
-                dom,
-                styles,
-                images,
-                frags,
-                item,
-                col_x[item_col[k]].saturating_add(ml),
-                iy,
-                iw,
-                depth,
-                0,
-                0,
-                0,
-                icb_w,
-                CB_H_INDEFINITE,
-                FloatBox::NONE,
-            );
-            let total = mt.saturating_add(h).saturating_add(mb);
-            if total > row_h {
-                row_h = total;
+            if row_order[j] > r {
+                break;
+            }
+            j += 1;
+        }
+        if !seen && n_rows < MAX_GRID_ITEMS {
+            let mut t = n_rows;
+            while t > j {
+                row_order[t] = row_order[t - 1];
+                t -= 1;
+            }
+            row_order[j] = r;
+            n_rows += 1;
+        }
+        k += 1;
+    }
+    let mut row_y = y;
+    let mut ri = 0usize;
+    while ri < n_rows {
+        let row = row_order[ri];
+        let mut row_h = 0i32;
+        k = 0;
+        while k < n_items {
+            if item_row[k] == row {
+                let item = items[k];
+                let cst = styles.get(item);
+                let ml = cst.margin.l.max(0) as i32;
+                let mr = cst.margin.r.max(0) as i32;
+                let mt = cst.margin.t.max(0) as i32;
+                let mb = cst.margin.b.max(0) as i32;
+                // Content width of the item box: the spanned tracks plus the
+                // gaps they enclose, minus the item's own side margins.
+                let mut tracks_w = 0i32;
+                let mut s = 0usize;
+                while s < item_span[k] && item_col[k] + s < ncols {
+                    tracks_w = tracks_w.saturating_add(col_w[item_col[k] + s]);
+                    if s + 1 < item_span[k] && item_col[k] + s + 1 < ncols {
+                        tracks_w = tracks_w.saturating_add(gap);
+                    }
+                    s += 1;
+                }
+                let iw = (tracks_w - ml - mr).max(1);
+                let iy = row_y.saturating_add(mt);
+                let h = layout_block(
+                    dom,
+                    styles,
+                    images,
+                    frags,
+                    item,
+                    col_x[item_col[k]].saturating_add(ml),
+                    iy,
+                    iw,
+                    depth,
+                    0,
+                    0,
+                    0,
+                    icb_w,
+                    CB_H_INDEFINITE,
+                    FloatBox::NONE,
+                );
+                let total = mt.saturating_add(h).saturating_add(mb);
+                if total > row_h {
+                    row_h = total;
+                }
             }
             k += 1;
         }
         row_y = row_y.saturating_add(row_h.max(1)).saturating_add(gap);
-        start = k;
+        ri += 1;
     }
     let mut bottom = row_y;
     if n_items > 0 {
@@ -5737,6 +6201,19 @@ pub fn build(
         // The body starts a fresh formatting context, so `clear` must not be
         // pushed down by a float of the previous pass.
         CLEAR_BOTTOM = 0;
+        // The float register is page state: a float of the previous document
+        // must not make boxes of this one grow to cover it. Leaving it set made
+        // every load of a float-heavy page (Minerva) grow the document by one
+        // full page height, because the box that establishes a formatting
+        // context read a stale bottom.
+        FLOAT_REG_SIDE = 0;
+        FLOAT_REG_X = 0;
+        FLOAT_REG_W = 0;
+        FLOAT_REG_BOTTOM = 0;
+        FLOAT_GEN = 0;
+        // Table placement and the pinned fixed-width box are per-document too.
+        PLACE_N = 0;
+        WIDTH_FIXED = NIL;
     }
     if dom.count == 0 || dom.root == NIL || (dom.root as usize) >= dom.count {
         frags.height = 0;
