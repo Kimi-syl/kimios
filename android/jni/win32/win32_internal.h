@@ -1,4 +1,4 @@
-﻿/* KimiOS Windows compatibility layer - internal shared definitions.
+/* KimiOS Windows compatibility layer - internal shared definitions.
  *
  * Only the portable C11 core includes this file.  Nothing here depends on JNI,
  * Android or any libc extension beyond POSIX.
@@ -363,6 +363,9 @@ void kimi_dll_reset(void);
 int kimi_dll_lookup(kimi_w32_ctx *c, const char *dll_name, const char *symbol,
                     unsigned ordinal, void **addr);
 int kimi_dll_init_all(kimi_w32_ctx *c);
+/* Copy every loaded module's static TLS template into the calling thread's TEB
+ * TLS slots (the __declspec(thread) path). */
+void kimi_dll_tls_attach_thread(kimi_w32_ctx *c);
 int kimi_dll_count(void);
 
 /* Module API used by LoadLibrary, GetProcAddress, FreeLibrary and

@@ -607,6 +607,7 @@ static void *thread_trampoline(void *arg)
     kimi_tls_last_error = 0;
     g_tls_obj = o;
     teb_set_stack(o->teb);
+    kimi_dll_tls_attach_thread(c);
     if (o->start)
         code = w32_guest_thread_entry(o->start, o->param);
     thread_finish(c, o, code, saved_gs, have_gs);

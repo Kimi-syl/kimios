@@ -329,11 +329,66 @@ int kimi_dll_lookup(kimi_w32_ctx *c, const char *dll_name, const char *symbol,
     return 1;
 }
 
-/* Static TLS: give the module a slot in the guest's TLS table and run its TLS
- * callbacks.  The raw TLS template is NOT copied per thread - a guest DLL that
- * uses __declspec(thread) gets zero-initialised slots (what a freshly attached
- * thread sees), but a non-zero initialiser is not applied.  That is a
- * documented limitation; dynamic TlsAlloc/TlsGetValue/TlsSetValue work. */
+/* Static TLS: the module's `_tls_index` names a slot in the TEB TLS pointer
+ * array (gs:[58h]).  A thread that touches a __declspec(thread) variable first
+ * reads that slot and then the variable from the block it points at, so every
+ * thread needs its own copy of the module's initialiser template.  Attach
+ * fills one thread's slot on demand; the index and the template are per
+ * module, the block is per thread.
+ *
+ * Returns 0 when the thread already has a block (or has no TEB), 1 on success. */
+static int dll_tls_attach(kimi_w32_ctx *c, kimi_pe_image *img, uint32_t index)
+{
+    uint64_t raw_len;
+    size_t total;
+    uint8_t *teb;
+    uint64_t *array;
+    uint8_t *block;
+
+    if (!img->has_tls || index >= 64)
+        return 0;
+    teb = kimi_current_teb(c);
+    if (!teb)
+        return 0;
+    array = *(uint64_t **)(teb + 0x58); /* TEB->ThreadLocalStoragePointer */
+    if (!array || array[index])
+        return 0;
+    raw_len = img->tls_raw_end - img->tls_raw_start;
+    total = (size_t)raw_len + img->tls_zero_fill;
+    block = (uint8_t *)kimi_guest_alloc(c, total ? total : 8, 16);
+    if (!block)
+        return 0;
+    memset(block, 0, total ? total : 8);
+    if (raw_len)
+        memcpy(block, img->base + img->tls_raw_start, (size_t)raw_len);
+    array[index] = (uint64_t)(uintptr_t)block;
+    kimi_dbg("dll TLS: index %u block %p (%zu bytes) for teb %p\n", index,
+             (void *)block, total, (void *)teb);
+    return 1;
+}
+
+/* Give every module's static TLS a block in the calling thread.  Called when a
+ * guest thread starts (the main thread is covered by kimi_process_setup for
+ * the image and by dll_tls_init for DLLs) and after a late LoadLibrary. */
+void kimi_dll_tls_attach_thread(kimi_w32_ctx *c)
+{
+    int i;
+
+    if (!c)
+        return;
+    if (c->img.has_tls)
+        dll_tls_attach(c, &c->img, c->tls_index);
+    for (i = 0; i < KIMI_DLL_MAX; i++) {
+        kimi_dll *d = &g_dlls[i];
+        uint32_t index;
+
+        if (!d->used || !d->img.has_tls || !d->img.tls_index_addr)
+            continue;
+        index = *(uint32_t *)(d->img.base + d->img.tls_index_addr);
+        dll_tls_attach(c, &d->img, index);
+    }
+}
+
 static void dll_tls_init(kimi_w32_ctx *c, kimi_dll *d)
 {
     kimi_pe_image *img = &d->img;
@@ -351,6 +406,8 @@ static void dll_tls_init(kimi_w32_ctx *c, kimi_dll *d)
         } else {
             *slot = (uint32_t)index;
             kimi_dbg("dll %s: static TLS index %d\n", d->name, index);
+            /* This thread is loading the module: give it a template copy now. */
+            dll_tls_attach(c, img, (uint32_t)index);
         }
     }
     if (img->tls_callbacks) {
