@@ -2036,7 +2036,14 @@ pub extern "C" fn kimi_test_render(app: u64, dst: u64) -> u64 {
             ui.home_page = 1;
         }
         21 => ui.scene = Scene::Lock,
-        22 => ui.scene = Scene::Recents,
+        22 => {
+            ui.scene = Scene::Recents;
+            // Seed a few entries so the gallery exercises the card layout, not
+            // only the empty state.
+            ui.recents = [AppKind::Notes, AppKind::Maps, AppKind::Weather, AppKind::Clock,
+                AppKind::Photos, AppKind::Terminal, AppKind::Settings, AppKind::Music];
+            ui.recent_count = 3;
+        }
         _ => return 4,
     }
     // A fixed date keeps the clock, calendar and weather screens stable
@@ -4259,40 +4266,38 @@ fn draw_lock(screen: &Screen, clock: [u64; 7], y_offset: i64) {
 
     let mut date = [0u8; 16];
     format_date(clock, &mut date);
-    screen.text(28, screen.sy(58) + y_offset, cstr_of(&date), 2, MUTED());
-    screen.text(28, screen.sy(82) + y_offset, "KIMIOS PREVIEW", 1, 0x0060_606c);
+    screen.text_centered(center, screen.sy(74) + y_offset, cstr_of(&date), 2, MUTED());
 
     let mut time = [0u8; 5];
     format_time(clock[4], clock[5], &mut time);
-    // The dot face is a 128 em atlas: drawing it at exactly one em keeps every
-    // source dot one screen pixel, which is the only size that reads as a dot
-    // matrix rather than as aliasing.
-    let cells = 16;
-    let clock_width = Screen::dots_text_width(str_of(&time), cells);
-    screen.text_dots_hard(
-        center - clock_width / 2,
-        screen.sy(120) + y_offset,
-        str_of(&time),
-        cells * 8,
-        TEXT(),
-    );
+    // Display typography, not the dot face: the dot atlas only holds together
+    // near one em per dot, and at lock-screen size it reads as loose beads.
+    let scale = 5;
+    let clock_width = Screen::text_width(str_of(&time), scale);
+    screen.text(center - clock_width / 2, screen.sy(112) + y_offset, str_of(&time), scale, TEXT());
 
     notification_card(
         screen,
         28,
-        screen.sy(260) + y_offset,
+        screen.sy(300) + y_offset,
         0x00b8_c4ff,
         "System",
         "KimiOS 0.1 is up to date",
         "2m",
     );
 
-    // Fingerprint target: three broken ridges opening at the bottom.
-    for (radius, inner, outer) in [(33i64, 6usize, 54usize), (25, 9, 51), (17, 12, 48)] {
-        draw_arc(screen, center, screen.sy(540) + y_offset, radius, inner, outer, 3, RED());
-    }
-    screen.text_centered(center, screen.sy(590) + y_offset, "Touch to unlock", 2, TEXT());
-    screen.text_centered(center, screen.sy(620) + y_offset, "tap / swipe up / enter", 1, 0x0060_606c);
+    // A padlock, not stacked arcs: at this size concentric ridges read as a
+    // spinner or a Wi-Fi glyph, while a keyhole reads as "locked" instantly.
+    crate::icons::draw(
+        screen,
+        crate::icons::Icon::Lock,
+        center - 44,
+        screen.sy(508) + y_offset,
+        88,
+        RED(),
+    );
+    screen.text_centered(center, screen.sy(612) + y_offset, "Touch to unlock", 2, TEXT());
+    screen.text_centered(center, screen.sy(640) + y_offset, "tap, swipe up, or press enter", 1, 0x0060_606c);
 
     draw_home_indicator(screen);
 }
@@ -4401,6 +4406,18 @@ fn draw_home(
         screen.round_rect(122, music_y + screen.sy(76), (width - 190) * progress / 1000, 4, 2, RED());
     }
 
+    // Page indicator (three pages). Drawn before the pet so the avatar reads as
+    // standing in front of it rather than behind a strip of broken glyphs.
+    let dots_y = height - 142 + y_offset;
+    for page in 0..3usize {
+        let dx = width / 2 - 24 + page as i64 * 24;
+        if page == ui.home_page {
+            screen.round_rect(dx - 10, dots_y - 3, 20, 6, 3, RED());
+        } else {
+            screen.circle(dx, dots_y, 3, OUTLINE());
+        }
+    }
+
     if ui.settings.pet && ui.folder_view.is_none() {
         if ui.settings.pet3d {
             // Finish a Marketplace avatar download wherever the user is, then
@@ -4417,6 +4434,19 @@ fn draw_home(
             let yaw = crate::k3d::sin((t as f32) * 0.0004) * 0.34
                 + pet3d::spin_yaw(t)
                 + pet3d::user_yaw();
+            // Soft contact shadow, so the avatar sits on the wallpaper instead of
+            // floating over it.
+            let shadow_w = (wid / 2).max(24);
+            let shadow_h = (hgt / 26).clamp(8, 18);
+            screen.round_rect_blend(
+                px + (wid - shadow_w) / 2,
+                py + hgt - shadow_h - shadow_h / 3,
+                shadow_w,
+                shadow_h,
+                shadow_h / 2,
+                0x0000_0000,
+                150,
+            );
             pet3d::draw(screen, px, py, wid, hgt, yaw, 0.02);
         } else if ui.pet.valid {
             let (ax, ay) = ui.pet.clamped_anchor(
@@ -4475,16 +4505,7 @@ fn draw_home(
         }
     }
 
-    // Page indicator (three pages).
-    let dots_y = height - 142 + y_offset;
-    for page in 0..3usize {
-        let dx = width / 2 - 24 + page as i64 * 24;
-        if page == ui.home_page {
-            screen.round_rect(dx - 10, dots_y - 3, 20, 6, 3, RED());
-        } else {
-            screen.circle(dx, dots_y, 3, OUTLINE());
-        }
-    }
+    
 
     // Dock.
     let dock_y = height - 120 + y_offset;
@@ -4661,8 +4682,13 @@ fn draw_recents(screen: &Screen, ui: &Ui, y_offset: i64) {
         let app = ui.recents[index];
         let y = screen.sy(120) + y_offset + row as i64 * (screen.sy(150) + 12);
         let card_h = screen.sy(150);
-        screen.round_rect(40, y, width - 80, card_h, 24, SURFACE());
-        let thumb = (52, y + 12, 102, card_h - 24);
+        let card_x = 40;
+        let card_w = width - 80;
+        screen.round_rect(card_x, y, card_w, card_h, 24, SURFACE());
+        // The snapshot takes the left half of the card; the title column gets the
+        // rest, so the row reads as a small window instead of a text list entry.
+        let thumb_w = card_w * 42 / 100;
+        let thumb = (card_x + 10, y + 10, thumb_w, card_h - 20);
         match shot_for(app) {
             Some(shot) => screen.image_scaled(
                 thumb.0,
@@ -4686,11 +4712,11 @@ fn draw_recents(screen: &Screen, ui: &Ui, y_offset: i64) {
                 );
             }
         }
-        draw_app_icon(screen, app, 176, y + 44, 34, false);
-        screen.text(202, y + 24, app.label(), 2, TEXT());
-        screen.text(202, y + 56, "Tap to open", 1, MUTED());
-        screen.text(202, y + 78, "Swipe away to dismiss", 1, OUTLINE());
-        draw_glyph(screen, app, width - 84, y + 42, 30, OUTLINE());
+        let tx = thumb.0 + thumb.2 + 16;
+        draw_app_icon(screen, app, tx + 17, y + 34, 34, false);
+        screen.text(tx + 44, y + 26, app.label(), 2, TEXT());
+        screen.text(tx + 44, y + 54, "Tap to open", 1, MUTED());
+        draw_glyph(screen, app, card_x + card_w - 30, y + card_h / 2, 26, OUTLINE());
     }
     if ui.recent_count > 4 {
         button_home(screen, 40, height - 170 + y_offset, 90, 36, "up", SURFACE_HI(), MUTED());
@@ -5025,11 +5051,18 @@ fn draw_clock_app(screen: &Screen, clock: [u64; 7], x_offset: i64) {
 
     let mut time = [0u8; 8];
     let length = format_hms(clock[4], clock[5], clock[6], &mut time);
-    // One em of the 128 px dot face, so the dots stay square.
-    let cell = 16;
-    let text = str_of(&time[..length]);
-    let width = Screen::dots_text_width(text, cell);
-    screen.text_dots_hard(cx - width / 2, 570, text, cell * 8, TEXT());
+    // Hours and minutes carry the reading at display size; the seconds are set
+    // small and muted so a ticking digit never reflows the pair beside it.
+    let hhmm = str_of(&time[..length.min(5)]);
+    let secs = if length > 5 { str_of(&time[5..length]) } else { "" };
+    let big = 4;
+    let small = 2;
+    let big_w = Screen::text_width(hhmm, big);
+    let sec_w = Screen::text_width(secs, small);
+    let total = big_w + 8 + sec_w;
+    let x0 = cx - total / 2;
+    screen.text(x0, 560, hhmm, big, TEXT());
+    screen.text(x0 + big_w + 8, 560 + 26, secs, small, MUTED());
 
     let mut date = [0u8; 16];
     format_date(clock, &mut date);
@@ -5041,49 +5074,70 @@ fn draw_settings(screen: &Screen, settings: &Settings, x_offset: i64) {
     let width = screen.width();
     screen.fill(x, 93, width, screen.height() - 93, BLACK());
 
+    use crate::icons::Icon;
     screen.text(x + 24, 112, "CONNECTIVITY", 1, MUTED());
     let rows = [
-        ("Wi-Fi", "KimiOS-5G", settings.wifi, RED()),
-        ("Bluetooth", "Not connected", settings.bluetooth, 0x00b8_c4ff),
-        ("Do Not Disturb", "Off", settings.dnd, 0x00d8_b060),
+        ("Wi-Fi", "KimiOS-5G", settings.wifi, RED(), Icon::Wifi, false),
+        (
+            "Bluetooth",
+            "Not connected",
+            settings.bluetooth,
+            0x00b8_c4ff,
+            Icon::Bluetooth,
+            true,
+        ),
+        (
+            "Do Not Disturb",
+            "Off",
+            settings.dnd,
+            0x00d8_b060,
+            Icon::Dnd,
+            true,
+        ),
     ];
-    for (index, (label, subtitle, value, accent)) in rows.iter().enumerate() {
-        let y = 136 + index as i64 * 100;
-        screen.round_rect(x + 20, y, width - 40, 88, 28, SURFACE());
-        screen.circle(x + 58, y + 44, 18, *accent);
-        screen.text(x + 88, y + 24, label, 2, TEXT());
-        screen.text(x + 88, y + 52, subtitle, 1, MUTED());
-        draw_switch(screen, x + width - 92, y + 28, *value);
+    for (index, (label, subtitle, value, accent, glyph, light)) in rows.iter().enumerate() {
+        let y = 126 + index as i64 * 90;
+        screen.round_rect(x + 20, y, width - 40, 80, 28, SURFACE());
+        settings_disc(screen, x + 58, y + 40, *accent, *glyph, if *light { 0x0000_0000 } else { crate::theme::TEXT() });
+        screen.text(x + 88, y + 20, label, 2, TEXT());
+        screen.text(x + 88, y + 48, subtitle, 1, MUTED());
+        draw_switch(screen, x + width - 92, y + 24, *value);
     }
 
-    screen.text(x + 24, 456, "APPEARANCE", 1, MUTED());
-    screen.round_rect(x + 20, 480, width - 40, 248, 28, SURFACE());
-    screen.circle(x + 58, 524, 18, 0x009c_74e8);
-    screen.text(x + 88, 504, "Dark mode", 2, TEXT());
-    screen.text(x + 88, 532, "Nothing palette", 1, MUTED());
-    draw_switch(screen, x + width - 92, 508, settings.dark);
+    screen.text(x + 24, 404, "APPEARANCE", 1, MUTED());
+    screen.round_rect(x + 20, 422, width - 40, 228, 28, SURFACE());
+    settings_disc(screen, x + 58, 456, 0x009c_74e8, Icon::Moon, crate::theme::TEXT());
+    screen.text(x + 88, 438, "Dark mode", 2, TEXT());
+    screen.text(x + 88, 466, "Nothing palette", 1, MUTED());
+    draw_switch(screen, x + width - 92, 440, settings.dark);
+    screen.fill(x + 40, 490, width - 80, 1, OUTLINE());
+    settings_disc(screen, x + 58, 526, 0x00d8_9040, Icon::More, 0x0000_0000);
+    screen.text(x + 88, 508, "UI animations", 2, TEXT());
+    screen.text(x + 88, 536, "Experimental - disabled by default", 1, 0x00d8_9040);
+    draw_switch(screen, x + width - 92, 510, settings.animations);
     screen.fill(x + 40, 560, width - 80, 1, OUTLINE());
-    screen.circle(x + 58, 604, 18, 0x00d8_9040);
-    screen.text(x + 88, 584, "UI animations", 2, TEXT());
-    screen.text(x + 88, 612, "Experimental - disabled by default", 1, 0x00d8_9040);
-    draw_switch(screen, x + width - 92, 588, settings.animations);
-    screen.fill(x + 40, 640, width - 80, 1, OUTLINE());
-    screen.circle(x + 58, 684, 18, 0x0060_a8fa);
-    screen.text(x + 88, 664, "Desktop pet", 2, TEXT());
-    screen.text(x + 88, 692, "A little whale keeps you company", 1, MUTED());
-    draw_switch(screen, x + width - 92, 668, settings.pet);
+    settings_disc(screen, x + 58, 596, 0x0060_a8fa, Icon::Pet, 0x0000_0000);
+    screen.text(x + 88, 578, "Desktop pet", 2, TEXT());
+    screen.text(x + 88, 606, "A little whale keeps you company", 1, MUTED());
+    draw_switch(screen, x + width - 92, 580, settings.pet);
 
-    screen.round_rect(x + 20, 740, width - 40, 56, 28, SURFACE());
-    screen.text(x + 44, 756, "Wallpaper", 2, TEXT());
-    screen.text(x + 44, 780, "Tap a style", 1, MUTED());
+    screen.round_rect(x + 20, 658, width - 40, 56, 28, SURFACE());
+    screen.text(x + 44, 672, "Wallpaper", 2, TEXT());
+    screen.text(x + 44, 696, "Tap a style", 1, MUTED());
     let swatch = [0x0010_1418u32, 0x0030_478c, 0x0035_1f3a, 0x0020_2026];
     for (index, color) in swatch.iter().enumerate() {
         let sx = wallpaper_swatch_x(x, width, index);
-        screen.round_rect(sx, 752, 28, 28, 9, *color);
+        screen.round_rect(sx, 672, 28, 28, 9, *color);
         if settings.wallpaper as usize == index {
-            screen.ring(sx + 14, 766, 16, 2, RED());
+            screen.ring(sx + 14, 686, 16, 2, RED());
         }
     }
+}
+
+/// Tinted disc with a glyph inside, the leading badge every Settings row uses.
+fn settings_disc(screen: &Screen, cx: i64, cy: i64, tint: u32, glyph: crate::icons::Icon, fg: u32) {
+    screen.circle(cx, cy, 18, tint);
+    crate::icons::draw(screen, glyph, cx - 11, cy - 11, 22, fg);
 }
 
 /// Left edge of wallpaper swatch `index` on the Settings screen.
@@ -5343,25 +5397,25 @@ fn draw_switch(screen: &Screen, x: i64, y: i64, on: bool) {
 
 fn settings_hit(screen: &Screen, point: (i64, i64)) -> Option<usize> {
     for index in 0..3 {
-        let y = 136 + index as i64 * 100;
+        let y = 126 + index as i64 * 90;
         if point.0 >= 20
             && point.0 < screen.width() - 20
             && point.1 >= y
-            && point.1 < y + 88
+            && point.1 < y + 80
         {
             return Some(index);
         }
     }
-    if point.0 >= 20 && point.0 < screen.width() - 20 && point.1 >= 480 && point.1 < 568 {
+    if point.0 >= 20 && point.0 < screen.width() - 20 && point.1 >= 422 && point.1 < 490 {
         return Some(3);
     }
-    if point.0 >= 20 && point.0 < screen.width() - 20 && point.1 >= 584 && point.1 < 648 {
+    if point.0 >= 20 && point.0 < screen.width() - 20 && point.1 >= 490 && point.1 < 560 {
         return Some(4);
     }
-    if point.0 >= 20 && point.0 < screen.width() - 20 && point.1 >= 664 && point.1 < 728 {
+    if point.0 >= 20 && point.0 < screen.width() - 20 && point.1 >= 560 && point.1 < 650 {
         return Some(5);
     }
-    if point.1 >= 744 && point.1 < 786 {
+    if point.1 >= 658 && point.1 < 714 {
         for index in 0..WALLPAPER_STYLES {
             let sx = wallpaper_swatch_x(0, screen.width(), index);
             if point.0 >= sx - 2 && point.0 < sx + 30 {

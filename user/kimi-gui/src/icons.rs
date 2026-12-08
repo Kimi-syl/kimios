@@ -41,11 +41,15 @@ pub enum Icon {
     Wifi,
     Battery,
     Signal,
+    Bluetooth,
+    Moon,
+    Dnd,
+    Lock,
 }
 
 impl Icon {
     /// Every icon, in the order the contact sheet draws them.
-    pub const ALL: [Icon; 23] = [
+    pub const ALL: [Icon; 27] = [
         Icon::Browser,
         Icon::Market,
         Icon::Photos,
@@ -69,6 +73,10 @@ impl Icon {
         Icon::Wifi,
         Icon::Battery,
         Icon::Signal,
+        Icon::Bluetooth,
+        Icon::Moon,
+        Icon::Dnd,
+        Icon::Lock,
     ];
 
     /// Short name, for legends and accessibility strings.
@@ -97,6 +105,10 @@ impl Icon {
             Icon::Wifi => "Wifi",
             Icon::Battery => "Battery",
             Icon::Signal => "Signal",
+            Icon::Bluetooth => "Bluetooth",
+            Icon::Moon => "Moon",
+            Icon::Dnd => "Dnd",
+            Icon::Lock => "Lock",
         }
     }
 }
@@ -166,9 +178,17 @@ impl<'a> Pen<'a> {
         self.oy + self.scale(g)
     }
 
-    /// 2 cells at 24 px, never thinner than one pixel.
+    /// Stroke width in pixels. Two grid units is right from about 20 px up, but
+    /// at the 15-17 px the status bar and the Home weather chip use, two units
+    /// is a 1.5 px stroke that the renderer rounds up in places and down in
+    /// others -- mush. Below 18 px the pen drops to one unit, which the size
+    /// calculation below lands on exactly one physical pixel.
     fn sw(&self) -> i64 {
-        (self.size * 2 / 24).max(1)
+        if self.size <= 18 {
+            (self.size / 24).max(1)
+        } else {
+            (self.size * 2 / 24).max(1)
+        }
     }
 
     fn line(&self, x0: i64, y0: i64, x1: i64, y1: i64) {
@@ -213,6 +233,16 @@ impl<'a> Pen<'a> {
         if let Some(last) = pts.last() {
             self.cap(last.0, last.1);
         }
+    }
+
+    /// Solid rectangle in grid units, for filled glyph interiors. Rounding out to
+    /// at least one pixel keeps a two-unit bar visible at 16 px.
+    fn bar(&self, x0: i64, y0: i64, x1: i64, y1: i64) {
+        let ax = self.x(x0);
+        let ay = self.y(y0);
+        let w = (self.x(x1) - ax).max(1);
+        let h = (self.y(y1) - ay).max(1);
+        self.screen.fill(ax, ay, w, h, self.color);
     }
 
     fn dot(&self, cx: i64, cy: i64, r: i64) {
@@ -288,6 +318,10 @@ pub fn draw(screen: &Screen, kind: Icon, x: i64, y: i64, size: i64, color: u32) 
         Icon::Wifi => wifi(&p),
         Icon::Battery => battery(&p),
         Icon::Signal => signal(&p),
+        Icon::Bluetooth => bluetooth(&p),
+        Icon::Moon => moon(&p),
+        Icon::Dnd => dnd(&p),
+        Icon::Lock => lock(&p),
     }
 }
 
@@ -486,14 +520,33 @@ fn more(p: &Pen) {
 /// Wifi: two arcs opening upwards plus the access-point dot. Three arcs at this
 /// stroke weight merge into a solid wedge at 24 px, and a fan that cannot be
 /// resolved is worse than one that reads with two lines.
+///
+/// At 15-17 px the two arcs are only a few pixels apart, so that version is
+/// reduced to one arc and a larger dot: the glyph is on every status bar and has
+/// to be recognised from the dot and one curve rather than four hairlines.
 fn wifi(p: &Pen) {
+    if p.size <= 18 {
+        p.arc(120, 192, 100, 96, 214, 326);
+        p.dot(120, 184, 20);
+        return;
+    }
     p.arc(120, 190, 104, 100, 214, 326);
     p.arc(120, 190, 56, 54, 214, 326);
     p.dot(120, 182, 12);
 }
 
 /// Battery: shell, terminal nub, and a two-thirds charge.
+///
+/// Small sizes drop the three charge lines, which at 16 px are 1 px apart, for a
+/// solid block two-thirds of the way across the shell -- the outline plus the
+/// filled level is what makes a battery read at that size.
 fn battery(p: &Pen) {
+    if p.size <= 18 {
+        p.boxed(24, 84, 182, 164, 20);
+        p.bar(196, 106, 218, 142);
+        p.bar(42, 104, 118, 144);
+        return;
+    }
     p.boxed(24, 82, 186, 166, 20);
     p.boxed(196, 104, 220, 144, 8);
     p.line(48, 100, 48, 148);
@@ -502,11 +555,47 @@ fn battery(p: &Pen) {
 }
 
 /// Signal: four bars of increasing height.
+///
+/// Four bars are 1.5 px apart at 16 px, which reads as a picket fence; the small
+/// variant keeps three thicker fill bars so the ascending outline survives.
 fn signal(p: &Pen) {
+    if p.size <= 18 {
+        p.bar(44, 144, 84, 188);
+        p.bar(104, 110, 144, 188);
+        p.bar(164, 76, 204, 188);
+        return;
+    }
     p.line(40, 186, 40, 148);
     p.line(88, 186, 88, 118);
     p.line(136, 186, 136, 88);
     p.line(184, 186, 184, 56);
+}
+
+/// Bluetooth rune: a stem with the two crossing teeth of the bind rune.
+fn bluetooth(p: &Pen) {
+    p.line(120, 32, 120, 208);
+    p.poly(&[(120, 32), (176, 84), (64, 156)]);
+    p.poly(&[(64, 84), (176, 156), (120, 208)]);
+}
+
+/// Half moon / contrast: a left half-disc closed by its chord.
+fn moon(p: &Pen) {
+    p.circle_arc(120, 120, 88, 90, 270);
+    p.seg(120, 32, 120, 208);
+}
+
+/// Padlock: shackle over a square body with a keyhole.
+fn lock(p: &Pen) {
+    p.arc(120, 104, 56, 56, 200, 340);
+    p.poly(&[(56, 120), (184, 120), (184, 208), (56, 208), (56, 120)]);
+    p.dot(120, 152, 12);
+    p.seg(120, 160, 120, 184);
+}
+
+/// Do Not Disturb: a ring with the bar across it.
+fn dnd(p: &Pen) {
+    p.ring(120, 120, 84);
+    p.line(56, 120, 184, 120);
 }
 
 // --- host contact sheet --------------------------------------------------
@@ -522,19 +611,41 @@ static mut SHEET_ROW: [u8; 480 * 3] = [0; 480 * 3];
 /// and 3 on a bad path -- the same codes `kimi_test_render` uses.
 #[no_mangle]
 pub extern "C" fn kimi_test_icons(dst: u64) -> u64 {
-    let mut n = 0usize;
-    unsafe {
-        while *(dst as *const u8).add(n) != 0 {
-            n += 1;
-        }
-    }
-    let Ok(path) = (unsafe { core::str::from_utf8(core::slice::from_raw_parts(dst as *const u8, n)) })
-    else {
-        return 3;
+    let path = match unsafe { c_path(dst) } {
+        Some(p) => p,
+        None => return 3,
     };
     let screen = Screen::new(core::ptr::addr_of_mut!(SHEET) as u64, 480, 800, 480 * 4);
     draw_sheet(&screen);
+    write_ppm(path)
+}
 
+/// Same sheet, but every icon at the three sizes the shell actually uses: 16 px
+/// (status bar, Home weather chip), 24 px (reference, list rows) and 40 px (big
+/// tiles). This is the image to judge legibility in, because a stroke that
+/// survives at 24 px still collapses at 16.
+#[no_mangle]
+pub extern "C" fn kimi_test_icons_sheet(dst: u64) -> u64 {
+    let path = match unsafe { c_path(dst) } {
+        Some(p) => p,
+        None => return 3,
+    };
+    let screen = Screen::new(core::ptr::addr_of_mut!(SHEET) as u64, 480, 800, 480 * 4);
+    draw_sheet_sizes(&screen);
+    write_ppm(path)
+}
+
+/// Read a NUL-terminated path out of a raw pointer handed in by the harness.
+unsafe fn c_path(dst: u64) -> Option<&'static str> {
+    let mut n = 0usize;
+    while *(dst as *const u8).add(n) != 0 {
+        n += 1;
+    }
+    core::str::from_utf8(core::slice::from_raw_parts(dst as *const u8, n)).ok()
+}
+
+/// Write the 480x800 sheet buffer out as `P6` PPM. 0 ok, 1 create, 2 short write.
+fn write_ppm(path: &str) -> u64 {
     let Some(handle) = libkimi::create(path) else {
         return 1;
     };
@@ -595,5 +706,56 @@ fn draw_sheet(screen: &Screen) {
         let w = Screen::text_width(name, 1);
         screen.text(x + (64 - w) / 2, y + 68, name, 1, theme::MUTED());
         k += 1;
+    }
+}
+
+/// The size sheet: a status-bar mock at 16 px, then the full set at 16, 24 and
+/// 40 px.
+fn draw_sheet_sizes(screen: &Screen) {
+    screen.fill(0, 0, 480, 800, theme::BLACK());
+    screen.text(16, 10, "KIMIOS ICONS BY SIZE", 1, theme::TEXT());
+
+    // Status bar mock -- these three glyphs are on every screen, so the mock is
+    // drawn on the surface colour they will actually sit on.
+    screen.fill(0, 30, 480, 30, theme::SURFACE());
+    screen.text(14, 38, "9:41", 1, theme::TEXT());
+    draw(screen, Icon::Signal, 316, 37, 16, theme::TEXT());
+    draw(screen, Icon::Wifi, 344, 37, 16, theme::TEXT());
+    draw(screen, Icon::Battery, 372, 37, 16, theme::TEXT());
+
+    // 16 px: two rows of twelve.
+    screen.text(16, 72, "16 px (status bar, weather chip)", 1, theme::MUTED());
+    let mut i = 0usize;
+    while i < Icon::ALL.len() {
+        let row = (i / 12) as i64;
+        let col = (i % 12) as i64;
+        draw(screen, Icon::ALL[i], 18 + col * 38, 90 + row * 26, 16, theme::TEXT());
+        i += 1;
+    }
+
+    // 24 px: two rows of twelve on the surface those rows sit on.
+    screen.text(16, 148, "24 px (list rows)", 1, theme::MUTED());
+    screen.fill(0, 164, 480, 76, theme::SURFACE());
+    let mut k = 0usize;
+    while k < Icon::ALL.len() {
+        let row = (k / 12) as i64;
+        let col = (k % 12) as i64;
+        draw(screen, Icon::ALL[k], 14 + col * 39, 170 + row * 36, 24, theme::TEXT());
+        k += 1;
+    }
+
+    // 40 px: four rows of six, with names.
+    screen.text(16, 250, "40 px (tiles)", 1, theme::MUTED());
+    let mut m = 0usize;
+    while m < Icon::ALL.len() {
+        let row = (m / 6) as i64;
+        let col = (m % 6) as i64;
+        let x = 10 + col * 78;
+        let y = 268 + row * 82;
+        draw(screen, Icon::ALL[m], x, y, 40, theme::TEXT());
+        let name = Icon::ALL[m].name();
+        let w = Screen::text_width(name, 1);
+        screen.text(x + (40 - w) / 2, y + 44, name, 1, theme::MUTED());
+        m += 1;
     }
 }
