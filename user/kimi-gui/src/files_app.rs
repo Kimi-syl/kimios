@@ -528,19 +528,6 @@ impl FilesApp {
         self.path_len = n;
     }
 
-    /// Path used for the actual directory read. The loader maps a root such as
-    /// `/disk` to the empty tail of its image path, which no `open` can name, so
-    /// the directory itself is addressed as `<root>/.` ??`listdir("/disk")`
-    /// fails while `listdir("/disk/.")` lists the same entries. The path shown
-    /// to the user stays the plain root.
-    fn listing_path(&self) -> &str {
-        match self.path_str() {
-            "/disk" => "/disk/.",
-            "/sdcard" => "/sdcard/.",
-            p => p,
-        }
-    }
-
     /// Re-read the current directory. Dotfiles are hidden; directories are
     /// recognised by the trailing `/` that `listdir` prints.
     fn rescan(&mut self) {
@@ -548,7 +535,7 @@ impl FilesApp {
         self.sel = -1;
         self.top = 0;
         let names = unsafe { &mut *addr_of_mut!(NAMES) };
-        let got = match k::listdir(self.listing_path(), names) {
+        let got = match k::listdir(self.path_str(), names) {
             Some(g) => g.min(names.len()),
             None => return,
         };

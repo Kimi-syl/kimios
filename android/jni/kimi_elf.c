@@ -2234,18 +2234,47 @@ static const char *k_disk_resolve(const char *path) {
     if (g_disk_root[0] && path && path[0] == '/') {
         if (strncmp(path, "/disk", 5) == 0 &&
             (path[5] == 0 || path[5] == '/')) {
+            // The mount point itself has an EMPTY tail: "/disk", "/disk/" and
+            // "/disk/." all name the directory the mount stands for, so they map
+            // to <disk> with no trailing separator (an empty tail used to build
+            // a path ending in "/", which some entry points rejected) . Segments
+            // are normalised on the way through: "." and repeated slashes are
+            // dropped, and ".." is REFUSED rather than resolved, so no guest
+            // path can climb out of the mount with k_join-free concatenation.
             const char *rest = path + 5;
-            while (*rest == '/') rest++;
-            // k_join concatenates its pieces verbatim, so the separator has to
-            // be spelled out here: "/disk/pet" must become <disk>/pet and not
-            // <disket>... (the first version produced files/diskpet).
-            size_t ro = strlen(g_disk_root), rl = strlen(rest);
-            if (ro + 1 + rl + 1 <= sizeof out) {
+            size_t ro = strlen(g_disk_root);
+            size_t o = 0;
+            int ok = ro + 1 <= sizeof out;
+            if (ok) {
                 __builtin_memcpy(out, g_disk_root, ro);
-                out[ro] = '/';
-                __builtin_memcpy(out + ro + 1, rest, rl + 1);
-                mapped = out;
+                o = ro;
+                while (*rest == '/') rest++;
+                while (ok && *rest) {
+                    const char *seg = rest;
+                    size_t sl = 0;
+                    while (seg[sl] && seg[sl] != '/') sl++;
+                    rest = seg + sl;
+                    while (*rest == '/') rest++;
+                    if (sl == 0 || (sl == 1 && seg[0] == '.')) continue;
+                    if (sl == 2 && seg[0] == '.' && seg[1] == '.') {
+                        // The mount behaves like a root: ".." pops one segment
+                        // but never climbs above <disk> (chroot semantics), so
+                        // "/disk/.." is the mount itself and nothing can escape.
+                        while (o > ro && out[o - 1] != '/') o--;
+                        if (o > ro) o--;
+                        continue;
+                    }
+                    if (o + 1 + sl + 1 > sizeof out) {
+                        ok = 0;
+                        break;
+                    }
+                    out[o++] = '/';
+                    __builtin_memcpy(out + o, seg, sl);
+                    o += sl;
+                }
+                out[o] = 0;
             }
+            if (ok) mapped = out;
         }
     }
     if (path && path[0] == '/' && strncmp(path, "/disk", 5) == 0) {
@@ -2369,6 +2398,14 @@ static void k_path_escape_note(const char *p) {
     k_path_escape_log(p);
 }
 
+// True when the path names the /disk mount (or something below it). Used to
+// stop a refused /disk path from falling through to the sysroot lookup: the
+// mount must answer for its whole namespace, including the paths it refuses.
+static int k_under_disk(const char *path) {
+    return path && path[0] == '/' && strncmp(path, "/disk", 5) == 0 &&
+           (path[5] == 0 || path[5] == '/');
+}
+
 static long k_proc_fake_open(const char *path);
 static long k_guest_open(const char *path, long flags, long mode) {
     long rc;
@@ -2381,6 +2418,7 @@ static long k_guest_open(const char *path, long flags, long mode) {
     }
     const char *d = k_disk_resolve(path);
     if (d) return k_open_untrapped(d, flags, mode);
+    if (g_disk_root[0] && k_under_disk(path)) return -2; // not a mount path
     if (k_path_abs_outside_sysroot(path)) {
         const char *g = k_virt_resolve(path);
         if (g) {
@@ -2405,6 +2443,7 @@ static long k_guest_stat(long dirfd, const char *path, long buf, int nofollow) {
     if (dirfd == AT_FDCWD) {
         const char *d = k_disk_resolve(path);
         if (d) return k_stat_via_open(AT_FDCWD, d, buf, nofollow);
+        if (g_disk_root[0] && k_under_disk(path)) return -2; // not a mount path
     }
     if (dirfd == AT_FDCWD && k_path_abs_outside_sysroot(path)) {
         const char *g = k_virt_resolve(path);
@@ -2430,6 +2469,7 @@ static long k_guest_access(long dirfd, const char *path, long mode, long flags) 
     if (dirfd == AT_FDCWD) {
         const char *d = k_disk_resolve(path);
         if (d) return k_access_via_stat(AT_FDCWD, d, mode, flags);
+        if (g_disk_root[0] && k_under_disk(path)) return -2; // not a mount path
     }
     if (dirfd == AT_FDCWD && k_path_abs_outside_sysroot(path)) {
         const char *g = k_virt_resolve(path);

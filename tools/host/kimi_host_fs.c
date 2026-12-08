@@ -44,9 +44,41 @@ static const char *map_path(const void *ptr, uint64_t len, char *tmp, size_t cap
     }
     memcpy(tmp, ptr, (size_t)len);
     tmp[len] = '\0';
-    if (strncmp(tmp, "/disk/", 6) == 0) {
+    /* "/disk" is the mount ROOT: it has an empty tail, which names g_root
+     * itself. Only "/disk" or "/disk/..." belong to the mount ("/diskx" is a
+     * different path), and ".." is refused so the fixture cannot be escaped. */
+    if (strcmp(tmp, "/disk") == 0 || strncmp(tmp, "/disk/", 6) == 0) {
+        /* Normalise the tail the way the guest loader does: "." and duplicate
+         * slashes are dropped and ".." pops a segment but is clamped at the
+         * mount root, so no fixture path can escape the mapped directory. */
         char out[1024];
-        snprintf(out, sizeof(out), "%s%s", g_root, tmp + 5);
+        size_t o = strlen(g_root);
+        if (o + 1 > sizeof out) return NULL;
+        memcpy(out, g_root, o);
+        out[o] = '\0';
+        const size_t base = o; // ".." never climbs above the mount root
+        const char *rest = tmp + 5;
+        while (*rest) {
+            while (*rest == '/') rest++;
+            if (!*rest) break;
+            const char *seg = rest;
+            size_t sl = 0;
+            while (seg[sl] && seg[sl] != '/') sl++;
+            rest = seg + sl;
+            if (sl == 1 && seg[0] == '.') continue;
+            if (sl == 2 && seg[0] == '.' && seg[1] == '.') {
+                while (o > base && out[o - 1] != '/') o--;
+                if (o > base) o--;
+                out[o] = '\0';
+                continue;
+            }
+            if (o + 1 + sl + 1 > sizeof out) return NULL;
+            out[o++] = '/';
+            memcpy(out + o, seg, sl);
+            o += sl;
+            out[o] = '\0';
+        }
+        if (o == 0) out[o++] = '/';
         snprintf(tmp, cap, "%s", out);
     }
     return tmp;
