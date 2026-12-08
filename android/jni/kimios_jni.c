@@ -1722,6 +1722,13 @@ Java_com_kimios_libos_KimiBridge_nativeLinuxRun(JNIEnv *env, jclass cls, jstring
     return (jint)code;
 }
 
+extern uint64_t kimi_push_key(uint32_t ch);
+JNIEXPORT void JNICALL
+Java_com_kimios_libos_KimiBridge_nativeKey(JNIEnv *env, jclass cls, jint unicode, jint keycode) {
+    (void)env; (void)cls; (void)keycode;
+    kimi_push_key((uint32_t)unicode);
+}
+
 extern uint64_t kimi_test_kpkg(void);
 JNIEXPORT jint JNICALL
 Java_com_kimios_libos_KimiBridge_nativeKpkgUpdate(JNIEnv *env, jclass cls) {

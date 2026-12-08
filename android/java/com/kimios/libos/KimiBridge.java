@@ -20,6 +20,9 @@ public final class KimiBridge {
     public static native void nativeTouch(int x, int y, int down);
     public static native void nativeMove(int x, int y);
 
+    /** One character from a hardware keyboard (USB/BT or adb input text). */
+    public static native void nativeKey(int unicode, int keycode);
+
     /** Run a Linux ELF guest natively (forked child on the Android kernel).
      *  Returns the guest exit code. Blocks; call from a background thread. */
     public static native int nativeRunElf(String exe, String sysroot,

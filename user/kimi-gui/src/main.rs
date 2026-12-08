@@ -35,7 +35,7 @@ mod weather_app;
 mod notes_app;
 
 use core::panic::PanicInfo;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use draw::Screen;
 use libkimi as k;
@@ -928,6 +928,18 @@ fn gui_run() -> ! {
                 Scene::Lock => {}
             }
         }
+        // Keys from a hardware keyboard, delivered like on-screen presses.
+        while let Some(ch) = pop_hardware_key() {
+            if let Scene::App(app) = ui.scene {
+                // The ring carries printable bytes: map them back to the
+                // keyboard's (keycode, shift) so hardware and OSK share a path.
+                if let Some((code, shift)) = apps::keycode_for_char(ch) {
+                    if apps::key(&mut ui.apps, app, code, shift) {
+                        dirty = true;
+                    }
+                }
+            }
+        }
         if now.saturating_sub(ui.fps_window_ms) >= 1000 {
             ui.fps_x10 = (ui.loop_count * 10).min(9990);
             ui.loop_count = 0;
@@ -1131,6 +1143,48 @@ fn long_press(screen: &Screen, ui: &mut Ui, clock: [u64; 7]) -> bool {
         }
         _ => false,
     }
+}
+
+// Hardware keyboards. A USB or Bluetooth keyboard (and the Android host's
+// `dispatchKeyEvent`, which is what `adb shell input text` ends up in) reaches
+// the guest through `kimi_push_key` and is delivered to the focused app on the
+// next frame, exactly like an on-screen key press. The producer is the Java UI
+// thread and the consumer is the GUI thread, so the ring uses two atomics and
+// no lock; a lost key under contention is fine, a stalled UI is not.
+const KEY_RING: usize = 64;
+static mut KEY_BUF: [u8; KEY_RING] = [0; KEY_RING];
+static KEY_HEAD: AtomicUsize = AtomicUsize::new(0);
+static KEY_TAIL: AtomicUsize = AtomicUsize::new(0);
+
+/// Push one character from the host into the guest's key ring.
+#[no_mangle]
+pub extern "C" fn kimi_push_key(ch: u32) -> u64 {
+    let byte = match ch {
+        0x08 | 0x0a | 0x09 => ch as u8,
+        0x20..=0x7e => ch as u8,
+        _ => return 0,
+    };
+    let head = KEY_HEAD.load(Ordering::Relaxed);
+    let tail = KEY_TAIL.load(Ordering::Acquire);
+    if head.wrapping_sub(tail) >= KEY_RING {
+        return 0;
+    }
+    unsafe {
+        KEY_BUF[head % KEY_RING] = byte;
+    }
+    KEY_HEAD.store(head.wrapping_add(1), Ordering::Release);
+    1
+}
+
+fn pop_hardware_key() -> Option<u8> {
+    let tail = KEY_TAIL.load(Ordering::Relaxed);
+    let head = KEY_HEAD.load(Ordering::Acquire);
+    if tail == head {
+        return None;
+    }
+    let byte = unsafe { KEY_BUF[tail % KEY_RING] };
+    KEY_TAIL.store(tail.wrapping_add(1), Ordering::Release);
+    Some(byte)
 }
 
 /// Bare-metal entry point (EL0 process image loaded by the KimiOS kernel).
@@ -2915,6 +2969,19 @@ fn handle(screen: &Screen, ui: &mut Ui, event: k::InputEvent, clock: [u64; 7]) -
                             go_back(screen, ui, clock, app);
                             handled = true;
                         }
+                    } else if !ui.shade
+                        && gesture.start_y < screen.sy(48)
+                        && dy > 70
+                        && dy > dx.abs()
+                    {
+                        // Pulling down from the status bar opens the shade, the
+                        // way every phone does it; the tap above stays for the
+                        // tap-only case.
+                        toggle_shade(screen, ui, clock, true);
+                        handled = true;
+                    } else if ui.shade && dy < -70 && dy.abs() > dx.abs() {
+                        toggle_shade(screen, ui, clock, false);
+                        handled = true;
                     }
                 }
                 render(screen, ui, clock);
@@ -5337,17 +5404,20 @@ fn draw_shade(screen: &Screen, ui: &Ui, clock: [u64; 7], y_offset: i64) {
     screen.set_app_space(true);
     let width = screen.width();
     let height = screen.height();
-    let sheet = 610;
 
-    // Scrim only over the part the sheet does not cover.
-    let scrim_top = (610 + y_offset).clamp(0, height);
-    if scrim_top < height {
-        screen.fill_blend(0, scrim_top, width, height - scrim_top, BLACK(), 160);
-    }
-
-    // Sheet with rounded bottom corners.
-    screen.round_rect(0, y_offset - 40, width, sheet + 40, 40, 0x000a_0a0f);
-    screen.round_rect_blend(0, y_offset + 40, width, sheet - 40, 0, 0x000a_0a0f, 255);
+    // The sheet owns the whole screen. A half-height sheet left the launcher
+    // (wallpaper, page dots, pet legs, dock) legible under the dim, so the
+    // shade reads as a translucent overlay instead of a panel. Cover edge to
+    // edge; the rounded bottom corners sit below the visible area.
+    let sheet_bottom = height;
+    screen.round_rect(
+        0,
+        y_offset - 40,
+        width,
+        sheet_bottom - y_offset + 80,
+        40,
+        0x000a_0a0f,
+    );
 
     screen.round_rect(width / 2 - 20, y_offset + 12, 40, 4, 2, 0x0050_505a);
 

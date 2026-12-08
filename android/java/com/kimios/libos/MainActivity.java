@@ -342,13 +342,25 @@ public class MainActivity extends Activity
         switch (ev.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
             case MotionEvent.ACTION_POINTER_DOWN:
+                if (ev.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                    dragStartY = y;
+                }
                 KimiBridge.nativeTouch(x, y, 1); break;
             case MotionEvent.ACTION_MOVE:
                 KimiBridge.nativeMove(x, y); break;
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_POINTER_UP:
             case MotionEvent.ACTION_CANCEL:
-                KimiBridge.nativeTouch(x, y, 0); break;
+                KimiBridge.nativeTouch(x, y, 0);
+                // A swipe from the very top (or up from the bottom) makes
+                // Android reveal its transient status/navigation bars over the
+                // shell. KimiOS draws its own chrome, so put them away again as
+                // soon as the finger leaves the glass.
+                if (dragStartY >= 0 && (dragStartY <= 60 || dragStartY >= 1860)) {
+                    hideSystemBars();
+                }
+                dragStartY = -1;
+                break;
         }
         return true;
     }
@@ -364,6 +376,9 @@ public class MainActivity extends Activity
     }
 
     private static int clamp(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+    /** Where the current touch began, in the 1080x1920 guest space; -1 = none. */
+    private int dragStartY = -1;
 
     /** SurfaceView that measures itself to a 9:16 aspect fit inside its parent. */
     private static class KimiView extends SurfaceView {
@@ -419,6 +434,40 @@ public class MainActivity extends Activity
         }
         getWindow().setStatusBarColor(0x00000000);
         getWindow().setNavigationBarColor(0x00000000);
+    }
+
+    /**
+     * Hardware keyboards: a USB or Bluetooth keyboard, and everything that
+     * `adb shell input text` injects, lands here. Text characters are handed to
+     * the guest, which feeds them to the focused app the way on-screen keys
+     * are fed. Keys the guest has no use for (home, volume, back) fall through
+     * to the platform.
+     */
+    @Override
+    public boolean dispatchKeyEvent(android.view.KeyEvent event) {
+        int action = event.getAction();
+        if (action == android.view.KeyEvent.ACTION_DOWN) {
+            int unicode = event.getUnicodeChar(event.getMetaState());
+            if (unicode == 0) {
+                int code = event.getKeyCode();
+                if (code == android.view.KeyEvent.KEYCODE_DEL) {
+                    unicode = 0x08;
+                } else if (code == android.view.KeyEvent.KEYCODE_ENTER) {
+                    unicode = 0x0a;
+                } else if (code == android.view.KeyEvent.KEYCODE_TAB) {
+                    unicode = 0x09;
+                }
+            }
+            if (unicode != 0) {
+                KimiBridge.nativeKey(unicode, event.getKeyCode());
+                return true;
+            }
+        } else if (action == android.view.KeyEvent.ACTION_UP) {
+            if (event.getUnicodeChar(event.getMetaState()) != 0) {
+                return true;
+            }
+        }
+        return super.dispatchKeyEvent(event);
     }
 
     @Override
