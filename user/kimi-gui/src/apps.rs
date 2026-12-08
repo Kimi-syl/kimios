@@ -3865,8 +3865,10 @@ fn draw_notes(screen: &Screen, notes: &mut Notes, _osk: bool) {
     screen.fill(0, 93, width, height - 93, BLACK());
     // Caller-owned strip. The shell header already names the app, so this row
     // carries only the catalogue count (or the editor's DEL/SAVE buttons).
-    screen.fill(0, 93, width, 36, SURFACE());
     if notes.editing() {
+        // Only the editor needs a strip plate; in list mode the same fill
+        // read as an empty band between the title and the search field.
+        screen.fill(0, 93, width, 36, SURFACE());
         // The editor owns the strip while writing: SAVE flushes and returns,
         // DEL removes the note, both reachable above the on-screen keyboard.
         button(screen, width - 88, 97, 72, 30, "SAVE", RED(), TEXT());

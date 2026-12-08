@@ -5671,7 +5671,7 @@ fn draw_shade(screen: &Screen, ui: &Ui, clock: [u64; 7], y_offset: i64) {
     screen.text(24, y_offset + 300, "BRIGHTNESS", 1, MUTED());
     screen.round_rect(24, y_offset + 322, width - 48, 22, 11, SURFACE_HI());
     let fill = (width - 48) * ui.settings.brightness / 100;
-    screen.round_rect(24, y_offset + 322, fill, 22, 11, TEXT());
+    screen.round_rect(24, y_offset + 322, fill, 22, 11, crate::theme::ACCENT());
     screen.circle(24 + fill, y_offset + 333, 14, 0x00ff_ffff);
 
     screen.text(24, y_offset + 366, "NOTIFICATIONS", 1, MUTED());
