@@ -2136,6 +2136,24 @@ impl Engine {
                     if plen > 1 {
                         let target = core::str::from_utf8(&path[..plen]).unwrap_or("");
                         self.note_fail(target.as_bytes());
+                        // One line, built by hand: `k::print` per fragment
+                        // would arrive as separate logcat entries.
+                        let mut line = [0u8; 360];
+                        let mut used = 0usize;
+                        img_put_bytes(&mut line, &mut used, b"web img: decode failed kind=");
+                        img_put_int(&mut line, &mut used, kind as u64);
+                        img_put_bytes(&mut line, &mut used, b" got=");
+                        img_put_int(&mut line, &mut used, got as u64);
+                        img_put_bytes(&mut line, &mut used, b" n=");
+                        img_put_int(&mut line, &mut used, self.images.count as u64);
+                        img_put_bytes(&mut line, &mut used, b" used=");
+                        img_put_int(&mut line, &mut used, self.images.used as u64);
+                        img_put_bytes(&mut line, &mut used, b" url=");
+                        img_put_bytes(&mut line, &mut used, target.as_bytes());
+                        if let Ok(text) = core::str::from_utf8(&line[..used]) {
+                            k::print(text);
+                        }
+                        k::print("\n");
                     }
                 }
             }
@@ -3128,7 +3146,7 @@ fn img_note_start() {
     }
 }
 
-fn img_put_bytes(out: &mut [u8; 48], used: &mut usize, text: &[u8]) {
+fn img_put_bytes(out: &mut [u8], used: &mut usize, text: &[u8]) {
     let mut i = 0usize;
     while i < text.len() && *used < out.len() {
         out[*used] = text[i];
@@ -3137,7 +3155,7 @@ fn img_put_bytes(out: &mut [u8; 48], used: &mut usize, text: &[u8]) {
     }
 }
 
-fn img_put_int(out: &mut [u8; 48], used: &mut usize, value: u64) {
+fn img_put_int(out: &mut [u8], used: &mut usize, value: u64) {
     let mut digits = [0u8; 20];
     let mut n = 0usize;
     let mut v = value;
@@ -3210,7 +3228,7 @@ fn attach_key(frags: &mut FragList, node: u16, key: u16) {
 }
 
 /// Image bytes buffer (one image at a time).
-pub const IMG_BUF_LEN: usize = 524_288;
+pub const IMG_BUF_LEN: usize = 2_097_152;
 static mut IMG_BUF: [u8; IMG_BUF_LEN] = [0; IMG_BUF_LEN];
 
 pub fn image_buf() -> &'static mut [u8] {

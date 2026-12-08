@@ -2292,8 +2292,10 @@ fn draw_bg_image(
     if bw <= 0 || bh <= 0 || img.w <= 0 || img.h <= 0 {
         return;
     }
-    let sw = img.w as i64;
-    let sh = img.h as i64;
+    // Everything below this line is either aspect arithmetic (which is
+    // unchanged by a uniform reduction) or a sample of the stored bitmap, so
+    // it must use the decoded size, not the intrinsic one.
+    let (sw, sh) = bitmap_size(img);
     let (mut dw, mut dh) = match spec.size {
         1 => {
             if bw * sh >= bh * sw {

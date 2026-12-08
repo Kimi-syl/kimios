@@ -50,7 +50,7 @@ pub const MAX_IMAGES: usize = 32;
 /// page alone carries several 1024x576 photographs; a 512 Ki px arena dropped
 /// every one of them and left blank boxes in the article body, so the arena is
 /// sized for three or four full-width photos.
-pub const MAX_IMG_PX: usize = 2 * 1024 * 1024;
+pub const MAX_IMG_PX: usize = 4 * 1024 * 1024;
 
 /// "No node" / "no entry" sentinel.
 /// Sentinel fragment image key meaning "this image is deliberately not drawn"
