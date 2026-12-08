@@ -25,6 +25,14 @@ row() {
     fi
 }
 
+# Strip the loader's opt-in diagnostics ("TRAP nr=N", "GUEST-SECCOMP ...",
+# "EXECFAIL ...", "kimi-elf: ..."), which share the capture pipe and would
+# otherwise glue themselves to the first line of a captured command output
+# (or inflate a line count) whenever a debug marker file is left behind.
+clean() {
+    sed -e '/^TRAP nr=/d' -e '/^GUEST-/d' -e '/^EXECFAIL /d' -e '/^kimi-elf: /d' -e '/^safe=/d'
+}
+
 # ---- synthesized /proc (device returns EACCES without the loader's shim) ----
 u=$(cat /proc/uptime 2>/dev/null)
 case "$u" in
@@ -42,23 +50,23 @@ timeout 5 true >/dev/null 2>&1
 row $? timeout-true ""
 timeout 5 sh -c 'yes | head -2' > /tmp/cm_m1 2>&1
 rc=$?
-n=$(wc -l < /tmp/cm_m1 2>/dev/null)
+n=$(clean < /tmp/cm_m1 | wc -l)
 [ "$rc" = 0 ] && [ "$n" = 2 ]
 row $? timeout-pipe "rc=$rc lines=$n"
 
-n=$(seq 1 3 | xargs -n1 echo item 2>/dev/null | wc -l)
+n=$(seq 1 3 | xargs -n1 echo item 2>/dev/null | clean | wc -l)
 [ "$n" = 3 ]
 row $? xargs "lines=$n"
 
 find etc -maxdepth 1 -exec echo F {} \; > /tmp/cm_m2 2>&1
-[ $? = 0 ] && grep -q '^F ' /tmp/cm_m2
+[ $? = 0 ] && clean < /tmp/cm_m2 | grep -q '^F '
 row $? find-exec ""
 
 tar -czf /tmp/cm.tgz bin/sh > /tmp/cm_m3 2>&1
 row $? tar-cz ""
 tar -tzf /tmp/cm.tgz > /tmp/cm_m4 2>&1
-[ $? = 0 ] && grep -q '^bin/sh$' /tmp/cm_m4
-row $? tar-list "$(head -1 /tmp/cm_m4 2>/dev/null)"
+[ $? = 0 ] && clean < /tmp/cm_m4 | grep -q '^bin/sh$'
+row $? tar-list "$(clean < /tmp/cm_m4 | head -1)"
 
 want=$(wc -c < bin/sh 2>/dev/null)
 gzip -c bin/sh > /tmp/cm.gz 2>/dev/null && gunzip -c /tmp/cm.gz > /tmp/cm_m5 2>/dev/null
@@ -71,10 +79,10 @@ row $? time ""
 
 # ---- path syscalls ----
 mkdir -p /tmp/cm/a > /tmp/cm_m7 2>&1
-row $? mkdir "$(head -1 /tmp/cm_m7 2>/dev/null)"
+row $? mkdir "$(clean < /tmp/cm_m7 | head -1)"
 
 ln -s /tmp/cm/a /tmp/cm/l > /tmp/cm_m8 2>&1
-[ -L /tmp/cm/l ] || row 1 symlink "not a link: $(head -1 /tmp/cm_m8)"
+[ -L /tmp/cm/l ] || row 1 symlink "not a link: $(clean < /tmp/cm_m8 | head -1)"
 [ -L /tmp/cm/l ] && {
     tgt=$(readlink /tmp/cm/l)
     # The stored target must stay guest text ("/tmp/cm/a"), never the host
@@ -84,37 +92,37 @@ ln -s /tmp/cm/a /tmp/cm/l > /tmp/cm_m8 2>&1
 }
 
 ls -l /tmp/cm/l > /tmp/cm_m9 2>&1
-grep -q -- '-> /tmp/cm/a$' /tmp/cm_m9
-row $? ls-l-symlink "$(cat /tmp/cm_m9 2>/dev/null)"
+clean < /tmp/cm_m9 | grep -q -- '-> /tmp/cm/a$'
+row $? ls-l-symlink "$(clean < /tmp/cm_m9 | head -1)"
 
 echo hello > /tmp/cm/f && chmod 600 /tmp/cm/f
 row $? chmod ""
 ls -l /tmp/cm/f > /tmp/cm_m10 2>&1
-grep -q '^-rw-------' /tmp/cm_m10
-row $? chmod-mode "$(cat /tmp/cm_m10 2>/dev/null)"
+clean < /tmp/cm_m10 | grep -q '^-rw-------'
+row $? chmod-mode "$(clean < /tmp/cm_m10 | head -1)"
 
 cp /tmp/cm/f /tmp/cm/g && cmp /tmp/cm/f /tmp/cm/g >/dev/null 2>&1
 row $? cp ""
 
 mv /tmp/cm/g /tmp/cm/h > /tmp/cm_m11 2>&1
 [ -f /tmp/cm/h ] && [ ! -e /tmp/cm/g ]
-row $? mv "$(head -1 /tmp/cm_m11 2>/dev/null)"
+row $? mv "$(clean < /tmp/cm_m11 | head -1)"
 
 rm -rf /tmp/cm > /tmp/cm_m12 2>&1
 [ ! -e /tmp/cm ]
-row $? rm "$(head -1 /tmp/cm_m12 2>/dev/null)"
+row $? rm "$(clean < /tmp/cm_m12 | head -1)"
 
 tgt=$(readlink /bin/sh 2>/dev/null)
 [ "$tgt" = "/bin/busybox" ]
 row $? readlink-bin "got '$tgt'"
 ls -l /bin/sh > /tmp/cm_m13 2>&1
-grep -q -- '-> /bin/busybox$' /tmp/cm_m13
-row $? ls-l-bin "$(cat /tmp/cm_m13 2>/dev/null)"
+clean < /tmp/cm_m13 | grep -q -- '-> /bin/busybox$'
+row $? ls-l-bin "$(clean < /tmp/cm_m13 | head -1)"
 
 # ---- /disk mount (Lead's 848f63a) ----
 ls /disk/pet > /tmp/cm_m14 2>&1
-[ $? = 0 ] && grep -q 'active.txt' /tmp/cm_m14
-row $? disk-ls "$(head -1 /tmp/cm_m14 2>/dev/null)"
+[ $? = 0 ] && clean < /tmp/cm_m14 | grep -q 'active.txt'
+row $? disk-ls "$(clean < /tmp/cm_m14 | head -1)"
 sz=$(stat -c %s /disk/pet/active.txt 2>/dev/null)
 [ -n "$sz" ] && [ "$sz" -gt 0 ]
 row $? disk-stat "size=$sz"
@@ -125,13 +133,13 @@ row $? disk-cat "$a"
 # ---- rows Android's sandbox makes impossible: report, never fail ----
 echo x > /tmp/cm_h1 2>/dev/null
 ln /tmp/cm_h1 /tmp/cm_h2 2>/tmp/cm_e2
-if [ $? = 0 ]; then echo "ENV hardlink allowed" >> "$out"; else echo "ENV hardlink $(head -1 /tmp/cm_e2)" >> "$out"; fi
+if [ $? = 0 ]; then echo "ENV hardlink allowed" >> "$out"; else echo "ENV hardlink $(clean < /tmp/cm_e2 | head -1)" >> "$out"; fi
 rm -f /tmp/cm_h1 /tmp/cm_h2
 touch /tmp/cm_o 2>/dev/null; chown 0 /tmp/cm_o 2>/tmp/cm_e3
-if [ $? = 0 ]; then echo "ENV chown allowed" >> "$out"; else echo "ENV chown $(head -1 /tmp/cm_e3)" >> "$out"; fi
+if [ $? = 0 ]; then echo "ENV chown allowed" >> "$out"; else echo "ENV chown $(clean < /tmp/cm_e3 | head -1)" >> "$out"; fi
 rm -f /tmp/cm_o
 ps > /tmp/cm_e4 2>&1
-n=$(wc -l < /tmp/cm_e4)
+n=$(clean < /tmp/cm_e4 | wc -l)
 if [ "$n" -gt 1 ]; then echo "ENV ps $n lines" >> "$out"; else echo "ENV ps header-only ($n line)" >> "$out"; fi
 
 rm -f /tmp/cm_m* /tmp/cm_e* /tmp/cm.tgz /tmp/cm.gz
