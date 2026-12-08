@@ -68,8 +68,19 @@ fn set_rem_base(px: i32) {
     REM_BASE.store(px.clamp(8, 32), Ordering::Relaxed);
 }
 
-/// Number of slots in the per-property cascade (all `Prop` variants fit).
-const NPROPS: usize = 71;
+/// Number of slots in the per-property cascade, one per `Prop` variant.
+///
+/// Derived from the last variant rather than written down: this was a hand
+/// count of 71 while `Prop` had 73 variants, so `table-layout` and
+/// `vertical-align` keywords were silently dropped in `Cascade::offer` before
+/// they could ever win, and no assertion caught it. `Prop::VAlignKw` sits last
+/// in the enum, so adding a variant after it must move this constant's anchor
+/// too — the `const _` check below fails the build if `ALL_PROPS` then names a
+/// property with no cascade slot.
+const NPROPS: usize = Prop::VAlignKw as usize + 1;
+
+/// Every property the cascade can carry must have a slot above.
+const _: () = assert!(ALL_PROPS.len() <= NPROPS);
 
 /// Declarations buffered per selector before they are split into rules. A
 /// single CSS block can hold many longhands once shorthands are expanded

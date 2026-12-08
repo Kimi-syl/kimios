@@ -46,6 +46,7 @@ bg_shorthand_url.html frags=8 images=1 with_px=0
 bgtest.html frags=9 images=1 with_px=0
 borderbottom.html frags=14 images=1 with_px=0
 border.html frags=52 images=1 with_px=0
+boxsize2.html frags=27 images=1 with_px=0
 breakclear.html frags=11 images=1 with_px=0
 bspacing2.html frags=8 images=1 with_px=0
 bspacing.html frags=18 images=1 with_px=0
