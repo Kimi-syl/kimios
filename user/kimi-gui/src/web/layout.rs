@@ -128,6 +128,16 @@
 //!   decoded bitmap's intrinsic size (`ImageStore`, matched by the tail of the
 //!   URL) instead of a 200x150 placeholder; a bitmap ratio replaces the 4:3
 //!   placeholder ratio whenever one axis is known.
+//! * A grid container (`display: grid`) uses the column tracks from
+//!   `grid-template-columns`: `px`, `%`, `auto`, `fr`, `minmax()` and
+//!   `repeat()` up to twelve tracks. Children are auto-placed in document order,
+//!   one column each, row by row (`gap` on both axes). `auto` tracks size to the
+//!   max-content of their items, `fr` tracks share what is left, and the row
+//!   height is the tallest item plus the gap. No explicit `grid-column` /
+//!   `grid-row` placement, no track lists in `grid-template-rows`, no
+//!   `grid-area`, no span and no implicit-track sizing; a track list that does
+//!   not parse (for example `var(...)`, which the cascade leaves unresolved)
+//!   falls back to block flow.
 
 use super::{
     Align, Display, Dom, Frag, FragKind, FragList, ImageStore, Rect, Str, Style, Styles, Tag,
@@ -156,11 +166,108 @@ const MEASURE_CAP: i64 = SIZE_CAP as i64 * 64;
 const MAX_SIZE_DEPTH: u8 = 3;
 /// Out-of-flow (absolute/fixed) children deferred per container until
 /// the normal flow has been laid out and emitted (paint order: flow first).
-const MAX_OUT: usize = 16;
+///
+/// The deferrals live in one process-wide stack instead of a per-call array:
+/// `layout_children` is recursive, and 512 entries of ~30 bytes per recursion
+/// level would not fit on a small stack. The GUI is single threaded, so the
+/// stack is safe to share; every container records its start index, pushes
+/// its own children and truncates back to that index when it is done.
+const MAX_OUT: usize = 512;
+
+/// One deferred out-of-flow child: the node, the static position it would
+/// have had in the flow, and the content box of the container it was deferred
+/// from (its containing block when that container is positioned).
+#[derive(Clone, Copy)]
+struct OutBox {
+    node: u16,
+    x: i32,
+    y: i32,
+    w: i32,
+    cx: i32,
+    cy: i32,
+    cw: i32,
+    positioned: bool,
+}
+
+impl OutBox {
+    const EMPTY: OutBox = OutBox {
+        node: NIL,
+        x: 0,
+        y: 0,
+        w: 0,
+        cx: 0,
+        cy: 0,
+        cw: 0,
+        positioned: false,
+    };
+}
+
+/// Deferred boxes of the containers currently being laid out (a stack:
+/// `OUT_N` is the top, `build` resets it).
+static mut OUT: [OutBox; MAX_OUT] = [OutBox::EMPTY; MAX_OUT];
+static mut OUT_N: usize = 0;
+
+/// Push a deferred out-of-flow child on the shared stack.
+fn out_push(
+    node: u16,
+    x: i32,
+    y: i32,
+    w: i32,
+    cx: i32,
+    cy: i32,
+    cw: i32,
+    positioned: bool,
+) -> bool {
+    // SAFETY: single-threaded GUI; the only writers are the sequential
+    // `layout_children` frames, and the index is bounds checked here.
+    unsafe {
+        if OUT_N >= MAX_OUT {
+            return false;
+        }
+        OUT[OUT_N] = OutBox {
+            node,
+            x,
+            y,
+            w,
+            cx,
+            cy,
+            cw,
+            positioned,
+        };
+        OUT_N += 1;
+    }
+    true
+}
+
+/// Read one deferred box (`idx` from the caller's start index).
+fn out_at(idx: usize) -> OutBox {
+    // SAFETY: callers only read indices below the current `OUT_N` top.
+    unsafe {
+        if idx >= OUT_N {
+            return OutBox::EMPTY;
+        }
+        OUT[idx]
+    }
+}
+
+/// Drop every deferral at or above `mark` (one container finished).
+fn out_truncate(mark: usize) {
+    // SAFETY: single-threaded GUI; `mark` is a previously read `OUT_N`.
+    unsafe {
+        if mark <= OUT_N {
+            OUT_N = mark;
+        }
+    }
+}
+/// Flex items tracked per flex row (a row wider than this keeps the text-like
+/// wrapping fallback for the children past the cap).
+const MAX_FLEX: usize = 32;
 /// "No definite containing-block height": a percentage height then behaves as
 /// `auto`, exactly like a browser resolving `height: 100%` inside a box whose
-/// height comes from its content.
-const CB_H_INDEFINITE: i32 = -1;
+/// height comes from its content. `0` (and any negative value) means "the
+/// viewport height is unknown", so a `bottom`-anchored `position: fixed` box
+/// keeps its static position and `height: <pct>` stays `auto`.
+pub const CB_H_INDEFINITE: i32 = 0;
 
 /// Gap kept between a float's border box and the lines that wrap beside it.
 const FLOAT_GAP: i32 = 6;
@@ -446,7 +553,7 @@ fn field_frag(dom: &Dom, node: u16, rect: Rect, line_start: bool) -> Frag {
 fn is_block(d: Display) -> bool {
     matches!(
         d,
-        Display::Block | Display::ListItem | Display::TableRow | Display::TableCell
+        Display::Block | Display::ListItem | Display::TableRow | Display::TableCell | Display::Grid
     )
 }
 
@@ -536,6 +643,20 @@ fn out_box(st: &Style, cb_x: i32, cb_y: i32, cb_w: i32, cb_h: i32, static_w: i32
 /// that do not fit in full are dropped, since a partially painted glyph cannot
 /// be clipped by the painter. This is how an exact-height out-of-flow box
 /// clips its overflowing content without a per-fragment clip rectangle.
+/// Move every fragment from `from` on down by `dy` rows. Used to centre the
+/// content of a flex container that has a definite height.
+fn shift_frags(frags: &mut FragList, from: usize, dy: i32) {
+    if dy == 0 {
+        return;
+    }
+    let mut i = from.min(frags.count);
+    while i < frags.count {
+        let f = &mut frags.items[i];
+        f.rect.y = f.rect.y.saturating_add(dy);
+        i += 1;
+    }
+}
+
 fn trim_to_box(frags: &mut FragList, styles: &Styles, from: usize, y: i32, h: i32) {
     let bottom = y.saturating_add(h);
     let mut i = from.min(frags.count);
@@ -913,7 +1034,9 @@ impl<'a> Flow<'a> {
     /// margins, and a wrap to the next line first when it no longer fits.
     /// Used for `display: inline-block` boxes and for the children of a flex
     /// row (`display: flex` with the row direction).
-    fn place_box(&mut self, node: u16, depth: u8, icb_w: i32, cb_h: i32) {
+    /// `forced_w` is the border-box width the caller assigned (a flex row
+    /// shrinks its items to keep them on one line); 0 means shrink-to-fit.
+    fn place_box(&mut self, node: u16, depth: u8, icb_w: i32, cb_h: i32, forced_w: i32) {
         if depth > MAX_DEPTH || self.full() || node == NIL {
             return;
         }
@@ -937,14 +1060,17 @@ impl<'a> Flow<'a> {
         // Shrink-to-fit: the max-content width of the content, clamped to what
         // the line can offer. `layout_block` takes the BORDER-box width, so the
         // padding and border are added around the content width here.
-        let mut content_w = if st.width > 0 {
+        let mut content_w = if forced_w > 0 {
+            // A flex row already decided this item's outer width.
+            (forced_w - edge).max(1)
+        } else if st.width > 0 {
             (st.width as i32).saturating_sub(edge).max(1)
         } else {
             let mut m = Measure::new();
             // "max-content" is the width the content would use on one endless
             // line. `measure_box` applies its own depth guard, so no extra limit
             // is needed here (MAX_SIZE_DEPTH only bounds column sizing).
-            measure_box(dom, styles, node, depth.saturating_add(1), 0, &mut m);
+            measure_box(dom, styles, node, 0, 0, &mut m);
             let (cmax, _cmin) = m.finish();
             cmax
         };
@@ -1461,6 +1587,24 @@ impl<'a> Flow<'a> {
         if cp >= 0x2E80 || ch == '-' {
             self.commit_word();
         }
+        // `word-break` / `overflow-wrap`: `break-all` may break after any
+        // character; `break-word` only when the pending word alone is wider
+        // than a whole line, so ordinary words still move to the next line
+        // intact. Both are off for `white-space: nowrap` text.
+        if st.white != WhiteSpace::NoWrap {
+            match st.word_break {
+                1 => self.commit_word(),
+                2 => {
+                    let line_w = self.line.right.saturating_sub(self.line.x);
+                    if self.word.w > line_w
+                        && self.line.pen.saturating_add(self.word.w) > self.line.right
+                    {
+                        self.commit_word();
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     fn push_text(&mut self, node: u16, start: u32, end: u32, adv: i32, lh: i32, st: &Style, bg: u16) {
@@ -1858,7 +2002,7 @@ fn feed_inline(flow: &mut Flow, node: u16, depth: u8, icb_w: i32, cb_h: i32) {
         // An inline-block is an inline-level atomic box: `Flow::place_box`
         // lays it out on the current line at its shrink-to-fit width, and the
         // content inside becomes an ordinary block of that width.
-        flow.place_box(node, depth.saturating_add(1), icb_w, cb_h);
+        flow.place_box(node, depth.saturating_add(1), icb_w, cb_h, 0);
         return;
     }
     if is_block(st.display) {
@@ -1989,7 +2133,7 @@ fn layout_children(
                 if cn.is_text {
                     measure_leaf(dom, styles, c, &mut m);
                 } else {
-                    measure_box(dom, styles, c, depth.saturating_add(1), 0, &mut m);
+                    measure_box(dom, styles, c, 0, 0, &mut m);
                 }
                 let (mx, _mn) = m.finish();
                 // The packed width is what `place_box` will consume: the
@@ -2017,6 +2161,100 @@ fn layout_children(
             flow.begin_line();
         }
     }
+    // Flex row sizing. A CSS flex container does not wrap by default
+    // (`flex-wrap: nowrap`), so its items share the row: when their
+    // max-content widths do not fit, they are scaled down until the row fits
+    // and stay on one line. `flex_box` holds each item's border-box width and
+    // `flex_idx` walks it in the child loop below.
+    let mut flex_box = [0i32; MAX_FLEX];
+    let mut flex_n = 0usize;
+    // Extra space injected by `justify-content: space-between/around/evenly`
+    // (justify 3/4/5): `flex_lead` pads the row start and `flex_gap` goes
+    // between items.
+    let mut flex_gap = 0i32;
+    let mut flex_lead = 0i32;
+    if flex_row {
+        let mut c = dom.node(parent).first;
+        let mut g = 0usize;
+        let mut total = 0i32;
+        while c != NIL && g < MAX_ITER && flex_n < MAX_FLEX && (c as usize) < dom.count {
+            g += 1;
+            let cn = dom.node(c);
+            let cst = styles.get(c);
+            if !cn.is_text
+                && cst.display != Display::None
+                && (cst.float == 0 || flex_row)
+                && !is_out_of_flow(&cst)
+            {
+                let cedge = cst.padding.l.max(0) as i32
+                    + cst.padding.r.max(0) as i32
+                    + cst.border.l.max(0) as i32
+                    + cst.border.r.max(0) as i32;
+                let mut m = Measure::new();
+                measure_box(dom, styles, c, 0, 0, &mut m);
+                let (cmax, cmin) = m.finish();
+                // The item's own explicit width counts too: a flex child with
+                // `width:20px` and no content (a mask glyph span) is 20 px wide,
+                // not 1. `measure_box` only walks its children.
+                let mut own = if cst.width > 0 {
+                    cst.width as i32
+                } else if cst.width_pct > 0 {
+                    (width.saturating_mul(cst.width_pct.min(100) as i32)) / 100
+                } else {
+                    0
+                };
+                own = own.max(0);
+                let box_w = own
+                    .max(cmax)
+                    .max(cmin)
+                    .saturating_add(cedge)
+                    .max(1);
+                flex_box[flex_n] = box_w;
+                total = total
+                    .saturating_add(box_w)
+                    .saturating_add(cst.margin.l.max(0) as i32)
+                    .saturating_add(cst.margin.r.max(0) as i32);
+                flex_n += 1;
+            }
+            c = cn.next;
+        }
+        if flex_n > 1 && total > width {
+            // Nothing here can wrap, so shrink the items in proportion to
+            // their max-content widths.
+            let mut budget = width.max(1);
+            let mut left = total;
+            for k in 0..flex_n {
+                if k + 1 == flex_n {
+                    flex_box[k] = budget.max(1);
+                } else {
+                    let share =
+                        ((budget as i64 * flex_box[k] as i64) / left.max(1) as i64) as i32;
+                    flex_box[k] = share.clamp(1, flex_box[k]);
+                    budget = budget.saturating_sub(flex_box[k]);
+                    left = left.saturating_sub(flex_box[k]);
+                }
+            }
+        }
+        // `justify-content: space-between/around/evenly` spreads the free
+        // space across the row instead of shifting the packed line.
+        if flex_n > 0 && total < width {
+            let free = width.saturating_sub(total);
+            let n = flex_n as i32;
+            match pst.justify {
+                3 if flex_n > 1 => flex_gap = free / (n - 1),
+                4 => {
+                    flex_gap = free / n;
+                    flex_lead = flex_gap / 2;
+                }
+                5 => {
+                    flex_gap = free / (n + 1);
+                    flex_lead = flex_gap;
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut flex_idx = 0usize;
     // Markers follow the list's own style (`list == 0` means none).
     let parent_pad_l = pst.padding.l.max(0) as i32;
     let mut li_index = 0i32;
@@ -2028,15 +2266,8 @@ fn layout_children(
     // out after the normal flow so they paint on top of it. Besides the static
     // position we keep this container's content box: it is the containing
     // block of `position: absolute` children when the container is positioned.
-    let mut out_nodes = [NIL; MAX_OUT];
-    let mut out_x = [0i32; MAX_OUT];
-    let mut out_y = [0i32; MAX_OUT];
-    let mut out_w = [0i32; MAX_OUT];
-    let mut out_cx = [0i32; MAX_OUT];
-    let mut out_cy = [0i32; MAX_OUT];
-    let mut out_cw = [0i32; MAX_OUT];
-    let mut out_pos = [false; MAX_OUT];
-    let mut out_n = 0usize;
+    // SAFETY: single-threaded GUI; this is the stack top for this container.
+    let out_start = unsafe { OUT_N };
     // The float that currently narrows this block's boxes and lines.
     let mut float_side = flt.side;
     let mut float_x = flt.x;
@@ -2061,25 +2292,24 @@ fn layout_children(
             // are blockified, laid out at their static position and emitted
             // after the normal flow of this container.
             if !is_text && is_out_of_flow(&st) {
-                if out_n < MAX_OUT {
-                    let ml = st.margin.l.max(0) as i32;
-                    out_nodes[out_n] = child;
-                    out_x[out_n] = x.saturating_add(ml);
-                    out_y[out_n] = flow.y;
-                    out_w[out_n] = (width - ml).max(1);
-                    out_cx[out_n] = x;
-                    out_cy[out_n] = container_y;
-                    out_cw[out_n] = width;
-                    out_pos[out_n] = pst.position != 0;
-                    out_n += 1;
-                }
+                let ml = st.margin.l.max(0) as i32;
+                let _ = out_push(
+                    child,
+                    x.saturating_add(ml),
+                    flow.y,
+                    (width - ml).max(1),
+                    x,
+                    container_y,
+                    width,
+                    pst.position != 0,
+                );
                 child = next;
                 continue;
             }
             // Floats also leave the normal flow, but they narrow the lines and
             // block boxes that follow them. Placing one ends the current line,
             // because a float starts at the top of the next line box.
-            if !is_text && st.float != 0 {
+            if !is_text && st.float != 0 && !flex_row {
                 if flow.place_float(child, depth + 1, icb_w, cb_h) {
                     float_side = flow.float_side;
                     float_x = flow.float_x;
@@ -2136,6 +2366,20 @@ fn layout_children(
             // becoming empty block boxes.
             if flex_row && !is_text {
                 let cn = dom.node(child);
+                // Spread the free space of `space-between/around/evenly`
+                // between items (a lead-in pad before the first one).
+                if flex_idx == 0 {
+                    if flex_lead > 0 {
+                        flow.line.pen = flow.line.pen.saturating_add(flex_lead);
+                    }
+                } else if flex_gap > 0 {
+                    flow.line.pen = flow.line.pen.saturating_add(flex_gap);
+                }
+                let mut fw = 0i32;
+                if flex_idx < flex_n {
+                    fw = flex_box[flex_idx];
+                }
+                flex_idx += 1;
                 if cn.tag == Tag::Img {
                     flow.push_image(child);
                 } else if cn.tag == Tag::Br {
@@ -2143,7 +2387,7 @@ fn layout_children(
                 } else if cn.ctl != 0 {
                     flow.push_control(child);
                 } else {
-                    flow.place_box(child, depth + 1, icb_w, cb_h);
+                    flow.place_box(child, depth + 1, icb_w, cb_h, fw);
                 }
                 child = next;
                 continue;
@@ -2165,6 +2409,19 @@ fn layout_children(
                 // background would otherwise be drawn over the floated box.
                 if float_side != 0 && flow.y >= float_bottom {
                     float_side = 0;
+                }
+                // `clear` drops the box below the float it names (`clear: both`
+                // clears either side).
+                if st.clear != 0 && float_side != 0 && flow.y < float_bottom {
+                    let cleared = match st.clear {
+                        1 => float_side == 1,
+                        2 => float_side == 2,
+                        _ => true,
+                    };
+                    if cleared {
+                        flow.y = flow.y.max(float_bottom);
+                        float_side = 0;
+                    }
                 }
                 let paints = st.bg != 0
                     || st.bg_alpha != 0
@@ -2298,34 +2555,47 @@ fn layout_children(
     // Second pass: out-of-flow boxes of this container are emitted after its
     // normal flow (so they paint above it) and are still trimmed by the
     // fragment capacity.
-    for k in 0..out_n {
-        let ost = styles.get(out_nodes[k]);
+    // SAFETY: single-threaded GUI; this container's deferrals end here.
+    let out_end = unsafe { OUT_N };
+    for k in out_start..out_end {
+        let ob = out_at(k);
+        if ob.node == NIL {
+            continue;
+        }
+        let ost = styles.get(ob.node);
         // The containing block: the viewport (the initial containing block,
         // whose origin is the content rect's top-left and whose width is the
         // content width) for `fixed`, the nearest positioned ancestor for
         // `absolute` (approximated by this container when it is positioned) and
         // the viewport again when no ancestor is positioned.
-        let (cbx, cby, cbw) = if ost.position == 3 || !out_pos[k] {
+        let (cbx, cby, cbw) = if ost.position == 3 || !ob.positioned {
             (0, 0, icb_w.max(1))
         } else {
-            (out_cx[k], out_cy[k], out_cw[k].max(1))
+            (ob.cx, ob.cy, ob.cw.max(1))
         };
-        let (mut ox, mut oy, ow) = out_box(&ost, cbx, cby, cbw, 0, out_w[k]);
+        let (mut ox, mut oy, ow) = out_box(&ost, cbx, cby, cbw, 0, ob.w);
+        // A `bottom`-anchored fixed box needs the viewport height, which the
+        // entry point does not receive yet; keep such a box at its static
+        // position instead of letting it resolve to a negative row (which
+        // would put it off the top of the screen).
+        if ost.position == 3 && ost.height > 0 && (ost.inset_auto & 0b0101) == 0b0001 {
+            oy = ob.y;
+        }
         // Without horizontal insets the box keeps its static position; the
         // same goes vertically (inset bits: 0 top, 1 right, 2 bottom,
         // 3 left).
         if ost.inset_auto & 0b1010 == 0b1010 {
-            ox = out_x[k];
+            ox = ob.x;
         }
         if ost.inset_auto & 0b0101 == 0b0101 {
-            oy = out_y[k];
+            oy = ob.y;
         }
         let _ = layout_block(
             dom,
             styles,
             images,
             frags,
-            out_nodes[k],
+            ob.node,
             ox,
             oy,
             ow,
@@ -2338,6 +2608,7 @@ fn layout_children(
             FloatBox::NONE,
         );
     }
+    out_truncate(out_start);
     let bottom = flow_y;
     if saw_block {
         bottom.saturating_add(last_mb)
@@ -2392,6 +2663,11 @@ fn layout_block(
     // Used width: an explicit `width`, else a percentage of the containing
     // block (`width="85%"`), else the containing block itself; then clamped by
     // `min-width` / `max-width` (all already in px).
+    //
+    // Widths are always the BORDER box here (so `box-sizing: border-box` is
+    // what the engine does everywhere and the flag is a no-op); author CSS that
+    // asks for `content-box` therefore gets a slightly narrower box than a
+    // browser rather than every page growing by its own padding.
     let mut used_w = if st.width > 0 {
         st.width as i32
     } else if st.width_pct > 0 {
@@ -2490,7 +2766,7 @@ fn layout_block(
     // height, or is itself resolved from one); otherwise it is `auto`. Using
     // the line width here (the old code did) made `<div height:100%>` as tall
     // as the page is wide.
-    let pct_h = if st.height > 0 || st.height_pct <= 0 || cb_h < 0 {
+    let pct_h = if st.height > 0 || st.height_pct <= 0 || cb_h <= CB_H_INDEFINITE {
         0
     } else {
         (((cb_h as i64) * (st.height_pct.clamp(0, 100) as i64)) / 100) as i32
@@ -2615,6 +2891,38 @@ fn layout_block(
             depth + 1,
             icb_w,
         ))
+    } else if st.display == Display::Grid {
+        // A grid container is its own layout path; when its
+        // `grid-template-columns` is empty or unreadable it degrades to block
+        // flow (what the engine did before grid existed).
+        match layout_grid(
+            dom,
+            styles,
+            images,
+            frags,
+            node,
+            content_x,
+            content_y,
+            content_w,
+            depth + 1,
+            icb_w,
+        ) {
+            Some(h) => content_y.saturating_add(h),
+            None => layout_children(
+                dom,
+                styles,
+                images,
+                frags,
+                node,
+                content_x,
+                content_y,
+                content_w,
+                depth + 1,
+                icb_w,
+                def_h,
+                flt,
+            ),
+        }
     } else {
         layout_children(
             dom,
@@ -2632,13 +2940,35 @@ fn layout_block(
         )
     };
     let mut content_h = (body - content_y).max(0);
+    // A flex container with a definite height places its content on the cross
+    // axis according to `align-items` (start/stretch/baseline = top today,
+    // centre and end shift the whole row).
+    if st.flex != 0 && (st.height > 0 || pct_h > 0) && !is_out_of_flow(&st) {
+        let box_h = if st.height > 0 { st.height as i32 } else { pct_h }.max(1);
+        let inner = box_h.saturating_sub(bt + bb + pt + pb).max(0);
+        if inner > content_h {
+            let slack = inner - content_h;
+            // `stretch` (0) has no real analogue in this engine (items keep
+            // their own height), so it keeps the centred look pages expect;
+            // explicit start/baseline pin the row to the top.
+            let dy = match st.align_items {
+                1 | 4 => 0,
+                3 => slack,
+                _ => slack / 2,
+            };
+            if dy > 0 {
+                shift_frags(frags, first_child, dy);
+            }
+            content_h = inner;
+        }
+    }
     // `max-height` clamps the content height (a definite cap, unlike the
     // minimum semantics of `height`); a percentage resolves only when the
     // containing block's height is definite.
     let mut max_h = 0i32;
     if st.max_height > 0 {
         max_h = st.max_height as i32;
-    } else if st.max_height_pct > 0 && cb_h >= 0 {
+    } else if st.max_height_pct > 0 && cb_h > CB_H_INDEFINITE {
         max_h = ((cb_h as i64) * (st.max_height_pct.clamp(0, 100) as i64) / 100) as i32;
     }
     if max_h > 0 {
@@ -2648,11 +2978,11 @@ fn layout_block(
             trim_to_box(frags, styles, first_child, y, max_h);
         }
     }
-    // Out-of-flow boxes take an explicit `height` as the EXACT border-box
-    // height (a browser clips their content to the box, and `height` includes
-    // padding and border); in-flow boxes keep treating it as a minimum so the
-    // flow maths of existing pages does not move.
-    let h = if is_out_of_flow(&st) && (st.height > 0 || pct_h > 0) {
+    // Out-of-flow boxes and flex containers take an explicit `height` as the
+    // EXACT border-box height (a browser clips their content to the box, and
+    // `height` includes padding and border); other in-flow boxes keep treating
+    // it as a minimum so the flow maths of existing pages does not move.
+    let h = if (is_out_of_flow(&st) || st.flex != 0) && (st.height > 0 || pct_h > 0) {
         let box_h = if st.height > 0 { st.height as i32 } else { pct_h }.max(1);
         // Clip what the children emitted to the box, so an overflowing line
         // cannot paint outside it.
@@ -2933,6 +3263,17 @@ fn measure_box(
         guard += 1;
         let next = dom.node(child).next;
         let cn = *dom.node(child);
+        // Hidden and out-of-flow children add nothing to the parent's
+        // intrinsic width (a `display:none` menu must not inflate a header).
+        // Floats are counted: a floated wordmark is still what gives its box
+        // its width.
+        if !cn.is_text {
+            let cst0 = styles.get(child);
+            if cst0.display == Display::None || is_out_of_flow(&cst0) {
+                child = next;
+                continue;
+            }
+        }
         if cn.is_text || cn.tag == Tag::Br || cn.tag == Tag::Img || cn.ctl != 0 {
             measure_leaf(dom, styles, child, m);
         } else if is_block(styles.get(child).display) {
@@ -2985,6 +3326,33 @@ fn measure_box(
             }
             m.break_word();
             m.break_line();
+        } else if styles.get(child).display == Display::InlineBlock {
+            // An inline-level atomic box is a word on the line: its own
+            // explicit width and edge count even when it has no content at all,
+            // which is exactly how a 20x20 mask glyph or an icon span looks.
+            let cst = styles.get(child);
+            let cedge = cst.padding.l.max(0) as i32
+                + cst.padding.r.max(0) as i32
+                + cst.border.l.max(0) as i32
+                + cst.border.r.max(0) as i32;
+            let mut nm = Measure::new();
+            if depth < MAX_DEPTH {
+                measure_box(
+                    dom,
+                    styles,
+                    child,
+                    depth.saturating_add(1),
+                    block_depth,
+                    &mut nm,
+                );
+            }
+            let (content_max, _content_min) = nm.finish();
+            let w = (cst.width as i32)
+                .max(content_max)
+                .max(0)
+                .saturating_add(cedge);
+            m.add_px(w);
+            m.break_word();
         } else {
             measure_box(
                 dom,
@@ -3594,6 +3962,546 @@ fn layout_anon_rows(
 }
 
 // ---------------------------------------------------------------------------
+// Grid
+// ---------------------------------------------------------------------------
+//
+// `display: grid` keeps a deliberately small subset: `grid-template-columns`
+// with px / percent / `auto` / `fr` tracks (plus `repeat()` and `minmax()`),
+// auto placement in document order, one column per item and a `gap` on both
+// axes. Anything the parser cannot read makes the container fall back to block
+// flow, so an unsupported grid degrades to what the engine did before grid
+// existed instead of vanishing. Explicit `grid-column` / `grid-row` placement,
+// spanning and `grid-template-areas` are not implemented.
+
+/// Track cap for `grid-template-columns`; keeps the sizing arrays on the stack.
+const MAX_GRID_TRACKS: usize = 12;
+/// Auto-placed item cap (same contract as the other capped lists here).
+const MAX_GRID_ITEMS: usize = 256;
+
+/// One parsed `grid-template-columns` track. `kind`: 0 = px (`val` in px),
+/// 1 = percent (`val` in hundredths of a percent), 2 = `fr` (`val` in
+/// hundredths of a fraction), 3 = `auto` (sized from the widest item of the
+/// column).
+#[derive(Clone, Copy)]
+struct GTrack {
+    val: i32,
+    kind: u8,
+}
+
+const GTRACK_AUTO: GTrack = GTrack { val: 0, kind: 3 };
+
+/// Skip separators between tracks (whitespace, list commas and named-line
+/// groups such as `[sidebar-start]`, which carry no size).
+fn gskip(b: &[u8], i: &mut usize) {
+    let mut guard = 0usize;
+    while *i < b.len() && guard < b.len().saturating_add(8) {
+        guard += 1;
+        let c = b[*i];
+        if c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' || c == b',' {
+            *i += 1;
+        } else if c == b'[' {
+            let mut j = *i + 1;
+            while j < b.len() && b[j] != b']' {
+                j += 1;
+            }
+            *i = if j < b.len() { j + 1 } else { b.len() };
+        } else {
+            break;
+        }
+    }
+}
+
+/// Case-insensitive prefix test at `i`.
+fn gstarts(b: &[u8], i: usize, word: &[u8]) -> bool {
+    if i + word.len() > b.len() {
+        return false;
+    }
+    let mut k = 0usize;
+    while k < word.len() {
+        if b[i + k].to_ascii_lowercase() != word[k] {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// Parse a non-negative number scaled by 100 (so `1.5` is 150). Returns
+/// `None` when there are no digits.
+fn gnum(b: &[u8], i: &mut usize) -> Option<i32> {
+    let mut n: i32 = 0;
+    let mut got = false;
+    while *i < b.len() && b[*i].is_ascii_digit() {
+        n = n.saturating_mul(10).saturating_add((b[*i] - b'0') as i32);
+        got = true;
+        *i += 1;
+    }
+    let mut frac = 0i32;
+    if *i < b.len() && b[*i] == b'.' {
+        *i += 1;
+        let mut scale = 10i32;
+        while *i < b.len() && b[*i].is_ascii_digit() {
+            if scale > 0 {
+                frac = frac.saturating_add(((b[*i] - b'0') as i32).saturating_mul(scale));
+                scale /= 10;
+            }
+            got = true;
+            *i += 1;
+        }
+    }
+    if got {
+        Some(n.saturating_mul(100).saturating_add(frac))
+    } else {
+        None
+    }
+}
+
+/// Index just past the `)` matching the `(` that was already consumed before
+/// `from` (clamped to the end of the slice).
+fn gafter_paren(b: &[u8], from: usize) -> usize {
+    let mut depth = 1i32;
+    let mut j = from;
+    while j < b.len() {
+        if b[j] == b'(' {
+            depth += 1;
+        } else if b[j] == b')' {
+            depth -= 1;
+            if depth <= 0 {
+                return j + 1;
+            }
+        }
+        j += 1;
+    }
+    b.len()
+}
+
+/// Parse one track atom: a length (`px`/`rem`/`em`/`%`), an `fr` unit or an
+/// intrinsic keyword (`auto`, `min-content`, `max-content`, `fit-content`).
+fn gatom(b: &[u8], i: &mut usize, fs: i32) -> Option<GTrack> {
+    gskip(b, i);
+    if *i >= b.len() {
+        return None;
+    }
+    if gstarts(b, *i, b"auto") {
+        *i += 4;
+        return Some(GTRACK_AUTO);
+    }
+    if gstarts(b, *i, b"min-content") {
+        *i += 11;
+        return Some(GTRACK_AUTO);
+    }
+    if gstarts(b, *i, b"max-content") {
+        *i += 11;
+        return Some(GTRACK_AUTO);
+    }
+    if gstarts(b, *i, b"fit-content") {
+        *i += 11;
+        if *i < b.len() && b[*i] == b'(' {
+            *i += 1;
+            *i = gafter_paren(b, *i);
+        }
+        return Some(GTRACK_AUTO);
+    }
+    let n = gnum(b, i)?;
+    let px = n / 100;
+    if *i < b.len() && b[*i] == b'%' {
+        *i += 1;
+        return Some(GTrack {
+            val: n.clamp(0, 100000),
+            kind: 1,
+        });
+    }
+    let mut unit = [0u8; 4];
+    let mut ul = 0usize;
+    while *i < b.len() && b[*i].is_ascii_alphabetic() {
+        if ul < unit.len() {
+            unit[ul] = b[*i].to_ascii_lowercase();
+            ul += 1;
+        }
+        *i += 1;
+    }
+    if ul == 0 {
+        // Unitless lengths are only valid as `0`; treat them as px.
+        return Some(GTrack {
+            val: px.max(0),
+            kind: 0,
+        });
+    }
+    if ul == 2 && unit[0] == b'p' && unit[1] == b'x' {
+        return Some(GTrack {
+            val: px.max(0),
+            kind: 0,
+        });
+    }
+    if ul == 3 && unit[0] == b'r' && unit[1] == b'e' && unit[2] == b'm' {
+        return Some(GTrack {
+            val: px.saturating_mul(16).max(0),
+            kind: 0,
+        });
+    }
+    if ul == 2 && unit[0] == b'e' && unit[1] == b'm' {
+        return Some(GTrack {
+            val: px.saturating_mul(fs.max(1)).max(0),
+            kind: 0,
+        });
+    }
+    if ul == 2 && unit[0] == b'f' && unit[1] == b'r' {
+        return Some(GTrack {
+            val: n.clamp(0, 1000000),
+            kind: 2,
+        });
+    }
+    if ul == 2 && (unit[0] == b'v' && (unit[1] == b'w' || unit[1] == b'h')) {
+        // No viewport size reaches layout, so a viewport unit is approximated
+        // as a percentage of the grid container (close enough for headers).
+        return Some(GTrack {
+            val: n.clamp(0, 100000),
+            kind: 1,
+        });
+    }
+    None
+}
+
+/// `minmax(<min>, <max>)`: the max bound wins, but an `auto` / `min-content` /
+/// `max-content` max bound falls back to the min bound.
+fn gminmax(b: &[u8], i: &mut usize, fs: i32) -> Option<GTrack> {
+    *i += 7; // past "minmax("
+    let lower = gatom(b, i, fs)?;
+    gskip(b, i);
+    if *i < b.len() && b[*i] == b',' {
+        *i += 1;
+    }
+    let upper = gatom(b, i, fs)?;
+    gskip(b, i);
+    if *i < b.len() && b[*i] == b')' {
+        *i += 1;
+    }
+    Some(if upper.kind == 3 { lower } else { upper })
+}
+
+/// `repeat(<count>, <track-list>)`: expand up to the track cap. Returns false
+/// when the form is not understood (the caller then falls back to block flow).
+fn grepeat(
+    b: &[u8],
+    i: &mut usize,
+    out: &mut [GTrack; MAX_GRID_TRACKS],
+    n: &mut usize,
+    fs: i32,
+) -> bool {
+    *i += 7; // past "repeat("
+    gskip(b, i);
+    let count = match gnum(b, i) {
+        Some(v) => (v / 100).clamp(1, MAX_GRID_TRACKS as i32) as usize,
+        None => return false,
+    };
+    gskip(b, i);
+    if *i < b.len() && b[*i] == b',' {
+        *i += 1;
+    }
+    gskip(b, i);
+    let inner_start = *i;
+    let inner_end = gafter_paren(b, inner_start);
+    // Parse the inner list (one level deep: atoms and `minmax()`).
+    let mut inner = [GTRACK_AUTO; MAX_GRID_TRACKS];
+    let mut n_inner = 0usize;
+    let mut k = inner_start;
+    let limit = inner_end.saturating_sub(1).min(b.len());
+    let mut guard = 0usize;
+    while k < limit && n_inner < MAX_GRID_TRACKS && guard < MAX_GRID_TRACKS * 2 {
+        guard += 1;
+        gskip(b, &mut k);
+        if k >= limit {
+            break;
+        }
+        let t = if gstarts(b, k, b"minmax(") {
+            gminmax(b, &mut k, fs)
+        } else {
+            gatom(b, &mut k, fs)
+        };
+        match t {
+            Some(t) => {
+                inner[n_inner] = t;
+                n_inner += 1;
+            }
+            // An unreadable inner track makes the whole declaration unusable.
+            None => return false,
+        }
+    }
+    if n_inner == 0 {
+        return false;
+    }
+    let mut rep = 0usize;
+    while rep < count && *n + n_inner <= MAX_GRID_TRACKS {
+        let mut q = 0usize;
+        while q < n_inner {
+            out[*n] = inner[q];
+            *n += 1;
+            q += 1;
+        }
+        rep += 1;
+    }
+    *i = inner_end;
+    true
+}
+
+/// Parse a `grid-template-columns` value into tracks. Returns 0 when the value
+/// is empty or not understood at all (the caller then uses block flow).
+fn parse_grid_tracks(bytes: &[u8], fs: i32, out: &mut [GTrack; MAX_GRID_TRACKS]) -> usize {
+    let mut n = 0usize;
+    let mut i = 0usize;
+    let mut guard = 0usize;
+    while i < bytes.len() && n < MAX_GRID_TRACKS && guard < MAX_GRID_TRACKS * 4 {
+        guard += 1;
+        gskip(bytes, &mut i);
+        if i >= bytes.len() {
+            break;
+        }
+        if gstarts(bytes, i, b"repeat(") {
+            if !grepeat(bytes, &mut i, out, &mut n, fs) {
+                return 0;
+            }
+            continue;
+        }
+        let before = i;
+        let t = if gstarts(bytes, i, b"minmax(") {
+            gminmax(bytes, &mut i, fs)
+        } else {
+            gatom(bytes, &mut i, fs)
+        };
+        match t {
+            Some(t) => {
+                out[n] = t;
+                n += 1;
+            }
+            None => return 0,
+        }
+        // Never spin: an unread token means the declaration is not plain CSS
+        // grid syntax, so the container degrades instead of looping on it.
+        if i == before {
+            return 0;
+        }
+    }
+    n
+}
+
+/// Max-content border-box width of one grid item, including its own edges and
+/// horizontal margins (the `auto` track sizing input).
+fn grid_item_max_w(dom: &Dom, styles: &Styles, node: u16, depth: u8) -> i32 {
+    let st = styles.get(node);
+    let edge = (st.padding.l.max(0) as i32)
+        .saturating_add(st.padding.r.max(0) as i32)
+        .saturating_add(st.border.l.max(0) as i32)
+        .saturating_add(st.border.r.max(0) as i32)
+        .saturating_add(st.margin.l.max(0) as i32)
+        .saturating_add(st.margin.r.max(0) as i32);
+    let w = if st.width > 0 {
+        st.width as i32
+    } else {
+        // `measure_box` stops on its own recursion cap, so a deep subtree
+        // cannot run away here.
+        let mut m = Measure::new();
+        measure_box(dom, styles, node, depth, 0, &mut m);
+        let (max_w, _min_w) = m.finish();
+        max_w
+    };
+    w.saturating_add(edge).max(0)
+}
+
+/// Lay out a grid container's children and return the used content height
+/// (relative to `y`). Returns `None` when the track list cannot be parsed, so
+/// the caller falls back to block flow for the whole container.
+fn layout_grid(
+    dom: &Dom,
+    styles: &Styles,
+    images: &ImageStore,
+    frags: &mut FragList,
+    node: u16,
+    x: i32,
+    y: i32,
+    width: i32,
+    depth: u8,
+    icb_w: i32,
+) -> Option<i32> {
+    if depth > MAX_DEPTH || (node as usize) >= dom.count {
+        return Some(0);
+    }
+    let st = styles.get(node);
+    let fs = if st.font_size > 0 {
+        st.font_size as i32
+    } else {
+        16
+    };
+    let mut tracks = [GTRACK_AUTO; MAX_GRID_TRACKS];
+    // `grid_cols` is normally a slice of the document text arena, but the
+    // cascade may assemble it at compute time (`var()` expansion); `grid_text`
+    // resolves both forms to bytes.
+    let ncols = parse_grid_tracks(
+        crate::web::css::grid_text(dom, st.grid_cols),
+        fs,
+        &mut tracks,
+    );
+    if ncols == 0 {
+        return None;
+    }
+    // Auto placement: the direct element children in document order, one
+    // column each. Out-of-flow children keep their painter phase and are
+    // measured against the grid container's content box.
+    let mut items = [NIL; MAX_GRID_ITEMS];
+    let mut n_items = 0usize;
+    let mut child = dom.node(node).first;
+    let mut guard = 0usize;
+    while child != NIL && n_items < MAX_GRID_ITEMS && guard < MAX_ITER {
+        guard += 1;
+        let cn = *dom.node(child);
+        let next = cn.next;
+        if !cn.is_text {
+            let cst = styles.get(child);
+            if cst.display != Display::None {
+                if is_out_of_flow(&cst) {
+                    out_push(child, 0, 0, width.max(1), x, y, width, true);
+                } else {
+                    items[n_items] = child;
+                    n_items += 1;
+                }
+            }
+        }
+        child = next;
+    }
+    let gap = st.gap.max(0) as i32;
+    let inner = (width - gap.saturating_mul((ncols as i32) - 1)).max(1);
+    // `auto` tracks take the widest max-content width of the items placed in
+    // that column (clamped to the container).
+    let mut item_w = [0i32; MAX_GRID_ITEMS];
+    let mut k = 0usize;
+    while k < n_items {
+        item_w[k] = grid_item_max_w(dom, styles, items[k], depth);
+        k += 1;
+    }
+    let mut auto_w = [0i32; MAX_GRID_TRACKS];
+    k = 0;
+    while k < n_items {
+        let c = k % ncols;
+        if item_w[k] > auto_w[c] {
+            auto_w[c] = item_w[k];
+        }
+        k += 1;
+    }
+    let mut col_w = [0i32; MAX_GRID_TRACKS];
+    let mut fixed = 0i32;
+    let mut pct_sum = 0i32;
+    let mut auto_sum = 0i32;
+    let mut fr_total = 0i32;
+    let mut c = 0usize;
+    while c < ncols {
+        match tracks[c].kind {
+            0 => {
+                col_w[c] = tracks[c].val.max(0);
+                fixed = fixed.saturating_add(col_w[c]);
+            }
+            1 => {
+                col_w[c] = ((inner as i64) * (tracks[c].val.clamp(0, 100000) as i64) / 10000) as i32;
+                pct_sum = pct_sum.saturating_add(col_w[c]);
+            }
+            2 => {
+                fr_total = fr_total.saturating_add(tracks[c].val.max(0));
+            }
+            _ => {
+                col_w[c] = auto_w[c].max(0).min(inner);
+                auto_sum = auto_sum.saturating_add(col_w[c]);
+            }
+        }
+        c += 1;
+    }
+    // `fr` tracks divide the space left over after the fixed, percent and auto
+    // tracks (rounding remainder goes to the last `fr` track).
+    let leftover = (inner - fixed - pct_sum - auto_sum).max(0);
+    if fr_total > 0 {
+        let mut used = 0i32;
+        c = 0;
+        while c < ncols {
+            if tracks[c].kind == 2 {
+                col_w[c] = ((leftover as i64) * (tracks[c].val.max(0) as i64) / (fr_total as i64)) as i32;
+                if col_w[c] < 1 && leftover > 0 {
+                    col_w[c] = 1;
+                }
+                used = used.saturating_add(col_w[c]);
+            }
+            c += 1;
+        }
+        c = ncols;
+        while c > 0 {
+            c -= 1;
+            if tracks[c].kind == 2 {
+                let extra = leftover.saturating_sub(used);
+                if extra > 0 {
+                    col_w[c] = col_w[c].saturating_add(extra);
+                }
+                break;
+            }
+        }
+    }
+    let mut col_x = [0i32; MAX_GRID_TRACKS];
+    let mut cx = x;
+    c = 0;
+    while c < ncols {
+        col_x[c] = cx;
+        cx = cx.saturating_add(col_w[c]).saturating_add(gap);
+        c += 1;
+    }
+    // Rows: every row is as tall as its tallest item (vertical margins do not
+    // collapse inside a grid), then `gap` separates the rows.
+    let mut row_y = y;
+    let mut start = 0usize;
+    let mut rows_done = 0usize;
+    while start < n_items && rows_done < MAX_GRID_ITEMS {
+        rows_done += 1;
+        let end = (start + ncols).min(n_items);
+        let mut row_h = 0i32;
+        k = start;
+        while k < end {
+            let slot = k - start;
+            let item = items[k];
+            let cst = styles.get(item);
+            let ml = cst.margin.l.max(0) as i32;
+            let mr = cst.margin.r.max(0) as i32;
+            let mt = cst.margin.t.max(0) as i32;
+            let mb = cst.margin.b.max(0) as i32;
+            let iw = (col_w[slot] - ml - mr).max(1);
+            let iy = row_y.saturating_add(mt);
+            let h = layout_block(
+                dom,
+                styles,
+                images,
+                frags,
+                item,
+                col_x[slot].saturating_add(ml),
+                iy,
+                iw,
+                depth,
+                0,
+                0,
+                0,
+                icb_w,
+                CB_H_INDEFINITE,
+                FloatBox::NONE,
+            );
+            let total = mt.saturating_add(h).saturating_add(mb);
+            if total > row_h {
+                row_h = total;
+            }
+            k += 1;
+        }
+        row_y = row_y.saturating_add(row_h.max(1)).saturating_add(gap);
+        start = end;
+    }
+    let mut bottom = row_y;
+    if n_items > 0 {
+        bottom = bottom.saturating_sub(gap);
+    }
+    Some((bottom - y).max(0))
+}
+
+// ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
 
@@ -3629,13 +4537,29 @@ fn first_content(dom: &Dom) -> u16 {
     NIL
 }
 
-/// Lay out `dom` into `frags` for a viewport `width` CSS px wide.
+/// Lay out `dom` into `frags` for a viewport `width` x `height` CSS px.
 ///
 /// `images` is used only to learn the intrinsic size of an `<img>` that has no
 /// size attribute and no CSS size; pass an empty store and such images fall
 /// back to the 4:3 placeholder box.
-pub fn build(dom: &Dom, styles: &Styles, images: &ImageStore, width: i32, frags: &mut FragList) {
+///
+/// `height` is the content rect height the painter will use. It is needed by
+/// `position: fixed` boxes anchored with `bottom` (tab bars, menus): those are
+/// placed `bottom` px above the viewport's bottom edge. Pass
+/// [`CB_H_INDEFINITE`] (0) when the viewport height is unknown, and such a box
+/// keeps its static position instead.
+pub fn build(
+    dom: &Dom,
+    styles: &Styles,
+    images: &ImageStore,
+    width: i32,
+    height: i32,
+    frags: &mut FragList,
+) {
     frags.clear();
+    // A fresh document starts with an empty deferral stack (a previous pass
+    // that bailed out early may have left entries behind).
+    out_truncate(0);
     if dom.count == 0 || dom.root == NIL || (dom.root as usize) >= dom.count {
         frags.height = 0;
         return;
@@ -3718,4 +4642,137 @@ pub fn build(dom: &Dom, styles: &Styles, images: &ImageStore, width: i32, frags:
         )
     };
     frags.height = bottom.max(0);
+    // A `bottom`-anchored fixed box needs the viewport height, which only
+    // `build_viewport` receives; anchor it once the document is laid out, then
+    // move every fixed box to the end of the list so it paints above the page.
+    if height > 0 {
+        anchor_fixed(dom, styles, frags, height);
+    }
+    if frags.count > 1 && pinned_any(dom, styles, frags) {
+        raise_pinned(dom, styles, frags);
+    }
+}
+
+/// Shift `position: fixed` boxes that are anchored with `bottom` (and have a
+/// definite `height`) down to `bottom` px above the viewport's bottom edge.
+/// Their whole subtree moves with them.
+fn anchor_fixed(dom: &Dom, styles: &Styles, frags: &mut FragList, vp_h: i32) {
+    if vp_h <= 0 || frags.count == 0 {
+        return;
+    }
+    /// At most this many fixed boxes are anchored per page.
+    const MAX_FIXED: usize = 32;
+    let mut nodes = [NIL; MAX_FIXED];
+    let mut delta = [0i32; MAX_FIXED];
+    let mut n = 0usize;
+    let mut id = 0u16;
+    while (id as usize) < dom.count && n < MAX_FIXED {
+        let st = styles.get(id);
+        // `top: auto; bottom: <v>` with a definite height.
+        if st.position == 3
+            && st.height > 0
+            && (st.inset_auto & 0b0001) != 0
+            && (st.inset_auto & 0b0100) == 0
+        {
+            let mut bottom = st.inset[2].max(0) as i32;
+            if st.inset_pct & 0b0100 != 0 {
+                bottom = ((vp_h as i64) * (bottom as i64) / 100) as i32;
+            }
+            let target = vp_h.saturating_sub(bottom).saturating_sub(st.height as i32);
+            // The box's own top comes from its background/border fragment.
+            let mut cur = i32::MIN;
+            let mut i = 0usize;
+            while i < frags.count {
+                let f = &frags.items[i];
+                if f.node == id && (f.kind == FragKind::Bg || f.kind == FragKind::Border) {
+                    cur = f.rect.y;
+                    break;
+                }
+                i += 1;
+            }
+            if cur != i32::MIN && cur != target {
+                nodes[n] = id;
+                delta[n] = target.saturating_sub(cur);
+                n += 1;
+            }
+        }
+        id = id.saturating_add(1);
+    }
+    if n == 0 {
+        return;
+    }
+    let mut i = 0usize;
+    while i < frags.count {
+        let mut par = frags.items[i].node;
+        let mut steps = 0u32;
+        let mut hit = false;
+        while !hit && par != NIL && (par as usize) < dom.count && steps < 32 {
+            let mut k = 0usize;
+            while k < n {
+                if nodes[k] == par {
+                    let f = &mut frags.items[i];
+                    f.rect.y = f.rect.y.saturating_add(delta[k]);
+                    hit = true;
+                    break;
+                }
+                k += 1;
+            }
+            par = dom.node(par).parent;
+            steps += 1;
+        }
+        i += 1;
+    }
+}
+
+/// True when at least one fragment belongs to a `position: fixed` subtree.
+fn pinned_any(dom: &Dom, styles: &Styles, frags: &FragList) -> bool {
+    let mut i = 0usize;
+    while i < frags.count {
+        if is_fixed_subtree(dom, styles, frags.items[i].node) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Stable partition: keep the normal-flow fragments where they are and append
+/// the `position: fixed` ones (in document order) so they paint last.
+fn raise_pinned(dom: &Dom, styles: &Styles, frags: &mut FragList) {
+    /// Fixed boxes are small in practice; this caps the temporary copy.
+    const MAX_PINNED: usize = 256;
+    let mut tmp = [Frag::EMPTY; MAX_PINNED];
+    let mut n = 0usize;
+    let mut w = 0usize;
+    let mut i = 0usize;
+    while i < frags.count {
+        let f = frags.items[i];
+        if n < MAX_PINNED && is_fixed_subtree(dom, styles, f.node) {
+            tmp[n] = f;
+            n += 1;
+        } else {
+            frags.items[w] = f;
+            w += 1;
+        }
+        i += 1;
+    }
+    let mut k = 0usize;
+    while k < n {
+        frags.items[w + k] = tmp[k];
+        k += 1;
+    }
+}
+
+/// True when `node` or one of its ancestors (bounded walk) is `position: fixed`.
+fn is_fixed_subtree(dom: &Dom, styles: &Styles, node: u16) -> bool {
+    let mut cur = node;
+    let mut steps = 0u32;
+    while cur != NIL && (cur as usize) < dom.count && steps < 32 {
+        if styles.get(cur).position == 3 {
+            return true;
+        }
+        cur = dom.node(cur).parent;
+        steps += 1;
+    }
+    false
 }

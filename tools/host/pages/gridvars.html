@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html>
+<head>
+<style>
+  body { margin: 0; font: 16px sans-serif; }
+  .vars {
+    display: grid;
+    grid-template-columns: var(--cols);
+    gap: 6px;
+  }
+  .nested {
+    display: grid;
+    grid-template-columns: var(--outer);
+    gap: 6px;
+  }
+  .lines {
+    display: grid;
+    grid-template-columns: [full-start left-start] 90px [left-end] 1fr [right-end];
+    gap: 6px;
+  }
+  .g { background: #ddd; }
+  :root {
+    --cols: 120px 1fr;
+    --gap: 2rem;
+    --outer: [head] minmax(var(--min), 1fr) [tail] var(--gap);
+    --min: 10rem;
+  }
+</style>
+</head>
+<body>
+<div class="vars"><div class="g">v one</div><div class="g">v two</div></div>
+<div class="nested"><div class="g">n one</div><div class="g">n two</div></div>
+<div class="lines"><div class="g">l one</div><div class="g">l two</div></div>
+</body>
+</html>

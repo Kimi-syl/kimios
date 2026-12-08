@@ -1,35 +1,41 @@
-"""Convert a binary PPM (P6) written by the render harness into a PNG."""
+import struct
 import sys
+import zlib
 
-from PIL import Image
-
-
-def main():
-    src = sys.argv[1]
-    dst = sys.argv[2]
-    with open(src, "rb") as f:
-        data = f.read()
-    # Parse the P6 header: magic, width, height, maxval.
-    fields = []
-    i = 0
-    while len(fields) < 4:
-        while i < len(data) and data[i : i + 1].isspace():
+path = sys.argv[1]
+out = sys.argv[2]
+data = open(path, "rb").read()
+if not data.startswith(b"P6"):
+    raise SystemExit("not P6")
+i = 2
+vals = []
+while len(vals) < 3:
+    while data[i:i + 1] in b" \t\r\n":
+        i += 1
+    if data[i:i + 1] == b"#":
+        while data[i:i + 1] != b"\n":
             i += 1
-        if data[i : i + 1] == b"#":
-            while data[i : i + 1] not in (b"\n", b""):
-                i += 1
-            continue
-        start = i
-        while i < len(data) and not data[i : i + 1].isspace():
-            i += 1
-        fields.append(data[start:i])
+        continue
+    j = i
+    while data[j:j + 1] not in b" \t\r\n":
+        j += 1
+    vals.append(int(data[i:j]))
+    i = j
+while data[i:i + 1] in b" \t\r\n":
     i += 1
-    w, h = int(fields[1]), int(fields[2])
-    pix = data[i : i + w * h * 3]
-    img = Image.frombytes("RGB", (w, h), pix)
-    img.save(dst)
-    print("wrote", dst, img.size)
+w, h, _maxv = vals
+px = data[i:i + w * h * 3]
+raw = b""
+for y in range(h):
+    raw += b"\x00" + px[y * w * 3:(y + 1) * w * 3]
 
 
-if __name__ == "__main__":
-    main()
+def chunk(ty, body):
+    return (struct.pack(">I", len(body)) + ty + body
+            + struct.pack(">I", zlib.crc32(ty + body) & 0xFFFFFFFF))
+
+
+png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+       + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
+open(out, "wb").write(png)
+print("wrote %s %dx%d" % (out, w, h))

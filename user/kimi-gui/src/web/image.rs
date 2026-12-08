@@ -79,10 +79,51 @@ pub fn format(bytes: &[u8]) -> Format {
     while i < bytes.len() && i < 64 && (bytes[i] == b' ' || bytes[i] == b'\n' || bytes[i] == b'\r' || bytes[i] == b'\t') {
         i += 1;
     }
-    if bytes.len() > i + 5 && bytes[i..].starts_with(b"<svg") {
+    if svg_start(&bytes[i..]) {
         return Format::Svg;
     }
     Format::Unknown
+}
+
+/// True when `d` opens an SVG document, allowing the XML prolog, comments,
+/// a doctype and a UTF-8 BOM before the `<svg>` element. Real Wikimedia
+/// artwork starts with `<?xml version="1.0" encoding="UTF-8"?>`, while a
+/// plain `<svg` start is what hand-written test files use.
+fn svg_start(d: &[u8]) -> bool {
+    let mut i = 0usize;
+    if d.len() >= 3 && &d[..3] == b"\xef\xbb\xbf" {
+        i = 3;
+    }
+    let mut guard = 0;
+    while guard < 4 && i < d.len() {
+        guard += 1;
+        while i < d.len() && (d[i] == b' ' || d[i] == b'\n' || d[i] == b'\r' || d[i] == b'\t') {
+            i += 1;
+        }
+        let rest = &d[i..];
+        if rest.len() > 5 && rest[..4].eq_ignore_ascii_case(b"<svg") {
+            return true;
+        }
+        if rest.starts_with(b"<?") {
+            match rest.windows(2).position(|w| w == b"?>") {
+                Some(k) => i += k + 2,
+                None => return false,
+            }
+        } else if rest.starts_with(b"<!--") {
+            match rest.windows(3).position(|w| w == b"-->") {
+                Some(k) => i += k + 3,
+                None => return false,
+            }
+        } else if rest.len() >= 9 && rest[..9].eq_ignore_ascii_case(b"<!doctype") {
+            match rest.iter().position(|&c| c == b'>') {
+                Some(k) => i += k + 1,
+                None => return false,
+            }
+        } else {
+            return false;
+        }
+    }
+    false
 }
 
 /// Decode `bytes` into `store`, returning the new image id.

@@ -101,7 +101,7 @@ mod web {
     pub mod image;
 }
 
-use web::image::{decode, format, Format};
+use web::image::{decode, decode_tinted, format, Format};
 use web::ImageStore;
 
 const FNV_OFFSET: u64 = 1469598103934665603;
@@ -712,6 +712,142 @@ fn svg_tests(st: &mut Stats) {
         st.expect(decode(b"<html>hi</html>", &mut store).is_none(), "svg without svg element rejected", "accepted");
         st.expect(decode(b"", &mut store).is_none(), "empty svg rejected", "accepted");
     }
+
+    // CSS mask case: the engine rasterises a mask glyph with the element's
+    // background colour as tint and then stencils that colour through the
+    // glyph's alpha (paint.rs mask branch).  Only the covered area paints.
+    let mask = "<svg width=\"20\" height=\"20\" viewBox=\"0 0 20 20\"><path d=\"M4 4h12v12H4z\"/></svg>";
+    match svg_shot_tinted(mask, Some(0x3366ccff)) {
+        Some(shot) => {
+            st.expect(shot.w == 20 && shot.h == 20, "svg mask size", "wrong size");
+            st.expect(shot.px[10 * 20 + 10] == 0x3366ccff, "svg mask tinted glyph", "centre not tinted");
+            st.expect(shot.px[20 + 1] == 0, "svg mask outside transparent", "stencil leaked");
+            st.expect(shot.lit() == 144, "svg mask stencil area", "12x12 glyph not exact");
+            st.expect(shot.px[4 * 20 + 4] == 0x3366ccff, "svg mask edge", "edge not covered");
+        }
+        None => st.bad("svg mask tint", "decode failed"),
+    }
+
+    // A page repeats the same icon: every decode allocates its own arena slice
+    // and must produce identical pixels (the engine's fragment cache relies on
+    // keys being distinct but the pixels being the same).
+    {
+        let mut store = Box::new(ImageStore::new());
+        let tint = Some(0xd73333ff);
+        let k1 = decode_tinted(mask.as_bytes(), &mut store, tint);
+        let k2 = decode_tinted(mask.as_bytes(), &mut store, tint);
+        match (k1, k2) {
+            (Some(a), Some(b)) => {
+                st.expect(a != b, "svg mask decoded twice", "same key returned twice");
+                let ia = store.get(a).unwrap();
+                let ib = store.get(b).unwrap();
+                let pa = &store.px[ia.off as usize..ia.off as usize + ia.px as usize];
+                let pb = &store.px[ib.off as usize..ib.off as usize + ib.px as usize];
+                st.expect(pa == pb, "svg mask repeat identical", "second decode differs");
+                st.expect(pa[210] == 0xd73333ff, "svg mask repeat tint", "tint lost on repeat");
+            }
+            _ => st.bad("svg mask repeat", "second decode failed"),
+        }
+    }
+
+    // Real asset: the glyph file the icon snapshot writes and the page loads.
+    let glyph_path = "../host/kimiroot/static/images/icons/language.svg";
+    if let Ok(doc) = fs::read(glyph_path) {
+        let mut store = Box::new(ImageStore::new());
+        match decode_tinted(&doc, &mut store, Some(0x14866dff)) {
+            Some(key) => {
+                let im = store.get(key).unwrap();
+                st.expect(im.w == 20 && im.h == 20, "snapshot glyph size", "wrong intrinsic size");
+                let px = &store.px[im.off as usize..im.off as usize + im.px as usize];
+                let mut lit = 0usize;
+                let mut wrong = 0usize;
+                for &p in px {
+                    if p & 0xff != 0 {
+                        lit += 1;
+                        // Overlapping antialiased edges can shift a channel by one
+                        // unit through src-over rounding; the alpha is what the
+                        // stencil uses, so allow +-2 on colour only.
+                        let (r, g, b) = ((p >> 24) & 0xff, (p >> 16) & 0xff, (p >> 8) & 0xff);
+                        if r.abs_diff(0x14) > 2 || g.abs_diff(0x86) > 2 || b.abs_diff(0x6d) > 2 {
+                            wrong += 1;
+                        }
+                    }
+                }
+                st.expect(lit > 20, "snapshot glyph painted", "no tinted pixels");
+                st.expect(wrong == 0, "snapshot glyph tint", "mask pixels not tinted");
+                st.expect(px[0] == 0, "snapshot glyph corner", "corner painted");
+            }
+            None => st.bad("snapshot glyph", "failed to decode a real icon asset"),
+        }
+    } else {
+        println!("  skip snapshot glyph (run tools/host/snapshot_icons.py first)");
+    }
+
+    // Real Wikimedia art starts with an XML prolog before <svg>, which used to
+    // sniff as Unknown: the wordmark and every load.php icon are shaped that
+    // way, so this pins the prolog/doctype path of the sniffer.
+    let prolog = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+                  <!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \
+                  \"http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd\">\
+                  <svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\" \
+                  viewBox=\"0 0 16 16\"><rect width=\"16\" height=\"16\"/></svg>";
+    st.expect(format(prolog.as_bytes()) == Format::Svg,
+              "svg xml prolog sniffs", "prolog before <svg> was not detected");
+    match svg_shot(prolog) {
+        Some(shot) => {
+            st.expect(shot.w == 16 && shot.h == 16, "svg xml prolog size", "wrong size");
+            st.expect(shot.alpha(8, 8) == 255, "svg xml prolog paints", "blank body");
+        }
+        None => st.bad("svg xml prolog paints", "decode failed"),
+    }
+
+    // <use href="#id">: MediaWiki's spinner is one rect plus eleven rotated
+    // copies, so a document that silently drops <use> paints 1/12 of it.
+    let one = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40\" height=\"40\" \
+               viewBox=\"0 0 40 40\"><rect id=\"r\" x=\"4\" y=\"2\" width=\"32\" \
+               height=\"6\"/></svg>";
+    let copies = "<svg xmlns=\"http://www.w3.org/2000/svg\" \
+                  xmlns:xlink=\"http://www.w3.org/1999/xlink\" width=\"40\" height=\"40\" \
+                  viewBox=\"0 0 40 40\"><rect id=\"r\" x=\"4\" y=\"2\" width=\"32\" \
+                  height=\"6\"/><use xlink:href=\"#r\" transform=\"rotate(60 20 20)\"/>\
+                  <use xlink:href=\"#r\" transform=\"rotate(120 20 20)\"/></svg>";
+    match (svg_shot(one), svg_shot(copies)) {
+        (Some(a), Some(b)) => {
+            st.expect(a.lit() > 100, "svg use reference base", "single rect not painted");
+            st.expect(b.lit() > a.lit() * 2, "svg use reference copies",
+                      "rotated <use> copies were dropped");
+        }
+        _ => st.bad("svg use reference copies", "decode failed"),
+    }
+
+    // Real wordmark: the text-outline artwork the snapshot downloads, in its
+    // link blue inside a clip-path group (clip paths are ignored, not errors).
+    let wm = "../host/kimiroot/static/images/icons/wikipedia-wordmark-en-25.svg";
+    if let Ok(doc) = fs::read(wm) {
+        let mut store = Box::new(ImageStore::new());
+        match decode(&doc, &mut store) {
+            Some(key) => {
+                let im = store.get(key).unwrap();
+                st.expect(im.w == 140 && im.h == 22, "wordmark size", "wrong intrinsic size");
+                let px = &store.px[im.off as usize..im.off as usize + im.px as usize];
+                let mut lit = 0usize;
+                let mut blue = 0usize;
+                for &p in px {
+                    if p & 0xff != 0 {
+                        lit += 1;
+                        if (p >> 8) & 0xffffff == 0x0e65c0 {
+                            blue += 1;
+                        }
+                    }
+                }
+                st.expect(lit > 500, "wordmark painted", "logo outlines missing");
+                st.expect(blue > 20, "wordmark colour", "link blue fill missing");
+            }
+            None => st.bad("wordmark painted", "real wordmark failed to decode"),
+        }
+    } else {
+        println!("  skip wordmark (run tools/host/snapshot_icons.py first)");
+    }
 }
 
 /// `imagedec dump <image> <out.rgba>`: write the decoded pixels as raw RGBA
@@ -756,6 +892,58 @@ fn dump(path: &str, out: &str) -> bool {
     true
 }
 
+/// `imagedec ink <image>...`: decode each file and report how many pixels got
+/// painted, so a blank rasteriser result is caught without writing dumps.
+fn ink(paths: &[String]) -> bool {
+    let mut ok = true;
+    for path in paths {
+        let data = match fs::read(path) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("read {}: {}", path, e);
+                ok = false;
+                continue;
+            }
+        };
+        let mut store = Box::new(ImageStore::new());
+        let store = &mut *store;
+        let id = match decode(&data, store) {
+            Some(id) => id,
+            None => {
+                eprintln!("{}: decode returned None (format {})",
+                          path, fmt_name(format(&data)));
+                ok = false;
+                continue;
+            }
+        };
+        let (w, h, off, n) = match store.get(id) {
+            Some(img) => (img.w as usize, img.h as usize, img.off as usize, img.px as usize),
+            None => {
+                eprintln!("{}: no image entry", path);
+                ok = false;
+                continue;
+            }
+        };
+        let mut lit = 0usize;
+        let mut rgb = 0u32;
+        for i in 0..n {
+            let p = store.px[off + i];
+            if p & 0xff != 0 {
+                lit += 1;
+                rgb = p >> 8;
+            }
+        }
+        let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+        println!("{}: {}x{} lit={} ({:.1}%) ink=#{:06x}",
+                 name, w, h, lit, 100.0 * lit as f64 / (w * h) as f64, rgb & 0xffffff);
+        if lit == 0 {
+            println!("  BLANK: nothing painted");
+            ok = false;
+        }
+    }
+    ok
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     // The faithful fixed-size ImageStore is 2 MiB; give the test thread room.
@@ -764,6 +952,8 @@ fn main() -> ExitCode {
         .spawn(move || {
             if args.len() >= 4 && args[1] == "dump" {
                 dump(&args[2], &args[3])
+            } else if args.len() >= 3 && args[1] == "ink" {
+                ink(&args[2..])
             } else {
                 run()
             }

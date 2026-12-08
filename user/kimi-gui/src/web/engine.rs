@@ -80,15 +80,23 @@ impl Engine {
         // External stylesheets are what make modern pages look like
         // themselves; they are downloaded while the page is already visible.
         self.queue_stylesheets();
-        // Resolve vw/vh/vmin/vmax against the real viewport.
-        css::compute_ctx(
+        // Resolve vw/vh/vmin/vmax and the @media conditions against the real
+        // viewport, so a resize flips mobile/desktop blocks.
+        css::compute_window(
             &self.dom,
             &self.sheet,
             &mut self.styles,
             self.vp.width,
             self.vp.height,
         );
-        layout::build(&self.dom, &self.styles, &self.images, self.vp.width, &mut self.frags);
+        layout::build(
+            &self.dom,
+            &self.styles,
+            &self.images,
+            self.vp.width,
+            self.vp.height,
+            &mut self.frags,
+        );
         if self.frags.height > MAX_DOC_HEIGHT {
             self.frags.height = MAX_DOC_HEIGHT;
         }
@@ -131,14 +139,21 @@ impl Engine {
     /// Re-run the cascade and layout after new rules arrived.
     fn recompute(&mut self) {
         self.styles = crate::web::Styles::EMPTY;
-        css::compute_ctx(
+        css::compute_window(
             &self.dom,
             &self.sheet,
             &mut self.styles,
             self.vp.width,
             self.vp.height,
         );
-        layout::build(&self.dom, &self.styles, &self.images, self.vp.width, &mut self.frags);
+        layout::build(
+            &self.dom,
+            &self.styles,
+            &self.images,
+            self.vp.width,
+            self.vp.height,
+            &mut self.frags,
+        );
         if self.frags.height > MAX_DOC_HEIGHT {
             self.frags.height = MAX_DOC_HEIGHT;
         }
@@ -153,7 +168,14 @@ impl Engine {
     /// acquired its intrinsic size, and `<img>` without width/height attributes
     /// can only be sized once the decoder has looked at it.
     fn relayout_boxes(&mut self) {
-        layout::build(&self.dom, &self.styles, &self.images, self.vp.width, &mut self.frags);
+        layout::build(
+            &self.dom,
+            &self.styles,
+            &self.images,
+            self.vp.width,
+            self.vp.height,
+            &mut self.frags,
+        );
         if self.frags.height > MAX_DOC_HEIGHT {
             self.frags.height = MAX_DOC_HEIGHT;
         }
@@ -277,7 +299,24 @@ impl Engine {
         }
         self.vp.width = width;
         self.vp.height = height;
-        layout::build(&self.dom, &self.styles, &self.images, width, &mut self.frags);
+        // Rotation changes the window, so the cascade has to run again: @media
+        // conditions and vw/vh lengths are resolved against it, not against the
+        // size the page was first laid out with.
+        css::compute_window(
+            &self.dom,
+            &self.sheet,
+            &mut self.styles,
+            width,
+            height,
+        );
+        layout::build(
+            &self.dom,
+            &self.styles,
+            &self.images,
+            width,
+            height,
+            &mut self.frags,
+        );
         if self.frags.height > MAX_DOC_HEIGHT {
             self.frags.height = MAX_DOC_HEIGHT;
         }
@@ -816,7 +855,9 @@ impl Engine {
         queue_reset();
         let mut buf = image_buf();
         let mut node = 0u16;
-        while node != NIL && (queue_len() as usize) < IMG_Q_MAX {
+        // Walk the whole document: stopping the scan when the download queue is
+        // full would leave later pictures (footers, second logos) untouched.
+        while node != NIL {
             self.dbg[1] += 1;
             let nd = self.dom.node(node);
             if nd.tag == Tag::Img && !nd.src.is_empty() {
@@ -863,7 +904,7 @@ impl Engine {
                                 self.dbg[0] += 1;
                             }
                         }
-                    } else if queue_push(node) {
+                    } else if (queue_len() as usize) < IMG_Q_MAX && queue_push(node) {
                         // queued for step_images()
                     }
                 }
@@ -911,7 +952,7 @@ impl Engine {
                                     self.dbg[0] += 1;
                                 }
                             }
-                        } else {
+                        } else if (queue_len() as usize) < IMG_Q_MAX {
                             queue_push_kind(snode, kind);
                         }
                     }
@@ -928,6 +969,77 @@ impl Engine {
         }
         self.step_styles();
         self.step_images();
+        self.write_debug();
+    }
+
+    /// Dump image-pipeline counters to `/disk/tmp/web_dbg.txt` when the flag
+    /// file `/disk/tmp/web_dbg_on` exists.
+    ///
+    /// The host harness prints the same numbers, but a device has no stdout we
+    /// can read back reliably, and "the picture did not appear" is otherwise
+    /// indistinguishable from "the decoder refused it" or "the download was
+    /// still queued". Dropping a file in the disk root turns on the trace, so
+    /// it costs nothing in normal use.
+    pub fn write_debug(&self) {
+        let mut on = [0u8; 8];
+        let mut h = match k::open("/disk/tmp/web_dbg_on") {
+            Some(h) => h,
+            None => return,
+        };
+        let n = k::read_file(h, 0, &mut on);
+        k::close(h);
+        if n == 0 && on[0] == 0 {
+            return;
+        }
+        let mut buf = [b' '; 768];
+        let mut at = 0usize;
+        let labels: [&[u8]; 8] = [
+            b"decoded=",
+            b"walk=",
+            b"imgtags=",
+            b"src=",
+            b"resolved=",
+            b"local=",
+            b"bytes=",
+            b"decoded2=",
+        ];
+        let mut i = 0;
+        while i < 8 {
+            let mut j = 0;
+            while j < labels[i].len() {
+                buf[at] = labels[i][j];
+                at += 1;
+                j += 1;
+            }
+            at = dbg_u32(&mut buf, at, self.dbg[i] as u64);
+            buf[at] = b' ';
+            at += 1;
+            i += 1;
+        }
+        let mut tail: [(&[u8], u64); 2] = [
+            (b"qlen=", queue_len() as u64),
+            (b"bmap=", bmap_len() as u64),
+        ];
+        let mut t = 0;
+        while t < tail.len() {
+            let mut j = 0;
+            while j < tail[t].0.len() {
+                buf[at] = tail[t].0[j];
+                at += 1;
+                j += 1;
+            }
+            at = dbg_u32(&mut buf, at, tail[t].1);
+            buf[at] = b' ';
+            at += 1;
+            t += 1;
+        }
+        buf[at] = b'\n';
+        at += 1;
+        let _ = k::mkdir("/disk/tmp");
+        if let Some(wh) = k::create("/disk/tmp/web_dbg.txt") {
+            k::write_file(wh, 0, &buf[..at]);
+            k::close(wh);
+        }
     }
 
     /// Advance the background image download by (at most) one picture.
@@ -1162,7 +1274,15 @@ fn style_tint(st: &Style, kind: u8) -> Option<u32> {
     if kind != 2 {
         return None;
     }
-    let rgb = if st.mask_flags & 2 != 0 { st.bg } else { st.color };
+    // A mask icon paints its own `background-color` through the stencil, so
+    // that colour is the tint.  Prefer the explicit flag, but fall back to the
+    // presence of a background colour because the cascade may apply the mask
+    // before the colour in some declaration orders.
+    let rgb = if st.mask_flags & 2 != 0 || st.bg_alpha > 0 {
+        st.bg
+    } else {
+        st.color
+    };
     Some(rgb | 0xff)
 }
 
@@ -1218,9 +1338,33 @@ fn bmap_apply(frags: &mut FragList) {
     }
 }
 
-/// Page bytes buffer. 256 KiB is enough for the HTML of ordinary pages; a
-/// bigger document is truncated rather than rejected.
-pub const PAGE_BUF_LEN: usize = 1_048_576;
+/// Decimal formatting without an allocator, used by the device debug dump.
+fn dbg_u32(buf: &mut [u8], at: usize, mut value: u64) -> usize {
+    if value == 0 {
+        buf[at] = b'0';
+        return at + 1;
+    }
+    let mut tmp = [0u8; 20];
+    let mut n = 0usize;
+    while value > 0 && n < tmp.len() {
+        tmp[n] = b'0' + (value % 10) as u8;
+        value /= 10;
+        n += 1;
+    }
+    let mut i = 0usize;
+    while i < n {
+        buf[at + i] = tmp[n - 1 - i];
+        i += 1;
+    }
+    at + n
+}
+
+/// Page bytes buffer. Modern article pages routinely exceed half a megabyte
+/// once their inline CSS and metadata are counted (a Wikipedia mobile article
+/// is 0.8-1.1 MiB), so the cap is 2 MiB: a bigger document is truncated rather
+/// than rejected, and the cost is one megabyte of BSS that the browser only
+/// touches for the part it actually receives.
+pub const PAGE_BUF_LEN: usize = 2_097_152;
 static mut PAGE_BUF: [u8; PAGE_BUF_LEN] = [0; PAGE_BUF_LEN];
 
 pub fn page_buf() -> &'static mut [u8] {
@@ -1752,3 +1896,5 @@ pub static mut ENGINE: Engine = Engine::EMPTY;
 pub fn engine() -> &'static mut Engine {
     unsafe { &mut *core::ptr::addr_of_mut!(ENGINE) }
 }
+
+

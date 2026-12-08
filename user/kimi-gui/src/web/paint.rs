@@ -30,17 +30,34 @@
 
 use super::{Dom, Frag, FragKind, FragList, Image, ImageStore, Rect, Styles};
 
-/// True when `node` or one of its ancestors is `position: fixed` / `sticky`.
+/// Fragments whose paint order is classified into the bitmask (2 bits each).
+/// A longer document falls back to the direct ancestor walk per fragment.
+const MAX_PAINT_FRAGS: usize = 8192;
+/// 64-bit words needed for `MAX_PAINT_FRAGS` (2 bits per fragment).
+const PAINT_WORDS: usize = MAX_PAINT_FRAGS / 32;
+
+/// Paint class of a fragment, from the nearest out-of-flow ancestor.
 ///
-/// Layout places those boxes in viewport coordinates, so the painter must not
-/// add the scroll offset to them or to anything nested inside them.
-fn in_pinned_subtree(dom: &Dom, styles: &Styles, node: u16) -> bool {
+/// * `0` - normal flow: painted in document order above the flow.
+/// * `1` - inside a `position: fixed` / `sticky` box: laid out in viewport
+///   coordinates (no scroll offset) and painted last.
+/// * `2` - inside a `position: absolute` box: painted after the flow of its
+///   containing block, like a browser without z-index.
+///
+/// This is the painter's version of a stacking order: two passes over the
+/// fragment list (phase 0 = flow, phase 1 = out-of-flow) need no per-fragment
+/// bitmap and no allocation, and frag order inside a phase is document order,
+/// so nested positioned boxes keep their tree order.
+fn out_of_flow_class(dom: &Dom, styles: &Styles, node: u16) -> u8 {
     let mut cur = node;
     let mut guard = 0u32;
     while cur != crate::web::NIL && guard < 256 {
         let s = styles.get(cur);
         if s.position == 3 || s.position == 4 {
-            return true;
+            return 1;
+        }
+        if s.position == 2 {
+            return 2;
         }
         if cur == dom.root {
             break;
@@ -48,7 +65,7 @@ fn in_pinned_subtree(dom: &Dom, styles: &Styles, node: u16) -> bool {
         cur = dom.node(cur).parent;
         guard += 1;
     }
-    false
+    0
 }
 
 pub fn draw(
@@ -75,19 +92,50 @@ pub fn draw(
     let ox = content.x as i64;
     let oy = content.y as i64 - scroll_y as i64;
     let font = crate::theme::ui_font();
-    let mut i = 0usize;
-    while i < frags.count && i < frags.items.len() {
-        let frag = frags.items[i];
-        i += 1;
-        let st = styles.get(frag.node);
-        // `fixed` and `sticky` boxes are laid out in viewport coordinates, so
-        // they must ignore the scroll offset — and so must everything inside
-        // them, because the whole subtree moves with the pinned box.
-        let oy = if in_pinned_subtree(dom, styles, frag.node) {
-            content.y as i64
-        } else {
-            oy
-        };
+    // Paint order without re-layout: one bitmask pass classifies every
+    // fragment (2 bits per fragment - "positioned" and "inside a fixed/sticky
+    // subtree"), then the two paint passes walk it again. Phase 0 is the
+    // normal flow, phase 1 the out-of-flow boxes (position: absolute / fixed /
+    // sticky), so the latter land above the flow they belong to. Frag order
+    // inside a phase stays document order, so nested positioned boxes keep
+    // their tree order.
+    let n_frags = frags.count.min(frags.items.len()).min(MAX_PAINT_FRAGS);
+    let mut paint_bits = [0u64; PAINT_WORDS];
+    let mut k = 0usize;
+    while k < n_frags {
+        let c = out_of_flow_class(dom, styles, frags.items[k].node);
+        if c != 0 {
+            paint_bits[k / 32] |= 1u64 << ((k % 32) * 2);
+        }
+        if c == 1 {
+            paint_bits[k / 32] |= 1u64 << ((k % 32) * 2 + 1);
+        }
+        k += 1;
+    }
+    let mut phase = 0u8;
+    while phase < 2 {
+        let mut i = 0usize;
+        while i < frags.count && i < frags.items.len() {
+            let frag = frags.items[i];
+            let idx = i;
+            i += 1;
+            // Beyond the bitmap (a document with more fragments than the
+            // mask) fall back to the direct ancestor walk.
+            let (positioned, pinned) = if idx < n_frags {
+                let bits = paint_bits[idx / 32] >> ((idx % 32) * 2);
+                (bits & 1 != 0, bits & 2 != 0)
+            } else {
+                let c = out_of_flow_class(dom, styles, frag.node);
+                (c != 0, c == 1)
+            };
+            if positioned != (phase == 1) {
+                continue;
+            }
+            let st = styles.get(frag.node);
+            // `fixed` and `sticky` boxes are laid out in viewport coordinates,
+            // so they must ignore the scroll offset - and so must everything
+            // inside them, because the whole subtree moves with the box.
+            let oy = if pinned { content.y as i64 } else { oy };
         match frag.kind {
             FragKind::Bg => {
                 let (x0, y0, x1, y1) = bounds(&frag, ox, oy);
@@ -317,6 +365,8 @@ pub fn draw(
                 draw_field(screen, text, frag.img, x0, y0, x1, y1, clip);
             }
         }
+        }
+        phase += 1;
     }
 }
 

@@ -35,10 +35,22 @@ INLINE_STYLE_RE = re.compile(rb'style="([^"]*)"', re.I)
 
 
 def accepted():
-    """Property names that prop_for_name() recognises."""
+    """Property names that prop_for_name() recognises.
+
+    Two sources: the `eq_ignore_ascii_case(b"...")` chain, and the bare
+    `b"..."` entries of the `ignored_prop` table (accepted, deliberately
+    dropped by the engine).
+    """
     src = open(CSS_RS, "rb").read()
-    return set(m.decode("ascii").lower()
-               for m in re.findall(rb'eq_ignore_ascii_case\(b"([A-Za-z-]+)"\)', src))
+    names = set(m.decode("ascii").lower()
+                for m in re.findall(rb'eq_ignore_ascii_case\(b"([A-Za-z-]+)"\)', src))
+    start = src.find(b"fn ignored_prop")
+    if start >= 0:
+        end = src.find(b"\n}\n", start)
+        body = src[start:end if end > 0 else len(src)]
+        names.update(m.decode("ascii").lower()
+                     for m in re.findall(rb'b"([A-Za-z-]+)"', body))
+    return names
 
 
 def bump(table, name):

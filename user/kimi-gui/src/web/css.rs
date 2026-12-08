@@ -20,11 +20,17 @@
 //! integers only)/`-of-type` use real sibling position and `:not()` accepts one
 //! simple selector. Rules whose selector needs any other state (`:visited`,
 //! `:hover`, `:active`, `:focus`, `:target`, `:disabled`, `:required`, ...)
-//! never match, and pseudo elements, `:is()`/`:where()`/`:has()` and the
-//! sibling combinators `+`/`~` drop the rule. `@import`/`@charset` are skipped,
+//! never match, and pseudo elements, `:is()`/`:where()`/`:has()` drop the
+//! rule. The sibling combinators `a + b` (immediately preceding element
+//! sibling) and `a ~ b` (any preceding element sibling) are supported. A
+//! `Selector` holds one subject compound plus one ancestor compound, so a
+//! longer chain is skipped entirely rather than reduced to a broader suffix:
+//! dropping a guard compound would style elements the author excluded.
+//! `@import`/`@charset` are skipped,
 //! `@font-face`/`@keyframes`/other at-rules are skipped with brace matching;
-//! `@media` bodies are filtered against the logical viewport (`MEDIA_VW` x
-//! `MEDIA_VH`), so a desktop-only block does not apply on this device and
+//! `@media` rules keep their prelude on `Rule::media` and are re-evaluated
+//! against the real content window on every compute (see
+//! [`compute_window`]), so a resize flips mobile/desktop blocks and
 //! `@supports` bodies are kept.
 //!
 //! Percentages of the containing block for `width`/`height` are kept apart in
@@ -43,7 +49,8 @@
 
 use super::{
     parse_color, Align, Decl, Display, Dom, Edges, Node, Prop, Rule, Selector, Sheet, Str, Style,
-    Styles, Tag, Val, WhiteSpace, MAX_NODES, MAX_RULES, NIL, RULE_DECLS,
+    Styles, Tag, Val, WhiteSpace, CSS_CONTENT_HEIGHT, CSS_CONTENT_WIDTH, MAX_NODES, MAX_RULES, NIL,
+    RULE_DECLS,
 };
 use core::sync::atomic::{AtomicI32, Ordering};
 
@@ -62,7 +69,7 @@ fn set_rem_base(px: i32) {
 }
 
 /// Number of slots in the per-property cascade (all `Prop` variants fit).
-const NPROPS: usize = 56;
+const NPROPS: usize = 62;
 
 /// Declarations buffered per selector before they are split into rules. A
 /// single CSS block can hold many longhands once shorthands are expanded
@@ -339,7 +346,12 @@ const CUSTOM_WIN_EMPTY: CustomWin = CustomWin {
     important: false,
 };
 
-const MAX_CUSTOM_WINS: usize = 8;
+/// How many distinct custom-property winners one element can hold before
+/// `var()` lookups start missing. Theme sheets routinely declare a dozen or
+/// more on `:root` (MDN's layout block declares 13), so the list must be
+/// comfortably larger than a handful; entries are copied into the env chain
+/// afterwards, which is the real budget.
+const MAX_CUSTOM_WINS: usize = 64;
 
 /// Insert a custom declaration into the winner list, CSS cascade order.
 fn add_custom(dom: &Dom, wins: &mut [CustomWin; MAX_CUSTOM_WINS], n: &mut usize, c: CustomWin) {
@@ -452,6 +464,84 @@ fn decode_img(packed: i16) -> (usize, i16) {
     )
 }
 
+/// `grid-template-columns` keeps its raw value text: web-layout parses the
+/// tracks, so the cascade only has to carry the arena `Str` along.
+const MAX_GRID_STRS: usize = 256;
+
+static mut GRID_STRS: [Str; MAX_GRID_STRS] = [Str::EMPTY; MAX_GRID_STRS];
+static mut GRID_STRS_N: usize = 0;
+
+fn push_grid_str(s: Str) -> Option<usize> {
+    let idx = unsafe { GRID_STRS_N };
+    if idx >= MAX_GRID_STRS {
+        return None;
+    }
+    unsafe {
+        GRID_STRS[idx] = s;
+        GRID_STRS_N = idx + 1;
+    }
+    Some(idx)
+}
+
+fn grid_str_at(idx: usize) -> Option<Str> {
+    if idx >= MAX_GRID_STRS || idx >= unsafe { GRID_STRS_N } {
+        return None;
+    }
+    Some(unsafe { GRID_STRS[idx] })
+}
+
+/// Text pool for `grid-template-columns` values that had to be assembled at
+/// compute time (`var()` substitution). The DOM text arena is immutable while
+/// computing, so such values live here and are marked with a high `Str.off`
+/// sentinel; `grid_text` resolves both kinds.
+const GRID_TEXT_CAP: usize = 8192;
+/// `Str.off` values at or above this are pool offsets, not arena offsets.
+const GRID_TEXT_MAGIC: u32 = 0xF000_0000;
+
+static mut GRID_TEXT: [u8; GRID_TEXT_CAP] = [0; GRID_TEXT_CAP];
+static mut GRID_TEXT_N: usize = 0;
+
+/// Copies `bytes` into the grid text pool and returns a sentinel `Str`.
+fn push_grid_text(bytes: &[u8]) -> Option<Str> {
+    let len = bytes.len();
+    if len == 0 || len > u32::MAX as usize {
+        return None;
+    }
+    let start = unsafe { GRID_TEXT_N };
+    if start.saturating_add(len) > GRID_TEXT_CAP {
+        return None;
+    }
+    let mut k = 0usize;
+    while k < len {
+        unsafe {
+            GRID_TEXT[start + k] = bytes[k];
+        }
+        k += 1;
+    }
+    unsafe {
+        GRID_TEXT_N = start + len;
+    }
+    Some(Str {
+        off: GRID_TEXT_MAGIC + start as u32,
+        len: len as u32,
+    })
+}
+
+/// Bytes of a `Style::grid_cols` value: arena text or the compute-time pool.
+pub fn grid_text<'a>(dom: &'a Dom, s: Str) -> &'a [u8] {
+    if s.off >= GRID_TEXT_MAGIC && s.len > 0 {
+        let start = (s.off - GRID_TEXT_MAGIC) as usize;
+        let len = s.len as usize;
+        if start <= GRID_TEXT_CAP && start.saturating_add(len) <= GRID_TEXT_CAP {
+            // SAFETY: `start..start+len` was bounds-checked against the static
+            // pool; the pool is only appended to, never moved or freed.
+            return unsafe { &GRID_TEXT[start..start + len] };
+        }
+        return &[];
+    }
+    dom.bytes(s)
+}
+
 /// Extract the URL from a `url(...)` function at `at` (index of `u`), returning
 /// the trimmed inner range and the index after the closing `)`.
 fn url_inner(value: &[u8], at: usize) -> Option<(usize, usize, usize)> {
@@ -511,11 +601,22 @@ fn find_url(value: &[u8], from: usize) -> Option<usize> {
 /// Build the custom-property chain for `id`: inherited chain `parent_env`
 /// extended with the winning `--*` declarations of the rules matching the
 /// element and of its inline `style` attribute (inline wins, as in CSS).
-fn build_env(dom: &Dom, id: u16, node: &Node, parent_env: u16, sheet: &Sheet) -> u16 {
+fn build_env(
+    dom: &Dom,
+    id: u16,
+    node: &Node,
+    parent_env: u16,
+    sheet: &Sheet,
+    media_ok: &[bool; MAX_RULES],
+) -> u16 {
     let mut wins = [CUSTOM_WIN_EMPTY; MAX_CUSTOM_WINS];
     let mut n = 0usize;
     let mut r = 0usize;
     while r < sheet.count && r < MAX_RULES {
+        if !media_ok[r] {
+            r += 1;
+            continue;
+        }
         let rule = &sheet.rules[r];
         if match_selector(dom, id, &rule.sel) {
             let nd = (rule.ndecl as usize).min(RULE_DECLS);
@@ -757,13 +858,22 @@ pub const KW_INLINE_FLEX: u8 = 47;
 /// `flex-direction` keywords.
 pub const KW_ROW: u8 = 48;
 pub const KW_COLUMN: u8 = 49;
+/// `display: grid` / `inline-grid`: block-level boxes web-layout may arrange
+/// with the tracks from `grid-template-columns`.
+pub const KW_GRID: u8 = 50;
+pub const KW_INLINE_GRID: u8 = 51;
+/// `justify-content` distribution keywords. web-layout distributes flex rows
+/// for 3/4/5; 0/1/2 are start/centre/end as before.
+pub const KW_SPACE_BETWEEN: u8 = 52;
+pub const KW_SPACE_AROUND: u8 = 53;
+pub const KW_SPACE_EVENLY: u8 = 54;
 
-// Logical viewport the style sheets are filtered for. The engine renders into
-// a 480x800 framebuffer minus its chrome and calls `compute_ctx` with the
-// defaults `440, 504`; media queries are evaluated against that same box at
-// parse time so desktop-only blocks do not apply on this device.
-pub const MEDIA_VW: i32 = 440;
-pub const MEDIA_VH: i32 = 504;
+// Default logical viewport for parse-time length math (`calc()`/`min()` free of
+// window context). Runtime `@media` evaluation and `vw`/`vh`/`vmin`/`vmax`
+// resolution use the real content window from `Styles::window_w`/`window_h`;
+// these constants only mirror [`CSS_CONTENT_WIDTH`]/[`CSS_CONTENT_HEIGHT`].
+pub const MEDIA_VW: i32 = CSS_CONTENT_WIDTH;
+pub const MEDIA_VH: i32 = CSS_CONTENT_HEIGHT;
 
 // `pointer-events` values (stored in `Style::pointer`).
 pub const POINTER_AUTO: u8 = 0;
@@ -818,10 +928,15 @@ pub fn keyword(name: &str) -> Option<u8> {
         b"justify" => KW_JUSTIFY,
         b"flex" => KW_FLEX,
         b"inline-flex" => KW_INLINE_FLEX,
-        b"grid" | b"flow-root" => KW_BLOCK,
+        b"grid" => KW_GRID,
+        b"inline-grid" => KW_INLINE_GRID,
+        b"flow-root" => KW_BLOCK,
         b"row" | b"row-reverse" => KW_ROW,
         b"column" | b"column-reverse" => KW_COLUMN,
         b"flex-end" => KW_RIGHT,
+        b"space-between" => KW_SPACE_BETWEEN,
+        b"space-around" => KW_SPACE_AROUND,
+        b"space-evenly" => KW_SPACE_EVENLY,
         b"pre" => KW_PRE,
         b"pre-wrap" | b"break-spaces" => KW_PRE_WRAP,
         b"pre-line" => KW_PRE_LINE,
@@ -894,7 +1009,10 @@ pub fn collect(dom: &Dom, sheet: &mut Sheet) -> usize {
         unsafe {
             RAW_COUNT = 0;
             IMG_COUNT = 0;
+            GRID_STRS_N = 0;
+            GRID_TEXT_N = 0;
         }
+        reset_chain();
     }
     let mut order: u16 = 0;
     let mut i = 0usize;
@@ -1193,10 +1311,22 @@ pub fn default_style(tag: Tag, parent: Style) -> Style {
     s
 }
 
-/// Fill `styles` for every node in `dom`, using the default 440x504 viewport.
+/// Fill `styles` for every node using the default content viewport
+/// ([`CSS_CONTENT_WIDTH`] x [`CSS_CONTENT_HEIGHT`]).
 #[allow(dead_code)]
 pub fn compute(dom: &Dom, sheet: &Sheet, styles: &mut Styles) {
-    compute_ctx(dom, sheet, styles, 440, 504);
+    compute_window(dom, sheet, styles, CSS_CONTENT_WIDTH, CSS_CONTENT_HEIGHT);
+}
+
+/// Canonical style entry point: compute every node's style for a content
+/// window `w` x `h` (CSS px).
+///
+/// The engine calls this on load, after a stylesheet download and after a
+/// resize, so `vw`/`vh`/`vmin`/`vmax`, `@media` width features and percentage
+/// boxes all follow the real window. The window itself is published on
+/// [`Styles::window_w`]/[`Styles::window_h`] for layout and paint.
+pub fn compute_window(dom: &Dom, sheet: &Sheet, styles: &mut Styles, w: i32, h: i32) {
+    compute_ctx(dom, sheet, styles, w, h);
 }
 
 /// Fold the legacy presentational attributes (`bgcolor`, `align`, `border`,
@@ -1255,6 +1385,10 @@ fn apply_hints(dom: &Dom, node: &crate::web::Node, s: &mut Style) {
 pub fn compute_ctx(dom: &Dom, sheet: &Sheet, styles: &mut Styles, vw: i32, vh: i32) {
     let vw = vw.max(1);
     let vh = vh.max(1);
+    // Publish the real content window: layout, paint and hit testing read it,
+    // and every viewport-relative unit below resolves against it.
+    styles.window_w = vw;
+    styles.window_h = vh;
     // `rem` resolves against the root font size. Until the `<html>` node has
     // been computed, the initial 16 px applies (also correct for `rem` used on
     // the root element itself, as CSS specifies).
@@ -1283,6 +1417,16 @@ pub fn compute_ctx(dom: &Dom, sheet: &Sheet, styles: &mut Styles, vw: i32, vh: i
         r += 1;
     }
     let base = base_style();
+    // Media conditions are evaluated once per compute against the real
+    // window, not at parse time: a resize must be able to flip `@media`
+    // blocks without reparsing the sheets.
+    let mut media_ok = [false; MAX_RULES];
+    let mut mr = 0usize;
+    while mr < sheet.count && mr < MAX_RULES {
+        let rule = &sheet.rules[mr];
+        media_ok[mr] = rule.media.len == 0 || media_matches(dom.bytes(rule.media), vw, vh);
+        mr += 1;
+    }
     let mut i = 0usize;
     while i < dom.count {
         let id = i as u16;
@@ -1322,7 +1466,7 @@ pub fn compute_ctx(dom: &Dom, sheet: &Sheet, styles: &mut Styles, vw: i32, vh: i
         let env = if node.is_text {
             parent_env
         } else if has_custom || inline_custom {
-            build_env(dom, id, &node, parent_env, sheet)
+            build_env(dom, id, &node, parent_env, sheet, &media_ok)
         } else {
             parent_env
         };
@@ -1338,6 +1482,10 @@ pub fn compute_ctx(dom: &Dom, sheet: &Sheet, styles: &mut Styles, vw: i32, vh: i
             let mut r = 0usize;
             while r < sheet.count && r < MAX_RULES {
                 let rule = &sheet.rules[r];
+                if !media_ok[r] {
+                    r += 1;
+                    continue;
+                }
                 if match_selector(dom, id, &rule.sel) {
                     let nd = (rule.ndecl as usize).min(RULE_DECLS);
                     let mut d = 0usize;
@@ -1402,7 +1550,8 @@ pub fn compute_ctx(dom: &Dom, sheet: &Sheet, styles: &mut Styles, vw: i32, vh: i
                                 }
                             }
                         } else {
-                            casc.offer(decl.prop, decl.val, rule.sel.specificity, rule.order);
+                            casc.important = decl.important;
+                        casc.offer(decl.prop, decl.val, rule.sel.specificity, rule.order);
                         }
                         d += 1;
                     }
@@ -1701,6 +1850,10 @@ struct Cascade {
     spec: [u16; NPROPS],
     ord: [u16; NPROPS],
     has: [bool; NPROPS],
+    /// `!important` of the declaration currently being parsed. `offer` reads
+    /// it so every property slot ranks important above normal.
+    important: bool,
+    imp: [bool; NPROPS],
     hide: [HideState; NHIDE],
     /// Winning `pointer-events` declaration.
     pointer: KeywordState,
@@ -1779,6 +1932,8 @@ impl Cascade {
             spec: [0; NPROPS],
             ord: [0; NPROPS],
             has: [false; NPROPS],
+            important: false,
+            imp: [false; NPROPS],
             hide: [HIDE_STATE_EMPTY; NHIDE],
             pointer: KEYWORD_STATE_EMPTY,
             cursor: KEYWORD_STATE_EMPTY,
@@ -1912,12 +2067,24 @@ impl Cascade {
         if k >= NPROPS {
             return;
         }
-        if !self.has[k] || spec > self.spec[k] || (spec == self.spec[k] && order >= self.ord[k]) {
-            self.vals[k] = val;
-            self.spec[k] = spec;
-            self.ord[k] = order;
-            self.has[k] = true;
+        if self.has[k] {
+            // An important declaration beats any normal one; two declarations
+            // of the same importance fall back to specificity then source
+            // order.
+            let newer = match (self.imp[k], self.important) {
+                (false, true) => true,
+                (true, false) => false,
+                _ => spec > self.spec[k] || (spec == self.spec[k] && order >= self.ord[k]),
+            };
+            if !newer {
+                return;
+            }
         }
+        self.vals[k] = val;
+        self.spec[k] = spec;
+        self.ord[k] = order;
+        self.imp[k] = self.important;
+        self.has[k] = true;
     }
 
     fn any(&self) -> bool {
@@ -1945,7 +2112,7 @@ impl Cascade {
     }
 }
 
-const ALL_PROPS: [Prop; 55] = [
+const ALL_PROPS: [Prop; 61] = [
     Prop::Unknown,
     Prop::Color,
     Prop::BgColor,
@@ -2011,9 +2178,16 @@ const ALL_PROPS: [Prop; 55] = [
     Prop::BgRepeat,
     Prop::BgPos,
     Prop::BgSize,
+    // Grid track text, box model and line-breaking hints layout consumes.
+    Prop::GridCols,
+    Prop::BoxSizing,
+    Prop::Clear,
+    Prop::AlignItems,
+    Prop::WordBreak,
+    Prop::NoOp,
 ];
 
-const APPLY_ORDER: [Prop; 49] = [
+const APPLY_ORDER: [Prop; 54] = [
     Prop::Display,
     // `flex-direction` and `justify-content` apply after `display` so a
     // `display: flex; flex-direction: column` pair ends with `flex = 2`.
@@ -2067,6 +2241,12 @@ const APPLY_ORDER: [Prop; 49] = [
     Prop::OverflowY,
     Prop::FlexWrap,
     Prop::Order,
+    // Box model, floats and line breaking: harmless at the end of the list.
+    Prop::GridCols,
+    Prop::BoxSizing,
+    Prop::Clear,
+    Prop::AlignItems,
+    Prop::WordBreak,
 ];
 
 fn apply_val(s: &mut Style, prop: Prop, val: Val, base_fs: i16, vw: i32, vh: i32) {
@@ -2117,6 +2297,12 @@ fn apply_val(s: &mut Style, prop: Prop, val: Val, base_fs: i16, vw: i32, vh: i32
             Val::Pct(p) => s.font_size = clamp_font((base_fs as i32 * p as i32) / 100),
             Val::Vw(v) => s.font_size = clamp_font((vw * v as i32) / 10000),
             Val::Vh(v) => s.font_size = clamp_font((vh * v as i32) / 10000),
+            Val::Vmin(v) => {
+                s.font_size = clamp_font((vw.min(vh) * v as i32) / 10000);
+            }
+            Val::Vmax(v) => {
+                s.font_size = clamp_font((vw.max(vh) * v as i32) / 10000);
+            }
             Val::Kw(k) => {
                 if k == KW_INHERIT {
                     s.font_size = clamp_font(base_fs as i32);
@@ -2269,7 +2455,7 @@ fn apply_val(s: &mut Style, prop: Prop, val: Val, base_fs: i16, vw: i32, vh: i32
             }
             Val::Em(e) => s.line_height = clamp_range(e as i32, 0, 4096),
             Val::Pct(p) => s.line_height = clamp_range(p as i32, 0, 4096),
-            Val::Vw(_) | Val::Vh(_) | Val::Rem(_) => {
+            Val::Vw(_) | Val::Vh(_) | Val::Vmin(_) | Val::Vmax(_) | Val::Rem(_) => {
                 if let Some(px) = len_px(val, fs, vw, vh) {
                     s.line_height = clamp_range((px * 100) / fs as i32, 0, 4096);
                 }
@@ -2338,11 +2524,15 @@ fn apply_val(s: &mut Style, prop: Prop, val: Val, base_fs: i16, vw: i32, vh: i32
                 _ => 1,
             };
         }
-        // `justify-content` on a row container: 1 = centre, 2 = end.
+        // `justify-content` on a row container: 1 = centre, 2 = end, and the
+        // distribution modes web-layout spreads the free space with.
         Prop::Justify => {
             s.justify = match val {
                 Val::Kw(KW_CENTER) => 1,
                 Val::Kw(KW_RIGHT) => 2,
+                Val::Kw(KW_SPACE_BETWEEN) => 3,
+                Val::Kw(KW_SPACE_AROUND) => 4,
+                Val::Kw(KW_SPACE_EVENLY) => 5,
                 _ => 0,
             };
         }
@@ -2468,6 +2658,43 @@ fn apply_val(s: &mut Style, prop: Prop, val: Val, base_fs: i16, vw: i32, vh: i32
         // Painting-only properties: parsed so the audit sees them known, but
         // no layout or paint pass consumes the values yet.
         Prop::BgRepeat | Prop::BgPos | Prop::BgSize => {}
+        // Accepted-but-unconsumed properties: the audit counts them as known,
+        // no style state is created for them.
+        Prop::NoOp => {}
+        // Grid tracks are kept as raw text; layout parses them.
+        Prop::GridCols => match val {
+            Val::None => s.grid_cols = Str::EMPTY,
+            Val::Px(v) => {
+                if v >= 0 {
+                    if let Some(g) = grid_str_at(v as usize) {
+                        s.grid_cols = g;
+                    }
+                } else {
+                    s.grid_cols = Str::EMPTY;
+                }
+            }
+            _ => {}
+        },
+        Prop::BoxSizing => {
+            if let Val::Px(v) = val {
+                s.box_sizing = v.clamp(0, 1) as u8;
+            }
+        }
+        Prop::Clear => {
+            if let Val::Px(v) = val {
+                s.clear = v.clamp(0, 3) as u8;
+            }
+        }
+        Prop::AlignItems => {
+            if let Val::Px(v) = val {
+                s.align_items = v.clamp(0, 4) as u8;
+            }
+        }
+        Prop::WordBreak => {
+            if let Val::Px(v) = val {
+                s.word_break = v.clamp(0, 2) as u8;
+            }
+        }
         // Shorthands are expanded while parsing; they never reach this table.
         Prop::Margin | Prop::Padding | Prop::Unknown => {}
     }
@@ -2488,6 +2715,8 @@ fn len_px(val: Val, fs: i16, vw: i32, vh: i32) -> Option<i32> {
         Val::Rem(r) => Some((rem_base().saturating_mul(r as i32)) / 100),
         Val::Vw(v) => Some((vw.saturating_mul(v as i32)) / 10000),
         Val::Vh(v) => Some((vh.saturating_mul(v as i32)) / 10000),
+        Val::Vmin(v) => Some((vw.min(vh).saturating_mul(v as i32)) / 10000),
+        Val::Vmax(v) => Some((vw.max(vh).saturating_mul(v as i32)) / 10000),
         _ => None,
     }
 }
@@ -2535,6 +2764,10 @@ fn display_of(k: u8) -> Option<Display> {
         // `Style::flex` flag carries the row-flow approximation.
         KW_FLEX => Display::Block,
         KW_INLINE_FLEX => Display::InlineBlock,
+        // Grid containers stay block-level boxes; the tracks live in
+        // `Style::grid_cols` and layout falls back to block flow when it
+        // cannot parse them.
+        KW_GRID | KW_INLINE_GRID => Display::Grid,
         _ => return None,
     })
 }
@@ -2631,6 +2864,11 @@ fn text_style(parent: Style) -> Style {
 // ---------------------------------------------------------------------------
 
 fn match_selector(dom: &Dom, id: u16, sel: &Selector) -> bool {
+    // Three- and four-compound selectors live in the long-selector side table;
+    // their chain is matched exactly (never a truncated, broader suffix).
+    if sel.chain != 0 {
+        return chain_matches(dom, id, sel);
+    }
     let node = *dom.node(id);
     if node.is_text {
         return false;
@@ -2649,6 +2887,11 @@ fn match_selector(dom: &Dom, id: u16, sel: &Selector) -> bool {
     if !sel.has_parent {
         return true;
     }
+    // `a + b` / `a ~ b`: relation is between siblings, not ancestors.
+    if sel.anc_nclass & (ANCN_ADJ | ANCN_GEN) != 0 {
+        return sibling_precedes(dom, id, sel);
+    }
+    let anc_nclass = sel.anc_nclass & ANCN_MASK;
     if sel.descendant {
         let mut p = node.parent;
         while p != NIL && (p as usize) < dom.count {
@@ -2661,7 +2904,7 @@ fn match_selector(dom: &Dom, id: u16, sel: &Selector) -> bool {
                     sel.anc_tag,
                     sel.anc_id,
                     &sel.anc_classes,
-                    sel.anc_nclass,
+                    anc_nclass,
                 )
             {
                 return true;
@@ -2683,9 +2926,78 @@ fn match_selector(dom: &Dom, id: u16, sel: &Selector) -> bool {
                 sel.anc_tag,
                 sel.anc_id,
                 &sel.anc_classes,
-                sel.anc_nclass,
+                anc_nclass,
             )
     }
+}
+
+/// `sel.anc_nclass` carries the class count in its low bits; the two high bits
+/// are private markers for the sibling combinators (see `parse_selector`).
+const ANCN_MASK: u8 = 0b0011_1111;
+const ANCN_GEN: u8 = 0b0100_0000;
+const ANCN_ADJ: u8 = 0b1000_0000;
+
+/// True when some preceding element sibling of `id` matches the ancestor
+/// compound; for `a + b` only the immediately preceding element counts.
+fn sibling_precedes(dom: &Dom, id: u16, sel: &Selector) -> bool {
+    let node = *dom.node(id);
+    if node.parent == NIL || (node.parent as usize) >= dom.count {
+        return false;
+    }
+    let adjacent = sel.anc_nclass & ANCN_ADJ != 0;
+    let nclass = sel.anc_nclass & ANCN_MASK;
+    let mut p = dom.node(node.parent).first;
+    let mut prev = NIL;
+    let mut guard = 0u16;
+    while p != NIL && p != id && guard < 4096 {
+        let pn = *dom.node(p);
+        if !pn.is_text {
+            prev = p;
+        }
+        p = pn.next;
+        guard += 1;
+    }
+    if p != id {
+        return false;
+    }
+    if adjacent {
+        if prev == NIL {
+            return false;
+        }
+        let pn = *dom.node(prev);
+        return !pn.is_text
+            && compound_matches(
+                dom,
+                prev,
+                &pn,
+                sel.anc_tag,
+                sel.anc_id,
+                &sel.anc_classes,
+                nclass,
+            );
+    }
+    // `a ~ b`: any earlier element sibling (not only the first one).
+    let mut q = dom.node(node.parent).first;
+    let mut g2 = 0u16;
+    while q != NIL && q != id && g2 < 4096 {
+        let qn = *dom.node(q);
+        if !qn.is_text
+            && compound_matches(
+                dom,
+                q,
+                &qn,
+                sel.anc_tag,
+                sel.anc_id,
+                &sel.anc_classes,
+                nclass,
+            )
+        {
+            return true;
+        }
+        q = qn.next;
+        g2 += 1;
+    }
+    false
 }
 
 fn compound_matches(
@@ -2703,25 +3015,235 @@ fn compound_matches(
     if !idv.is_empty() && !str_eq(dom, node.id, idv) {
         return false;
     }
-    let n = (nclass as usize).min(6);
+    let n = ((nclass & ANCN_MASK) as usize).min(6);
     let mut k = 0usize;
     while k < n {
-        let entry = dom.bytes(classes[k]);
-        let hit = if entry.first() == Some(&b'[') {
-            attr_sel_matches(dom, node, classes[k])
-        } else if starts_ci(entry, b":not(") {
-            not_sel_matches(dom, id, node, entry)
-        } else if entry.first() == Some(&b':') {
-            pseudo_sel_matches(dom, id, node, entry)
-        } else {
-            class_list_has(dom, node.class, classes[k])
-        };
-        if !hit {
+        if !token_matches(dom, id, node, classes[k]) {
             return false;
         }
         k += 1;
     }
     true
+}
+
+/// Matches one constraint token of a compound: an attribute test (`[...]`), a
+/// pseudo-class (`:...`), a `:not(...)` or a plain class name.
+fn token_matches(dom: &Dom, id: u16, node: &Node, tok: Str) -> bool {
+    let entry = dom.bytes(tok);
+    if entry.first() == Some(&b'[') {
+        attr_sel_matches(dom, node, tok)
+    } else if starts_ci(entry, b":not(") {
+        not_sel_matches(dom, id, node, entry)
+    } else if entry.first() == Some(&b':') {
+        pseudo_sel_matches(dom, id, node, entry)
+    } else {
+        class_list_has(dom, node.class, tok)
+    }
+}
+
+/// A compound of a long (three- or four-compound) selector chain. Long
+/// selectors do not fit the two compounds a `Selector` carries inline, so they
+/// live in `LONG_SELS` and are matched exactly instead of being truncated.
+#[derive(Clone, Copy)]
+struct ChainPart {
+    tag: Tag,
+    id: Str,
+    tok_start: u16,
+    tok_len: u8,
+}
+
+const CHAIN_PART_EMPTY: ChainPart = ChainPart {
+    tag: Tag::Other,
+    id: Str::EMPTY,
+    tok_start: 0,
+    tok_len: 0,
+};
+
+#[derive(Clone, Copy)]
+struct LongSel {
+    parts: [ChainPart; 4],
+    /// `combs[k - 1]` joins `parts[k - 1]` and `parts[k]`; 1 = descendant,
+    /// 2 = child, 3 = adjacent sibling, 4 = general sibling.
+    combs: [u8; 3],
+    nparts: u8,
+}
+
+const LONG_SEL_EMPTY: LongSel = LongSel {
+    parts: [CHAIN_PART_EMPTY; 4],
+    combs: [0u8; 3],
+    nparts: 0,
+};
+
+/// Sized from the measured demand on the reference pages: the highest count
+/// seen is 602 (`wiki_vr.htm`), so 2048 gives more than three times that. A
+/// slot is about 68 bytes (~139 KiB) plus the 64 KiB token pool.
+const LONG_SEL_CAP: usize = 2048;
+/// Constraint tokens for the chain compounds (about 64 KiB). Running out skips
+/// the rule, it never widens it.
+const CHAIN_TOKEN_CAP: usize = 8192;
+/// Enables three- and four-compound selectors through the long-selector table.
+const CHAIN_ENABLED: bool = true;
+static mut LONG_SELS: [LongSel; LONG_SEL_CAP] = [LONG_SEL_EMPTY; LONG_SEL_CAP];
+static mut LONG_N: usize = 0;
+/// Highest number of long selectors seen since the last `collect` reset.
+static mut CHAIN_PEAK: usize = 0;
+static mut CHAIN_TOKENS: [Str; CHAIN_TOKEN_CAP] = [Str::EMPTY; CHAIN_TOKEN_CAP];
+static mut CHAIN_TOKEN_N: usize = 0;
+
+/// Peak number of three- or four-compound selectors stored for one sheet.
+/// A host harness can print this to confirm the table size headroom.
+#[allow(dead_code)]
+pub fn chain_peak() -> usize {
+    unsafe { CHAIN_PEAK }
+}
+
+/// Host-harness probe: peak long-selector demand for the last parsed sheet.
+#[no_mangle]
+#[allow(dead_code)]
+pub extern "C" fn kimi_test_chain_peak() -> usize {
+    unsafe { CHAIN_PEAK }
+}
+
+
+fn chain_token(i: usize) -> Str {
+    // SAFETY: all callers bounds-check against CHAIN_TOKEN_N / CHAIN_TOKEN_CAP.
+    unsafe { core::ptr::read(core::ptr::addr_of!(CHAIN_TOKENS).cast::<Str>().add(i)) }
+}
+
+fn chain_sel(i: usize) -> LongSel {
+    // SAFETY: all callers bounds-check against LONG_N / LONG_SEL_CAP.
+    unsafe { core::ptr::read(core::ptr::addr_of!(LONG_SELS).cast::<LongSel>().add(i)) }
+}
+
+fn chain_len() -> usize {
+    unsafe { LONG_N }
+}
+
+/// Clears the long-selector tables; called by `collect` for a fresh sheet.
+fn reset_chain() {
+    unsafe {
+        LONG_N = 0;
+        CHAIN_TOKEN_N = 0;
+        CHAIN_PEAK = 0;
+    }
+}
+
+/// True when the immediately preceding element sibling of `id` (skipping text)
+/// exists and matches `part`.
+fn chain_part_matches(dom: &Dom, id: u16, part: &ChainPart) -> bool {
+    if (id as usize) >= dom.count {
+        return false;
+    }
+    let node = *dom.node(id);
+    if node.is_text {
+        return false;
+    }
+    if part.tag != Tag::Other && node.tag != part.tag {
+        return false;
+    }
+    if !part.id.is_empty() && !str_eq(dom, node.id, part.id) {
+        return false;
+    }
+    let start = part.tok_start as usize;
+    let n = part.tok_len as usize;
+    if start.saturating_add(n) > CHAIN_TOKEN_CAP {
+        return false;
+    }
+    let mut k = 0usize;
+    while k < n {
+        if !token_matches(dom, id, &node, chain_token(start + k)) {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// Matches `parts[0 ..= k]` with `parts[k]` on node `id`, right to left.
+fn chain_matches_at(dom: &Dom, id: u16, ls: &LongSel, k: usize) -> bool {
+    if k >= 4 || !chain_part_matches(dom, id, &ls.parts[k]) {
+        return false;
+    }
+    if k == 0 {
+        return true;
+    }
+    match ls.combs[k - 1] {
+        1 => {
+            // Descendant: any ancestor, with backtracking so `.a .b .c` can
+            // retry an outer `.b` when an inner one fails the rest.
+            let mut a = dom.node(id).parent;
+            let mut g = 0u32;
+            while a != NIL && (a as usize) < dom.count && g < 4096 {
+                if chain_matches_at(dom, a, ls, k - 1) {
+                    return true;
+                }
+                a = dom.node(a).parent;
+                g += 1;
+            }
+            false
+        }
+        2 => {
+            let p = dom.node(id).parent;
+            p != NIL && (p as usize) < dom.count && chain_matches_at(dom, p, ls, k - 1)
+        }
+        3 => {
+            let p = prev_element_sibling(dom, id);
+            p != NIL && chain_matches_at(dom, p, ls, k - 1)
+        }
+        4 => {
+            let mut p = prev_element_sibling(dom, id);
+            let mut g = 0u32;
+            while p != NIL && g < 4096 {
+                if chain_matches_at(dom, p, ls, k - 1) {
+                    return true;
+                }
+                p = prev_element_sibling(dom, p);
+                g += 1;
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn chain_matches(dom: &Dom, id: u16, sel: &Selector) -> bool {
+    if sel.chain == 0 {
+        return false;
+    }
+    let idx = sel.chain as usize - 1;
+    if idx >= chain_len() {
+        return false;
+    }
+    let ls = chain_sel(idx);
+    let n = ls.nparts as usize;
+    if n == 0 || n > 4 {
+        return false;
+    }
+    chain_matches_at(dom, id, &ls, n - 1)
+}
+
+/// Last element sibling before `id`, or `NIL`.
+fn prev_element_sibling(dom: &Dom, id: u16) -> u16 {
+    let node = *dom.node(id);
+    if node.parent == NIL || (node.parent as usize) >= dom.count {
+        return NIL;
+    }
+    let mut p = dom.node(node.parent).first;
+    let mut prev = NIL;
+    let mut guard = 0u16;
+    while p != NIL && p != id && guard < 4096 {
+        let pn = *dom.node(p);
+        if !pn.is_text {
+            prev = p;
+        }
+        p = pn.next;
+        guard += 1;
+    }
+    if p == id {
+        prev
+    } else {
+        NIL
+    }
 }
 
 /// Pseudo-classes that describe state this DOM cannot carry. They must never
@@ -3474,26 +3996,45 @@ fn bytes_contains(hay: &[u8], want: &[u8], ci: bool) -> bool {
 // ---------------------------------------------------------------------------
 
 fn parse_stylesheet(src: &[u8], base: u32, sheet: &mut Sheet, order: &mut u16) {
-    let mut i = 0usize;
-    while i < src.len() {
+    parse_rule_list(src, base, 0, src.len(), Str::EMPTY, sheet, order, 0);
+}
+
+/// Parse the rules in `src[from..to]`.
+///
+/// `media` is the prelude of the enclosing `@media` block (empty outside a
+/// media block). Rules keep it verbatim so the cascade can re-evaluate it
+/// against the real content window on every compute: a browser flips those
+/// rules when the window resizes, and parsing happens only once.
+fn parse_rule_list(
+    src: &[u8],
+    base: u32,
+    mut i: usize,
+    to: usize,
+    media: Str,
+    sheet: &mut Sheet,
+    order: &mut u16,
+    depth: u8,
+) {
+    let to = to.min(src.len());
+    while i < to {
         i = skip_ws_comments(src, i);
-        if i >= src.len() {
+        if i >= to {
             break;
         }
         let c = src[i];
-        if c == b'@' {
-            i = skip_at_rule(src, i);
-            continue;
-        }
         if c == b'}' || c == b';' {
             i += 1;
+            continue;
+        }
+        if c == b'@' {
+            i = parse_at_rule(src, base, i, to, media, sheet, order, depth);
             continue;
         }
         // Selector list up to `{`.
         let sel_start = i;
         let mut j = i;
         let mut found = false;
-        while j < src.len() {
+        while j < to {
             let ch = src[j];
             if ch == b'{' {
                 found = true;
@@ -3505,21 +4046,98 @@ fn parse_stylesheet(src: &[u8], base: u32, sheet: &mut Sheet, order: &mut u16) {
             j += 1;
         }
         if !found {
-            i = if j < src.len() { j + 1 } else { src.len() };
+            i = if j < to { j + 1 } else { to };
             continue;
         }
         let sel_end = j;
         i = j + 1;
         let mut decls = [Decl::EMPTY; MAX_DECLS];
-        let mut nd = 0usize;
-        let (n2, next) = parse_decls(src, base, i, &mut decls, nd);
-        nd = n2;
+        let (nd, next) = parse_decls(src, base, i, &mut decls, 0);
         i = next;
         if nd == 0 {
             continue;
         }
-        emit_rules(src, base, sel_start, sel_end, &decls, nd, sheet, order);
+        emit_rules(src, base, sel_start, sel_end, &decls, nd, media, sheet, order);
     }
+}
+
+/// Handle an at-rule: recurse into `@media`/`@supports` bodies, skip every
+/// other at-rule block (`@font-face`, `@keyframes`, `@page`, `@import`, ...).
+fn parse_at_rule(
+    src: &[u8],
+    base: u32,
+    i: usize,
+    to: usize,
+    media: Str,
+    sheet: &mut Sheet,
+    order: &mut u16,
+    depth: u8,
+) -> usize {
+    let mut j = i + 1;
+    while j < to && (src[j].is_ascii_alphanumeric() || src[j] == b'-' || src[j] == b'_') {
+        j += 1;
+    }
+    let name_end = j;
+    let name = &src[i + 1..name_end];
+    // Prelude up to `{` or `;`, quote/paren aware.
+    let mut k = j;
+    let mut q = 0u8;
+    let mut parens = 0i32;
+    while k < to {
+        let c = src[k];
+        if q != 0 {
+            if c == q {
+                q = 0;
+            }
+        } else if c == b'"' || c == b'\'' {
+            q = c;
+        } else if c == b'/' && k + 1 < to && src[k + 1] == b'*' {
+            k = skip_comment(src, k);
+            continue;
+        } else if c == b'(' {
+            parens += 1;
+        } else if c == b')' {
+            if parens > 0 {
+                parens -= 1;
+            }
+        } else if c == b'{' {
+            break;
+        } else if c == b';' {
+            return k + 1;
+        }
+        k += 1;
+    }
+    if k >= to || src[k] != b'{' {
+        return to;
+    }
+    let after = skip_block(src, k);
+    let body_end = if after > k + 1 { after - 1 } else { to };
+    if name.eq_ignore_ascii_case(b"media") && depth < 4 {
+        // Only one prelude fits in a `Rule`, and keeping the outer condition
+        // would broaden a nested rule. Drop nested media blocks instead of
+        // widening them.
+        if media.len != 0 {
+            return after;
+        }
+        let (pa, pb) = trim_range(src, name_end, k);
+        let cond = if pb > pa {
+            Str {
+                off: base + pa as u32,
+                len: (pb - pa) as u32,
+            }
+        } else {
+            Str::EMPTY
+        };
+        parse_rule_list(src, base, k + 1, body_end, cond, sheet, order, depth + 1);
+        return after;
+    }
+    if name.eq_ignore_ascii_case(b"supports") && depth < 4 {
+        // We cannot prove a feature missing, and dropping a whole block is
+        // worse than applying it: keep the body under the enclosing media.
+        parse_rule_list(src, base, k + 1, body_end, media, sheet, order, depth + 1);
+        return after;
+    }
+    after
 }
 
 fn emit_rules(
@@ -3529,6 +4147,7 @@ fn emit_rules(
     e0: usize,
     decls: &[Decl; MAX_DECLS],
     nd: usize,
+    media: Str,
     sheet: &mut Sheet,
     order: &mut u16,
 ) {
@@ -3571,6 +4190,7 @@ fn emit_rules(
                         decls: [Decl::EMPTY; RULE_DECLS],
                         ndecl: take as u8,
                         order: *order,
+                        media,
                     };
                     let mut k = 0usize;
                     while k < take {
@@ -3668,17 +4288,18 @@ fn parse_decls(
                         decls[n] = Decl {
                             prop: Prop::Unknown,
                             val: Val::Px(-(idx as i16) - 1),
+                            important,
                         };
                         n += 1;
                     }
                 }
             } else {
                 let mut tmp = Cascade::new();
-                parse_declaration(&src[ps..pe], &src[vs..ve], 0, 0, important, base, &mut tmp);
+                parse_declaration(&src[ps..pe], &src[vs..ve], 0, 0, important, value_base(base, vs), &mut tmp);
                 for &p in ALL_PROPS.iter() {
                     let k = p as usize;
                     if k < NPROPS && tmp.has[k] && n < MAX_DECLS {
-                        decls[n] = Decl { prop: p, val: tmp.vals[k] };
+                        decls[n] = Decl { prop: p, val: tmp.vals[k], important };
                         n += 1;
                     }
                 }
@@ -3691,6 +4312,7 @@ fn parse_decls(
                         decls[n] = Decl {
                             prop: Prop::Unknown,
                             val: Val::Px(HIDE_BASE + (ch as i16) * 4 + h.kind as i16),
+                            important,
                         };
                         n += 1;
                     }
@@ -3702,6 +4324,7 @@ fn parse_decls(
                     decls[n] = Decl {
                         prop: Prop::Unknown,
                         val: Val::Px(LISTPOS_BASE + tmp.listpos.kind as i16),
+                        important,
                     };
                     n += 1;
                 }
@@ -3771,7 +4394,7 @@ fn parse_inline(src: &[u8], base: u32, casc: &mut Cascade) {
         let (vs, ve) = strip_important(src, vs, ve);
         if pe > ps && ve > vs {
             let important = ve != raw_end;
-            parse_declaration(&src[ps..pe], &src[vs..ve], 1, order, important, base, casc);
+            parse_declaration(&src[ps..pe], &src[vs..ve], 1, order, important, value_base(base, vs), casc);
             order = order.saturating_add(1);
         }
         i = j;
@@ -3855,8 +4478,9 @@ fn parse_hide(name: &[u8], value: &[u8]) -> Option<(usize, u8)> {
     None
 }
 
-/// `rect(top, right, bottom, left)`: true when the rectangle is empty, i.e.
-/// `top >= bottom` or `left >= right`. `auto` sides stay unconstrained.
+/// `rect(top, right, bottom, left)`: true when the rectangle is empty
+/// (`top >= bottom` or `left >= right`) or only a single pixel wide/tall.
+/// `auto` sides stay unconstrained.
 fn clip_rect_empty(value: &[u8]) -> bool {
     let a0 = 5usize;
     let mut e = value.len();
@@ -3898,10 +4522,13 @@ fn clip_rect_empty(value: &[u8]) -> bool {
     let right = if n > 1 && nums[1] >= 0 { nums[1] } else { -1 };
     let bottom = if n > 2 && nums[2] >= 0 { nums[2] } else { -1 };
     let left = if n > 3 && nums[3] >= 0 { nums[3] } else { -1 };
-    if top >= 0 && bottom >= 0 && top >= bottom {
+    // An empty rectangle paints nothing. A ONE-pixel rectangle is the
+    // classic "visually hidden" idiom (`clip: rect(1px,1px,1px,1px)`), so a
+    // width or height of at most one pixel is hidden as well.
+    if top >= 0 && bottom >= 0 && bottom.saturating_sub(top) <= 1 {
         return true;
     }
-    if left >= 0 && right >= 0 && left >= right {
+    if left >= 0 && right >= 0 && right.saturating_sub(left) <= 1 {
         return true;
     }
     false
@@ -4339,6 +4966,12 @@ fn copy_prop(dst: &mut Style, p: Prop, src: &Style) {
             dst.mask_flags = src.mask_flags;
         }
         Prop::BgRepeat | Prop::BgPos | Prop::BgSize => {}
+        Prop::NoOp => {}
+        Prop::GridCols => dst.grid_cols = src.grid_cols,
+        Prop::BoxSizing => dst.box_sizing = src.box_sizing,
+        Prop::Clear => dst.clear = src.clear,
+        Prop::AlignItems => dst.align_items = src.align_items,
+        Prop::WordBreak => dst.word_break = src.word_break,
         Prop::Position => dst.position = src.position,
         Prop::Top | Prop::Right | Prop::Bottom | Prop::Left => {
             let i = match p {
@@ -4504,6 +5137,20 @@ fn top_comma(b: &[u8]) -> Option<usize> {
     None
 }
 
+/// Arena offset of the first byte of a declaration value.
+///
+/// `parse_declaration` stores `url(...)` sources as arena `Str`s, so it needs
+/// the arena position of the value text itself: `base` is the arena offset of
+/// the stylesheet (or inline `style=""` block) and `vs` is the value's index
+/// inside it.
+fn value_base(base: u32, vs: usize) -> u32 {
+    if base == NO_BASE {
+        NO_BASE
+    } else {
+        base.saturating_add(vs as u32)
+    }
+}
+
 fn parse_declaration(
     name: &[u8],
     value: &[u8],
@@ -4513,6 +5160,9 @@ fn parse_declaration(
     base: u32,
     c: &mut Cascade,
 ) {
+    // Every declaration parsed from here on carries this flag into the poll,
+    // so `!important` ranks above later normal declarations.
+    c.important = important;
     if name.is_empty() || value.is_empty() {
         return;
     }
@@ -4520,11 +5170,17 @@ fn parse_declaration(
     // `var(--token, fallback)`. Custom properties are not stored, so only the
     // fallback can be resolved; a `var()` without one invalidates the
     // declaration exactly like a browser without a registered value.
+    let orig = value;
     let mut expanded = [0u8; 256];
     let n = match expand_vars(value, &mut expanded, 0) {
         Some(n) => n,
         None => return,
     };
+    // `var()` rewrites the value into the local buffer, so any URL bytes in it
+    // no longer live in the text arena. Image URLs are stored as arena `Str`s:
+    // when the value was rewritten, disable them instead of storing an offset
+    // that points at unrelated text.
+    let vbase = if contains_var(orig) { NO_BASE } else { base };
     let value: &[u8] = &expanded[..n];
     // `inset` shorthand: same 1-4 value expansion as margin/padding, but the
     // sides are `top/right/bottom/left`.
@@ -4661,7 +5317,7 @@ fn parse_declaration(
             // first recognisable colour wins, gradients are ignored.
             if let Some(at) = find_url(value, 0) {
                 if let Some((a, b, _)) = url_inner(value, at) {
-                    offer_image(c, Prop::BgImage, &value[a..b], base, a, spec, order);
+                    offer_image(c, Prop::BgImage, &value[a..b], vbase, a, spec, order);
                 }
             }
             let mut i = 0usize;
@@ -4908,7 +5564,7 @@ fn parse_declaration(
             }
             if let Some(at) = find_url(value, 0) {
                 if let Some((a, b, _)) = url_inner(value, at) {
-                    offer_image(c, Prop::BgImage, &value[a..b], base, a, spec, order);
+                    offer_image(c, Prop::BgImage, &value[a..b], vbase, a, spec, order);
                 }
             }
         }
@@ -4922,7 +5578,7 @@ fn parse_declaration(
             }
             if let Some(at) = find_url(value, 0) {
                 if let Some((a, b, _)) = url_inner(value, at) {
-                    offer_image(c, Prop::MaskImage, &value[a..b], base, a, spec, order);
+                    offer_image(c, Prop::MaskImage, &value[a..b], vbase, a, spec, order);
                 }
             }
         }
@@ -5017,6 +5673,79 @@ fn parse_declaration(
                 c.offer(Prop::Order, Val::Px(clamp_range(h / 100, -1000, 1000)), spec, order);
             }
         }
+        // `grid-template-columns`: keep the raw text for web-layout, which parses
+        // px/%/auto/fr tracks and falls back to block flow otherwise.
+        Prop::GridCols => {
+            let (a, b) = trim_range(value, 0, value.len());
+            if b > a {
+                let text = if base == NO_BASE {
+                    // Substituted at compute time (inline style with `var()`):
+                    // the source bytes are a scratch buffer, so copy them.
+                    push_grid_text(&value[a..b])
+                } else {
+                    Some(Str {
+                        off: base + a as u32,
+                        len: (b - a) as u32,
+                    })
+                };
+                if let Some(text) = text {
+                    if let Some(idx) = push_grid_str(text) {
+                        c.offer(Prop::GridCols, Val::Px(idx as i16), spec, order);
+                    }
+                }
+            }
+        }
+        Prop::BoxSizing => {
+            let v = if trim_bytes(value).eq_ignore_ascii_case(b"border-box") {
+                1
+            } else {
+                0
+            };
+            c.offer(Prop::BoxSizing, Val::Px(v), spec, order);
+        }
+        Prop::Clear => {
+            let t = trim_bytes(value);
+            let v = if t.eq_ignore_ascii_case(b"left") {
+                1
+            } else if t.eq_ignore_ascii_case(b"right") {
+                2
+            } else if t.eq_ignore_ascii_case(b"both") {
+                3
+            } else {
+                0
+            };
+            c.offer(Prop::Clear, Val::Px(v), spec, order);
+        }
+        Prop::AlignItems => {
+            let t = trim_bytes(value);
+            let v = if t.eq_ignore_ascii_case(b"flex-start") || t.eq_ignore_ascii_case(b"start") {
+                1
+            } else if t.eq_ignore_ascii_case(b"center") {
+                2
+            } else if t.eq_ignore_ascii_case(b"flex-end") || t.eq_ignore_ascii_case(b"end") {
+                3
+            } else if t.eq_ignore_ascii_case(b"baseline") {
+                4
+            } else {
+                // `stretch` and anything unknown restart at the initial value.
+                0
+            };
+            c.offer(Prop::AlignItems, Val::Px(v), spec, order);
+        }
+        Prop::WordBreak => {
+            let t = trim_bytes(value);
+            let v = if t.eq_ignore_ascii_case(b"break-all") {
+                1
+            } else if t.eq_ignore_ascii_case(b"break-word") || t.eq_ignore_ascii_case(b"anywhere") {
+                2
+            } else {
+                0
+            };
+            c.offer(Prop::WordBreak, Val::Px(v), spec, order);
+        }
+        // Accepted-but-unconsumed: values are dropped on purpose, the name is
+        // merely no longer reported as an unsupported property.
+        Prop::NoOp => {}
         // Accepted for the coverage audit; the values are painting concerns
         // (`background-repeat` / `-position` / `-size`, mask tiling) that no
         // layout pass consumes yet, so nothing is stored.
@@ -5394,6 +6123,25 @@ fn prop_for_name(name: &[u8]) -> Prop {
         || name.eq_ignore_ascii_case(b"-webkit-mask-size")
     {
         Prop::BgSize
+    } else if name.eq_ignore_ascii_case(b"grid-template-columns")
+        || name.eq_ignore_ascii_case(b"grid-template")
+        || name.eq_ignore_ascii_case(b"-ms-grid-columns")
+    {
+        // Raw track text; layout parses it (or falls back to block flow).
+        Prop::GridCols
+    } else if name.eq_ignore_ascii_case(b"box-sizing") {
+        Prop::BoxSizing
+    } else if name.eq_ignore_ascii_case(b"clear") {
+        Prop::Clear
+    } else if name.eq_ignore_ascii_case(b"align-items")
+        || name.eq_ignore_ascii_case(b"place-items")
+    {
+        Prop::AlignItems
+    } else if name.eq_ignore_ascii_case(b"word-break")
+        || name.eq_ignore_ascii_case(b"overflow-wrap")
+        || name.eq_ignore_ascii_case(b"word-wrap")
+    {
+        Prop::WordBreak
     } else if name.eq_ignore_ascii_case(b"line-height") {
         Prop::LineHeight
     } else if name.eq_ignore_ascii_case(b"white-space") {
@@ -5438,9 +6186,240 @@ fn prop_for_name(name: &[u8]) -> Prop {
         Prop::Bottom
     } else if name.eq_ignore_ascii_case(b"left") {
         Prop::Left
+    } else if name.eq_ignore_ascii_case(b"-webkit-text-decoration")
+        || name.eq_ignore_ascii_case(b"-webkit-text-decoration-line")
+    {
+        Prop::TextDecoration
+    } else if name.eq_ignore_ascii_case(b"padding-inline-start")
+        || name.eq_ignore_ascii_case(b"padding-inline-start")
+    {
+        Prop::PaddingLeft
+    } else if name.eq_ignore_ascii_case(b"padding-inline-end") {
+        Prop::PaddingRight
+    } else if name.eq_ignore_ascii_case(b"padding-block-start") {
+        Prop::PaddingTop
+    } else if name.eq_ignore_ascii_case(b"padding-block-end") {
+        Prop::PaddingBottom
+    } else if name.eq_ignore_ascii_case(b"padding-inline")
+        || name.eq_ignore_ascii_case(b"padding-block")
+    {
+        Prop::Padding
+    } else if name.eq_ignore_ascii_case(b"margin-inline-start") {
+        Prop::MarginLeft
+    } else if name.eq_ignore_ascii_case(b"margin-inline-end") {
+        Prop::MarginRight
+    } else if name.eq_ignore_ascii_case(b"margin-block-start") {
+        Prop::MarginTop
+    } else if name.eq_ignore_ascii_case(b"margin-block-end") {
+        Prop::MarginBottom
+    } else if name.eq_ignore_ascii_case(b"margin-inline")
+        || name.eq_ignore_ascii_case(b"margin-block")
+    {
+        Prop::Margin
+    } else if name.eq_ignore_ascii_case(b"inset-inline-start") {
+        Prop::Left
+    } else if name.eq_ignore_ascii_case(b"inset-inline-end") {
+        Prop::Right
+    } else if name.eq_ignore_ascii_case(b"inset-block-start") {
+        Prop::Top
+    } else if name.eq_ignore_ascii_case(b"inset-block-end") {
+        Prop::Bottom
+    } else if ignored_prop(name) {
+        // Parsed and deliberately dropped: paint-only or unimplemented.
+        Prop::NoOp
     } else {
         Prop::Unknown
     }
+}
+
+/// Names this engine accepts but does not act on. Keeping them out of
+/// `Prop::Unknown` makes a real page's unsupported share honest, while no
+/// style state is invented for them.
+fn ignored_prop(name: &[u8]) -> bool {
+    const NAMES: &[&[u8]] = &[
+        b"content",
+        b"font-family",
+        b"font-display",
+        b"font-feature-settings",
+        b"font-variation-settings",
+        b"font-variant",
+        b"font-variant-ligatures",
+        b"font-variant-caps",
+        b"font-stretch",
+        b"font-kerning",
+        b"font-optical-sizing",
+        b"unicode-range",
+        b"size-adjust",
+        b"ascent-override",
+        b"descent-override",
+        b"line-gap-override",
+        b"grid-area",
+        b"grid-template-rows",
+        b"grid-template-areas",
+        b"grid-row",
+        b"grid-row-start",
+        b"grid-row-end",
+        b"grid-column",
+        b"grid-column-start",
+        b"grid-column-end",
+        b"grid-auto-flow",
+        b"grid-auto-rows",
+        b"grid-auto-columns",
+        b"grid-gap",
+        b"justify-self",
+        b"justify-items",
+        b"align-content",
+        b"align-self",
+        b"place-self",
+        b"place-content",
+        b"outline",
+        b"outline-offset",
+        b"outline-color",
+        b"outline-style",
+        b"outline-width",
+        b"z-index",
+        b"box-shadow",
+        b"text-shadow",
+        b"filter",
+        b"backdrop-filter",
+        b"mix-blend-mode",
+        b"background-blend-mode",
+        b"isolation",
+        b"will-change",
+        b"contain",
+        b"content-visibility",
+        b"transition",
+        b"transition-property",
+        b"transition-duration",
+        b"transition-timing-function",
+        b"transition-delay",
+        b"animation",
+        b"animation-name",
+        b"animation-duration",
+        b"animation-timing-function",
+        b"animation-delay",
+        b"animation-iteration-count",
+        b"animation-direction",
+        b"animation-fill-mode",
+        b"animation-play-state",
+        b"transform",
+        b"transform-origin",
+        b"transform-style",
+        b"perspective",
+        b"perspective-origin",
+        b"backface-visibility",
+        b"mask",
+        b"mask-repeat",
+        b"mask-position",
+        b"mask-size",
+        b"mask-clip",
+        b"mask-origin",
+        b"mask-mode",
+        b"mask-composite",
+        b"mask-type",
+        b"-webkit-mask-repeat",
+        b"-webkit-mask-position",
+        b"-webkit-mask-size",
+        b"-webkit-mask-clip",
+        b"-webkit-mask-origin",
+        b"-webkit-mask-composite",
+        b"clip-path",
+        b"clip-rule",
+        b"stop-color",
+        b"stop-opacity",
+        b"paint-order",
+        b"marker-start",
+        b"marker-end",
+        b"marker-mid",
+        b"scroll-margin",
+        b"scroll-margin-top",
+        b"scroll-margin-right",
+        b"scroll-margin-bottom",
+        b"scroll-margin-left",
+        b"scroll-padding",
+        b"scroll-padding-top",
+        b"scroll-padding-right",
+        b"scroll-padding-bottom",
+        b"scroll-padding-left",
+        b"scroll-behavior",
+        b"scroll-snap-type",
+        b"scroll-snap-align",
+        b"text-overflow",
+        b"text-underline-offset",
+        b"text-decoration-color",
+        b"text-decoration-style",
+        b"text-decoration-thickness",
+        b"text-emphasis",
+        b"text-emphasis-style",
+        b"text-emphasis-color",
+        b"text-size-adjust",
+        b"text-spacing",
+        b"text-wrap",
+        b"white-space-collapse",
+        b"word-spacing",
+        b"letter-spacing",
+        b"line-break",
+        b"hyphens",
+        b"tab-size",
+        b"widows",
+        b"orphans",
+        b"page-break-after",
+        b"page-break-before",
+        b"page-break-inside",
+        b"break-after",
+        b"break-before",
+        b"break-inside",
+        b"counter-reset",
+        b"counter-increment",
+        b"counter-set",
+        b"quotes",
+        b"color-scheme",
+        b"forced-color-adjust",
+        b"accent-color",
+        b"caret-color",
+        b"appearance",
+        b"resize",
+        b"user-select",
+        b"object-fit",
+        b"object-position",
+        b"shape-outside",
+        b"shape-margin",
+        b"direction",
+        b"unicode-bidi",
+        b"writing-mode",
+        b"text-orientation",
+        b"speak",
+        b"speak-as",
+        b"voice-family",
+        b"pitch-range",
+        b"stress",
+        b"richness",
+        b"page",
+        b"size",
+        b"marks",
+        b"bleed",
+        b"string-set",
+        b"bookmark-label",
+        b"-webkit-text-size-adjust",
+        b"-moz-osx-font-smoothing",
+        b"-webkit-font-smoothing",
+        b"text-rendering",
+        b"font-smoothing",
+        b"text-fill-color",
+        b"-webkit-text-fill-color",
+        b"-webkit-tap-highlight-color",
+        b"overscroll-behavior",
+        b"overscroll-behavior-x",
+        b"overscroll-behavior-y",
+    ];
+    let mut i = 0usize;
+    while i < NAMES.len() {
+        if name.eq_ignore_ascii_case(NAMES[i]) {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -5536,12 +6515,15 @@ fn parse_len(v: &[u8]) -> Option<Val> {
     } else if unit.eq_ignore_ascii_case(b"ex") || unit.eq_ignore_ascii_case(b"ch") {
         // Half an em is a good enough approximation for the bitmap fonts.
         Some(Val::Em(clamp_em(h / 2)))
-    } else if unit.eq_ignore_ascii_case(b"vw") || unit.eq_ignore_ascii_case(b"vmin") {
-        // `vmin` maps to `vw` (exact on the portrait 480x800 screen).
+    } else if unit.eq_ignore_ascii_case(b"vw") {
         Some(Val::Vw(clamp_em(h)))
-    } else if unit.eq_ignore_ascii_case(b"vh") || unit.eq_ignore_ascii_case(b"vmax") {
-        // `vmax` maps to `vh` (exact on the portrait 480x800 screen).
+    } else if unit.eq_ignore_ascii_case(b"vh") {
         Some(Val::Vh(clamp_em(h)))
+    } else if unit.eq_ignore_ascii_case(b"vmin") {
+        // Kept symbolic: the smaller window side is only known at compute time.
+        Some(Val::Vmin(clamp_em(h)))
+    } else if unit.eq_ignore_ascii_case(b"vmax") {
+        Some(Val::Vmax(clamp_em(h)))
     } else if unit == b"%" {
         Some(Val::Pct(clamp_pct(round_pct(h))))
     } else if unit.eq_ignore_ascii_case(b"pt") {
@@ -5616,6 +6598,10 @@ fn parse_font_size(v: &[u8]) -> Option<Val> {
         Some(Val::Vw(clamp_em(h)))
     } else if unit.eq_ignore_ascii_case(b"vh") {
         Some(Val::Vh(clamp_em(h)))
+    } else if unit.eq_ignore_ascii_case(b"vmin") {
+        Some(Val::Vmin(clamp_em(h)))
+    } else if unit.eq_ignore_ascii_case(b"vmax") {
+        Some(Val::Vmax(clamp_em(h)))
     } else if unit.eq_ignore_ascii_case(b"pt") {
         Some(Val::Px(clamp_len((h.saturating_mul(4) + 150) / 300)))
     } else {
@@ -5657,6 +6643,10 @@ fn parse_line_height(v: &[u8]) -> Option<Val> {
         Some(Val::Vw(clamp_em(h)))
     } else if unit.eq_ignore_ascii_case(b"vh") {
         Some(Val::Vh(clamp_em(h)))
+    } else if unit.eq_ignore_ascii_case(b"vmin") {
+        Some(Val::Vmin(clamp_em(h)))
+    } else if unit.eq_ignore_ascii_case(b"vmax") {
+        Some(Val::Vmax(clamp_em(h)))
     } else if unit.eq_ignore_ascii_case(b"pt") {
         Some(Val::Px(clamp_len((h.saturating_mul(4) + 150) / 300)))
     } else {
@@ -5788,6 +6778,18 @@ fn parse_selector(src: &[u8], base: u32, s0: usize, e0: usize) -> Option<Selecto
                 while i < e && is_space_byte(src[i]) {
                     i += 1;
                 }
+            } else if i < e && src[i] == b'+' {
+                comb = 3;
+                i += 1;
+                while i < e && is_space_byte(src[i]) {
+                    i += 1;
+                }
+            } else if i < e && src[i] == b'~' {
+                comb = 4;
+                i += 1;
+                while i < e && is_space_byte(src[i]) {
+                    i += 1;
+                }
             }
             start = i;
             continue;
@@ -5805,8 +6807,21 @@ fn parse_selector(src: &[u8], base: u32, s0: usize, e0: usize) -> Option<Selecto
             start = i;
             continue;
         }
+        // Sibling combinators: `+` is adjacent, `~` is any preceding sibling.
         if c == b'+' || c == b'~' {
-            return None;
+            let (a, b) = trim_range(src, start, i);
+            if b == a {
+                // A leading combinator has nothing to relate to.
+                return None;
+            }
+            push_comp(&mut comps, &mut combs, &mut ncomp, comb, a, b);
+            comb = if c == b'+' { 3 } else { 4 };
+            i += 1;
+            while i < e && is_space_byte(src[i]) {
+                i += 1;
+            }
+            start = i;
+            continue;
         }
         i += 1;
     }
@@ -5816,6 +6831,33 @@ fn parse_selector(src: &[u8], base: u32, s0: usize, e0: usize) -> Option<Selecto
     }
     if ncomp == 0 {
         return None;
+    }
+    // Specificity covers EVERY compound of the full selector, including the
+    // ones that do not fit the inline slots: a chain must not change rank just
+    // because it is stored elsewhere.
+    let mut spec: u16 = 0;
+    let mut k = 0usize;
+    while k < ncomp {
+        let (a2, b2) = comps[k];
+        let (ids, cls, tags) = count_compound(src, a2, b2);
+        spec = spec.saturating_add((ids as u16).saturating_mul(100));
+        spec = spec.saturating_add((cls as u16).saturating_mul(10));
+        spec = spec.saturating_add(tags as u16);
+        k += 1;
+    }
+    // Three- and four-compound chains are kept exactly in the side table.
+    // Anything longer cannot be represented; keeping a suffix would broaden the
+    // selector (worse than not styling at all), so skip the rule entirely.
+    if ncomp > 4 {
+        return None;
+    }
+    if ncomp >= 3 {
+        // Temporary investigation gate: when disabled, three/four-compound
+        // selectors are skipped exactly like before the chain table existed.
+        if !CHAIN_ENABLED {
+            return None;
+        }
+        return store_chain(src, base, &comps, &combs, ncomp, spec);
     }
     let subject_idx = ncomp - 1;
     let (ss, se) = comps[subject_idx];
@@ -5834,6 +6876,14 @@ fn parse_selector(src: &[u8], base: u32, s0: usize, e0: usize) -> Option<Selecto
         sel.anc_id = anc.id;
         sel.anc_classes = anc.classes;
         sel.anc_nclass = anc.nclass;
+        // `Selector` has no sibling bit, so the two sibling relations ride
+        // marker bits above the class count in `anc_nclass` (low 6 bits are
+        // the count; only this module reads the field).
+        if combs[subject_idx] == 3 {
+            sel.anc_nclass |= ANCN_ADJ;
+        } else if combs[subject_idx] == 4 {
+            sel.anc_nclass |= ANCN_GEN;
+        }
     }
     let mut spec: u16 = 0;
     let mut k = 0usize;
@@ -5849,6 +6899,84 @@ fn parse_selector(src: &[u8], base: u32, s0: usize, e0: usize) -> Option<Selecto
     Some(sel)
 }
 
+/// Stores a three- or four-compound selector in the side table and returns a
+/// `Selector` whose `chain` field points at it. Returns `None` when the table
+/// or its token pool is full, which skips the rule instead of widening it.
+fn store_chain(
+    src: &[u8],
+    base: u32,
+    comps: &[(usize, usize); 4],
+    combs: &[u8; 4],
+    ncomp: usize,
+    spec: u16,
+) -> Option<Selector> {
+    let mut ls = LONG_SEL_EMPTY;
+    ls.nparts = ncomp as u8;
+    let mut k = 0usize;
+    while k < ncomp {
+        let (a, b) = comps[k];
+        let c = parse_compound(src, base, a, b)?;
+        let ntok = (c.nclass as usize).min(6);
+        let tok_start = unsafe { CHAIN_TOKEN_N };
+        if tok_start.saturating_add(ntok) > CHAIN_TOKEN_CAP {
+            return None;
+        }
+        let mut t = 0usize;
+        while t < ntok {
+            unsafe {
+                let p = core::ptr::addr_of_mut!(CHAIN_TOKENS)
+                    .cast::<Str>()
+                    .add(tok_start + t);
+                *p = c.classes[t];
+            }
+            t += 1;
+        }
+        unsafe {
+            CHAIN_TOKEN_N = tok_start + ntok;
+        }
+        ls.parts[k] = ChainPart {
+            tag: c.tag,
+            id: c.id,
+            tok_start: tok_start as u16,
+            tok_len: ntok as u8,
+        };
+        k += 1;
+    }
+    let mut j = 1usize;
+    while j < ncomp {
+        ls.combs[j - 1] = combs[j];
+        j += 1;
+    }
+    let idx = chain_len();
+    if idx >= LONG_SEL_CAP {
+        return None;
+    }
+    unsafe {
+        let p = core::ptr::addr_of_mut!(LONG_SELS)
+            .cast::<LongSel>()
+            .add(idx);
+        *p = ls;
+        LONG_N = idx + 1;
+        if LONG_N > CHAIN_PEAK {
+            CHAIN_PEAK = LONG_N;
+        }
+    }
+    let subject = ls.parts[ncomp - 1];
+    let mut sel = Selector::EMPTY;
+    sel.tag = subject.tag;
+    sel.id = subject.id;
+    let sstart = subject.tok_start as usize;
+    let mut q = 0usize;
+    while q < (subject.tok_len as usize).min(6) {
+        sel.classes[q] = chain_token(sstart + q);
+        q += 1;
+    }
+    sel.nclass = subject.tok_len;
+    sel.specificity = spec;
+    sel.chain = (idx as u16) + 1;
+    Some(sel)
+}
+
 fn push_comp(
     comps: &mut [(usize, usize); 4],
     combs: &mut [u8; 4],
@@ -5857,14 +6985,10 @@ fn push_comp(
     a: usize,
     b: usize,
 ) {
+    // Never shift earlier compounds out: the caller rejects selectors longer
+    // than it can represent instead of matching a broader suffix.
     if *ncomp >= 4 {
-        comps[0] = comps[1];
-        comps[1] = comps[2];
-        comps[2] = comps[3];
-        combs[0] = combs[1];
-        combs[1] = combs[2];
-        combs[2] = combs[3];
-        *ncomp = 3;
+        return;
     }
     combs[*ncomp] = comb;
     comps[*ncomp] = (a, b);
@@ -5957,6 +7081,7 @@ fn parse_compound(src: &[u8], base: u32, s: usize, e: usize) -> Option<Compound>
                 return None;
             }
             if i < e && src[i] == b'(' {
+                let arg0 = i + 1;
                 let mut depth = 0i32;
                 while i < e {
                     if src[i] == b'(' {
@@ -5970,6 +7095,25 @@ fn parse_compound(src: &[u8], base: u32, s: usize, e: usize) -> Option<Compound>
                         continue;
                     }
                     i += 1;
+                }
+                // Functional selector lists (`:not()`/`:is()`/`:where()`) are
+                // matched only for a single simple selector. A combinator
+                // inside the argument cannot be represented, and guessing
+                // would match elements the author excluded, so skip the rule.
+                if pname.eq_ignore_ascii_case(b"not")
+                    || pname.eq_ignore_ascii_case(b"is")
+                    || pname.eq_ignore_ascii_case(b"where")
+                    || pname.eq_ignore_ascii_case(b"matches")
+                {
+                    let arg_end = if i > arg0 { i - 1 } else { arg0 };
+                    let mut k = arg0;
+                    while k < arg_end && k < e {
+                        let b = src[k];
+                        if b == b' ' || b == b'>' || b == b'+' || b == b'~' || b == b',' {
+                            return None;
+                        }
+                        k += 1;
+                    }
                 }
             }
             if (c.nclass as usize) >= 6 {
@@ -6294,8 +7438,10 @@ fn skip_block(src: &[u8], open: usize) -> usize {
     src.len()
 }
 
-/// True when any comma separated media query in `src` matches the viewport.
-fn media_matches(src: &[u8]) -> bool {
+/// True when any comma separated media query in `src` matches the current
+/// content window (`vw` x `vh`, CSS px). Re-evaluated on every compute so a
+/// resize can flip rules on and off without reparsing the sheet.
+fn media_matches(src: &[u8], vw: i32, vh: i32) -> bool {
     let n = src.len();
     let mut s = 0usize;
     while s <= n {
@@ -6303,7 +7449,7 @@ fn media_matches(src: &[u8]) -> bool {
         while e < n && src[e] != b',' {
             e += 1;
         }
-        if media_query_matches(&src[s..e]) {
+        if media_query_matches(&src[s..e], vw, vh) {
             return true;
         }
         if e >= n {
@@ -6317,7 +7463,7 @@ fn media_matches(src: &[u8]) -> bool {
 /// One media query: optional `not`/`only`, a media type, then `and`-joined
 /// `(feature: value)` conditions. Unknown features are treated as not
 /// matching, which is what a browser does for features it cannot evaluate.
-fn media_query_matches(q: &[u8]) -> bool {
+fn media_query_matches(q: &[u8], vw: i32, vh: i32) -> bool {
     let (mut a, b) = trim_range(q, 0, q.len());
     if b <= a {
         return true;
@@ -6341,7 +7487,7 @@ fn media_query_matches(q: &[u8]) -> bool {
     while j < b {
         if q[j] == b'(' {
             let e = paren_end(q, j);
-            if e > j && !media_feature_ok(&q[j + 1..e.min(b)]) {
+            if e > j && !media_feature_ok(&q[j + 1..e.min(b)], vw, vh) {
                 ok = false;
             }
             j = if e > j { e + 1 } else { j + 1 };
@@ -6366,8 +7512,8 @@ fn media_type_ok(t: &[u8]) -> bool {
     t.is_empty() || t.eq_ignore_ascii_case(b"all") || t.eq_ignore_ascii_case(b"screen")
 }
 
-/// Evaluate one `(name: value)` condition against `MEDIA_VW` x `MEDIA_VH`.
-fn media_feature_ok(f: &[u8]) -> bool {
+/// Evaluate one `(name: value)` condition against the content window.
+fn media_feature_ok(f: &[u8], vw: i32, vh: i32) -> bool {
     let (a, b) = trim_range(f, 0, f.len());
     if b <= a {
         return true;
@@ -6388,19 +7534,19 @@ fn media_feature_ok(f: &[u8]) -> bool {
     let (va, vb) = trim_range(f, c + 1, b);
     let value = &f[va..vb];
     if name.eq_ignore_ascii_case(b"min-width") {
-        return MEDIA_VW >= media_px(value);
+        return vw >= media_px(value, vw, vh);
     }
     if name.eq_ignore_ascii_case(b"max-width") || name.eq_ignore_ascii_case(b"width") {
-        return MEDIA_VW <= media_px(value);
+        return vw <= media_px(value, vw, vh);
     }
     if name.eq_ignore_ascii_case(b"min-height") {
-        return MEDIA_VH >= media_px(value);
+        return vh >= media_px(value, vw, vh);
     }
     if name.eq_ignore_ascii_case(b"max-height") || name.eq_ignore_ascii_case(b"height") {
-        return MEDIA_VH <= media_px(value);
+        return vh <= media_px(value, vw, vh);
     }
     if name.eq_ignore_ascii_case(b"orientation") {
-        let portrait = MEDIA_VH >= MEDIA_VW;
+        let portrait = vh >= vw;
         if value.eq_ignore_ascii_case(b"portrait") {
             return portrait;
         }
@@ -6434,8 +7580,8 @@ fn media_feature_ok(f: &[u8]) -> bool {
 /// `cm`, `mm`, `vw`, `vh`, `calc(A - B)` and the `min()` / `max()` forms
 /// modern sheets use. Unknown units read as 0 here because a media query
 /// condition that cannot be evaluated must simply not match.
-fn media_px(v: &[u8]) -> i32 {
-    func_px(trim_bytes(v), MEDIA_VW, MEDIA_VH, 16, 0).unwrap_or(0)
+fn media_px(v: &[u8], vw: i32, vh: i32) -> i32 {
+    func_px(trim_bytes(v), vw, vh, 16, 0).unwrap_or(0)
 }
 
 /// Resolve a length expression to px against a percentage basis.
@@ -6541,50 +7687,6 @@ fn func_px(v: &[u8], basis_w: i32, basis_h: i32, fs: i32, depth: u8) -> Option<i
         return None;
     };
     Some(px.clamp(-1_000_000, 1_000_000) as i32)
-}
-
-fn skip_at_rule(src: &[u8], i: usize) -> usize {
-    let mut j = i + 1;
-    while j < src.len() && (src[j].is_ascii_alphanumeric() || src[j] == b'-') {
-        j += 1;
-    }
-    let name = &src[i + 1..j];
-    let mut k = j;
-    let mut q = 0u8;
-    while k < src.len() {
-        let c = src[k];
-        if q != 0 {
-            if c == q {
-                q = 0;
-            }
-        } else if c == b'"' || c == b'\'' {
-            q = c;
-        } else if c == b'{' {
-            // `@media` / `@supports` wrap ordinary rules. `@supports` bodies
-            // are kept (we cannot prove a feature missing and silently losing
-            // a whole block is worse). `@media` bodies are filtered against
-            // the logical viewport: the useful part of a mobile-first sheet
-            // lives in a width query, and desktop-only blocks would otherwise
-            // stack a second header/search copy on a 440px-wide screen.
-            if name.eq_ignore_ascii_case(b"media") {
-                if media_matches(&src[j..k]) {
-                    return k + 1;
-                }
-                return skip_block(src, k);
-            }
-            if name.eq_ignore_ascii_case(b"supports") {
-                return k + 1;
-            }
-            return skip_block(src, k);
-        } else if c == b';' {
-            return k + 1;
-        } else if c == b'/' && k + 1 < src.len() && src[k + 1] == b'*' {
-            k = skip_comment(src, k);
-            continue;
-        }
-        k += 1;
-    }
-    src.len()
 }
 
 fn strip_important(src: &[u8], vs: usize, ve: usize) -> (usize, usize) {

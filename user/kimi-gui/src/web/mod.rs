@@ -682,6 +682,12 @@ pub enum Display {
     ListItem,
     TableRow,
     TableCell,
+    /// Grid container. The engine implements a deliberately small subset:
+    /// `grid-template-columns` with px/%/auto/fr tracks, in-order placement and
+    /// row gaps. Anything else falls back to block flow, which is what the
+    /// engine did before grid existed, so an unsupported grid degrades rather
+    /// than vanishes.
+    Grid,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -842,6 +848,20 @@ pub struct Style {
     pub bg_img: Str,
     pub mask_img: Str,
     pub mask_flags: u8,
+    /// `grid-template-columns`, kept as the raw declared value text so the
+    /// layout pass can parse tracks without another cascade slot per track.
+    /// Empty means "one column" (the grid falls back to block flow anyway).
+    pub grid_cols: Str,
+    /// `box-sizing`: 0 content-box, 1 border-box.
+    pub box_sizing: u8,
+    /// `clear`: 0 none, 1 left, 2 right, 3 both.
+    pub clear: u8,
+    /// `align-items` on a container: 0 stretch, 1 flex-start, 2 center,
+    /// 3 flex-end, 4 baseline.
+    pub align_items: u8,
+    /// `overflow-wrap`/`word-break`: 0 normal, 1 break-all,
+    /// 2 break-word/anywhere.
+    pub word_break: u8,
 }
 
 impl Style {
@@ -897,6 +917,11 @@ impl Style {
         bg_img: Str::EMPTY,
         mask_img: Str::EMPTY,
         mask_flags: 0,
+        grid_cols: Str::EMPTY,
+        box_sizing: 0,
+        clear: 0,
+        align_items: 0,
+        word_break: 0,
     };
 
     /// Line box height in CSS px.
@@ -920,19 +945,44 @@ impl Style {
     }
 }
 
+/// CSS pixel width of the engine's content viewport.
+///
+/// The framebuffer is 480x800 and the browser chrome takes the rest, so the
+/// page is laid out at 440x504 CSS px. These are the *defaults* only: the
+/// engine reports its real content box through [`Styles::window_w`] and
+/// [`Styles::window_h`] when it calls back into the cascade, and every
+/// viewport-relative unit (`vw`, `vh`, `vmin`, `vmax`) plus the `@media`
+/// width features resolve against those values.
+pub const CSS_CONTENT_WIDTH: i32 = 440;
+
+/// CSS pixel height of the engine's content viewport (see
+/// [`CSS_CONTENT_WIDTH`]).
+pub const CSS_CONTENT_HEIGHT: i32 = 504;
+
 #[derive(Clone, Copy)]
 pub struct Styles {
     pub items: [Style; MAX_NODES],
+    /// Width of the content viewport in CSS px at the time this style set was
+    /// computed. Defaults to [`CSS_CONTENT_WIDTH`]; the engine overwrites it
+    /// with its real content box so `vw`/`vh`, `vmin`/`vmax` and `@media`
+    /// width features follow the device instead of a magic number.
+    pub window_w: i32,
+    /// Height of the content viewport in CSS px (see [`Styles::window_w`]).
+    pub window_h: i32,
 }
 
 impl Styles {
     pub const EMPTY: Styles = Styles {
         items: [Style::EMPTY; MAX_NODES],
+        window_w: CSS_CONTENT_WIDTH,
+        window_h: CSS_CONTENT_HEIGHT,
     };
 
     pub fn new() -> Self {
         Styles {
             items: [Style::EMPTY; MAX_NODES],
+            window_w: CSS_CONTENT_WIDTH,
+            window_h: CSS_CONTENT_HEIGHT,
         }
     }
     pub fn get(&self, node: u16) -> Style {
@@ -1035,6 +1085,23 @@ pub enum Prop {
     BgRepeat,
     BgPos,
     BgSize,
+    /// `grid-template-columns`, kept as raw value text (index into css.rs' text
+    /// table); layout parses the tracks.
+    GridCols,
+    /// `box-sizing` keyword (0 content-box, 1 border-box).
+    BoxSizing,
+    /// `clear` keyword (0 none, 1 left, 2 right, 3 both).
+    Clear,
+    /// `align-items` keyword (0 stretch, 1 flex-start, 2 center, 3 flex-end,
+    /// 4 baseline).
+    AlignItems,
+    /// `overflow-wrap`/`word-break` keyword (0 normal, 1 break-all,
+    /// 2 break-word/anywhere).
+    WordBreak,
+    /// Accepted by the parser but not consumed by this engine yet (paint-only
+    /// or unimplemented properties); keeps them out of the "unknown" audit
+    /// bucket without inventing cascade state.
+    NoOp,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1048,6 +1115,10 @@ pub enum Val {
     /// Viewport width/height in hundredths (2500 = 25vw / 25vh).
     Vw(i16),
     Vh(i16),
+    /// `vmin` / `vmax` in hundredths of the smaller / larger content-window
+    /// side (2500 = 25vmin). Kept symbolic so a resize re-resolves them.
+    Vmin(i16),
+    Vmax(i16),
     /// Length in hundredths of the ROOT element's font size (200 = 2rem),
     /// resolved at cascade time so `html { font-size: 62.5% }` moves it.
     Rem(i16),
@@ -1061,12 +1132,16 @@ pub enum Val {
 pub struct Decl {
     pub prop: Prop,
     pub val: Val,
+    /// `!important`. The cascade must rank an important declaration above any
+    /// normal one regardless of specificity or source order.
+    pub important: bool,
 }
 
 impl Decl {
     pub const EMPTY: Decl = Decl {
         prop: Prop::Unknown,
         val: Val::None,
+        important: false,
     };
 }
 
@@ -1089,6 +1164,14 @@ pub struct Selector {
     pub anc_classes: [Str; 6],
     pub anc_nclass: u8,
     pub specificity: u16,
+    /// Index+1 into the long-selector side table in `css.rs`; 0 = none.
+    ///
+    /// The fields above can hold the subject compound plus one adjacent
+    /// compound only. Selectors with three or four compounds (common in real
+    /// sheets, e.g. `.header .button span + span`) are stored in that side
+    /// table so they can be matched exactly instead of being truncated to a
+    /// broader selector. Long chains are skipped, never shortened.
+    pub chain: u16,
 }
 
 impl Selector {
@@ -1104,6 +1187,7 @@ impl Selector {
         anc_classes: [Str::EMPTY; 6],
         anc_nclass: 0,
         specificity: 0,
+        chain: 0,
     };
 }
 
@@ -1114,6 +1198,11 @@ pub struct Rule {
     pub ndecl: u8,
     /// Source order, used to break specificity ties.
     pub order: u16,
+    /// `@media` prelude this rule is gated on, as raw text inside the sheet
+    /// text arena; empty means the rule applies unconditionally. The cascade
+    /// re-evaluates this against the real content window on every compute, so
+    /// resizing the browser can flip a rule on or off without reparsing.
+    pub media: Str,
 }
 
 impl Rule {
@@ -1122,6 +1211,7 @@ impl Rule {
         decls: [Decl::EMPTY; RULE_DECLS],
         ndecl: 0,
         order: 0,
+        media: Str::EMPTY,
     };
 }
 
