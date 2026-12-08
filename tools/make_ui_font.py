@@ -105,6 +105,11 @@ def main():
     ascent, descent = font.getmetrics()
     if not (0 < ascent < 128 and 0 <= descent < 128):
         sys.exit(f"implausible font metrics ascent={ascent} descent={descent}")
+    # PIL reports glyph boxes relative to the ascender line; the renderer
+    # (draw.rs) treats the draw y as the top of the em box, i.e. baseline-em.
+    # Move every glyph up by (ascent - em) so both conventions agree and the
+    # 24 px face keeps the same baseline as the old 11 px atlas.
+    anchor_shift = ascent - args.size
     cps = codepoints()
     if len(cps) > MAX_GLYPHS:
         sys.exit(f"too many codepoints ({len(cps)} > {MAX_GLYPHS})")
@@ -147,6 +152,8 @@ def main():
             continue
         if alpha_lut is not None:
             mask_bytes = mask_bytes.translate(alpha_lut)
+        if h:
+            y0 -= anchor_shift
         off = len(atlas)
         atlas.extend(mask_bytes)
         # 16-byte record laid out exactly like Rust's `#[repr(C)] Glyph`: the u32
@@ -157,7 +164,16 @@ def main():
     if len(atlas) > ALPHA_CAP:
         sys.exit(f"atlas {len(atlas)} bytes > {ALPHA_CAP}; reduce --size")
 
-    hdr = struct.pack("<8sHhhhHHHHII", b"KFONT003", args.size, ascent, descent, 0,
+    # Descender depth below the em-sized baseline, taken from the glyphs that
+    # were actually packed (informational; drawing uses per-glyph y0).
+    baseline_desc = 0
+    for g in glyphs:
+        gy0 = struct.unpack("<h", g[4:6])[0]
+        gh = struct.unpack("<H", g[8:10])[0]
+        baseline_desc = max(baseline_desc, gy0 + gh - args.size) if gh else baseline_desc
+
+    hdr = struct.pack("<8sHhhhHHHHII", b"KFONT003", args.size, args.size,
+                      max(0, baseline_desc), 0,
                       len(glyphs), len(cmap), 0, 0, len(atlas), 0)
     os.makedirs(os.path.dirname(args.out), exist_ok=True)
     with open(args.out, "wb") as f:
@@ -169,7 +185,7 @@ def main():
         f.write(atlas)
     total = 32 + len(glyphs) * 16 + len(cmap) * 8 + len(atlas)
     print(f"font={os.path.basename(path)} glyphs={len(glyphs)} em={args.size} "
-          f"ascent={ascent} descent={descent} atlas={len(atlas)}B "
+          f"ascent={args.size} descent={max(0, baseline_desc)} atlas={len(atlas)}B "
           f"file={total}B -> {args.out}")
 
 

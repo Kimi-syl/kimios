@@ -267,5 +267,15 @@ if [ -f "$HERE/harness_jsfetch.c" ]; then
     qemu-aarch64-static "$HOME/harness-out/jsfetch" "$HERE" "$ROOT" || fail=1
 fi
 
+# Photos: the gallery probe scans /disk/photo_probe, decodes an embedded 8x8
+# PNG and checks the thumbnail ring and the viewer counter. Needs the FS
+# bridge because the synthetic folder lives under the harness root.
+if [ -f "$HERE/harness_photos.c" ]; then
+    $CC -o "$HOME/harness-out/photos" "$HERE/harness_photos.c" "$FS" "$STUB" "$LIB" \
+        -lpthread -lm -static || { echo "LINK FAILED: photos"; fail=1; }
+    echo "--- photos"
+    qemu-aarch64-static "$HOME/harness-out/photos" "$HERE" "$ROOT" || fail=1
+fi
+
 echo "HARNESS_EXIT=$fail"
 exit $fail
