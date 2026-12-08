@@ -46,6 +46,16 @@ for name in ui_scroll; do
     qemu-aarch64-static "$HOME/harness-out/$name" || fail=1
 done
 
+# Screen gallery: the real draw path, rendered with no display. Only two
+# screens here so the suite stays fast - `render-screens.sh` renders all of
+# them for a visual review.
+if [ -f "$HERE/harness_screens.c" ]; then
+    $CC -o "$HOME/harness-out/screens" "$HERE/harness_screens.c" "$FS" "$STUB" "$LIB" \
+        -lpthread -lm -static || { echo "LINK FAILED: screens"; fail=1; }
+    echo "--- screens"
+    qemu-aarch64-static "$HOME/harness-out/screens" "$HOME/screens-root" 21 19 || fail=1
+fi
+
 # Image decoder checks (needs the generated fixtures).
 if [ -f "$HERE/harness_image.c" ]; then
     $CC -o "$HOME/harness-out/image" "$HERE/harness_image.c" "$FS" "$STUB" "$LIB" \

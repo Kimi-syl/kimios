@@ -1901,6 +1901,77 @@ pub extern "C" fn kimi_test_scroll(app: u64, events: u64, n: u64, out: u64) -> u
     apps::test_scroll(&ui.apps, kind)
 }
 
+/// Host-only test hook: render one screen to a PPM at `dst` (no display, no
+/// emulator). `app` 0..=18 is an app index, 19 home page 1, 20 home page 2,
+/// 21 the lock screen, 22 the recents switcher. Returns 0 on success, or
+/// 1 create, 2 short write, 3 bad path, 4 bad screen number.
+#[no_mangle]
+#[cfg(not(target_os = "none"))]
+pub extern "C" fn kimi_test_render(app: u64, dst: u64) -> u64 {
+    static mut GAL_FB: [u32; 1080 * 1920] = [0; 1080 * 1920];
+    let mut n = 0usize;
+    unsafe {
+        while *(dst as *const u8).add(n) != 0 {
+            n += 1;
+        }
+    }
+    let Ok(path) = (unsafe {
+        core::str::from_utf8(core::slice::from_raw_parts(dst as *const u8, n))
+    }) else {
+        return 3;
+    };
+    let screen = Screen::new(core::ptr::addr_of_mut!(GAL_FB) as u64, 1080, 1920, 1080 * 4);
+    let mut ui = Ui::new(screen.width(), screen.height());
+    match app {
+        0..=18 => {
+            let Some(kind) = AppKind::from_index(app as usize) else { return 4 };
+            ui.scene = Scene::App(kind);
+            apps::test_seed(&mut ui.apps, kind);
+        }
+        19 => {
+            ui.scene = Scene::Home;
+            ui.home_page = 0;
+        }
+        20 => {
+            ui.scene = Scene::Home;
+            ui.home_page = 1;
+        }
+        21 => ui.scene = Scene::Lock,
+        22 => ui.scene = Scene::Recents,
+        _ => return 4,
+    }
+    // A fixed date keeps the clock, calendar and weather screens stable
+    // between runs so two captures can be diffed.
+    let clock = [0, 2026, 11, 29, 21, 25, 0];
+    draw_scene(&screen, &mut ui, clock, true);
+
+    let Some(handle) = k::create(path) else { return 1 };
+    let header: &[u8] = b"P6\n1080 1920\n255\n";
+    let mut off = k::write_file(handle, 0, header);
+    if off != header.len() {
+        k::close(handle);
+        return 2;
+    }
+    let mut row = [0u8; 1080 * 3];
+    for y in 0..1920usize {
+        let base = unsafe { (core::ptr::addr_of!(GAL_FB) as *const u32).add(y * 1080) };
+        for x in 0..1080usize {
+            let p = unsafe { base.add(x).read() };
+            row[x * 3] = ((p >> 16) & 0xff) as u8;
+            row[x * 3 + 1] = ((p >> 8) & 0xff) as u8;
+            row[x * 3 + 2] = (p & 0xff) as u8;
+        }
+        let wrote = k::write_file(handle, off, &row);
+        if wrote != row.len() {
+            k::close(handle);
+            return 2;
+        }
+        off += wrote;
+    }
+    k::close(handle);
+    0
+}
+
 /// Decode one image file with the browser engine's decoders.
 /// Returns `(w << 32) | (h << 16) | decoded_pixels_nonzero`, or 0 on failure.
 #[no_mangle]
