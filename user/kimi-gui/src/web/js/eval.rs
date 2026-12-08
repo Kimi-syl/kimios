@@ -245,6 +245,14 @@ pub const N_DOC_WRITE: u8 = 28;
 pub const N_STRING_FROM_CHAR: u8 = 29;
 pub const N_NUMBER_ISNAN: u8 = 30;
 pub const N_ARRAY_ISARRAY: u8 = 31;
+// Round 2: DOM access.
+pub const N_DOC_GET_ID: u8 = 32;
+pub const N_DOC_QUERY: u8 = 33;
+pub const N_DOC_QUERY_ALL: u8 = 34;
+pub const N_DOC_CREATE_EL: u8 = 35;
+pub const N_DOC_CREATE_TEXT: u8 = 36;
+pub const N_EVENT_PREVENT: u8 = 37;
+pub const N_DOC_LISTEN: u8 = 38;
 
 fn native_value(id: u8) -> Value {
     Value::Func(NATIVE_BASE | id as u16)
@@ -361,6 +369,12 @@ impl<'a> Interp<'a> {
 
     pub fn steps(&self) -> u32 {
         self.steps
+    }
+
+    /// Call a stored user function (an `addEventListener` / `onclick`
+    /// handler) from outside a program run. Used by `js::dispatch`.
+    pub fn invoke(&mut self, f: u16, args: &[Value; 8]) -> Result<Value, JErr> {
+        self.call_value(Value::Func(f), *args)
     }
 
     // -- statements ---------------------------------------------------------
@@ -1052,10 +1066,405 @@ impl<'a> Interp<'a> {
                 if name.eq_ascii(b"write") {
                     return native_value(N_DOC_WRITE);
                 }
-                Value::Undefined
+                if name.eq_ascii(b"getElementById") {
+                    return native_value(N_DOC_GET_ID);
+                }
+                if name.eq_ascii(b"querySelector") {
+                    return native_value(N_DOC_QUERY);
+                }
+                if name.eq_ascii(b"querySelectorAll") {
+                    return native_value(N_DOC_QUERY_ALL);
+                }
+                if name.eq_ascii(b"createElement") {
+                    return native_value(N_DOC_CREATE_EL);
+                }
+                if name.eq_ascii(b"createTextNode") {
+                    return native_value(N_DOC_CREATE_TEXT);
+                }
+                if name.eq_ascii(b"addEventListener") {
+                    return native_value(N_DOC_LISTEN);
+                }
+                let dom = match self.io.dom() {
+                    Some(d) => d,
+                    None => return Value::Undefined,
+                };
+                let tag = if name.eq_ascii(b"body") {
+                    Some(crate::web::Tag::Body)
+                } else if name.eq_ascii(b"head") {
+                    Some(crate::web::Tag::Head)
+                } else if name.eq_ascii(b"documentElement") {
+                    Some(crate::web::Tag::Html)
+                } else {
+                    None
+                };
+                match tag {
+                    Some(t) => {
+                        let n = dom.find(dom.root, t);
+                        if n == crate::web::NIL {
+                            Value::Null
+                        } else {
+                            super::dom::wrap(n)
+                        }
+                    }
+                    None => Value::Undefined,
+                }
+            }
+            value::OBJ_ELEMENT | value::OBJ_STYLE | value::OBJ_CLASSLIST => {
+                self.dom_member(o, name)
             }
             _ => value::prop_get(o, name),
         }
+    }
+
+    /// Member read on a DOM wrapper object.
+    fn dom_member(&mut self, o: u16, name: JStr) -> Value {
+        let kind = value::obj_kind(o);
+        let node = value::obj_aux(o);
+        let dom = match self.io.dom() {
+            Some(d) => d,
+            None => return Value::Undefined,
+        };
+        if node == crate::web::NIL || (node as usize) >= dom.count {
+            return Value::Null;
+        }
+        if kind == value::OBJ_STYLE {
+            return super::dom::style_get(dom, node, name.bytes());
+        }
+        if kind == value::OBJ_CLASSLIST {
+            if name.eq_ascii(b"length") {
+                return Value::Num(super::dom::child_count(dom, node) as f64);
+            }
+            return Value::Undefined;
+        }
+        // Element wrapper.
+        let nb = name.bytes();
+        if let Some(idx) = parse_index(nb) {
+            return super::dom::child_at(dom, node, idx);
+        }
+        let nd = dom.node(node);
+        if name.eq_ascii(b"textContent") {
+            return super::dom::text_value(dom, node);
+        }
+        if name.eq_ascii(b"innerHTML") {
+            return super::dom::inner_html_value(dom, node);
+        }
+        if name.eq_ascii(b"id") {
+            return Value::Str(value::arena_alloc(dom.bytes(nd.id)));
+        }
+        if name.eq_ascii(b"className") {
+            return Value::Str(value::arena_alloc(dom.bytes(nd.class)));
+        }
+        if name.eq_ascii(b"style") {
+            return super::dom::wrap_style(node);
+        }
+        if name.eq_ascii(b"classList") {
+            return super::dom::wrap_class_list(node);
+        }
+        if name.eq_ascii(b"children") || name.eq_ascii(b"childNodes") {
+            return super::dom::children_array(dom, node);
+        }
+        if name.eq_ascii(b"parentNode") {
+            return super::dom::parent_of(dom, node);
+        }
+        if name.eq_ascii(b"value") {
+            return Value::Str(value::arena_alloc(dom.bytes(nd.value)));
+        }
+        if name.eq_ascii(b"href") {
+            return Value::Str(value::arena_alloc(dom.bytes(nd.href)));
+        }
+        if name.eq_ascii(b"src") {
+            return Value::Str(value::arena_alloc(dom.bytes(nd.src)));
+        }
+        if name.eq_ascii(b"checked") {
+            return Value::Bool(nd.checked);
+        }
+        if name.eq_ascii(b"tagName") || name.eq_ascii(b"nodeName") {
+            return match nd.tag.name() {
+                Some(n) => Value::Str(value::arena_alloc(n.as_bytes())),
+                None => Value::Str(JStr::EMPTY),
+            };
+        }
+        if name.eq_ascii(b"nodeType") {
+            return Value::Num(1.0);
+        }
+        if name.eq_ascii(b"length") {
+            return Value::Num(super::dom::child_count(dom, node) as f64);
+        }
+        value::prop_get(o, name)
+    }
+
+    /// Member write on a DOM wrapper object.
+    fn dom_set(&mut self, o: u16, name: JStr, v: Value) {
+        let kind = value::obj_kind(o);
+        let node = value::obj_aux(o);
+        let nb = name.bytes();
+        if kind == value::OBJ_STYLE {
+            let s = self.to_str(v);
+            let val = s.bytes();
+            if let Some(dom) = self.io.dom() {
+                if node != crate::web::NIL && (node as usize) < dom.count {
+                    super::dom::style_set(dom, node, nb, val);
+                }
+            }
+            return;
+        }
+        if kind == value::OBJ_CLASSLIST {
+            return;
+        }
+        if nb.eq_ignore_ascii_case(b"onclick") {
+            if let Value::Func(f) = v {
+                super::dom::add_listener(node, super::dom::KIND_CLICK, f);
+            }
+            return;
+        }
+        if nb.eq_ignore_ascii_case(b"textContent") {
+            let s = self.to_str(v);
+            let val = s.bytes();
+            if let Some(dom) = self.io.dom() {
+                super::dom::set_text(dom, node, val);
+            }
+            return;
+        }
+        if nb.eq_ignore_ascii_case(b"innerHTML") {
+            let s = self.to_str(v);
+            let val = s.bytes();
+            if let Some(dom) = self.io.dom() {
+                super::dom::set_inner_html(dom, node, val);
+            }
+            return;
+        }
+        if nb.eq_ignore_ascii_case(b"checked") {
+            if let Some(dom) = self.io.dom() {
+                if node != crate::web::NIL && (node as usize) < dom.count {
+                    dom.node_mut(node).checked = v.truthy();
+                }
+            }
+            return;
+        }
+        if nb.eq_ignore_ascii_case(b"id")
+            || nb.eq_ignore_ascii_case(b"className")
+            || nb.eq_ignore_ascii_case(b"style")
+            || nb.eq_ignore_ascii_case(b"href")
+            || nb.eq_ignore_ascii_case(b"src")
+            || nb.eq_ignore_ascii_case(b"value")
+            || nb.eq_ignore_ascii_case(b"type")
+        {
+            let s = self.to_str(v);
+            let val = s.bytes();
+            let attr: &[u8] = if nb.eq_ignore_ascii_case(b"className") {
+                b"class"
+            } else {
+                nb
+            };
+            if let Some(dom) = self.io.dom() {
+                if node != crate::web::NIL && (node as usize) < dom.count {
+                    super::dom::attr_set(dom, node, attr, val);
+                }
+            }
+            return;
+        }
+        if nb.eq_ignore_ascii_case(b"width") || nb.eq_ignore_ascii_case(b"height") {
+            let n = v.to_num();
+            let px = if n.is_finite() { n as i16 } else { 0 };
+            if let Some(dom) = self.io.dom() {
+                if node != crate::web::NIL && (node as usize) < dom.count {
+                    if nb.eq_ignore_ascii_case(b"width") {
+                        dom.node_mut(node).width = px;
+                    } else {
+                        dom.node_mut(node).height = px;
+                    }
+                }
+            }
+            return;
+        }
+        value::prop_set(o, name, v);
+    }
+
+    /// Method call on a DOM wrapper (`element.*`, `element.style.*`,
+    /// `element.classList.*`).
+    fn dom_method(
+        &mut self,
+        o: u16,
+        name: JStr,
+        args: &[Value; 8],
+    ) -> Option<Result<Value, JErr>> {
+        let kind = value::obj_kind(o);
+        let node = value::obj_aux(o);
+        let nb = name.bytes();
+        let a0 = Self::arg(args, 0);
+        let a1 = Self::arg(args, 1);
+        if kind == value::OBJ_CLASSLIST {
+            if nb.eq_ignore_ascii_case(b"contains") {
+                let t = self.to_str(a0);
+                let tok = t.bytes();
+                let r = match self.io.dom() {
+                    Some(dom) => super::dom::class_contains(dom, node, tok),
+                    None => false,
+                };
+                return Some(Ok(Value::Bool(r)));
+            }
+            if nb.eq_ignore_ascii_case(b"add") {
+                let t = self.to_str(a0);
+                let tok = t.bytes();
+                if let Some(dom) = self.io.dom() {
+                    super::dom::class_add(dom, node, tok);
+                }
+                return Some(Ok(Value::Undefined));
+            }
+            if nb.eq_ignore_ascii_case(b"remove") {
+                let t = self.to_str(a0);
+                let tok = t.bytes();
+                if let Some(dom) = self.io.dom() {
+                    super::dom::class_remove(dom, node, tok);
+                }
+                return Some(Ok(Value::Undefined));
+            }
+            if nb.eq_ignore_ascii_case(b"toggle") {
+                let t = self.to_str(a0);
+                let tok = t.bytes();
+                let now = match self.io.dom() {
+                    Some(dom) => super::dom::class_toggle(dom, node, tok),
+                    None => false,
+                };
+                return Some(Ok(Value::Bool(now)));
+            }
+            return Some(Err(JErr::new(ERR_TYPE)));
+        }
+        if kind == value::OBJ_STYLE {
+            if nb.eq_ignore_ascii_case(b"setProperty") {
+                let p = self.to_str(a0);
+                let pn = p.bytes();
+                let v = self.to_str(a1);
+                let val = v.bytes();
+                if let Some(dom) = self.io.dom() {
+                    super::dom::style_set(dom, node, pn, val);
+                }
+                return Some(Ok(Value::Undefined));
+            }
+            if nb.eq_ignore_ascii_case(b"getPropertyValue") {
+                let p = self.to_str(a0);
+                let pn = p.bytes();
+                let v = match self.io.dom() {
+                    Some(dom) => super::dom::style_get(dom, node, pn),
+                    None => Value::Str(JStr::EMPTY),
+                };
+                return Some(Ok(v));
+            }
+            if nb.eq_ignore_ascii_case(b"removeProperty") {
+                let p = self.to_str(a0);
+                let pn = p.bytes();
+                if let Some(dom) = self.io.dom() {
+                    super::dom::style_set(dom, node, pn, JStr::EMPTY.bytes());
+                }
+                return Some(Ok(Value::Undefined));
+            }
+            return Some(Err(JErr::new(ERR_TYPE)));
+        }
+        // Element methods.
+        if nb.eq_ignore_ascii_case(b"appendChild")
+            || nb.eq_ignore_ascii_case(b"append")
+            || nb.eq_ignore_ascii_case(b"insertBefore")
+        {
+            let child = match super::dom::node_of(a0) {
+                Some(c) => c,
+                None => return Some(Ok(Value::Null)),
+            };
+            let ok = match self.io.dom() {
+                Some(dom) => super::dom::append_child(dom, node, child),
+                None => false,
+            };
+            return Some(Ok(if ok { super::dom::wrap(child) } else { Value::Null }));
+        }
+        if nb.eq_ignore_ascii_case(b"removeChild") {
+            let child = match super::dom::node_of(a0) {
+                Some(c) => c,
+                None => return Some(Ok(Value::Null)),
+            };
+            let ok = match self.io.dom() {
+                Some(dom) => super::dom::remove_child(dom, node, child),
+                None => false,
+            };
+            return Some(Ok(if ok { super::dom::wrap(child) } else { Value::Null }));
+        }
+        if nb.eq_ignore_ascii_case(b"getAttribute") {
+            let t = self.to_str(a0);
+            let an = t.bytes();
+            let v = match self.io.dom() {
+                Some(dom) => super::dom::attr_get(dom, node, an),
+                None => Value::Null,
+            };
+            return Some(Ok(v));
+        }
+        if nb.eq_ignore_ascii_case(b"setAttribute") {
+            let t = self.to_str(a0);
+            let an = t.bytes();
+            let v = self.to_str(a1);
+            let av = v.bytes();
+            if let Some(dom) = self.io.dom() {
+                super::dom::attr_set(dom, node, an, av);
+            }
+            return Some(Ok(Value::Undefined));
+        }
+        if nb.eq_ignore_ascii_case(b"removeAttribute") {
+            let t = self.to_str(a0);
+            let an = t.bytes();
+            if let Some(dom) = self.io.dom() {
+                super::dom::attr_remove(dom, node, an);
+            }
+            return Some(Ok(Value::Undefined));
+        }
+        if nb.eq_ignore_ascii_case(b"querySelector")
+            || nb.eq_ignore_ascii_case(b"querySelectorAll")
+        {
+            let t = self.to_str(a0);
+            let sel = t.bytes();
+            let mut hits = [crate::web::NIL; 64];
+            let n = match self.io.dom() {
+                Some(dom) => super::dom::query(
+                    dom,
+                    node,
+                    sel,
+                    &mut hits,
+                    nb.eq_ignore_ascii_case(b"querySelector"),
+                ),
+                None => 0,
+            };
+            if nb.eq_ignore_ascii_case(b"querySelector") {
+                return Some(Ok(if n > 0 { super::dom::wrap(hits[0]) } else { Value::Null }));
+            }
+            let a = value::arr_new();
+            let mut i = 0usize;
+            while i < n {
+                value::arr_push(a, super::dom::wrap(hits[i]));
+                i += 1;
+            }
+            return Some(Ok(Value::Obj(a)));
+        }
+        if nb.eq_ignore_ascii_case(b"addEventListener") {
+            let t = self.to_str(a0);
+            let kind = match super::dom::kind_from_name(t.bytes()) {
+                Some(k) => k,
+                None => return Some(Ok(Value::Undefined)),
+            };
+            if let Value::Func(f) = a1 {
+                super::dom::add_listener(node, kind, f);
+            }
+            return Some(Ok(Value::Undefined));
+        }
+        if nb.eq_ignore_ascii_case(b"removeEventListener") {
+            return Some(Ok(Value::Undefined));
+        }
+        if nb.eq_ignore_ascii_case(b"getBoundingClientRect") {
+            let obj = value::obj_new(value::OBJ_PLAIN);
+            if obj != u16::MAX {
+                value::prop_set(obj, value::arena_alloc(b"left"), Value::Num(0.0));
+                value::prop_set(obj, value::arena_alloc(b"top"), Value::Num(0.0));
+                value::prop_set(obj, value::arena_alloc(b"width"), Value::Num(0.0));
+                value::prop_set(obj, value::arena_alloc(b"height"), Value::Num(0.0));
+                return Some(Ok(Value::Obj(obj)));
+            }
+        }
+        Some(Err(JErr::new(ERR_TYPE)))
     }
 
     fn get_index(&mut self, obj: Value, key: Value) -> Value {
@@ -1089,6 +1498,13 @@ impl<'a> Interp<'a> {
 
     fn set_member(&mut self, obj: Value, name: JStr, v: Value) {
         if let Value::Obj(o) = obj {
+            match value::obj_kind(o) {
+                value::OBJ_ELEMENT | value::OBJ_STYLE | value::OBJ_CLASSLIST => {
+                    self.dom_set(o, name, v);
+                    return;
+                }
+                _ => {}
+            }
             if value::obj_kind(o) == value::OBJ_ARRAY && name.eq_ascii(b"length") {
                 let n = v.to_num();
                 if n >= 0.0 {
@@ -1275,6 +1691,76 @@ impl<'a> Interp<'a> {
                 self.io.write(s.bytes());
                 Ok(Value::Undefined)
             }
+            N_DOC_GET_ID => {
+                let s = self.to_str(a0);
+                let idb = s.bytes();
+                let mut hits = [crate::web::NIL; 4];
+                let n = match self.io.dom() {
+                    Some(dom) => super::dom::by_id(dom, idb, &mut hits),
+                    None => 0,
+                };
+                Ok(if n > 0 { super::dom::wrap(hits[0]) } else { Value::Null })
+            }
+            N_DOC_QUERY | N_DOC_QUERY_ALL => {
+                let s = self.to_str(a0);
+                let sel = s.bytes();
+                let mut hits = [crate::web::NIL; 64];
+                let n = match self.io.dom() {
+                    Some(dom) => {
+                        let body = dom.find(dom.root, crate::web::Tag::Body);
+                        let root = if body == crate::web::NIL { dom.root } else { body };
+                        super::dom::query(dom, root, sel, &mut hits, id == N_DOC_QUERY)
+                    }
+                    None => 0,
+                };
+                if id == N_DOC_QUERY {
+                    Ok(if n > 0 { super::dom::wrap(hits[0]) } else { Value::Null })
+                } else {
+                    let a = value::arr_new();
+                    let mut i = 0usize;
+                    while i < n {
+                        value::arr_push(a, super::dom::wrap(hits[i]));
+                        i += 1;
+                    }
+                    Ok(Value::Obj(a))
+                }
+            }
+            N_DOC_CREATE_EL => {
+                let s = self.to_str(a0);
+                let name = s.bytes();
+                let made = match self.io.dom() {
+                    Some(dom) => super::dom::create_element(dom, name),
+                    None => None,
+                };
+                Ok(match made {
+                    Some(n) => super::dom::wrap(n),
+                    None => Value::Null,
+                })
+            }
+            N_DOC_CREATE_TEXT => {
+                let s = self.to_str(a0);
+                let txt = s.bytes();
+                let made = match self.io.dom() {
+                    Some(dom) => super::dom::create_text(dom, txt),
+                    None => None,
+                };
+                Ok(match made {
+                    Some(n) => super::dom::wrap(n),
+                    None => Value::Null,
+                })
+            }
+            N_DOC_LISTEN => {
+                let t = self.to_str(a0);
+                let kind = match super::dom::kind_from_name(t.bytes()) {
+                    Some(k) => k,
+                    None => return Ok(Value::Undefined),
+                };
+                if let Value::Func(f) = a1 {
+                    super::dom::add_listener(crate::web::NIL, kind, f);
+                }
+                Ok(Value::Undefined)
+            }
+            N_EVENT_PREVENT => Ok(Value::Undefined),
             N_ARRAY_ISARRAY => Ok(Value::Bool(matches!(a0, Value::Obj(o) if value::obj_kind(o) == value::OBJ_ARRAY))),
             _ => Err(JErr::new(ERR_UNSUPPORTED)),
         }
@@ -1359,6 +1845,15 @@ impl<'a> Interp<'a> {
                 }
             }
             Value::Obj(o) => {
+                // DOM wrappers route every call through `dom_method`.
+                if matches!(
+                    value::obj_kind(o),
+                    value::OBJ_ELEMENT | value::OBJ_STYLE | value::OBJ_CLASSLIST
+                ) {
+                    if let Some(r) = self.dom_method(o, name, args) {
+                        return r;
+                    }
+                }
                 // Builtin namespaces (Math/console/JSON/document) resolve their
                 // members through `obj_member`, which yields a native function.
                 if value::obj_kind(o) != value::OBJ_PLAIN {

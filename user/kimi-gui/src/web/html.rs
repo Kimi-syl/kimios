@@ -684,8 +684,13 @@ impl<'a> Parser<'a> {
                 if !content.is_empty() {
                     self.insert_text(id, content, false, false);
                 }
-                let k = self.dom.intern(b"js");
-                self.dom.nodes[id as usize].kind = k;
+                // Only an untyped script defaults to JavaScript. An explicit
+                // `type` (JSON, templates, importmap) must keep its label so
+                // the engine can tell code blocks from data blocks.
+                if self.dom.nodes[id as usize].kind.is_empty() {
+                    let k = self.dom.intern(b"js");
+                    self.dom.nodes[id as usize].kind = k;
+                }
             }
             RawKind::Style => {
                 if !content.is_empty() {

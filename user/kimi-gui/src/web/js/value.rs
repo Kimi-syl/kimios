@@ -537,16 +537,26 @@ pub const OBJ_MATH: u8 = 2;
 pub const OBJ_CONSOLE: u8 = 3;
 pub const OBJ_JSON: u8 = 4;
 pub const OBJ_DOCUMENT: u8 = 5;
+/// A DOM element wrapper: `aux` holds the node id.
+pub const OBJ_ELEMENT: u8 = 6;
+/// An `element.style` wrapper: `aux` holds the node id.
+pub const OBJ_STYLE: u8 = 7;
+/// An `element.classList` wrapper: `aux` holds the node id.
+pub const OBJ_CLASSLIST: u8 = 8;
 
 #[derive(Clone, Copy)]
 pub struct Obj {
     pub kind: u8,
+    /// Wrapper payload: the DOM node id for the element / style / classList
+    /// object kinds, 0 for everything else.
+    pub aux: u16,
     pub head: u16,
     pub tail: u16,
 }
 
 const OBJ_EMPTY: Obj = Obj {
     kind: OBJ_PLAIN,
+    aux: 0,
     head: NIL,
     tail: NIL,
 };
@@ -614,6 +624,12 @@ pub fn heap_reset() {
 }
 
 pub fn obj_new(kind: u8) -> u16 {
+    obj_new_aux(kind, 0)
+}
+
+/// Allocate an object carrying a wrapper payload (`aux`). Used by the DOM
+/// layer to bind a JavaScript object to a document node id.
+pub fn obj_new_aux(kind: u8, aux: u16) -> u16 {
     let n = unsafe { OBJ_N };
     if n >= MAX_OBJS {
         unsafe {
@@ -624,12 +640,21 @@ pub fn obj_new(kind: u8) -> u16 {
     unsafe {
         OBJS[n] = Obj {
             kind,
+            aux,
             head: NIL,
             tail: NIL,
         };
         OBJ_N = n + 1;
     }
     n as u16
+}
+
+/// Wrapper payload of an object (node id for element/style/classList kinds).
+pub fn obj_aux(o: u16) -> u16 {
+    match obj_get_opt(o) {
+        Some(ob) => ob.aux,
+        None => 0,
+    }
 }
 
 pub fn obj_get_opt(o: u16) -> Option<&'static mut Obj> {

@@ -116,6 +116,55 @@ fn js_log_error(code: u8) {
     js_print(b"js: error ", name.as_bytes());
 }
 
+/// Trim ASCII whitespace from both ends of a MIME-type slice.
+fn trim_type(mut t: &[u8]) -> &[u8] {
+    while let Some((&b, rest)) = t.split_first() {
+        if b.is_ascii_whitespace() {
+            t = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&b, rest)) = t.split_last() {
+        if b.is_ascii_whitespace() {
+            t = rest;
+        } else {
+            break;
+        }
+    }
+    t
+}
+
+/// True when a `<script>` element carries JavaScript. JSON payloads,
+/// `text/template`, `text/handlebars` and `importmap` blocks are data, not
+/// code: running them would only produce a syntax error in the log.
+fn script_is_js(dom: &Dom, node: u16) -> bool {
+    let n = dom.node(node);
+    if n.kind.is_empty() {
+        return true;
+    }
+    let raw = dom.bytes(n.kind);
+    // Drop MIME parameters such as "; charset=utf-8".
+    let t = match raw.iter().position(|&b| b == b';') {
+        Some(p) => &raw[..p],
+        None => raw,
+    };
+    let t = trim_type(t);
+    if t.is_empty()
+        || t.eq_ignore_ascii_case(b"js")
+        || t.eq_ignore_ascii_case(b"module")
+        || t.eq_ignore_ascii_case(b"text/javascript")
+        || t.eq_ignore_ascii_case(b"application/javascript")
+        || t.eq_ignore_ascii_case(b"application/x-javascript")
+        || t.eq_ignore_ascii_case(b"text/ecmascript")
+        || t.eq_ignore_ascii_case(b"application/ecmascript")
+        || t.eq_ignore_ascii_case(b"text/jscript")
+    {
+        return true;
+    }
+    false
+}
+
 /// `document.write` sink: fragments parsed by the HTML parser are appended to
 /// the body, so a page that builds its content in JS renders normally.
 struct JsIo<'a> {
@@ -135,6 +184,12 @@ impl<'a> js::Io for JsIo<'a> {
             _ => b"js: ",
         };
         js_print(prefix, msg);
+    }
+
+    /// The live document, so `document.getElementById` and friends can read
+    /// and mutate the tree the painter will lay out.
+    fn dom(&mut self) -> Option<&mut Dom> {
+        Some(self.dom)
     }
 }
 
@@ -260,9 +315,18 @@ impl Engine {
             i += 1;
         }
         let mut s = 0usize;
+        let mut fresh = true;
         while s < n {
             let id = ids[s];
             s += 1;
+            // A script with `src` would need the network; skip it and keep
+            // rendering. Data blocks (JSON, templates, importmap) are not code.
+            if !self.dom.nodes[id as usize].src.is_empty() {
+                continue;
+            }
+            if !script_is_js(&self.dom, id) {
+                continue;
+            }
             let child = self.dom.nodes[id as usize].first;
             if child == NIL || (child as usize) >= self.dom.count {
                 continue;
@@ -279,13 +343,50 @@ impl Engine {
                 dom: &mut self.dom,
                 parent: body,
             };
-            let r = js::run(&mut io);
+            // `run_keep` keeps the JS arenas alive across scripts so handlers
+            // registered by an earlier script still resolve their closures.
+            // The first script of a page, however, starts from cleared arenas:
+            // wrappers and heap objects from the previous page must not leak
+            // into the new document.
+            let r = if fresh {
+                fresh = false;
+                js::run(&mut io)
+            } else {
+                js::run_keep(&mut io)
+            };
             if r.budget {
                 k::print("js: budget exceeded");
             } else if !r.ok {
                 js_log_error(r.err);
             }
         }
+        let mut io = JsIo {
+            dom: &mut self.dom,
+            parent: body,
+        };
+        js::fire_dom_content_loaded(&mut io);
+    }
+
+    /// Run the `click` listeners registered on `node` (bubbling through its
+    /// ancestors), then refresh the layout so DOM edits become visible.
+    /// Returns true when at least one listener ran.
+    pub fn dispatch_click(&mut self, node: u16) -> bool {
+        if node == NIL || (node as usize) >= self.dom.count {
+            return false;
+        }
+        let body = self.dom.find(self.dom.root, Tag::Body);
+        let parent = if body == NIL { self.dom.root } else { body };
+        let fired = {
+            let mut io = JsIo {
+                dom: &mut self.dom,
+                parent,
+            };
+            js::dispatch(&mut io, node, js::dom::KIND_CLICK)
+        };
+        if fired {
+            self.relayout(self.vp.width, self.vp.height);
+        }
+        fired
     }
 
     /// CSS width the document is laid out at (may be wider than the window when
@@ -600,6 +701,7 @@ impl Engine {
 
     /// Intern `got` bytes of CSS out of `css_buf()` and add the rules.
     fn absorb_bytes(&mut self, got: usize, base: &[u8]) {
+        let mut rules = 0usize;
         let buf = css_buf();
         if !has_at_import(&buf[..got]) {
             // Same reasoning as the `<style>` path: no `@import`, so the sheet
@@ -607,28 +709,70 @@ impl Engine {
             // expansion buffer.
             let text = self.dom.text.intern(&buf[..got]);
             if !text.is_empty() {
-                css::add_external(&mut self.sheet, &buf[..got], text.off);
+                rules = css::add_external(&mut self.sheet, &buf[..got], text.off) as usize;
             }
-            return;
+        } else {
+            let out_len = {
+                let buf = css_buf();
+                let out = css_expand_buf();
+                let mut seen = [0u32; 8];
+                expand_css_imports(&mut self.dom, &buf[..got], base, out, 0, &mut seen)
+            };
+            if out_len > 0 {
+                let text = {
+                    let out = unsafe { &*core::ptr::addr_of!(CSS_EXPAND) };
+                    self.dom.text.intern(&out[..out_len])
+                };
+                if !text.is_empty() {
+                    let out = unsafe { &*core::ptr::addr_of!(CSS_EXPAND) };
+                    rules = css::add_external(&mut self.sheet, &out[..out_len], text.off) as usize;
+                }
+            }
         }
-        let out_len = {
-            let buf = css_buf();
-            let out = css_expand_buf();
-            let mut seen = [0u32; 8];
-            expand_css_imports(&mut self.dom, &buf[..got], base, out, 0, &mut seen)
-        };
-        if out_len == 0 {
-            return;
-        }
-        let text = {
-            let out = unsafe { &*core::ptr::addr_of!(CSS_EXPAND) };
-            self.dom.text.intern(&out[..out_len])
-        };
-        if !text.is_empty() {
-            let out = unsafe { &*core::ptr::addr_of!(CSS_EXPAND) };
-            css::add_external(&mut self.sheet, &out[..out_len], text.off);
+        // A sheet that downloads but yields no rules is the difference between
+        // "the site has no styles" and "we could not read them", and the answer
+        // is invisible on the screen: log it. One `print` with one buffer,
+        // because separate calls arrive as separate logcat lines.
+        let mut line = [0u8; 64];
+        let mut at = 0usize;
+        Self::sheet_log_put(&mut line, &mut at, b"web css ");
+        Self::sheet_log_num(&mut line, &mut at, got as u64);
+        Self::sheet_log_put(&mut line, &mut at, b" bytes, rules=");
+        Self::sheet_log_num(&mut line, &mut at, rules as u64);
+        Self::sheet_log_put(&mut line, &mut at, b"\n");
+        k::print(core::str::from_utf8(&line[..at]).unwrap_or(""));
+    }
+
+/// Append `src` to a log line, ignoring anything past the buffer.
+fn sheet_log_put(line: &mut [u8; 64], at: &mut usize, src: &[u8]) {
+    for &b in src {
+        if *at < line.len() {
+            line[*at] = b;
+            *at += 1;
         }
     }
+}
+
+/// Append a decimal number to a log line.
+fn sheet_log_num(line: &mut [u8; 64], at: &mut usize, mut v: u64) {
+    let mut digits = [0u8; 20];
+    let mut n = 0;
+    loop {
+        digits[n] = b'0' + (v % 10) as u8;
+        v /= 10;
+        n += 1;
+        if v == 0 || n == digits.len() {
+            break;
+        }
+    }
+    while n > 0 {
+        n -= 1;
+        if *at < line.len() {
+            line[*at] = digits[n];
+            *at += 1;
+        }
+    }
+}
 
     /// Re-run the cascade and layout after new rules arrived.
     fn recompute(&mut self) {
@@ -2223,7 +2367,9 @@ impl Engine {
 // layout, which is what makes a site's real look appear a moment after the
 // text.
 
-const SHEET_Q_MAX: usize = 6;
+// Keep in step with `MAX_SHEETS`: the queue is filled from that many `<link>`
+// nodes, so a smaller queue would drop what the collection step accepted.
+const SHEET_Q_MAX: usize = 12;
 static mut SHEET_Q: [(u16, crate::web::Str); SHEET_Q_MAX] =
     [(NIL, crate::web::Str::EMPTY); SHEET_Q_MAX];
 static mut SHEET_QN: u8 = 0;
@@ -2849,6 +2995,553 @@ pub extern "C" fn kimi_test_css_audit(
     w as u64
 }
 
+/// TEMP probe: bisect the render path stage by stage.
+///
+/// Loads `html` like `render_document` does, then reports the fragment count
+/// after each stage (`load_html`, `load_images`, each `step_styles` pump) so a
+/// stage that re-lays the page out is visible. The remaining words are the
+/// text fragments of the article area (`node >= 190`, up to 60).
+///
+/// Words: `[0]` frags after load, `[1]` after images, `[2]` after pumps,
+/// `[3]` pumps done, `[4]` vp.w, `[5]` vp.h, `[6]` layout_w, `[7]` zoom,
+/// `[8]` frags.height, then per text fragment: node, x, y, w, h.
+#[no_mangle]
+pub extern "C" fn kimi_test_stage_audit(
+    html: *const u8,
+    len: usize,
+    width: i32,
+    height: i32,
+    out: *mut u64,
+    cap: usize,
+) -> u64 {
+    if out.is_null() || cap < 9 {
+        return 0;
+    }
+    let src: &[u8] = if html.is_null() || len == 0 {
+        b""
+    } else {
+        // SAFETY: the host harness passes a readable buffer of `len` bytes.
+        unsafe { core::slice::from_raw_parts(html, len) }
+    };
+    let e = engine();
+    e.load_html(src, "file:///disk/audit.html", width, height);
+    let after_load = e.frags.count as u64;
+    e.load_images();
+    let after_images = e.frags.count as u64;
+    let mut pumps = 0u64;
+    while pumps < 8 {
+        if e.step_styles() != Some(true) {
+            break;
+        }
+        pumps += 1;
+    }
+    let after_pumps = e.frags.count as u64;
+    let mut w = 0usize;
+    audit_push(out, cap, &mut w, after_load);
+    audit_push(out, cap, &mut w, after_images);
+    audit_push(out, cap, &mut w, after_pumps);
+    audit_push(out, cap, &mut w, pumps);
+    audit_push(out, cap, &mut w, e.vp.width as u64);
+    audit_push(out, cap, &mut w, e.vp.height as u64);
+    audit_push(out, cap, &mut w, e.layout_w as u64);
+    audit_push(out, cap, &mut w, e.zoom as u64);
+    audit_push(out, cap, &mut w, e.frags.height as u64);
+    let mut i = 0usize;
+    let mut shown = 0usize;
+    let count = e.frags.count;
+    while i < count && shown < 60 {
+        let frag = e.frags.items[i];
+        let want = frag.kind == crate::web::FragKind::Text && frag.node >= 190;
+        let probe = frag.node == 3
+            || frag.node == 34
+            || frag.node == 150
+            || frag.node == 196
+            || frag.node == 198
+            || frag.node == 206;
+        if want || probe {
+            audit_push(out, cap, &mut w, frag.node as u64);
+            audit_push(out, cap, &mut w, frag.rect.x as u32 as u64);
+            audit_push(out, cap, &mut w, frag.rect.y as u32 as u64);
+            audit_push(out, cap, &mut w, frag.rect.w as u32 as u64);
+            audit_push(out, cap, &mut w, frag.rect.h as u32 as u64);
+            shown += 1;
+        }
+        i += 1;
+    }
+    w as u64
+}
+
+/// TEMP probe: boxes whose height explodes on the image pass. Loads the page
+/// twice (once without images, once with) and reports every node whose
+/// background fragment grew more than four times, largest growth first, as
+/// (node, height before, height after) triples.
+static mut HEIGHT_BEFORE: [i32; 4096] = [0; 4096];
+static mut HEIGHT_AFTER: [i32; 4096] = [0; 4096];
+
+fn snapshot_bg_heights(into: &mut [i32; 4096]) {
+    let e = engine();
+    let mut i = 0usize;
+    while i < e.frags.count {
+        let f = &e.frags.items[i];
+        if f.kind == crate::web::FragKind::Bg {
+            let n = f.node as usize;
+            if n < into.len() && f.rect.h > into[n] {
+                into[n] = f.rect.h;
+            }
+        }
+        i += 1;
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn kimi_test_height_delta(
+    html: *const u8,
+    len: usize,
+    width: i32,
+    height: i32,
+    out: *mut u64,
+    cap: usize,
+) -> u64 {
+    if out.is_null() || cap < 3 {
+        return 0;
+    }
+    let src: &[u8] = if html.is_null() || len == 0 {
+        b""
+    } else {
+        // SAFETY: the host harness passes a readable buffer of `len` bytes.
+        unsafe { core::slice::from_raw_parts(html, len) }
+    };
+    let e = engine();
+    e.load_html(src, "file:///disk/delta.html", width, height);
+    // SAFETY: the probe owns both snapshots.
+    let before = unsafe { &mut *core::ptr::addr_of_mut!(HEIGHT_BEFORE) };
+    let after = unsafe { &mut *core::ptr::addr_of_mut!(HEIGHT_AFTER) };
+    let mut k = 0usize;
+    while k < before.len() {
+        before[k] = 0;
+        after[k] = 0;
+        k += 1;
+    }
+    snapshot_bg_heights(before);
+    e.load_html(src, "file:///disk/delta.html", width, height);
+    e.load_images();
+    snapshot_bg_heights(after);
+    const MAX: usize = 16;
+    let mut pick: [(i32, u16); MAX] = [(0, 0); MAX];
+    let mut n = 0usize;
+    k = 1;
+    while k < before.len() {
+        let b = before[k];
+        let a = after[k];
+        if b > 0 && a > b.saturating_add(1000) {
+            let delta = a - b;
+            let mut at = n;
+            while at > 0 && pick[at - 1].0 < delta {
+                if at < MAX {
+                    pick[at] = pick[at - 1];
+                }
+                at -= 1;
+            }
+            if at < MAX {
+                pick[at] = (delta, k as u16);
+            }
+            if n < MAX {
+                n += 1;
+            }
+        }
+        k += 1;
+    }
+    let mut j = 0usize;
+    while j < n && j * 3 + 3 <= cap {
+        let node = pick[j].1 as usize;
+        // SAFETY: the host harness passes `cap` writable words.
+        unsafe {
+            *out.add(j * 3) = node as u64;
+            *out.add(j * 3 + 1) = before[node].max(0) as u64;
+            *out.add(j * 3 + 2) = after[node].max(0) as u64;
+        }
+        j += 1;
+    }
+    n as u64
+}
+
+/// TEMP probe: copy the `class` attribute bytes of node `idx` into `out`.
+#[no_mangle]
+pub extern "C" fn kimi_test_node_class(idx: u32, out: *mut u8, cap: usize) -> u32 {
+    if out.is_null() {
+        return 0;
+    }
+    let e = engine();
+    if (idx as usize) >= e.dom.count {
+        return 0;
+    }
+    let b = e.dom.bytes(e.dom.node(idx as u16).class);
+    let n = b.len().min(cap);
+    let mut k = 0usize;
+    while k < n {
+        // SAFETY: the host harness passes `cap` writable bytes.
+        unsafe {
+            *out.add(k) = b[k];
+        }
+        k += 1;
+    }
+    n as u32
+}
+
+/// TEMP probe: name the owning box of a runaway document height. Loads the page
+/// through the engine path (HTML pass, then the image pass), picks the tallest
+/// background fragments and walks their parent chains. Writes 12 words per
+/// level: node, display, height, height_pct, max_height, max_height_pct,
+/// margin top, margin bottom, padding top, padding bottom, and the node's own
+/// background fragment as (top, height) with -1 when it has none.
+#[no_mangle]
+pub extern "C" fn kimi_test_height_chain(
+    html: *const u8,
+    len: usize,
+    width: i32,
+    height: i32,
+    out: *mut u64,
+    cap: usize,
+) -> u64 {
+    if out.is_null() {
+        return 0;
+    }
+    let src: &[u8] = if html.is_null() || len == 0 {
+        b""
+    } else {
+        // SAFETY: the host harness passes a readable buffer of `len` bytes.
+        unsafe { core::slice::from_raw_parts(html, len) }
+    };
+    let e = engine();
+    e.load_html(src, "file:///disk/chain.html", width, height);
+    e.load_images();
+    // Pick the three tallest background fragments; their nodes are the boxes
+    // that grew (a parent Bg is patched to the height of its content).
+    let mut top: [(i32, u16); 3] = [(0, 0); 3];
+    let mut i = 0usize;
+    while i < e.frags.count {
+        let f = &e.frags.items[i];
+        if f.kind == crate::web::FragKind::Bg {
+            let h = f.rect.h;
+            let mut at = 2usize;
+            while at > 0 && top[at - 1].0 < h {
+                top[at] = top[at - 1];
+                at -= 1;
+            }
+            if at < 3 && h > top[at].0 {
+                top[at] = (h, f.node);
+            }
+        }
+        i += 1;
+    }
+    const PER: usize = 12;
+    let mut n = 0usize;
+    let mut t = 0usize;
+    while t < 3 {
+        if top[t].0 <= 0 {
+            t += 1;
+            continue;
+        }
+        let mut node = top[t].1;
+        let mut level = 0usize;
+        while node != crate::web::NIL && level < 24 && (n + 1) * PER <= cap {
+            let s = e.styles.get(node);
+            let mut bg_y = -1i64;
+            let mut bg_h = -1i64;
+            let mut k = 0usize;
+            while k < e.frags.count {
+                let f = &e.frags.items[k];
+                if f.kind == crate::web::FragKind::Bg && f.node == node {
+                    bg_y = f.rect.y as i64;
+                    bg_h = f.rect.h as i64;
+                    break;
+                }
+                k += 1;
+            }
+            // SAFETY: the host harness passes `cap` writable words.
+            unsafe {
+                *out.add(n * PER) = node as u64;
+                *out.add(n * PER + 1) = s.display as u64;
+                *out.add(n * PER + 2) = s.height.max(0) as u64;
+                *out.add(n * PER + 3) = s.height_pct.max(0) as u64;
+                *out.add(n * PER + 4) = s.max_height.max(0) as u64;
+                *out.add(n * PER + 5) = s.max_height_pct as u64;
+                *out.add(n * PER + 6) = s.margin.t.max(0) as u64;
+                *out.add(n * PER + 7) = s.margin.b.max(0) as u64;
+                *out.add(n * PER + 8) = s.padding.t.max(0) as u64;
+                *out.add(n * PER + 9) = s.padding.b.max(0) as u64;
+                *out.add(n * PER + 10) = bg_y.max(-1) as u64;
+                *out.add(n * PER + 11) = bg_h.max(-1) as u64;
+            }
+            n += 1;
+            node = e.dom.node(node).parent;
+            level += 1;
+        }
+        t += 1;
+    }
+    n as u64
+}
+
+/// TEMP probe: image fragments of the last loaded page as quads
+/// (node, top, width, height), largest first. Names which picture sizes the
+/// document on the image pass.
+#[no_mangle]
+pub extern "C" fn kimi_test_image_frags(out: *mut u64, cap: usize) -> u64 {
+    if out.is_null() {
+        return 0;
+    }
+    let e = engine();
+    const MAX: usize = 12;
+    let mut pick: [(i32, i32, i32, u16); MAX] = [(0, 0, 0, 0); MAX];
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < e.frags.count {
+        let f = &e.frags.items[i];
+        if f.kind == crate::web::FragKind::Image && f.rect.h >= 0 {
+            let h = f.rect.h;
+            let mut at = n;
+            while at > 0 && pick[at - 1].0 < h {
+                if at < MAX {
+                    pick[at] = pick[at - 1];
+                }
+                at -= 1;
+            }
+            if at < MAX {
+                pick[at] = (h, f.rect.y, f.rect.w, f.node);
+            }
+            if n < MAX {
+                n += 1;
+            }
+        }
+        i += 1;
+    }
+    let mut k = 0usize;
+    while k < n && k * 4 + 4 <= cap {
+        // SAFETY: the host harness passes `cap` writable words.
+        unsafe {
+            *out.add(k * 4) = pick[k].3 as u64;
+            *out.add(k * 4 + 1) = pick[k].1.max(0) as u64;
+            *out.add(k * 4 + 2) = pick[k].2.max(0) as u64;
+            *out.add(k * 4 + 3) = pick[k].0.max(0) as u64;
+        }
+        k += 1;
+    }
+    n as u64
+}
+
+/// TEMP probe: the tallest fragments of the last loaded page, as triples
+/// (node, top, height). A document that grows on the image pass can be
+/// attributed to a specific box this way. `cap` counts words.
+#[no_mangle]
+pub extern "C" fn kimi_test_tall_frags(out: *mut u64, cap: usize) -> u64 {
+    if out.is_null() {
+        return 0;
+    }
+    let e = engine();
+    const MAX: usize = 12;
+    let mut pick: [(i32, i32, u16); MAX] = [(0, 0, 0); MAX];
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < e.frags.count {
+        let f = &e.frags.items[i];
+        let h = f.rect.h;
+        if h >= 400 {
+            // Keep the list sorted by height, largest first.
+            let mut at = n;
+            while at > 0 && pick[at - 1].0 < h {
+                if at < MAX {
+                    pick[at] = pick[at - 1];
+                }
+                at -= 1;
+            }
+            if at < MAX {
+                pick[at] = (h, f.rect.y, f.node);
+            }
+            if n < MAX {
+                n += 1;
+            }
+        }
+        i += 1;
+    }
+    let mut k = 0usize;
+    while k < n && k * 3 + 3 <= cap {
+        // SAFETY: the host harness passes `cap` writable words.
+        unsafe {
+            *out.add(k * 3) = pick[k].2 as u64;
+            *out.add(k * 3 + 1) = pick[k].1.max(0) as u64;
+            *out.add(k * 3 + 2) = pick[k].0.max(0) as u64;
+        }
+        k += 1;
+    }
+    n as u64
+}
+
+/// TEMP probe: document height at three points of the loading sequence.
+/// `stage` 0 = right after the HTML pass, 1 = after the image pass,
+/// 2 = after the style pumps. Returns the fragment list height so the host
+/// harness can name which pass changes the document height. Loads the page
+/// through the engine path first when `html` is not null.
+#[no_mangle]
+pub extern "C" fn kimi_test_doc_height(
+    html: *const u8,
+    len: usize,
+    width: i32,
+    height: i32,
+    stage: u64,
+) -> u64 {
+    let src: &[u8] = if html.is_null() || len == 0 {
+        b""
+    } else {
+        // SAFETY: the host harness passes a readable buffer of `len` bytes.
+        unsafe { core::slice::from_raw_parts(html, len) }
+    };
+    let e = engine();
+    e.load_html(src, "file:///disk/height.html", width, height);
+    if stage >= 1 {
+        e.load_images();
+    }
+    if stage >= 2 {
+        let mut pumps = 0u64;
+        while pumps < 8 {
+            if e.step_styles() != Some(true) {
+                break;
+            }
+            pumps += 1;
+        }
+    }
+    e.frags.height.max(0) as u64
+}
+
+/// TEMP probe: every node whose computed style floats, with its box if one was
+/// laid out. Six words per node: id, tag, float side, style width, box x, box w.
+/// Loads the page through the engine path first when `html` is not null.
+#[no_mangle]
+pub extern "C" fn kimi_test_floats(
+    html: *const u8,
+    len: usize,
+    width: i32,
+    height: i32,
+    out: *mut u64,
+    cap: usize,
+) -> u64 {
+    if out.is_null() || cap < 6 {
+        return 0;
+    }
+    let e = engine();
+    if !html.is_null() && len > 0 {
+        // SAFETY: the host harness passes a readable buffer of `len` bytes.
+        let src = unsafe { core::slice::from_raw_parts(html, len) };
+        e.load_html(src, "file:///disk/audit.html", width, height);
+        e.load_images();
+    }
+    let mut w = 0usize;
+    let mut found = 0u64;
+    let count = e.dom.count;
+    let mut i = 0usize;
+    while i < count {
+        let st = e.styles.get(i as u16);
+        if st.float != 0 {
+            let mut bx = -1i32;
+            let mut bw = 0i32;
+            let mut f = 0usize;
+            while f < e.frags.count {
+                let frag = e.frags.items[f];
+                if frag.node == i as u16
+                    && (frag.kind == crate::web::FragKind::Bg
+                        || frag.kind == crate::web::FragKind::Border
+                        || frag.kind == crate::web::FragKind::Image)
+                {
+                    bx = frag.rect.x;
+                    bw = frag.rect.w;
+                    break;
+                }
+                f += 1;
+            }
+            audit_push(out, cap, &mut w, i as u64);
+            audit_push(out, cap, &mut w, e.dom.nodes[i].tag as u64);
+            audit_push(out, cap, &mut w, st.float as u64);
+            audit_push(out, cap, &mut w, st.width as u64);
+            audit_push(out, cap, &mut w, bx as u32 as u64);
+            audit_push(out, cap, &mut w, bw as u32 as u64);
+            found += 1;
+            if found >= 40 {
+                break;
+            }
+        }
+        i += 1;
+    }
+    found
+}
+
+/// TEMP probe: computed style of the nodes named in `ids` (ids are `u32`, not
+/// `u16`, so the host can pass anything), 20 words per node in `out`:
+/// `id, display, font_size, line_height, bg_alpha, color, width, height,
+/// max_width, min_width, float, position, padding.l, padding.r, margin.l,
+/// margin.r, bg, white, align, indent`. Returns the node count written.
+///
+/// When `html` is not null the page is loaded through the normal engine path
+/// first, so one call both loads and reports.
+#[no_mangle]
+pub extern "C" fn kimi_test_node_styles(
+    html: *const u8,
+    len: usize,
+    width: i32,
+    height: i32,
+    ids: *const u32,
+    nids: usize,
+    out: *mut u64,
+    cap: usize,
+) -> u64 {
+    if ids.is_null() || out.is_null() || cap < 20 {
+        return 0;
+    }
+    let e = engine();
+    if !html.is_null() && len > 0 {
+        // SAFETY: the host harness passes a readable buffer of `len` bytes.
+        let src = unsafe { core::slice::from_raw_parts(html, len) };
+        e.load_html(src, "file:///disk/audit.html", width, height);
+    }
+    let mut w = 0usize;
+    let mut k = 0usize;
+    while k < nids && w + 20 <= cap {
+        // SAFETY: `ids` has `nids` entries, `out` has `cap` words.
+        let id = unsafe { *ids.add(k) };
+        let mut v = [0u64; 20];
+        v[0] = id as u64;
+        if (id as usize) < e.dom.count {
+            let st = e.styles.get(id as u16);
+            v[1] = st.display as u64;
+            v[2] = st.font_size as u64;
+            v[3] = st.line_height as u64;
+            v[4] = st.bg_alpha as u64;
+            v[5] = st.color as u64;
+            v[6] = st.width as u64;
+            v[7] = st.height as u64;
+            v[8] = st.max_width as u64;
+            v[9] = st.min_width as u64;
+            v[10] = st.float as u64;
+            v[11] = st.position as u64;
+            v[12] = st.padding.l as u64;
+            v[13] = st.padding.r as u64;
+            v[14] = st.margin.l as u64;
+            v[15] = st.margin.r as u64;
+            v[16] = st.bg as u64;
+            v[17] = st.white as u64;
+            v[18] = st.align as u64;
+            v[19] = st.indent as u64;
+        }
+        let mut j = 0usize;
+        while j < 20 {
+            // SAFETY: `w + 20 <= cap` and `j < 20`.
+            unsafe { *out.add(w + j) = v[j] };
+            j += 1;
+        }
+        w += 20;
+        k += 1;
+    }
+    k as u64
+}
+
 /// CSS background-image / mask-image attachments: node -> (store key, flags).
 /// The painter finds them through the `img` field of the node's Bg fragment,
 /// which carries `key + 1` and sets `BMAP_MASK_BIT` for tinted SVG masks.
@@ -2902,6 +3595,34 @@ pub extern "C" fn kimi_test_frag_stats() -> u64 {
         i += 1;
     }
     bg.min(255) | (bg_key.min(255) << 8) | (first.min(255) << 16)
+}
+
+/// TEMP probe: fragment boxes of the last loaded page, six words per fragment
+/// `(node, kind, x, y, w, h)`. Read-only; lets a host harness check the size a
+/// layout rule produced (e.g. a `flex: 1` column) without a screenshot.
+#[no_mangle]
+pub extern "C" fn kimi_test_frag_boxes(out: *mut u64, cap: usize) -> u64 {
+    if out.is_null() {
+        return 0;
+    }
+    let e = engine();
+    let mut n = 0usize;
+    let mut w = 0usize;
+    while n < e.frags.count && w + 6 <= cap {
+        let f = &e.frags.items[n];
+        // SAFETY: the host harness passes `cap` writable words.
+        unsafe {
+            *out.add(w) = f.node as u64;
+            *out.add(w + 1) = f.kind as u64;
+            *out.add(w + 2) = f.rect.x.max(0) as u64;
+            *out.add(w + 3) = f.rect.y.max(0) as u64;
+            *out.add(w + 4) = f.rect.w.max(0) as u64;
+            *out.add(w + 5) = f.rect.h.max(0) as u64;
+        }
+        w += 6;
+        n += 1;
+    }
+    n as u64
 }
 
 fn bmap_reset() {
@@ -3830,7 +4551,12 @@ const CSS_TMP: &str = "/disk/tmp/web_style.css";
 pub const HDR_TMP: &str = "/disk/tmp/web_hdrs.txt";
 
 /// `<link rel=stylesheet>` hrefs plus the node they belong to.
-const MAX_SHEETS: usize = 6;
+///
+/// Six was enough for 2010-era pages; modern sites split their CSS into a
+/// per-component bundle (developer.mozilla.org serves six files before it
+/// reaches its own page sheet, and the seventh used to be dropped silently,
+/// which leaves the page looking unstyled). Memory cost is 12 words.
+const MAX_SHEETS: usize = 12;
 
 /// `true` when `url` names a file whose extension is `suffix`, ignoring case
 /// and any query string.
@@ -5046,3 +5772,4 @@ pub extern "C" fn kimi_test_zoom_shot(
     e.draw(&screen, content);
     (W as u64) * (H as u64) * 4
 }
+

@@ -2471,6 +2471,153 @@ pub extern "C" fn kimi_test_render_scrolled(
     W * H * 4
 }
 
+/// Load `html`, optionally dispatch a click on the element with id "btn", and
+/// copy the document's visible text (text nodes outside script/style/title,
+/// space separated) into `out`. Returns the number of bytes written.
+///
+/// Host DOM tests only: this drives the real engine so the JS DOM APIs and
+/// event dispatch are exercised against the actual document tree.
+#[no_mangle]
+pub extern "C" fn kimi_test_dom_text(html: u64, len: u64, click: u64, out: u64, cap: u64) -> u64 {
+    if html == 0 || out == 0 || cap == 0 {
+        return 0;
+    }
+    let bytes = unsafe { core::slice::from_raw_parts(html as *const u8, len as usize) };
+    let eng = crate::web::engine::engine();
+    eng.load_html(bytes, "about:blank", 440, 800);
+    if click != 0 {
+        let mut i = 0usize;
+        while i < eng.dom.count {
+            let n = eng.dom.node(i as u16);
+            if !n.is_text && eng.dom.bytes(n.id) == b"btn" {
+                eng.dispatch_click(i as u16);
+                break;
+            }
+            i += 1;
+        }
+    }
+    let dst = unsafe { core::slice::from_raw_parts_mut(out as *mut u8, cap as usize) };
+    let mut w = 0usize;
+    // Depth-first walk of the body subtree, so nodes removed by a script are
+    // not dumped from the flat node array.
+    let body = eng.dom.find(eng.dom.root, crate::web::Tag::Body);
+    let mut stack: [u16; 256] = [crate::web::NIL; 256];
+    let mut sp = 0usize;
+    if body != crate::web::NIL {
+        stack[0] = body;
+        sp = 1;
+    }
+    while sp > 0 {
+        let n = stack[sp - 1];
+        if n == crate::web::NIL {
+            sp -= 1;
+            continue;
+        }
+        let node = *eng.dom.node(n);
+        stack[sp - 1] = node.next;
+        if node.is_text {
+            let mut skip = false;
+            if node.parent != crate::web::NIL {
+                let p = eng.dom.node(node.parent).tag;
+                skip = matches!(
+                    p,
+                    crate::web::Tag::Script | crate::web::Tag::Style | crate::web::Tag::Title
+                );
+            }
+            if !skip {
+                let t = eng.dom.bytes(node.text);
+                let mut k = 0usize;
+                while k < t.len() && w < dst.len() {
+                    dst[w] = t[k];
+                    w += 1;
+                    k += 1;
+                }
+                if w < dst.len() {
+                    dst[w] = b' ';
+                    w += 1;
+                }
+            }
+        }
+        if node.first != crate::web::NIL && sp < stack.len() {
+            stack[sp] = node.first;
+            sp += 1;
+        }
+    }
+    while w > 0 && dst[w - 1] == b' ' {
+        w -= 1;
+    }
+    w as u64
+}
+
+/// Load `html`, find the element whose id is `id`, and return one field of its
+/// computed style (see `kimi_test_style_word`). Returns -1 when not found.
+#[no_mangle]
+pub extern "C" fn kimi_test_style_by_id(
+    html: u64,
+    len: u64,
+    id: u64,
+    idlen: u64,
+    field: u64,
+) -> i32 {
+    if html == 0 || id == 0 {
+        return -1;
+    }
+    let bytes = unsafe { core::slice::from_raw_parts(html as *const u8, len as usize) };
+    let want = unsafe { core::slice::from_raw_parts(id as *const u8, idlen as usize) };
+    let eng = crate::web::engine::engine();
+    eng.load_html(bytes, "about:blank", 440, 800);
+    let mut i = 0usize;
+    while i < eng.dom.count {
+        let n = eng.dom.node(i as u16);
+        if !n.is_text && eng.dom.bytes(n.id) == want {
+            return crate::web::css::kimi_test_style_word(i as u32, field as u32);
+        }
+        i += 1;
+    }
+    -1
+}
+
+/// Computed-style word of the element with id `id` after loading `html` and,
+/// when `click` is nonzero, dispatching a click on the element with id `btn`.
+/// Returns -1 when there is no such element.
+#[no_mangle]
+pub extern "C" fn kimi_test_dom_style(
+    html: u64,
+    len: u64,
+    id: u64,
+    idlen: u64,
+    click: u64,
+    field: u64,
+) -> i32 {
+    if html == 0 || id == 0 {
+        return -1;
+    }
+    let bytes = unsafe { core::slice::from_raw_parts(html as *const u8, len as usize) };
+    let want = unsafe { core::slice::from_raw_parts(id as *const u8, idlen as usize) };
+    let eng = crate::web::engine::engine();
+    eng.load_html(bytes, "about:blank", 440, 800);
+    if click != 0 {
+        let mut i = 0usize;
+        while i < eng.dom.count {
+            let n = eng.dom.node(i as u16);
+            if !n.is_text && eng.dom.bytes(n.id) == b"btn" {
+                eng.dispatch_click(i as u16);
+                break;
+            }
+            i += 1;
+        }
+    }
+    let mut i = 0usize;
+    while i < eng.dom.count {
+        let n = eng.dom.node(i as u16);
+        if !n.is_text && eng.dom.bytes(n.id) == want {
+            return crate::web::css::kimi_test_style_word(i as u32, field as u32);
+        }
+        i += 1;
+    }
+    -1
+}
+
 fn handle(screen: &Screen, ui: &mut Ui, event: k::InputEvent, clock: [u64; 7]) -> bool {
     let (width, height) = (screen.width(), screen.height());
 

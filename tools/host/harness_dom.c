@@ -1,0 +1,129 @@
+/* Host harness: the round-2 JS DOM and event APIs.
+ *
+ * Unlike harness_js.c this one drives the real engine (a page is loaded, the
+ * scripts run, styles are computed), so it links the filesystem bridge and the
+ * `kimi_test_dom_text` / `kimi_test_style_by_id` entry points.
+ *
+ *   harness_dom <fixtures-dir>
+ *
+ * Prints one line per failed assertion and PASS/FAIL at the end.
+ */
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+extern uint64_t kimi_test_dom_text(uint64_t html, uint64_t len, uint64_t click,
+                                   uint64_t out, uint64_t cap);
+extern int32_t kimi_test_style_by_id(uint64_t html, uint64_t len, uint64_t id,
+                                     uint64_t idlen, uint64_t field);
+extern int32_t kimi_test_dom_style(uint64_t html, uint64_t len, uint64_t id,
+                                   uint64_t idlen, uint64_t click, uint64_t field);
+
+static int checks;
+static int failed;
+
+/* Text of the last loaded page, space separated. */
+static char text[16384];
+static char file_text[32768];
+static size_t file_len;
+
+static void check(const char *label, int ok) {
+    checks++;
+    if (!ok) {
+        failed++;
+        printf("[dom] FAIL %s\n", label);
+    }
+}
+
+static int has(const char *needle) { return strstr(text, needle) != NULL; }
+
+static int load(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (f == NULL) {
+        printf("[dom] cannot open %s\n", path);
+        return 0;
+    }
+    file_len = fread(file_text, 1, sizeof file_text - 1, f);
+    fclose(f);
+    file_text[file_len] = 0;
+    uint64_t n = kimi_test_dom_text((uint64_t)(uintptr_t)file_text, file_len, 0,
+                                    (uint64_t)(uintptr_t)text, sizeof text - 1);
+    if (n < sizeof text) {
+        text[n] = 0;
+    } else {
+        text[sizeof text - 1] = 0;
+    }
+    return 1;
+}
+
+static int load_clicked(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (f == NULL) {
+        printf("[dom] cannot open %s\n", path);
+        return 0;
+    }
+    file_len = fread(file_text, 1, sizeof file_text - 1, f);
+    fclose(f);
+    file_text[file_len] = 0;
+    uint64_t n = kimi_test_dom_text((uint64_t)(uintptr_t)file_text, file_len, 1,
+                                    (uint64_t)(uintptr_t)text, sizeof text - 1);
+    if (n < sizeof text) {
+        text[n] = 0;
+    } else {
+        text[sizeof text - 1] = 0;
+    }
+    return 1;
+}
+
+/* Reload `path` and dispatch a click on `#btn` before reading the style. */
+static int32_t style_after_click(const char *path, const char *id, uint64_t field) {
+    (void)path;
+    return kimi_test_dom_style((uint64_t)(uintptr_t)file_text, file_len,
+                               (uint64_t)(uintptr_t)id, strlen(id), 1, field);
+}
+
+static int32_t style_of(const char *id, uint64_t field) {
+    uint64_t n = kimi_test_dom_style((uint64_t)(uintptr_t)file_text, file_len,
+                                     (uint64_t)(uintptr_t)id, strlen(id), 0, field);
+    return (int32_t)n;
+}
+
+int main(int argc, char **argv) {
+    const char *path =
+        argc > 1 ? argv[1] : "/mnt/c/Users/Siu/Documents/kimios/tools/host/pages/js_dom.html";
+
+    if (load(path)) {
+        /* textContent set through getElementById. */
+        check("textContent set", has("set by js"));
+        check("old text replaced", !has("before"));
+        /* createElement + appendChild: the new text is in the tree. */
+        check("createElement+appendChild", has("created"));
+        /* innerHTML parses markup children: both words are in the subtree. */
+        check("innerHTML set", has("inner") && has("replaced"));
+        /* A JSON block must never execute. */
+        check("json script skipped", !has("nope"));
+        /* DOMContentLoaded listener ran after the scripts. */
+        check("DOMContentLoaded", has("dcl"));
+        /* classList.add from querySelector: computed colour is the rule's. */
+        int32_t c = style_of("plain", 10);
+        checks++;
+        if (c != 0x009900) {
+            failed++;
+            printf("[dom] FAIL classList colour: got %d want %d\n", c, 0x009900);
+        }
+    }
+
+    if (load_clicked(path)) {
+        check("onclick handler ran", has("clicked"));
+        int32_t c = style_after_click(path, "box", 10);
+        checks++;
+        if (c != 0xFF0000) {
+            failed++;
+            printf("[dom] FAIL click classList colour: got %d want %d\n", c, 0xFF0000);
+        }
+    }
+
+    printf("[dom] %d check(s), %d failure(s)\n", checks, failed);
+    printf("[dom] %s\n", failed == 0 ? "PASS" : "FAIL");
+    return failed == 0 ? 0 : 1;
+}

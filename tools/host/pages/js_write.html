@@ -4,13 +4,11 @@
 </head>
 <body>
 <script>
-// Round-1 JS proof: the visible heading and paragraph below are produced by
-// document.write, so a blank page here means the interpreter or its DOM sink
-// broke, not the HTML parser.
-console.log("js_write: start");
+// The visible heading and paragraph below are produced by document.write, so
+// a blank page here means the interpreter or its DOM sink broke, not the HTML
+// parser.
 var title = "document.write works";
 document.write("<h2>" + title + "</h2>");
 document.write("<p>Written by a script: " + (6 * 7) + "</p>");
-console.log("js_write: done " + 42);
 </script>
 </body></html>

@@ -14,13 +14,15 @@
 //! instruction budget and a wall-clock deadline; a script that exceeds either
 //! is aborted, and the page still renders.
 
+pub mod dom;
 pub mod eval;
 pub mod lex;
 pub mod parse;
 pub mod value;
 
+use crate::web::{Dom, NIL};
 use libkimi as k;
-use value::JStr;
+use value::{JStr, Value};
 
 /// Interpreter steps before a script is aborted (roughly ten times what a
 /// documentation page's inline script needs).
@@ -38,6 +40,11 @@ pub trait Io {
     fn write(&mut self, bytes: &[u8]);
     /// `console.log/warn/error`; level 0 = log, 1 = warn, 2 = error.
     fn log(&mut self, level: u8, msg: &[u8]);
+    /// The live document, for the DOM APIs of round 2. `None` (the default)
+    /// means "no DOM here": DOM calls fail cleanly instead of touching memory.
+    fn dom(&mut self) -> Option<&mut Dom> {
+        None
+    }
 }
 
 /// Outcome of one script execution.
@@ -83,6 +90,7 @@ fn reset() {
     value::heap_reset();
     parse::ast_reset();
     lex::lit_reset();
+    dom::reset();
 }
 
 fn syntax_result() -> RunResult {
@@ -116,7 +124,21 @@ fn deadline_now() -> u64 {
 
 /// Execute the source last passed to `load_source`.
 pub fn run(io: &mut dyn Io) -> RunResult {
-    reset();
+    run_inner(io, true)
+}
+
+/// Like [`run`], but keeps the interpreter arenas from the previous script of
+/// the same page. Listeners and closures registered by an earlier `<script>`
+/// reference heap objects, so the load pass uses this for every script after
+/// the first.
+pub fn run_keep(io: &mut dyn Io) -> RunResult {
+    run_inner(io, false)
+}
+
+fn run_inner(io: &mut dyn Io, fresh: bool) -> RunResult {
+    if fresh {
+        reset();
+    }
     let src = source();
     let mut p = parse::Parser::new(src);
     if p.err {
@@ -145,6 +167,63 @@ pub fn run(io: &mut dyn Io) -> RunResult {
         err: code,
         steps,
     }
+}
+
+/// Dispatch `kind` at `node`, bubbling up the ancestor chain like a browser.
+/// `node == NIL` targets the document (used for `DOMContentLoaded`). Returns
+/// true when at least one listener ran.
+pub fn dispatch(io: &mut dyn Io, node: u16, kind: u8) -> bool {
+    let mut ran = false;
+    let mut cur = node;
+    let mut guard = 0usize;
+    loop {
+        let mut funcs = [0u16; 8];
+        let n = dom::listeners_for(cur, kind, &mut funcs);
+        let mut i = 0usize;
+        while i < n && i < funcs.len() {
+            let target = if node == NIL { cur } else { node };
+            let event = dom::event_value(kind, target);
+            let args = [
+                event,
+                Value::Undefined,
+                Value::Undefined,
+                Value::Undefined,
+                Value::Undefined,
+                Value::Undefined,
+                Value::Undefined,
+                Value::Undefined,
+            ];
+            let mut it = eval::Interp::new(io, deadline_now());
+            if it.invoke(funcs[i], &args).is_ok() {
+                ran = true;
+            }
+            i += 1;
+        }
+        if cur == NIL {
+            break;
+        }
+        let parent = match io.dom() {
+            Some(d) => {
+                if (cur as usize) < d.count {
+                    d.node(cur).parent
+                } else {
+                    NIL
+                }
+            }
+            None => NIL,
+        };
+        guard += 1;
+        if guard > 64 || parent == NIL {
+            break;
+        }
+        cur = parent;
+    }
+    ran
+}
+
+/// Fire the document-level `DOMContentLoaded` listeners.
+pub fn fire_dom_content_loaded(io: &mut dyn Io) -> bool {
+    dispatch(io, NIL, dom::KIND_DOMCONTENT)
 }
 
 /// Evaluate the source and stringify the value of its last expression

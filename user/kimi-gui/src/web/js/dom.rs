@@ -1,0 +1,1071 @@
+//! DOM glue for the JavaScript engine (round 2).
+//!
+//! A JavaScript object of kind `OBJ_ELEMENT`, `OBJ_STYLE` or `OBJ_CLASSLIST`
+//! carries the document node id in `Obj.aux`. This module owns the mapping
+//! between node ids and wrapper objects, the small selector subset
+//! (`#id`, `.class`, `tag`, `*`, plus one descendant level) and the mutation
+//! helpers. Everything works on the engine's existing `Dom`, so the cascade
+//! and layout see script changes. Fixed arrays only: no allocation happens
+//! outside the interpreter's own arenas.
+
+use crate::web::html;
+use crate::web::{Dom, Str, Tag, NIL};
+
+use super::value::{self, JStr, Value};
+
+/// Wrapper cache: one JavaScript object per (node, wrapper kind) pair, so
+/// `el === document.getElementById(...)` holds while a script runs.
+pub const MAX_WRAPPED: usize = 512;
+static mut WRAP_NODE: [u16; MAX_WRAPPED] = [0; MAX_WRAPPED];
+static mut WRAP_KIND: [u8; MAX_WRAPPED] = [0; MAX_WRAPPED];
+static mut WRAP_OBJ: [u16; MAX_WRAPPED] = [0; MAX_WRAPPED];
+static mut WRAP_N: usize = 0;
+
+/// Listener kinds. `node == NIL` means "the document" (`DOMContentLoaded`).
+pub const KIND_CLICK: u8 = 0;
+pub const KIND_DOMCONTENT: u8 = 1;
+pub const KIND_SUBMIT: u8 = 2;
+pub const KIND_INPUT: u8 = 3;
+pub const KIND_CHANGE: u8 = 4;
+pub const KIND_KEYDOWN: u8 = 5;
+pub const MAX_LISTENERS: usize = 64;
+static mut LSN_NODE: [u16; MAX_LISTENERS] = [NIL; MAX_LISTENERS];
+static mut LSN_KIND: [u8; MAX_LISTENERS] = [0; MAX_LISTENERS];
+static mut LSN_FUNC: [u16; MAX_LISTENERS] = [0; MAX_LISTENERS];
+static mut LSN_N: usize = 0;
+
+/// Scratch used to rebuild inline style / class attribute text.
+static mut SCRATCH: [u8; 4096] = [0; 4096];
+
+/// Forget every wrapper and listener; called before a page's scripts run.
+pub fn reset() {
+    // SAFETY: plain single-threaded counters.
+    unsafe {
+        WRAP_N = 0;
+        LSN_N = 0;
+    }
+}
+
+fn wrap_cached(node: u16, kind: u8) -> Value {
+    let n = unsafe { WRAP_N };
+    let mut i = 0usize;
+    while i < n {
+        // SAFETY: `i < WRAP_N <= MAX_WRAPPED`.
+        let (wn, wk, wo) = unsafe { (WRAP_NODE[i], WRAP_KIND[i], WRAP_OBJ[i]) };
+        if wn == node && wk == kind {
+            return Value::Obj(wo);
+        }
+        i += 1;
+    }
+    if n >= MAX_WRAPPED {
+        return Value::Null;
+    }
+    let o = value::obj_new_aux(kind, node);
+    if o == u16::MAX {
+        return Value::Null;
+    }
+    // SAFETY: `n < MAX_WRAPPED`.
+    unsafe {
+        WRAP_NODE[n] = node;
+        WRAP_KIND[n] = kind;
+        WRAP_OBJ[n] = o;
+        WRAP_N = n + 1;
+    }
+    Value::Obj(o)
+}
+
+/// JavaScript wrapper for a document node (element kind).
+pub fn wrap(node: u16) -> Value {
+    wrap_cached(node, value::OBJ_ELEMENT)
+}
+
+/// `element.style` wrapper.
+pub fn wrap_style(node: u16) -> Value {
+    wrap_cached(node, value::OBJ_STYLE)
+}
+
+/// `element.classList` wrapper.
+pub fn wrap_class_list(node: u16) -> Value {
+    wrap_cached(node, value::OBJ_CLASSLIST)
+}
+
+/// Node id behind an element wrapper.
+pub fn node_of(v: Value) -> Option<u16> {
+    match v {
+        Value::Obj(o) if value::obj_kind(o) == value::OBJ_ELEMENT => Some(value::obj_aux(o)),
+        _ => None,
+    }
+}
+
+fn valid(dom: &Dom, node: u16) -> bool {
+    node != NIL && (node as usize) < dom.count
+}
+
+// ---------------------------------------------------------------------------
+// Text content
+// ---------------------------------------------------------------------------
+
+/// Append the text of `node` and its descendants to `out` (document order).
+pub fn text_into(dom: &Dom, node: u16, out: &mut [u8]) -> usize {
+    let mut n = 0usize;
+    let mut stack = [NIL; 64];
+    let mut sp = 0usize;
+    if valid(dom, node) {
+        stack[0] = node;
+        sp = 1;
+    }
+    let mut guard = 0usize;
+    while sp > 0 && guard < 16384 {
+        guard += 1;
+        sp -= 1;
+        let cur = stack[sp];
+        if !valid(dom, cur) {
+            continue;
+        }
+        let nd = dom.node(cur);
+        if nd.is_text {
+            let b = dom.bytes(nd.text);
+            let k = b.len().min(out.len().saturating_sub(n));
+            out[n..n + k].copy_from_slice(&b[..k]);
+            n += k;
+            continue;
+        }
+        // Gather children, then push them reversed so they pop in order.
+        let mut kids = [NIL; 64];
+        let mut c = 0usize;
+        let mut kid = nd.first;
+        while kid != NIL && c < kids.len() && guard < 16384 {
+            guard += 1;
+            if valid(dom, kid) {
+                kids[c] = kid;
+                c += 1;
+            }
+            kid = dom.node(kid).next;
+        }
+        while c > 0 && sp < stack.len() {
+            c -= 1;
+            stack[sp] = kids[c];
+            sp += 1;
+        }
+    }
+    n
+}
+
+/// `element.textContent` as a JS string value.
+pub fn text_value(dom: &Dom, node: u16) -> Value {
+    let mut buf = [0u8; 2048];
+    let n = text_into(dom, node, &mut buf);
+    Value::Str(value::arena_alloc(&buf[..n]))
+}
+
+/// `element.textContent = s`: replace the children with one text node.
+pub fn set_text(dom: &mut Dom, node: u16, bytes: &[u8]) {
+    if !valid(dom, node) {
+        return;
+    }
+    remove_children(dom, node);
+    if bytes.is_empty() {
+        return;
+    }
+    let t = dom.alloc(Tag::Other, true);
+    if t == NIL {
+        return;
+    }
+    let s = dom.intern(bytes);
+    dom.node_mut(t).text = s;
+    dom.append(node, t);
+}
+
+pub fn inner_html_value(dom: &Dom, node: u16) -> Value {
+    // Serialising markup back to source is out of scope; text is the useful
+    // approximation for the page kinds this round targets.
+    text_value(dom, node)
+}
+
+/// `element.innerHTML = s`: drop the current children and parse `s` in place.
+pub fn set_inner_html(dom: &mut Dom, node: u16, bytes: &[u8]) {
+    if !valid(dom, node) {
+        return;
+    }
+    remove_children(dom, node);
+    if !bytes.is_empty() {
+        html::parse_fragment(dom, node, bytes);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tree mutation
+// ---------------------------------------------------------------------------
+
+pub fn remove_children(dom: &mut Dom, node: u16) {
+    if !valid(dom, node) {
+        return;
+    }
+    let mut kid = dom.node(node).first;
+    let mut guard = 0usize;
+    while kid != NIL && guard < 8192 {
+        guard += 1;
+        let next = dom.node(kid).next;
+        detach(dom, kid);
+        kid = next;
+    }
+    if valid(dom, node) {
+        dom.node_mut(node).first = NIL;
+        dom.node_mut(node).last = NIL;
+    }
+}
+
+/// Unlink a node from its parent (keeps its own children).
+pub fn detach(dom: &mut Dom, node: u16) {
+    if !valid(dom, node) {
+        return;
+    }
+    let parent = dom.node(node).parent;
+    if !valid(dom, parent) {
+        return;
+    }
+    let mut prev = NIL;
+    let mut cur = dom.node(parent).first;
+    let mut guard = 0usize;
+    while cur != NIL && guard < 8192 {
+        guard += 1;
+        if cur == node {
+            let next = dom.node(cur).next;
+            if prev == NIL {
+                dom.node_mut(parent).first = next;
+            } else {
+                dom.node_mut(prev).next = next;
+            }
+            if dom.node(parent).last == node {
+                dom.node_mut(parent).last = prev;
+            }
+            dom.node_mut(node).parent = NIL;
+            dom.node_mut(node).next = NIL;
+            return;
+        }
+        prev = cur;
+        cur = dom.node(cur).next;
+    }
+}
+
+fn is_ancestor(dom: &Dom, anc: u16, node: u16) -> bool {
+    let mut cur = node;
+    let mut guard = 0usize;
+    while cur != NIL && guard < 4096 {
+        guard += 1;
+        if cur == anc {
+            return true;
+        }
+        let p = dom.node(cur).parent;
+        if !valid(dom, p) {
+            return false;
+        }
+        cur = p;
+    }
+    false
+}
+
+/// `parent.appendChild(child)`: move `child` under `parent`.
+pub fn append_child(dom: &mut Dom, parent: u16, child: u16) -> bool {
+    if !valid(dom, parent) || !valid(dom, child) || parent == child {
+        return false;
+    }
+    if is_ancestor(dom, child, parent) {
+        return false;
+    }
+    detach(dom, child);
+    dom.append(parent, child);
+    true
+}
+
+pub fn remove_child(dom: &mut Dom, parent: u16, child: u16) -> bool {
+    if !valid(dom, child) || !valid(dom, parent) || dom.node(child).parent != parent {
+        return false;
+    }
+    detach(dom, child);
+    true
+}
+
+/// `document.createElement(name)`.
+pub fn create_element(dom: &mut Dom, name: &[u8]) -> Option<u16> {
+    let t = trim_ascii(name);
+    if t.is_empty() || t.len() > 32 {
+        return None;
+    }
+    let tag = Tag::parse(t);
+    let id = dom.alloc(tag, false);
+    if id == NIL {
+        None
+    } else {
+        Some(id)
+    }
+}
+
+/// `document.createTextNode(text)`.
+pub fn create_text(dom: &mut Dom, bytes: &[u8]) -> Option<u16> {
+    let id = dom.alloc(Tag::Other, true);
+    if id == NIL {
+        return None;
+    }
+    let s = dom.intern(bytes);
+    dom.node_mut(id).text = s;
+    Some(id)
+}
+
+pub fn parent_of(dom: &Dom, node: u16) -> Value {
+    if !valid(dom, node) {
+        return Value::Null;
+    }
+    let p = dom.node(node).parent;
+    if valid(dom, p) {
+        wrap(p)
+    } else {
+        Value::Null
+    }
+}
+
+/// Number of element children of `node`.
+pub fn child_count(dom: &Dom, node: u16) -> usize {
+    if !valid(dom, node) {
+        return 0;
+    }
+    let mut n = 0usize;
+    let mut kid = dom.node(node).first;
+    let mut guard = 0usize;
+    while kid != NIL && guard < 8192 {
+        guard += 1;
+        if valid(dom, kid) && dom.node(kid).is_element() {
+            n += 1;
+        }
+        kid = dom.node(kid).next;
+    }
+    n
+}
+
+/// The `idx`-th element child of `node`.
+pub fn child_at(dom: &Dom, node: u16, idx: usize) -> Value {
+    if !valid(dom, node) {
+        return Value::Null;
+    }
+    let mut seen = 0usize;
+    let mut kid = dom.node(node).first;
+    let mut guard = 0usize;
+    while kid != NIL && guard < 8192 {
+        guard += 1;
+        if valid(dom, kid) && dom.node(kid).is_element() {
+            if seen == idx {
+                return wrap(kid);
+            }
+            seen += 1;
+        }
+        kid = dom.node(kid).next;
+    }
+    Value::Null
+}
+
+/// `element.children`: an array of element wrappers.
+pub fn children_array(dom: &Dom, node: u16) -> Value {
+    let a = value::arr_new();
+    if a == u16::MAX {
+        return Value::Null;
+    }
+    if !valid(dom, node) {
+        return Value::Obj(a);
+    }
+    let mut kid = dom.node(node).first;
+    let mut guard = 0usize;
+    while kid != NIL && guard < 4096 {
+        guard += 1;
+        if valid(dom, kid) && dom.node(kid).is_element() {
+            value::arr_push(a, wrap(kid));
+        }
+        kid = dom.node(kid).next;
+    }
+    Value::Obj(a)
+}
+
+// ---------------------------------------------------------------------------
+// Attributes
+// ---------------------------------------------------------------------------
+
+fn attr_str(dom: &Dom, node: u16, name: &[u8]) -> Option<Str> {
+    if !valid(dom, node) {
+        return None;
+    }
+    let nd = dom.node(node);
+    if name.eq_ignore_ascii_case(b"id") {
+        Some(nd.id)
+    } else if name.eq_ignore_ascii_case(b"class") {
+        Some(nd.class)
+    } else if name.eq_ignore_ascii_case(b"style") {
+        Some(nd.style)
+    } else if name.eq_ignore_ascii_case(b"href") {
+        Some(nd.href)
+    } else if name.eq_ignore_ascii_case(b"src") {
+        Some(nd.src)
+    } else if name.eq_ignore_ascii_case(b"alt") {
+        Some(nd.alt)
+    } else if name.eq_ignore_ascii_case(b"name") {
+        Some(nd.name)
+    } else if name.eq_ignore_ascii_case(b"value") {
+        Some(nd.value)
+    } else if name.eq_ignore_ascii_case(b"type") {
+        Some(nd.kind)
+    } else {
+        None
+    }
+}
+
+/// `element.getAttribute(name)`.
+pub fn attr_get(dom: &Dom, node: u16, name: &[u8]) -> Value {
+    if let Some(s) = attr_str(dom, node, name) {
+        let b = dom.bytes(s);
+        return Value::Str(value::arena_alloc(b));
+    }
+    if name.eq_ignore_ascii_case(b"width") && valid(dom, node) {
+        return Value::Num(dom.node(node).width as f64);
+    }
+    if name.eq_ignore_ascii_case(b"height") && valid(dom, node) {
+        return Value::Num(dom.node(node).height as f64);
+    }
+    if name.eq_ignore_ascii_case(b"checked") && valid(dom, node) {
+        return Value::Bool(dom.node(node).checked);
+    }
+    Value::Null
+}
+
+/// `element.setAttribute(name, value)`; unsupported names are ignored.
+pub fn attr_set(dom: &mut Dom, node: u16, name: &[u8], val: &[u8]) {
+    if !valid(dom, node) {
+        return;
+    }
+    if name.eq_ignore_ascii_case(b"width") || name.eq_ignore_ascii_case(b"height") {
+        let px = parse_px(val);
+        if name.eq_ignore_ascii_case(b"width") {
+            dom.node_mut(node).width = px;
+        } else {
+            dom.node_mut(node).height = px;
+        }
+        return;
+    }
+    if name.eq_ignore_ascii_case(b"checked") {
+        dom.node_mut(node).checked = !val.is_empty() && !val.eq_ignore_ascii_case(b"false");
+        return;
+    }
+    let s = dom.intern(val);
+    let nd = dom.node_mut(node);
+    if name.eq_ignore_ascii_case(b"id") {
+        nd.id = s;
+    } else if name.eq_ignore_ascii_case(b"class") {
+        nd.class = s;
+    } else if name.eq_ignore_ascii_case(b"style") {
+        nd.style = s;
+    } else if name.eq_ignore_ascii_case(b"href") {
+        nd.href = s;
+    } else if name.eq_ignore_ascii_case(b"src") {
+        nd.src = s;
+    } else if name.eq_ignore_ascii_case(b"alt") {
+        nd.alt = s;
+    } else if name.eq_ignore_ascii_case(b"name") {
+        nd.name = s;
+    } else if name.eq_ignore_ascii_case(b"value") {
+        nd.value = s;
+    } else if name.eq_ignore_ascii_case(b"type") {
+        nd.kind = s;
+    }
+}
+
+pub fn attr_remove(dom: &mut Dom, node: u16, name: &[u8]) {
+    if !valid(dom, node) {
+        return;
+    }
+    if name.eq_ignore_ascii_case(b"checked") {
+        dom.node_mut(node).checked = false;
+        return;
+    }
+    let nd = dom.node_mut(node);
+    if name.eq_ignore_ascii_case(b"id") {
+        nd.id = Str::EMPTY;
+    } else if name.eq_ignore_ascii_case(b"class") {
+        nd.class = Str::EMPTY;
+    } else if name.eq_ignore_ascii_case(b"style") {
+        nd.style = Str::EMPTY;
+    } else if name.eq_ignore_ascii_case(b"href") {
+        nd.href = Str::EMPTY;
+    } else if name.eq_ignore_ascii_case(b"src") {
+        nd.src = Str::EMPTY;
+    } else if name.eq_ignore_ascii_case(b"alt") {
+        nd.alt = Str::EMPTY;
+    } else if name.eq_ignore_ascii_case(b"name") {
+        nd.name = Str::EMPTY;
+    } else if name.eq_ignore_ascii_case(b"value") {
+        nd.value = Str::EMPTY;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// classList
+// ---------------------------------------------------------------------------
+
+fn class_has(dom: &Dom, node: u16, tok: &[u8]) -> bool {
+    if !valid(dom, node) || tok.is_empty() {
+        return false;
+    }
+    let b = dom.bytes(dom.node(node).class);
+    let mut i = 0usize;
+    while i < b.len() {
+        while i < b.len() && is_space(b[i]) {
+            i += 1;
+        }
+        let s = i;
+        while i < b.len() && !is_space(b[i]) {
+            i += 1;
+        }
+        if i > s && b[s..i].eq_ignore_ascii_case(tok) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Rewrite the class attribute, dropping `drop_tok` and ensuring `add_tok`.
+fn class_rebuild(dom: &mut Dom, node: u16, drop_tok: &[u8], add_tok: &[u8]) -> bool {
+    if !valid(dom, node) {
+        return false;
+    }
+    let cap = unsafe { SCRATCH.len() };
+    let mut n = 0usize;
+    let mut i = 0usize;
+    let b = dom.bytes(dom.node(node).class);
+    while i < b.len() {
+        while i < b.len() && is_space(b[i]) {
+            i += 1;
+        }
+        let s = i;
+        while i < b.len() && !is_space(b[i]) {
+            i += 1;
+        }
+        if i <= s {
+            continue;
+        }
+        let tok = &b[s..i];
+        if !drop_tok.is_empty() && tok.eq_ignore_ascii_case(drop_tok) {
+            continue;
+        }
+        let sep = if n > 0 { 1 } else { 0 };
+        if n + sep + tok.len() > cap {
+            break;
+        }
+        // SAFETY: bounds checked against SCRATCH.len().
+        unsafe {
+            if sep == 1 {
+                SCRATCH[n] = b' ';
+            }
+            let p = SCRATCH.as_mut_ptr().add(n + sep);
+            core::ptr::copy_nonoverlapping(tok.as_ptr(), p, tok.len());
+        }
+        n += sep + tok.len();
+    }
+    if !add_tok.is_empty() && !class_has(dom, node, add_tok) {
+        let sep = if n > 0 { 1 } else { 0 };
+        if n + sep + add_tok.len() <= cap {
+            // SAFETY: bounds checked against SCRATCH.len().
+            unsafe {
+                if sep == 1 {
+                    SCRATCH[n] = b' ';
+                }
+                let p = SCRATCH.as_mut_ptr().add(n + sep);
+                core::ptr::copy_nonoverlapping(add_tok.as_ptr(), p, add_tok.len());
+            }
+            n += sep + add_tok.len();
+        }
+    }
+    // SAFETY: `n <= SCRATCH.len()`.
+    let text = unsafe { core::slice::from_raw_parts(SCRATCH.as_ptr(), n) };
+    let s = dom.intern(text);
+    dom.node_mut(node).class = s;
+    true
+}
+
+pub fn class_add(dom: &mut Dom, node: u16, tok: &[u8]) -> bool {
+    if tok.is_empty() || class_has(dom, node, tok) {
+        return true;
+    }
+    class_rebuild(dom, node, b"", tok)
+}
+
+pub fn class_remove(dom: &mut Dom, node: u16, tok: &[u8]) -> bool {
+    class_rebuild(dom, node, tok, b"")
+}
+
+pub fn class_toggle(dom: &mut Dom, node: u16, tok: &[u8]) -> bool {
+    if class_has(dom, node, tok) {
+        class_rebuild(dom, node, tok, b"");
+        false
+    } else {
+        class_rebuild(dom, node, b"", tok);
+        true
+    }
+}
+
+pub fn class_contains(dom: &Dom, node: u16, tok: &[u8]) -> bool {
+    class_has(dom, node, tok)
+}
+
+// ---------------------------------------------------------------------------
+// Inline style
+// ---------------------------------------------------------------------------
+
+/// `element.style.<prop>`: the inline declaration, or an empty string.
+pub fn style_get(dom: &Dom, node: u16, prop: &[u8]) -> Value {
+    if !valid(dom, node) {
+        return Value::Str(JStr::EMPTY);
+    }
+    let b = dom.bytes(dom.node(node).style);
+    let mut i = 0usize;
+    while i < b.len() {
+        while i < b.len() && (is_space(b[i]) || b[i] == b';') {
+            i += 1;
+        }
+        let ks = i;
+        while i < b.len() && b[i] != b':' && b[i] != b';' {
+            i += 1;
+        }
+        let ke = i;
+        if i < b.len() && b[i] == b':' {
+            i += 1;
+            while i < b.len() && is_space(b[i]) {
+                i += 1;
+            }
+            let vs = i;
+            while i < b.len() && b[i] != b';' {
+                i += 1;
+            }
+            let mut ve = i;
+            while ve > vs && is_space(b[ve - 1]) {
+                ve -= 1;
+            }
+            if ke > ks && b[ks..ke].eq_ignore_ascii_case(prop) {
+                return Value::Str(value::arena_alloc(&b[vs..ve]));
+            }
+        } else {
+            while i < b.len() && b[i] != b';' {
+                i += 1;
+            }
+        }
+    }
+    Value::Str(JStr::EMPTY)
+}
+
+/// `element.style.<prop> = value`: replace or append one inline declaration.
+pub fn style_set(dom: &mut Dom, node: u16, prop: &[u8], val: &[u8]) {
+    if !valid(dom, node) || prop.is_empty() {
+        return;
+    }
+    let cap = unsafe { SCRATCH.len() };
+    let mut n = 0usize;
+    let mut i = 0usize;
+    let b = dom.bytes(dom.node(node).style);
+    while i < b.len() {
+        while i < b.len() && (is_space(b[i]) || b[i] == b';') {
+            i += 1;
+        }
+        let ds = i;
+        while i < b.len() && b[i] != b':' && b[i] != b';' {
+            i += 1;
+        }
+        let de = i;
+        if i < b.len() && b[i] == b':' {
+            i += 1;
+            while i < b.len() && b[i] != b';' {
+                i += 1;
+            }
+        }
+        if i < b.len() && b[i] == b';' {
+            i += 1;
+        }
+        if de > ds && b[ds..de].eq_ignore_ascii_case(prop) {
+            continue;
+        }
+        let decl = &b[ds..i];
+        let sep = if n > 0 { 1 } else { 0 };
+        if n + sep + decl.len() > cap {
+            break;
+        }
+        // SAFETY: bounds checked against SCRATCH.len().
+        unsafe {
+            if sep == 1 {
+                SCRATCH[n] = b' ';
+            }
+            core::ptr::copy_nonoverlapping(decl.as_ptr(), SCRATCH.as_mut_ptr().add(n + sep), decl.len());
+        }
+        n += sep + decl.len();
+    }
+    let sep = if n > 0 { 1 } else { 0 };
+    let need = sep + prop.len() + 2 + val.len() + 1;
+    if n + need <= cap {
+        // SAFETY: `n + need <= SCRATCH.len()`.
+        unsafe {
+            let mut p = SCRATCH.as_mut_ptr().add(n);
+            if sep == 1 {
+                *p = b' ';
+                p = p.add(1);
+            }
+            core::ptr::copy_nonoverlapping(prop.as_ptr(), p, prop.len());
+            p = p.add(prop.len());
+            *p = b':';
+            p = p.add(1);
+            *p = b' ';
+            p = p.add(1);
+            core::ptr::copy_nonoverlapping(val.as_ptr(), p, val.len());
+            p = p.add(val.len());
+            *p = b';';
+        }
+        n += need;
+    }
+    // SAFETY: `n <= SCRATCH.len()`.
+    let text = unsafe { core::slice::from_raw_parts(SCRATCH.as_ptr(), n) };
+    let s = dom.intern(text);
+    dom.node_mut(node).style = s;
+}
+
+// ---------------------------------------------------------------------------
+// Selectors
+// ---------------------------------------------------------------------------
+
+struct Compound<'a> {
+    tag: &'a [u8],
+    id: &'a [u8],
+    classes: [&'a [u8]; 3],
+    nclass: usize,
+}
+
+fn parse_compound(text: &[u8]) -> Compound<'_> {
+    let mut c = Compound {
+        tag: b"",
+        id: b"",
+        classes: [b""; 3],
+        nclass: 0,
+    };
+    let mut i = 0usize;
+    let ts = i;
+    while i < text.len() && text[i] != b'#' && text[i] != b'.' && !is_space(text[i]) {
+        i += 1;
+    }
+    c.tag = &text[ts..i];
+    while i < text.len() {
+        let ch = text[i];
+        if is_space(ch) {
+            i += 1;
+            continue;
+        }
+        if ch == b'#' || ch == b'.' {
+            i += 1;
+            let s = i;
+            while i < text.len() && text[i] != b'#' && text[i] != b'.' && !is_space(text[i]) {
+                i += 1;
+            }
+            if i > s {
+                if ch == b'#' {
+                    c.id = &text[s..i];
+                } else if c.nclass < c.classes.len() {
+                    c.classes[c.nclass] = &text[s..i];
+                    c.nclass += 1;
+                }
+            }
+        } else {
+            // Unsupported pseudo/attribute syntax: skip the character.
+            i += 1;
+        }
+    }
+    c
+}
+
+fn compound_matches(dom: &Dom, node: u16, c: &Compound<'_>) -> bool {
+    if !valid(dom, node) || !dom.node(node).is_element() {
+        return false;
+    }
+    let nd = dom.node(node);
+    if !c.tag.is_empty() && c.tag != b"*" {
+        match nd.tag.name() {
+            Some(name) => {
+                if !name.as_bytes().eq_ignore_ascii_case(c.tag) {
+                    return false;
+                }
+            }
+            None => return false,
+        }
+    }
+    if !c.id.is_empty() && !dom.bytes(nd.id).eq_ignore_ascii_case(c.id) {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < c.nclass {
+        if !class_has(dom, node, c.classes[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn selector_matches(
+    dom: &Dom,
+    node: u16,
+    subject: &Compound<'_>,
+    anc: &Compound<'_>,
+    has_anc: bool,
+) -> bool {
+    if !compound_matches(dom, node, subject) {
+        return false;
+    }
+    if !has_anc {
+        return true;
+    }
+    let mut cur = dom.node(node).parent;
+    let mut guard = 0usize;
+    while valid(dom, cur) && guard < 4096 {
+        guard += 1;
+        if compound_matches(dom, cur, anc) {
+            return true;
+        }
+        cur = dom.node(cur).parent;
+    }
+    false
+}
+
+fn split_selector(sel: &[u8]) -> (&[u8], &[u8]) {
+    let sel = trim_ascii(sel);
+    let mut i = sel.len();
+    while i > 0 {
+        i -= 1;
+        if is_space(sel[i]) {
+            let left = trim_ascii(&sel[..i]);
+            let right = trim_ascii(&sel[i + 1..]);
+            if !right.is_empty() {
+                return (left, right);
+            }
+        }
+    }
+    (b"", sel)
+}
+
+/// Query descendants of `root` (excluding `root` itself).
+pub fn query(dom: &Dom, root: u16, sel: &[u8], out: &mut [u16], first_only: bool) -> usize {
+    if !valid(dom, root) || out.is_empty() {
+        return 0;
+    }
+    let (anc_text, subj_text) = split_selector(sel);
+    if subj_text.is_empty() {
+        return 0;
+    }
+    let subject = parse_compound(subj_text);
+    let has_anc = !anc_text.is_empty();
+    let anc = parse_compound(anc_text);
+    let mut n = 0usize;
+    let mut stack = [NIL; 64];
+    let mut sp = 0usize;
+    let mut kids = [NIL; 64];
+    let mut c = 0usize;
+    let mut kid = dom.node(root).first;
+    while kid != NIL && c < kids.len() {
+        if valid(dom, kid) {
+            kids[c] = kid;
+            c += 1;
+        }
+        kid = dom.node(kid).next;
+    }
+    while c > 0 && sp < stack.len() {
+        c -= 1;
+        stack[sp] = kids[c];
+        sp += 1;
+    }
+    let mut guard = 0usize;
+    while sp > 0 && guard < 200_000 {
+        guard += 1;
+        sp -= 1;
+        let cur = stack[sp];
+        if !valid(dom, cur) {
+            continue;
+        }
+        if dom.node(cur).is_element() && selector_matches(dom, cur, &subject, &anc, has_anc) {
+            if n < out.len() {
+                out[n] = cur;
+                n += 1;
+            }
+            if first_only {
+                return n;
+            }
+        }
+        let mut kids = [NIL; 64];
+        let mut c = 0usize;
+        let mut kid = dom.node(cur).first;
+        while kid != NIL && c < kids.len() && guard < 200_000 {
+            guard += 1;
+            if valid(dom, kid) {
+                kids[c] = kid;
+                c += 1;
+            }
+            kid = dom.node(kid).next;
+        }
+        while c > 0 && sp < stack.len() {
+            c -= 1;
+            stack[sp] = kids[c];
+            sp += 1;
+        }
+    }
+    n
+}
+
+/// `document.getElementById`; returns the number of matches written.
+pub fn by_id(dom: &Dom, id: &[u8], out: &mut [u16]) -> usize {
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < dom.count && i < 32768 {
+        if dom.nodes[i].is_element() && dom.bytes(dom.nodes[i].id).eq_ignore_ascii_case(id) {
+            if n < out.len() {
+                out[n] = i as u16;
+                n += 1;
+            }
+        }
+        i += 1;
+    }
+    n
+}
+
+// ---------------------------------------------------------------------------
+// Events
+// ---------------------------------------------------------------------------
+
+pub fn add_listener(node: u16, kind: u8, func: u16) -> bool {
+    let n = unsafe { LSN_N };
+    if n >= MAX_LISTENERS {
+        return false;
+    }
+    // SAFETY: `n < MAX_LISTENERS`.
+    unsafe {
+        LSN_NODE[n] = node;
+        LSN_KIND[n] = kind;
+        LSN_FUNC[n] = func;
+        LSN_N = n + 1;
+    }
+    true
+}
+
+/// Listeners of `node` for `kind`.
+pub fn listeners_for(node: u16, kind: u8, out: &mut [u16]) -> usize {
+    let n = unsafe { LSN_N };
+    let mut k = 0usize;
+    let mut i = 0usize;
+    while i < n {
+        // SAFETY: `i < LSN_N <= MAX_LISTENERS`.
+        let (ln, lk, lf) = unsafe { (LSN_NODE[i], LSN_KIND[i], LSN_FUNC[i]) };
+        if ln == node && lk == kind {
+            if k < out.len() {
+                out[k] = lf;
+                k += 1;
+            }
+        }
+        i += 1;
+    }
+    k
+}
+
+/// Event kind from the source spelling.
+pub fn kind_from_name(name: &[u8]) -> Option<u8> {
+    if name.eq_ignore_ascii_case(b"click") {
+        Some(KIND_CLICK)
+    } else if name.eq_ignore_ascii_case(b"DOMContentLoaded") {
+        Some(KIND_DOMCONTENT)
+    } else if name.eq_ignore_ascii_case(b"submit") {
+        Some(KIND_SUBMIT)
+    } else if name.eq_ignore_ascii_case(b"input") {
+        Some(KIND_INPUT)
+    } else if name.eq_ignore_ascii_case(b"change") {
+        Some(KIND_CHANGE)
+    } else if name.eq_ignore_ascii_case(b"keydown") {
+        Some(KIND_KEYDOWN)
+    } else {
+        None
+    }
+}
+
+/// Build `{ type, target, preventDefault }` for one dispatch.
+pub fn event_value(kind: u8, target: u16) -> Value {
+    let o = value::obj_new(value::OBJ_PLAIN);
+    if o == u16::MAX {
+        return Value::Null;
+    }
+    let ty: &[u8] = match kind {
+        KIND_CLICK => b"click",
+        KIND_DOMCONTENT => b"DOMContentLoaded",
+        KIND_SUBMIT => b"submit",
+        KIND_INPUT => b"input",
+        KIND_CHANGE => b"change",
+        KIND_KEYDOWN => b"keydown",
+        _ => b"event",
+    };
+    value::prop_set(
+        o,
+        value::arena_alloc(b"type"),
+        Value::Str(value::arena_alloc(ty)),
+    );
+    if target != NIL {
+        value::prop_set(
+            o,
+            value::arena_alloc(b"target"),
+            wrap(target),
+        );
+    }
+    value::prop_set(
+        o,
+        value::arena_alloc(b"preventDefault"),
+        Value::Func(value::func_new_native(
+            super::eval::N_EVENT_PREVENT,
+            0,
+            value::arena_alloc(b"preventDefault"),
+        )),
+    );
+    Value::Obj(o)
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+fn is_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0x0C)
+}
+
+fn trim_ascii(mut s: &[u8]) -> &[u8] {
+    while let Some((first, rest)) = s.split_first() {
+        if is_space(*first) {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((last, rest)) = s.split_last() {
+        if is_space(*last) {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+fn parse_px(v: &[u8]) -> i16 {
+    let mut n: i32 = 0;
+    let mut i = 0usize;
+    let mut any = false;
+    while i < v.len() && v[i].is_ascii_digit() {
+        n = (n.saturating_mul(10)).saturating_add((v[i] - b'0') as i32);
+        any = true;
+        i += 1;
+    }
+    if !any {
+        return 0;
+    }
+    n.min(4096) as i16
+}
