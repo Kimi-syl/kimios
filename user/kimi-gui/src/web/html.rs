@@ -978,6 +978,12 @@ impl<'a> Parser<'a> {
                         self.dom.nodes[id as usize].checked = true;
                     }
                 }
+                A_LOCATOR => {
+                    // Site-builder grid placement: keep the raw text; the
+                    // cascade derives `grid_col_start`/`grid_col_span` from it.
+                    let v = self.intern_value(vs, ve);
+                    self.dom.nodes[id as usize].locator = v;
+                }
                 A_HIDDEN => {
                     // `hidden` is presence only: `hidden="false"` still hides.
                     self.dom.nodes[id as usize].flags |= FLAG_ATTR_HIDDEN;
@@ -1521,6 +1527,8 @@ const A_COLSPAN: u32 = 1 << 25;
 const A_ROWSPAN: u32 = 1 << 26;
 /// `<details open>`: presence only, layout collapses closed details.
 const A_OPEN: u32 = 1 << 27;
+/// `locator="..."`: site-builder grid placement (see `Node.locator`).
+const A_LOCATOR: u32 = 1 << 28;
 
 /// Set in `Node.flags` when `Node.src` came from `srcset` rather than `src`,
 /// so a later `src` attribute still wins (source order independent).
@@ -1771,6 +1779,8 @@ fn attr_bit(name: &[u8]) -> u32 {
                 A_COLSPAN
             } else if name.eq_ignore_ascii_case(b"rowspan") {
                 A_ROWSPAN
+            } else if name.eq_ignore_ascii_case(b"locator") {
+                A_LOCATOR
             } else {
                 0
             }

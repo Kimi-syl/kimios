@@ -472,6 +472,12 @@ pub struct Node {
     /// `<td rowspan>` / `<th rowspan>`, already clamped to `1..=64`
     /// (`0` means "absent", treated as `1`; `rowspan=0` is normalised to `1`).
     pub rowspan: u8,
+    /// `locator="..."` (site-builder grid placement): the raw attribute text,
+    /// decoded and interned. `i` marks an implicit cell, `s` a cell the item
+    /// occupies, and any other character skips one cell, so `i<span` makes an
+    /// item span `1 + n` columns. The cascade turns it into `grid_col_start` /
+    /// `grid_col_span`; empty when the attribute is absent.
+    pub locator: Str,
 }
 
 /// `Node::flags`: `bgcolor` / `<font color>` / `border` were present.
@@ -517,6 +523,7 @@ impl Node {
         method: 0,
         colspan: 0,
         rowspan: 0,
+        locator: Str::EMPTY,
     };
 
     pub fn is_element(&self) -> bool {
@@ -881,6 +888,15 @@ pub struct Style {
     /// layout pass can parse tracks without another cascade slot per track.
     /// Empty means "one column" (the grid falls back to block flow anyway).
     pub grid_cols: Str,
+    /// Column span for grid items (`grid-column: span N`); 0 = auto (one
+    /// track), clamped to 1..=MAX_GRID_TRACKS by the layout pass. Kept as a
+    /// plain number rather than the raw declaration so layout never re-parses
+    /// text, and read defensively so 0 behaves exactly like today.
+    pub grid_col_span: u8,
+    /// Zero-based track a grid item starts at when its `locator` skips cells
+    /// (`0` = the cursor's current track). Read by the grid layout pass; a
+    /// start at or past the track count starts a new row.
+    pub grid_col_start: u8,
     /// `box-sizing`: 0 content-box, 1 border-box.
     pub box_sizing: u8,
     /// `clear`: 0 none, 1 left, 2 right, 3 both.
@@ -981,6 +997,8 @@ impl Style {
         mask_img: Str::EMPTY,
         mask_flags: 0,
         grid_cols: Str::EMPTY,
+        grid_col_span: 0,
+        grid_col_start: 0,
         box_sizing: 0,
         clear: 0,
         align_items: 0,
@@ -1159,6 +1177,13 @@ pub enum Prop {
     /// `grid-template-columns`, kept as raw value text (index into css.rs' text
     /// table); layout parses the tracks.
     GridCols,
+    /// `grid-column: span N` / `a / span n` span count (`0` = auto/absent).
+    /// Explicit track starts go to `GridColStart`; kept as small integers so
+    /// layout never re-parses the declaration text.
+    GridColSpan,
+    /// `grid-column-start` / the first component of `grid-column` (`N`), stored
+    /// zero-based (`0` = auto).
+    GridColStart,
     /// `box-sizing` keyword (0 content-box, 1 border-box).
     BoxSizing,
     /// `clear` keyword (0 none, 1 left, 2 right, 3 both).

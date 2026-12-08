@@ -844,6 +844,22 @@ impl Engine {
         k
     }
 
+    /// Compare two interned strings by their bytes.
+    ///
+    /// `Str` only records a position in the text arena, and the parser
+    /// interns each attribute value separately, so equal-looking `Str`
+    /// values are usually *not* `==`.  Use this when the browser needs
+    /// HTML string equality (radio groups, repeated option values, ...).
+    fn same_text(&self, a: Str, b: Str) -> bool {
+        if a.off == b.off && a.len == b.len {
+            return true;
+        }
+        if a.len != b.len {
+            return false;
+        }
+        self.dom.text.bytes(a) == self.dom.text.bytes(b)
+    }
+
     /// Node of the form control under a point in document coordinates.
     ///
     /// While a `<select>` menu is open its rows win, so the app's tap path can
@@ -916,14 +932,23 @@ impl Engine {
                 3
             }
             super::CTL_CHECKBOX | super::CTL_RADIO => {
-                let now = !self.dom.node(node).checked;
-                if now && (kind & 0xff) == super::CTL_RADIO {
-                    // Radios clear their siblings in the same group.
+                let radio = (kind & 0xff) == super::CTL_RADIO;
+                // A checkbox toggles, a radio does not: clicking the checked
+                // radio of a group leaves it checked, as in every browser.
+                let now = radio || !self.dom.node(node).checked;
+                if now && radio {
+                    // Radios clear their siblings in the same group.  The
+                    // `name` attribute is interned once per element, so two
+                    // radios with the same name usually hold different
+                    // `Str` views: compare the bytes, not the positions.
+                    let node_ctl = self.dom.node(node).ctl;
                     let name = self.dom.node(node).name;
                     let mut other = 0u16;
                     while other < self.dom.count as u16 {
-                        let nd = self.dom.node(other);
-                        if nd.ctl == self.dom.node(node).ctl && nd.name == name && other != node {
+                        if other != node
+                            && self.dom.node(other).ctl == node_ctl
+                            && self.same_text(self.dom.node(other).name, name)
+                        {
                             self.dom.node_mut(other).checked = false;
                         }
                         other += 1;
@@ -3080,15 +3105,50 @@ pub fn resolve_url(base: &[u8], href: &[u8], out: &mut [u8; 512]) -> usize {
         }
         i += 1;
     }
-    if !dots && base.len() + href.len() <= out.len() {
+    if !dots && base.last() == Some(&b'/') && base.len() + href.len() <= out.len() {
         out[..base.len()].copy_from_slice(base);
         out[base.len()..base.len() + href.len()].copy_from_slice(href);
         return base.len() + href.len();
     }
+    // A base that names a document (".../page.html") contributes its directory:
+    // a relative href joins onto the directory, never onto the file name.
+    let mut base_end = base.len();
+    {
+        let mut ps = 0usize;
+        let mut i = 0usize;
+        while i + 2 < base.len() {
+            if base[i] == b':' && base[i + 1] == b'/' && base[i + 2] == b'/' {
+                let mut e = i + 3;
+                while e < base.len() && base[e] != b'/' {
+                    e += 1;
+                }
+                ps = e;
+                break;
+            }
+            i += 1;
+        }
+        if base_end > ps && base[base_end - 1] != b'/' {
+            let mut cut = None;
+            let mut k = base_end;
+            while k > ps {
+                k -= 1;
+                if base[k] == b'/' {
+                    cut = Some(k + 1);
+                    break;
+                }
+            }
+            base_end = cut.unwrap_or(ps);
+        }
+    }
     let mut tmp = [0u8; 512];
     let mut t = 0usize;
-    while t < base.len() && t < tmp.len() {
+    while t < base_end && t < tmp.len() {
         tmp[t] = base[t];
+        t += 1;
+    }
+    // "https://host" has no path at all; give the href its separator.
+    if t > 0 && tmp[t - 1] != b'/' && t < tmp.len() {
+        tmp[t] = b'/';
         t += 1;
     }
     let mut h = 0usize;
@@ -3097,28 +3157,59 @@ pub fn resolve_url(base: &[u8], href: &[u8], out: &mut [u8; 512]) -> usize {
         t += 1;
         h += 1;
     }
+    // Keep "scheme://authority" byte-for-byte. The segment walk below treats
+    // every slash as a boundary and rebuilds the path with single separators,
+    // so running it over the scheme would turn "https://host/./a.css" into
+    // "https:/host/a.css" -- a 404 for every real site on the web.
+    let mut head = 0usize;
+    let mut hp = 0usize;
+    while hp + 2 < t {
+        if tmp[hp] == b':' && tmp[hp + 1] == b'/' && tmp[hp + 2] == b'/' {
+            let mut e = hp + 3;
+            // An empty authority ("file:///disk/x") has nothing to consume.
+            while e < t && tmp[e] == b'/' {
+                e += 1;
+            }
+            if e == hp + 3 {
+                while e < t && tmp[e] != b'/' {
+                    e += 1;
+                }
+            }
+            if e < t && tmp[e] == b'/' {
+                e += 1;
+            }
+            head = e;
+            break;
+        }
+        if tmp[hp] == b'/' {
+            break;
+        }
+        hp += 1;
+    }
+    let trailing = t > head && tmp[t - 1] == b'/';
     let mut starts: [u16; 64] = [0; 64];
     let mut sp = 0usize;
-    let mut start = 0usize;
-    let mut i = 0usize;
+    let mut seg_start = head;
+    let mut i = head;
     while i <= t {
         if i == t || tmp[i] == b'/' {
-            let seg = &tmp[start..i];
+            let seg = &tmp[seg_start..i];
             if seg == b".." {
-                if sp > 2 {
+                if sp > 0 {
                     sp -= 1;
                 }
             } else if !seg.is_empty() && seg != b"." {
                 if sp < starts.len() {
-                    starts[sp] = start as u16;
+                    starts[sp] = seg_start as u16;
                     sp += 1;
                 }
             }
-            start = i + 1;
+            seg_start = i + 1;
         }
         i += 1;
     }
-    let mut n = 0usize;
+    let mut n = head.min(out.len());
+    out[..n].copy_from_slice(&tmp[..n]);
     let mut k = 0usize;
     while k < sp {
         let s = starts[k] as usize;
@@ -3129,11 +3220,19 @@ pub fn resolve_url(base: &[u8], href: &[u8], out: &mut [u8; 512]) -> usize {
         if n + (e - s) + 1 > out.len() {
             break;
         }
+        if k > 0 {
+            out[n] = b'/';
+            n += 1;
+        }
         out[n..n + (e - s)].copy_from_slice(&tmp[s..e]);
         n += e - s;
+        k += 1;
+    }
+    // A trailing slash only survives if the joined path had one: a file must
+    // not grow into a directory (".../debian.css/" is not a stylesheet).
+    if n > head && trailing && n < out.len() {
         out[n] = b'/';
         n += 1;
-        k += 1;
     }
     if n == 0 {
         let m = base.len().min(out.len());
@@ -3235,6 +3334,18 @@ fn ui_find(e: &Engine, tag: Tag, ctl: u8, nth: usize) -> u16 {
 
 fn ui_value_is(e: &Engine, node: u16, want: &[u8]) -> bool {
     node != NIL && e.dom.text.bytes(e.dom.node(node).value) == want
+}
+
+fn ui_frag_checked(e: &Engine, node: u16) -> bool {
+    let mut i = 0usize;
+    while i < e.frags.count {
+        let f = &e.frags.items[i];
+        if f.kind == FragKind::Field && f.node == node {
+            return f.img & super::CTL_CHECKED != 0;
+        }
+        i += 1;
+    }
+    false
 }
 
 fn ui_put(rep: &mut [u8; 768], at: &mut usize, bytes: &[u8]) {
@@ -3422,6 +3533,22 @@ pub extern "C" fn kimi_test_forms_ui(html: *const u8, len: usize, out: *mut u8, 
         }
     }
 
+    // Radio group, second radio: the first must drop its check mark in both
+    // the DOM and the fragment table that the painter reads.
+    let r1 = ui_find(e, Tag::Input, super::CTL_RADIO as u8, 1);
+    if r0 != NIL && r1 != NIL {
+        let _ = e.activate_field(r1, 480, 800);
+        let dom_ok = e.dom.node(r1).checked && !e.dom.node(r0).checked;
+        let frag_ok = ui_frag_checked(e, r1) && !ui_frag_checked(e, r0);
+        ui_put(&mut rep, &mut rn, b"\nr1=");
+        ui_put(&mut rep, &mut rn, if dom_ok { b"dom" } else { b"BAD" });
+        ui_put(&mut rep, &mut rn, b"/");
+        ui_put(&mut rep, &mut rn, if frag_ok { b"frag" } else { b"nofrag" });
+        if dom_ok && frag_ok {
+            bits |= 2048;
+        }
+    }
+
     // (6) Tab order: focus advances to a different control and wraps.
     e.clear_focus();
     let a = e.focus_next(false);
@@ -3491,6 +3618,13 @@ pub extern "C" fn kimi_test_forms_render(
             e.type_text("one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\n");
         }
     }
+    if stage == 5 {
+        // Radio group: tapping the second radio must clear the first.
+        let r1 = ui_find(e, Tag::Input, super::CTL_RADIO as u8, 1);
+        if r1 != NIL {
+            e.activate_field(r1, W, H);
+        }
+    }
     if stage >= 1 {
         // A re-layout (what an OSK show/hide does) must not lose the caret.
         e.refresh_layout();
@@ -3506,4 +3640,105 @@ pub extern "C" fn kimi_test_forms_render(
         },
     );
     (W as u64) * (H as u64) * 4
+}
+
+/// Probe the radio group state (DOM vs fragment table) after tapping the
+/// second radio, for host diagnosis. Writes a short ASCII report.
+#[no_mangle]
+pub extern "C" fn kimi_test_forms_probe(
+    html: *const u8,
+    len: usize,
+    out: *mut u8,
+    cap: usize,
+) -> u64 {
+    if html.is_null() || out.is_null() || len == 0 || cap == 0 {
+        return 0;
+    }
+    let page = unsafe { core::slice::from_raw_parts(html, len) };
+    let e = engine();
+    if !e.load_bytes(page, "file:///disk/forms_basic.html", 480, 800) {
+        return 0;
+    }
+    let mut rep = [0u8; 768];
+    let mut rn = 0usize;
+    let r1 = ui_find(e, Tag::Input, super::CTL_RADIO as u8, 1);
+    ui_put(&mut rep, &mut rn, b"before");
+    for i in 0..3usize {
+        let r = ui_find(e, Tag::Input, super::CTL_RADIO as u8, i);
+        ui_put(&mut rep, &mut rn, b" ");
+        ui_put(&mut rep, &mut rn, if r != NIL && e.dom.node(r).checked { b"1" } else { b"0" });
+    }
+    ui_put(&mut rep, &mut rn, b"\nctl/name");
+    for i in 0..3usize {
+        let r = ui_find(e, Tag::Input, super::CTL_RADIO as u8, i);
+        let nd = e.dom.node(r);
+        ui_put(&mut rep, &mut rn, b" c");
+        ui_put_int(&mut rep, &mut rn, nd.ctl as i32);
+        ui_put(&mut rep, &mut rn, b" o");
+        ui_put_int(&mut rep, &mut rn, nd.name.off as i32);
+        ui_put(&mut rep, &mut rn, b" l");
+        ui_put_int(&mut rep, &mut rn, nd.name.len as i32);
+    }
+    if r1 != NIL {
+        e.activate_field(r1, 480, 800);
+    }
+    ui_put(&mut rep, &mut rn, b"\nafter dom");
+    for i in 0..3usize {
+        let r = ui_find(e, Tag::Input, super::CTL_RADIO as u8, i);
+        ui_put(&mut rep, &mut rn, b" ");
+        ui_put(&mut rep, &mut rn, if r != NIL && e.dom.node(r).checked { b"1" } else { b"0" });
+    }
+    ui_put(&mut rep, &mut rn, b" frag");
+    for i in 0..3usize {
+        let r = ui_find(e, Tag::Input, super::CTL_RADIO as u8, i);
+        ui_put(&mut rep, &mut rn, b" ");
+        ui_put(&mut rep, &mut rn, if r != NIL && ui_frag_checked(e, r) { b"1" } else { b"0" });
+    }
+    ui_put(&mut rep, &mut rn, b"\nx");
+    for i in 0..3usize {
+        let r = ui_find(e, Tag::Input, super::CTL_RADIO as u8, i);
+        let mut x = -1i32;
+        let mut j = 0usize;
+        while j < e.frags.count {
+            let f = &e.frags.items[j];
+            if f.kind == FragKind::Field && f.node == r {
+                x = f.rect.x;
+            }
+            j += 1;
+        }
+        ui_put(&mut rep, &mut rn, b" ");
+        let mut n = 0usize;
+        let mut tmp = [0u8; 8];
+        let mut v = if x < 0 { 0i32 } else { x };
+        loop {
+            tmp[n] = b'0' + (v % 10) as u8;
+            v /= 10;
+            n += 1;
+            if v == 0 || n == 8 {
+                break;
+            }
+        }
+        while n > 0 {
+            n -= 1;
+            rep[rn] = tmp[n];
+            rn += 1;
+        }
+    }
+    // Re-tapping the checked radio must keep it checked (radios do not
+    // toggle, unlike checkboxes).
+    if r1 != NIL {
+        e.activate_field(r1, 480, 800);
+    }
+    ui_put(&mut rep, &mut rn, b"\nretap");
+    for i in 0..3usize {
+        let r = ui_find(e, Tag::Input, super::CTL_RADIO as u8, i);
+        ui_put(&mut rep, &mut rn, b" ");
+        ui_put(&mut rep, &mut rn, if r != NIL && e.dom.node(r).checked { b"1" } else { b"0" });
+    }
+    let n = rn.min(cap - 1);
+    unsafe {
+        core::ptr::copy_nonoverlapping(rep.as_ptr(), out, n);
+        *out.add(n) = 0;
+    }
+    n as u64
 }

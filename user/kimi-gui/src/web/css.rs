@@ -1885,7 +1885,161 @@ fn apply_hints(dom: &Dom, node: &crate::web::Node, s: &mut Style) {
     }
 }
 
+/* TEMP RULE TRACE: host-harness only. Records the rules that matched one
+ * element so a test can print the winning declaration. */
+static mut TRACE_NODE: u16 = NIL;
+static mut TRACE_N: u32 = 0;
+static mut TRACE_ORD: [u16; 32] = [0; 32];
+static mut TRACE_SPEC: [u16; 32] = [0; 32];
+static mut TRACE_DISP: [u8; 32] = [0; 32];
+static mut TRACE_SELLEN: [u8; 32] = [0; 32];
+static mut TRACE_SEL: [[u8; 64]; 32] = [[0; 64]; 32];
+
+/// TEMP: select the element whose matching rules should be recorded.
+#[no_mangle]
+pub extern "C" fn kimi_test_trace_node(node: u16) {
+    unsafe {
+        TRACE_NODE = node;
+        TRACE_N = 0;
+    }
+}
+
+/// TEMP: number of recorded rules for the traced element.
+#[no_mangle]
+pub extern "C" fn kimi_test_trace_count() -> u32 {
+    unsafe { TRACE_N }
+}
+
+/// TEMP: returns (order << 48 | spec << 32 | display_after << 8 | len) and
+/// copies the selector text to `out`.
+#[no_mangle]
+pub extern "C" fn kimi_test_trace_rule(i: u32, out: *mut u8, cap: u32) -> u64 {
+    unsafe {
+        if i >= TRACE_N || out.is_null() {
+            return 0;
+        }
+        let k = (i as usize).min(31);
+        let len = TRACE_SELLEN[k] as u32;
+        let n = if len < cap { len } else { cap };
+        let mut j = 0usize;
+        while j < n as usize {
+            *out.add(j) = TRACE_SEL[k][j];
+            j += 1;
+        }
+        ((TRACE_ORD[k] as u64) << 48)
+            | ((TRACE_SPEC[k] as u64) << 32)
+            | ((TRACE_DISP[k] as u64) << 8)
+            | (n as u64)
+    }
+}
+
+fn trace_display_state(c: &Cascade) -> u8 {
+    let k = Prop::Display as usize;
+    if k >= NPROPS || !c.has[k] {
+        return 255;
+    }
+    match c.vals[k] {
+        Val::Kw(code) => code,
+        Val::None => 254,
+        _ => 253,
+    }
+}
+
+fn trace_selector(dom: &Dom, sel: &Selector, out: &mut [u8; 64]) -> usize {
+    let mut n = 0usize;
+    if sel.has_parent || sel.descendant {
+        n = trace_compound(dom, sel.anc_tag, sel.anc_id, &sel.anc_classes, sel.anc_nclass, out, n);
+        if n < out.len() {
+            out[n] = if sel.descendant { b' ' } else { b'>' };
+            n += 1;
+        }
+        if !sel.descendant && n < out.len() {
+            out[n] = b' ';
+            n += 1;
+        }
+    }
+    trace_compound(dom, sel.tag, sel.id, &sel.classes, sel.nclass, out, n)
+}
+
+fn trace_compound(
+    dom: &Dom,
+    tag: Tag,
+    id: Str,
+    classes: &[Str; 6],
+    nclass: u8,
+    out: &mut [u8; 64],
+    mut n: usize,
+) -> usize {
+    match tag.name() {
+        Some(name) => {
+            let b = name.as_bytes();
+            let mut i = 0usize;
+            while i < b.len() && n < out.len() {
+                out[n] = b[i];
+                n += 1;
+                i += 1;
+            }
+        }
+        None => {
+            if n < out.len() {
+                out[n] = b'*';
+                n += 1;
+            }
+        }
+    }
+    if !id.is_empty() {
+        if n < out.len() {
+            out[n] = b'#';
+            n += 1;
+        }
+        let b = dom.bytes(id);
+        let mut i = 0usize;
+        while i < b.len() && n < out.len() {
+            out[n] = b[i];
+            n += 1;
+            i += 1;
+        }
+    }
+    let mut c = 0usize;
+    while c < 3 && c < nclass as usize {
+        if n < out.len() {
+            out[n] = b'.';
+            n += 1;
+        }
+        let b = dom.bytes(classes[c]);
+        let mut i = 0usize;
+        while i < b.len() && n < out.len() {
+            out[n] = b[i];
+            n += 1;
+            i += 1;
+        }
+        c += 1;
+    }
+    n
+}
+
 /// [`compute`] with an explicit viewport (CSS px) for `vw`/`vh`/`vmin`/`vmax`.
+/// Decode a site-builder `locator` attribute: returns `(cells skipped before
+/// the item, cells the item occupies)`. `i` and `s` each claim a cell (so
+/// `i<span` spans `1 + span` tracks), while any other character (`.`, `-`,
+/// `_`, space) skips one cell. An empty or marker-free locator means "one
+/// cell at the cursor".
+fn locator_cells(loc: &[u8]) -> (u8, u8) {
+    let mut gap = 0u8;
+    let mut span = 0u8;
+    let mut i = 0usize;
+    while i < loc.len() {
+        let c = loc[i];
+        if c == b'i' || c == b'I' || c == b's' || c == b'S' {
+            span = span.saturating_add(1).min(64);
+        } else if span == 0 {
+            gap = gap.saturating_add(1);
+        }
+        i += 1;
+    }
+    (gap, span)
+}
+
 pub fn compute_ctx(dom: &Dom, sheet: &Sheet, styles: &mut Styles, vw: i32, vh: i32) {
     let vw = vw.max(1);
     let vh = vh.max(1);
@@ -2002,6 +2156,18 @@ pub fn compute_ctx(dom: &Dom, sheet: &Sheet, styles: &mut Styles, vw: i32, vh: i
                         r += 1;
                         continue;
                     }
+                    // TEMP: remember this rule for the host harness trace.
+                    if id == unsafe { TRACE_NODE } && unsafe { TRACE_N } < 32 {
+                        unsafe {
+                            let t = TRACE_N as usize;
+                            TRACE_ORD[t] = rule.order;
+                            TRACE_SPEC[t] = rule.sel.specificity;
+                            let n = trace_selector(dom, &rule.sel, &mut TRACE_SEL[t]);
+                            TRACE_SELLEN[t] = n as u8;
+                            TRACE_DISP[t] = 255;
+                            TRACE_N += 1;
+                        }
+                    }
                     let nd = (rule.ndecl as usize).min(RULE_DECLS);
                     let mut d = 0usize;
                     while d < nd {
@@ -2112,6 +2278,13 @@ pub fn compute_ctx(dom: &Dom, sheet: &Sheet, styles: &mut Styles, vw: i32, vh: i
                         }
                         d += 1;
                     }
+                    // TEMP: record the winning display state after this rule.
+                    if id == unsafe { TRACE_NODE } && unsafe { TRACE_N } > 0 {
+                        unsafe {
+                            let t = (TRACE_N - 1) as usize;
+                            TRACE_DISP[t] = trace_display_state(&casc);
+                        }
+                    }
                 }
                 r += 1;
             }
@@ -2157,6 +2330,39 @@ pub fn compute_ctx(dom: &Dom, sheet: &Sheet, styles: &mut Styles, vw: i32, vh: i
             // the parent's flag in is the whole rule.
             if parent_style.underline {
                 s.underline = true;
+            }
+            // Site-builder `locator` placement: `i`/`s` each claim one grid
+            // cell and any other character skips one, so `i<span` spans
+            // `1 + span` tracks. Items fill their parent's tracks left to right
+            // in DOM order, so the start is the sum of the preceding siblings'
+            // spans and gaps. 1-based CSS `grid-column` starts win over the
+            // sibling scan when a rule set one explicitly.
+            if !node.is_text && !node.locator.is_empty() {
+                let (gap, span) = locator_cells(dom.bytes(node.locator));
+                let p = node.parent;
+                if p != NIL {
+                    let mut cursor = 0i32;
+                    let mut sib = dom.node(p).first;
+                    while sib != NIL && sib != id {
+                        let sn = dom.node(sib);
+                        if !sn.is_text {
+                            let (g2, sp2) = if sn.locator.is_empty() {
+                                (0, 1)
+                            } else {
+                                locator_cells(dom.bytes(sn.locator))
+                            };
+                            let take = if sp2 == 0 { 1 } else { sp2 };
+                            cursor = cursor + i32::from(g2) + i32::from(take);
+                        }
+                        sib = sn.next;
+                    }
+                    if s.grid_col_start == 0 {
+                        s.grid_col_start = (cursor + i32::from(gap)).clamp(0, 255) as u8;
+                    }
+                    if span > 0 && s.grid_col_span == 0 {
+                        s.grid_col_span = span;
+                    }
+                }
             }
             // Visibility-only declarations decide whether the box exists at
             // all. Mirroring them with `display: none` is what layout already
@@ -2360,6 +2566,8 @@ pub extern "C" fn kimi_test_style_word(idx: u32, field: u32) -> i32 {
         13 => s.line_height as i32,
         14 => i32::from(s.bold),
         15 => s.font_size as i32,
+        16 => s.grid_col_span as i32,
+        17 => s.grid_col_start as i32,
         _ => 0x7fff_ffff,
     }
 }
@@ -2907,7 +3115,7 @@ impl Cascade {
     }
 }
 
-const ALL_PROPS: [Prop; 71] = [
+const ALL_PROPS: [Prop; 73] = [
     Prop::Unknown,
     Prop::Color,
     Prop::BgColor,
@@ -2975,6 +3183,8 @@ const ALL_PROPS: [Prop; 71] = [
     Prop::BgSize,
     // Grid track text, box model and line-breaking hints layout consumes.
     Prop::GridCols,
+    Prop::GridColSpan,
+    Prop::GridColStart,
     Prop::BoxSizing,
     Prop::Clear,
     Prop::AlignItems,
@@ -2998,7 +3208,7 @@ const ALL_PROPS: [Prop; 71] = [
 
 // Order in which winning declarations are applied. Flex factors and generated
 // content apply last; `content` only ever fires for `::before`/`::after` rules.
-const APPLY_ORDER: [Prop; 67] = [
+const APPLY_ORDER: [Prop; 69] = [
     Prop::Display,
     // `flex-direction` and `justify-content` apply after `display` so a
     // `display: flex; flex-direction: column` pair ends with `flex = 2`.
@@ -3061,6 +3271,8 @@ const APPLY_ORDER: [Prop; 67] = [
     Prop::BgRepeat,
     // Box model, floats and line breaking: harmless at the end of the list.
     Prop::GridCols,
+    Prop::GridColSpan,
+    Prop::GridColStart,
     Prop::BoxSizing,
     Prop::Clear,
     Prop::AlignItems,
@@ -3593,6 +3805,18 @@ fn apply_val(dom: Option<&Dom>, s: &mut Style, prop: Prop, val: Val, base_fs: i1
                     }
                 }
             }
+            _ => {}
+        },
+        // Grid item placement (`grid-column: span N`, `grid-column: 2 / span 3`).
+        // Small integers, clamped; 0 means auto for both.
+        Prop::GridColSpan => match val {
+            Val::None => s.grid_col_span = 0,
+            Val::Px(v) => s.grid_col_span = v.clamp(0, 64) as u8,
+            _ => {}
+        },
+        Prop::GridColStart => match val {
+            Val::None => s.grid_col_start = 0,
+            Val::Px(v) => s.grid_col_start = v.clamp(0, 255) as u8,
             _ => {}
         },
         Prop::BoxSizing => {
@@ -6065,6 +6289,10 @@ fn copy_prop(dst: &mut Style, p: Prop, src: &Style) {
         Prop::ZIndex => dst.z_index = src.z_index,
         Prop::NoOp => {}
         Prop::GridCols => dst.grid_cols = src.grid_cols,
+        Prop::GridColSpan => dst.grid_col_span = src.grid_col_span,
+        Prop::GridColStart => dst.grid_col_start = src.grid_col_start,
+        Prop::GridColSpan => dst.grid_col_span = src.grid_col_span,
+        Prop::GridColStart => dst.grid_col_start = src.grid_col_start,
         Prop::BoxSizing => dst.box_sizing = src.box_sizing,
         Prop::Clear => dst.clear = src.clear,
         Prop::AlignItems => dst.align_items = src.align_items,
@@ -6854,6 +7082,62 @@ fn parse_declaration(
                 0
             };
             c.offer(Prop::BoxSizing, Val::Px(v), spec, order);
+        }
+        // Grid item placement: `span N`, `A`, `A / span N` and `A / B`.
+        // `grid-column` carries both components, so the start is offered under
+        // `GridColStart` from the same declaration; a later longhand wins.
+        Prop::GridColSpan => {
+            let t = trim_bytes(value);
+            if t.eq_ignore_ascii_case(b"auto") {
+                c.offer(Prop::GridColSpan, Val::Px(0), spec, order);
+                c.offer(Prop::GridColStart, Val::Px(0), spec, order);
+            } else {
+                let mut slash = None;
+                let mut i = 0usize;
+                while i < t.len() {
+                    if t[i] == b'/' {
+                        slash = Some(i);
+                        break;
+                    }
+                    i += 1;
+                }
+                let (left, right) = match slash {
+                    Some(p) => (&t[..p], &t[p + 1..]),
+                    None => (t, &t[..0]),
+                };
+                let left = trim_bytes(left);
+                let right = trim_bytes(right);
+                let mut start = 0i16;
+                let mut span = 0i16;
+                if left.len() > 4 && left[..4].eq_ignore_ascii_case(b"span") {
+                    if let Some((n, _)) = parse_num(trim_bytes(&left[4..])) {
+                        span = clamp_range(n / 100, 0, 64);
+                    }
+                } else if let Some((n, _)) = parse_num(left) {
+                    start = (clamp_range(n / 100, 1, 256) - 1) as i16;
+                }
+                if !right.is_empty() {
+                    if right.len() > 4 && right[..4].eq_ignore_ascii_case(b"span") {
+                        if let Some((n, _)) = parse_num(trim_bytes(&right[4..])) {
+                            span = clamp_range(n / 100, 0, 64);
+                        }
+                    } else if let Some((n, _)) = parse_num(right) {
+                        let end = clamp_range(n / 100, 1, 256);
+                        span = (end - start - 1).clamp(0, 64);
+                    }
+                }
+                c.offer(Prop::GridColStart, Val::Px(start), spec, order);
+                c.offer(Prop::GridColSpan, Val::Px(span), spec, order);
+            }
+        }
+        Prop::GridColStart => {
+            let t = trim_bytes(value);
+            if t.eq_ignore_ascii_case(b"auto") {
+                c.offer(Prop::GridColStart, Val::Px(0), spec, order);
+            } else if let Some((n, _)) = parse_num(t) {
+                let v = (clamp_range(n / 100, 1, 256) - 1) as i16;
+                c.offer(Prop::GridColStart, Val::Px(v), spec, order);
+            }
         }
         Prop::Clear => {
             let t = trim_bytes(value);
@@ -7812,6 +8096,11 @@ fn prop_for_name(name: &[u8]) -> Prop {
     {
         // Raw track text; layout parses it (or falls back to block flow).
         Prop::GridCols
+    } else if name.eq_ignore_ascii_case(b"grid-column") {
+        // Item placement: `span N`, `N`, `A / span N` or `A / B`.
+        Prop::GridColSpan
+    } else if name.eq_ignore_ascii_case(b"grid-column-start") {
+        Prop::GridColStart
     } else if name.eq_ignore_ascii_case(b"box-sizing") {
         Prop::BoxSizing
     } else if name.eq_ignore_ascii_case(b"clear") {

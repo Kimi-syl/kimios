@@ -55,7 +55,7 @@ int main(int argc, char **argv)
     free(page);
 
     printf("[ui] report:\n%s", msg);
-    const uint64_t want = 1u | 2u | 4u | 8u | 16u | 32u | 64u | 128u | 256u | 512u | 1024u;
+    const uint64_t want = 1u | 2u | 4u | 8u | 16u | 32u | 64u | 128u | 256u | 512u | 1024u | 2048u;
     if ((bits & want) != want) {
         printf("[ui] FAIL bits=0x%llx missing=0x%llx\n",
                (unsigned long long)bits, (unsigned long long)(want & ~bits));

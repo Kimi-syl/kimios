@@ -1,0 +1,16 @@
+<!DOCTYPE html>
+<html><head><title>grid column span</title><style>
+body { margin: 8px; font: 12px sans-serif; color: #111; background: #fff; }
+.g { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 4px; }
+.g div { height: 24px; background: #3366cc; color: #fff; }
+.wide { grid-column: span 2; }
+.three { grid-column: 1 / span 3; background: #cc6633; }
+.start3 { grid-column-start: 3; background: #33aa66; }
+</style></head><body>
+<div class="g">
+  <div class="wide">span two</div>
+  <div>one</div>
+  <div class="three">full row</div>
+  <div class="start3">third column</div>
+</div>
+</body></html>

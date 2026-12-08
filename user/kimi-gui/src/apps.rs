@@ -503,7 +503,12 @@ impl Browser {
     /// Render a `/disk/...` or `file://` document without a network round trip.
     fn load_local(&mut self, url: &str, push_history: bool) {
         let rect = self.content();
+        let t0 = k::uptime_ms();
         let ok = crate::web::engine::engine().load(url, rect.w, rect.h);
+        let t1 = k::uptime_ms();
+        k::print("web local render ");
+        k::print_u64(t1.saturating_sub(t0));
+        k::print(" ms\n");
         self.web_ok = ok;
         if !ok {
             let text = crate::web::engine::engine().status_str();
@@ -562,8 +567,23 @@ impl Browser {
                         crate::web::cookies::save();
                     }
                 }
+                let t0 = k::uptime_ms();
                 let ok =
                     crate::web::engine::engine().render_document(&buf[..got], target, rect.w, rect.h);
+                let t1 = k::uptime_ms();
+                // One line per navigation: the numbers a browser has to keep
+                // small, and the only way to see a layout regression on the
+                // device without a profiler.
+                let mut line = [0u8; 96];
+                let mut used = 0usize;
+                push_str(&mut line, &mut used, b"web render ");
+                push_int(&mut line, &mut used, t1.saturating_sub(t0) as usize);
+                push_str(&mut line, &mut used, b" ms, total ");
+                push_int(&mut line, &mut used, t1.saturating_sub(self.pending_ms) as usize);
+                push_str(&mut line, &mut used, b" ms, ");
+                push_int(&mut line, &mut used, got);
+                push_str(&mut line, &mut used, b" bytes");
+                k::print(slice_str(&line[..used]));
                 self.web_ok = ok;
                 if !ok {
                     self.set_status("Could not parse the page");

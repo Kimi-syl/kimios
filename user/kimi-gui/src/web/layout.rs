@@ -5150,6 +5150,17 @@ fn grid_item_max_w(dom: &Dom, styles: &Styles, node: u16, depth: u8) -> i32 {
     w.saturating_add(edge).max(0)
 }
 
+/// Column span of one grid item in tracks (CSS `grid-column: span N`).
+///
+/// `Style.grid_col_span` (user/kimi-gui/src/web/mod.rs) is filled by the
+/// cascade for `grid-column: span N`, `grid-column: A / span B` and the
+/// `locator` attribute, and 0 means "auto" (one track). The rest of
+/// `layout_grid` handles wider items: the cursor advances by the span and the
+/// item box covers the spanned tracks plus the gaps between them.
+fn grid_item_span(styles: &Styles, node: u16) -> usize {
+    (styles.get(node).grid_col_span.max(1) as usize).min(MAX_GRID_TRACKS)
+}
+
 /// Lay out a grid container's children and return the used content height
 /// (relative to `y`). Returns `None` when the track list cannot be parsed, so
 /// the caller falls back to block flow for the whole container.
@@ -5187,9 +5198,13 @@ fn layout_grid(
         return None;
     }
     // Auto placement: the direct element children in document order, one
-    // column each. Out-of-flow children keep their painter phase and are
-    // measured against the grid container's content box.
+    // column each unless the item declares a span (phase B). Out-of-flow
+    // children keep their painter phase and are measured against the grid
+    // container's content box.
     let mut items = [NIL; MAX_GRID_ITEMS];
+    let mut item_col = [0usize; MAX_GRID_ITEMS];
+    let mut item_span = [1usize; MAX_GRID_ITEMS];
+    let mut item_row = [0i32; MAX_GRID_ITEMS];
     let mut n_items = 0usize;
     let mut child = dom.node(node).first;
     let mut guard = 0usize;
@@ -5210,6 +5225,37 @@ fn layout_grid(
         }
         child = next;
     }
+    // Row-major auto placement with spans: the cursor walks the tracks and
+    // wraps to the next row when the remaining tracks cannot hold the item.
+    // With `span == 1` everywhere this is `k / ncols` / `k % ncols`, i.e. the
+    // placement the grid path shipped with.
+    let mut cur_row = 0i32;
+    let mut cur_col = 0usize;
+    let mut kk = 0usize;
+    while kk < n_items {
+        let span = grid_item_span(styles, items[kk]).max(1).min(ncols);
+        // Explicit column start (`grid-column-start` / `locator` skips): the
+        // cascade hands us a zero-based track index, 0 meaning "follow the
+        // cursor". An index past the last track is ignored, and a start that
+        // would overlap the cursor only ever moves the cursor forward.
+        let start = styles.get(items[kk]).grid_col_start as usize;
+        if start > 0 && start < ncols && start > cur_col {
+            cur_col = start;
+        }
+        if cur_col.saturating_add(span) > ncols {
+            cur_row = cur_row.saturating_add(1);
+            cur_col = 0;
+        }
+        item_row[kk] = cur_row;
+        item_col[kk] = cur_col;
+        item_span[kk] = span;
+        cur_col = cur_col.saturating_add(span);
+        if cur_col >= ncols {
+            cur_row = cur_row.saturating_add(1);
+            cur_col = 0;
+        }
+        kk += 1;
+    }
     let gap = st.gap.max(0) as i32;
     let inner = (width - gap.saturating_mul((ncols as i32) - 1)).max(1);
     // `auto` tracks take the widest max-content width of the items placed in
@@ -5223,9 +5269,17 @@ fn layout_grid(
     let mut auto_w = [0i32; MAX_GRID_TRACKS];
     k = 0;
     while k < n_items {
-        let c = k % ncols;
-        if item_w[k] > auto_w[c] {
-            auto_w[c] = item_w[k];
+        // An item spanning several tracks only needs its share of the width
+        // from each of them (the gaps between the tracks are free space).
+        let span = item_span[k].max(1);
+        let share = (item_w[k] + (span as i32) - 1) / (span as i32);
+        let mut s = 0usize;
+        while s < span && item_col[k] + s < ncols {
+            let c = item_col[k] + s;
+            if share > auto_w[c] {
+                auto_w[c] = share;
+            }
+            s += 1;
         }
         k += 1;
     }
@@ -5292,24 +5346,36 @@ fn layout_grid(
         c += 1;
     }
     // Rows: every row is as tall as its tallest item (vertical margins do not
-    // collapse inside a grid), then `gap` separates the rows.
+    // collapse inside a grid), then `gap` separates the rows. Items are in
+    // document order and their rows are non-decreasing, so one walk lays out
+    // each row's items back to back.
     let mut row_y = y;
     let mut start = 0usize;
     let mut rows_done = 0usize;
     while start < n_items && rows_done < MAX_GRID_ITEMS {
         rows_done += 1;
-        let end = (start + ncols).min(n_items);
+        let row = item_row[start];
         let mut row_h = 0i32;
         k = start;
-        while k < end {
-            let slot = k - start;
+        while k < n_items && item_row[k] == row {
             let item = items[k];
             let cst = styles.get(item);
             let ml = cst.margin.l.max(0) as i32;
             let mr = cst.margin.r.max(0) as i32;
             let mt = cst.margin.t.max(0) as i32;
             let mb = cst.margin.b.max(0) as i32;
-            let iw = (col_w[slot] - ml - mr).max(1);
+            // Content width of the item box: the spanned tracks plus the gaps
+            // they enclose, minus the item's own side margins.
+            let mut tracks_w = 0i32;
+            let mut s = 0usize;
+            while s < item_span[k] && item_col[k] + s < ncols {
+                tracks_w = tracks_w.saturating_add(col_w[item_col[k] + s]);
+                if s + 1 < item_span[k] && item_col[k] + s + 1 < ncols {
+                    tracks_w = tracks_w.saturating_add(gap);
+                }
+                s += 1;
+            }
+            let iw = (tracks_w - ml - mr).max(1);
             let iy = row_y.saturating_add(mt);
             let h = layout_block(
                 dom,
@@ -5317,7 +5383,7 @@ fn layout_grid(
                 images,
                 frags,
                 item,
-                col_x[slot].saturating_add(ml),
+                col_x[item_col[k]].saturating_add(ml),
                 iy,
                 iw,
                 depth,
@@ -5335,7 +5401,7 @@ fn layout_grid(
             k += 1;
         }
         row_y = row_y.saturating_add(row_h.max(1)).saturating_add(gap);
-        start = end;
+        start = k;
     }
     let mut bottom = row_y;
     if n_items > 0 {
