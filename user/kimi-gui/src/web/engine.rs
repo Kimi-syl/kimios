@@ -567,16 +567,22 @@ impl Engine {
                             let ptr =
                                 unsafe { core::ptr::addr_of!(self.dom.text.buf) } as *const u8;
                             let src = unsafe { core::slice::from_raw_parts(ptr.add(off), len) };
-                            let out = css_expand_buf();
-                            let mut seen = [0u32; 8];
-                            expand_css_imports(
-                                &mut self.dom,
-                                src,
-                                &base[..bl],
-                                out,
-                                0,
-                                &mut seen,
-                            )
+                            if !has_at_import(src) {
+                                // Nothing to expand: keep the parsed bytes, so a
+                                // big sheet cannot be clipped by the copy buffer.
+                                0
+                            } else {
+                                let out = css_expand_buf();
+                                let mut seen = [0u32; 8];
+                                expand_css_imports(
+                                    &mut self.dom,
+                                    src,
+                                    &base[..bl],
+                                    out,
+                                    0,
+                                    &mut seen,
+                                )
+                            }
                         };
                         if out_len > 0 {
                             let text = {
@@ -594,6 +600,17 @@ impl Engine {
 
     /// Intern `got` bytes of CSS out of `css_buf()` and add the rules.
     fn absorb_bytes(&mut self, got: usize, base: &[u8]) {
+        let buf = css_buf();
+        if !has_at_import(&buf[..got]) {
+            // Same reasoning as the `<style>` path: no `@import`, so the sheet
+            // is used exactly as downloaded instead of being copied through the
+            // expansion buffer.
+            let text = self.dom.text.intern(&buf[..got]);
+            if !text.is_empty() {
+                css::add_external(&mut self.sheet, &buf[..got], text.off);
+            }
+            return;
+        }
         let out_len = {
             let buf = css_buf();
             let out = css_expand_buf();
@@ -2619,6 +2636,219 @@ pub extern "C" fn kimi_test_viewport(
     1
 }
 
+// ---------------------------------------------------------------------------
+// TEMP probe: cascade audit (instrumentation only, no behaviour change).
+// Written for the live Minerva page, where the engine drops most of the
+// stylesheet while the same page lays out correctly in the offline harness.
+// ---------------------------------------------------------------------------
+
+/// Push one probe word, counting it even when it falls past `cap`.
+fn audit_push(out: *mut u64, cap: usize, w: &mut usize, v: u64) {
+    if *w < cap {
+        // SAFETY: `out` has room for `cap` words and `w < cap`.
+        unsafe { *out.add(*w) = v };
+    }
+    *w += 1;
+}
+
+/// Count `{` blocks in stylesheet text and how many of them open an at-rule.
+///
+/// A plain rule's prelude never contains `@`, so `blocks - ats` is how many
+/// ordinary rules the text promises; comparing that with what the parser
+/// accepted tells us if it bailed out part way through the block.
+fn audit_rule_blocks(css: &[u8]) -> (u32, u32) {
+    let mut blocks = 0u32;
+    let mut ats = 0u32;
+    let mut i = 0usize;
+    while i < css.len() {
+        if css[i] == b'{' {
+            blocks = blocks.saturating_add(1);
+            let mut j = i;
+            let mut found = false;
+            let mut steps = 0usize;
+            while j > 0 && steps < 256 {
+                j -= 1;
+                steps += 1;
+                let c = css[j];
+                if c == b'@' {
+                    found = true;
+                    break;
+                }
+                if c == b'{' || c == b'}' || c == b';' {
+                    break;
+                }
+            }
+            if found {
+                ats = ats.saturating_add(1);
+            }
+        }
+        i += 1;
+    }
+    (blocks, ats)
+}
+
+/// Scratch sheet for parsing one `<style>` block in isolation.
+static mut AUDIT_SHEET: crate::web::Sheet = crate::web::Sheet::EMPTY;
+
+/// Parse `css` into the scratch sheet and return the rules it accepted.
+fn audit_parse(css: &[u8]) -> usize {
+    // SAFETY: single-threaded host probe, the scratch sheet is process wide.
+    unsafe {
+        let s = &mut *core::ptr::addr_of_mut!(AUDIT_SHEET);
+        s.count = 0;
+        crate::web::css::add_external(s, css, 0);
+        s.count
+    }
+}
+
+/// TEMP probe: load a page through the normal engine path and report what the
+/// cascade collected.
+///
+/// Words written to `out`:
+/// `[0]` dom nodes, `[1]` sheet rules, `[2]` style blocks with text,
+/// `[3]` style bytes, `[4]` rules those blocks yield parsed alone,
+/// `[5]` 1 when the sheet sits at `MAX_RULES`;
+/// then per block (up to 16): node, bytes, alone, blocks, at-blocks, bail;
+/// then nodes 150/155/158/196/197/198: id, display, font, alpha, w, h, lh, bg;
+/// then up to 40 fragments: kind, node, x, y, w, h.
+#[no_mangle]
+pub extern "C" fn kimi_test_css_audit(
+    html: *const u8,
+    len: usize,
+    width: i32,
+    height: i32,
+    out: *mut u64,
+    cap: usize,
+) -> u64 {
+    if out.is_null() || cap < 8 {
+        return 0;
+    }
+    let src: &[u8] = if html.is_null() || len == 0 {
+        b""
+    } else {
+        // SAFETY: the host harness passes a readable buffer of `len` bytes.
+        unsafe { core::slice::from_raw_parts(html, len) }
+    };
+    let e = engine();
+    e.load_html(src, "file:///disk/audit.html", width, height);
+
+    const BMAX: usize = 16;
+    let mut bnodes = [0u32; BMAX];
+    let mut bbytes = [0u32; BMAX];
+    let mut balone = [0u32; BMAX];
+    let mut bblocks = [0u32; BMAX];
+    let mut bats = [0u32; BMAX];
+    let mut nblocks = 0usize;
+    let mut bytes_total = 0u64;
+    let mut alone_total = 0u64;
+    let count = e.dom.count;
+    let mut i = 0usize;
+    while i < count {
+        if e.dom.nodes[i].tag == crate::web::Tag::Style {
+            let c = e.dom.nodes[i].first;
+            if c != crate::web::NIL && (c as usize) < count && e.dom.nodes[c as usize].is_text {
+                let t = e.dom.nodes[c as usize].text;
+                let b = e.dom.bytes(t);
+                if !b.is_empty() {
+                    let (rb, ab) = audit_rule_blocks(b);
+                    let alone = audit_parse(b);
+                    bytes_total = bytes_total.saturating_add(b.len() as u64);
+                    alone_total = alone_total.saturating_add(alone as u64);
+                    if nblocks < BMAX {
+                        bnodes[nblocks] = i as u32;
+                        bbytes[nblocks] = b.len().min(u32::MAX as usize) as u32;
+                        balone[nblocks] = alone.min(u32::MAX as usize) as u32;
+                        bblocks[nblocks] = rb;
+                        bats[nblocks] = ab;
+                        nblocks += 1;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let mut w = 0usize;
+    audit_push(out, cap, &mut w, e.dom.count as u64);
+    audit_push(out, cap, &mut w, e.sheet.count as u64);
+    audit_push(out, cap, &mut w, nblocks as u64);
+    audit_push(out, cap, &mut w, bytes_total);
+    audit_push(out, cap, &mut w, alone_total);
+    let full = if e.sheet.count >= crate::web::MAX_RULES {
+        1u64
+    } else {
+        0
+    };
+    audit_push(out, cap, &mut w, full);
+    let mut k = 0usize;
+    while k < nblocks {
+        audit_push(out, cap, &mut w, bnodes[k] as u64);
+        audit_push(out, cap, &mut w, bbytes[k] as u64);
+        audit_push(out, cap, &mut w, balone[k] as u64);
+        audit_push(out, cap, &mut w, bblocks[k] as u64);
+        audit_push(out, cap, &mut w, bats[k] as u64);
+        let want = bblocks[k].saturating_sub(bats[k]) as u64;
+        let bail = if (balone[k] as u64) < want * 9 / 10 { 1u64 } else { 0 };
+        audit_push(out, cap, &mut w, bail);
+        k += 1;
+    }
+
+    const PROBE_NODES: [u16; 6] = [150, 155, 158, 196, 197, 198];
+    let mut n = 0usize;
+    while n < 6 {
+        let id = PROBE_NODES[n];
+        let mut disp = 0u64;
+        let mut fs = 0u64;
+        let mut alpha = 0u64;
+        let mut bw = 0u64;
+        let mut bh = 0u64;
+        let mut lh = 0u64;
+        let mut bg = 0u64;
+        if (id as usize) < count {
+            let st = e.styles.get(id);
+            disp = st.display as u64;
+            fs = st.font_size as u64;
+            alpha = st.bg_alpha as u64;
+            bw = st.width as u64;
+            bh = st.height as u64;
+            lh = st.line_height as u64;
+            bg = st.bg as u64;
+        }
+        audit_push(out, cap, &mut w, id as u64);
+        audit_push(out, cap, &mut w, disp);
+        audit_push(out, cap, &mut w, fs);
+        audit_push(out, cap, &mut w, alpha);
+        audit_push(out, cap, &mut w, bw);
+        audit_push(out, cap, &mut w, bh);
+        audit_push(out, cap, &mut w, lh);
+        audit_push(out, cap, &mut w, bg);
+        n += 1;
+    }
+
+    let mut f = 0usize;
+    let fmax = e.frags.count.min(40);
+    while f < fmax {
+        let frag = e.frags.items[f];
+        let kind = match frag.kind {
+            crate::web::FragKind::Bg => 1u64,
+            crate::web::FragKind::Border => 2,
+            crate::web::FragKind::Text => 3,
+            crate::web::FragKind::Image => 4,
+            crate::web::FragKind::Hr => 5,
+            crate::web::FragKind::Marker => 6,
+            _ => 9,
+        };
+        audit_push(out, cap, &mut w, kind);
+        audit_push(out, cap, &mut w, frag.node as u64);
+        audit_push(out, cap, &mut w, frag.rect.x as u32 as u64);
+        audit_push(out, cap, &mut w, frag.rect.y as u32 as u64);
+        audit_push(out, cap, &mut w, frag.rect.w as u32 as u64);
+        audit_push(out, cap, &mut w, frag.rect.h as u32 as u64);
+        f += 1;
+    }
+    w as u64
+}
+
 /// CSS background-image / mask-image attachments: node -> (store key, flags).
 /// The painter finds them through the `img` field of the node's Bg fragment,
 /// which carries `key + 1` and sets `BMAP_MASK_BIT` for tinted SVG masks.
@@ -3286,7 +3516,7 @@ fn css_buf() -> &'static mut [u8] {
 /// the imported sheets.  A page's own sheet plus its imports has to fit here;
 /// when it does not, the tail is dropped (a truncated stylesheet still beats
 /// rendering the page with no styles at all).
-pub const CSS_EXPAND_LEN: usize = 98_304;
+pub const CSS_EXPAND_LEN: usize = 262_144;
 static mut CSS_EXPAND: [u8; CSS_EXPAND_LEN] = [0; CSS_EXPAND_LEN];
 
 fn css_expand_buf() -> &'static mut [u8] {
@@ -3398,6 +3628,27 @@ fn import_target(src: &[u8], i: usize) -> Option<(usize, usize, usize)> {
 
 /// Copy `src` into `out`, replacing every top-level `@import` with the rules
 /// of the imported sheet (recursively), and return the bytes written.
+/// Does this sheet contain a top-level `@import` at all?
+///
+/// Expansion copies the sheet through a fixed buffer, so running it on a sheet
+/// that has nothing to expand can only truncate: a 150 KiB `<style>` block would
+/// lose everything past the buffer, which on Minerva's skin means the article
+/// styles silently disappear and the page renders as a list of links. Sheets
+/// without imports are used byte-for-byte as parsed.
+fn has_at_import(src: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i + 7 <= src.len() {
+        if src[i] == b'@' {
+            let word = &src[i + 1..i + 7];
+            if word.eq_ignore_ascii_case(b"import") {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 fn expand_css_imports(
     dom: &mut crate::web::Dom,
     src: &[u8],
