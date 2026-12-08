@@ -156,6 +156,16 @@ if [ -f "$HERE/harness_fontkind.c" ]; then
     qemu-aarch64-static "$HOME/harness-out/fontkind" "$ROOT" || fail=1
 fi
 
+# JS DOM and events: scripts query, create and mutate elements, and an onclick
+# handler runs through Engine::dispatch_click. Needs the FS bridge because the
+# page is loaded through the real engine.
+if [ -f "$HERE/harness_dom.c" ]; then
+    $CC -o "$HOME/harness-out/dom" "$HERE/harness_dom.c" "$FS" "$STUB" "$LIB" \
+        -lpthread -lm -static || { echo "LINK FAILED: dom"; fail=1; }
+    echo "--- dom"
+    qemu-aarch64-static "$HOME/harness-out/dom" "$HERE/pages/js_dom.html" || fail=1
+fi
+
 # Parallel async fetch slots: slot 0 stays compatible with the legacy entry
 # points, and two overlapping downloads keep independent progress words.
 if [ -f "$HERE/harness_fetch_slots.c" ]; then
@@ -165,5 +175,12 @@ if [ -f "$HERE/harness_fetch_slots.c" ]; then
     qemu-aarch64-static "$HOME/harness-out/fetch_slots" || fail=1
 fi
 
+# srcset / sizes candidate selection (pure logic; no filesystem bridge).
+if [ -f "$HERE/harness_srcset.c" ]; then
+    $CC -o "$HOME/harness-out/srcset" "$HERE/harness_srcset.c" "$STUB" "$LIB" \
+        -lpthread -lm -static || { echo "LINK FAILED: srcset"; fail=1; }
+    echo "--- srcset"
+    qemu-aarch64-static "$HOME/harness-out/srcset" || fail=1
+fi
 echo "HARNESS_EXIT=$fail"
 exit $fail

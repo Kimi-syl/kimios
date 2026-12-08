@@ -1007,6 +1007,76 @@ def main():
     webp_case("lossy.webp", (64, 48), "RGB", mk_webp, lossless=False,
               quality=75)
 
+    # -- APNG: the first frame must paint ----------------------------------
+    fr1 = Image.new("RGBA", (32, 24))
+    for yy in range(24):
+        for xx in range(32):
+            fr1.putpixel((xx, yy), ((xx * 8) % 256, (yy * 10) % 256, 90, 255))
+    fr2 = fr1.transpose(Image.FLIP_LEFT_RIGHT)
+    ap = os.path.join(FIX, "apng.png")
+    fr1.save(ap, save_all=True, append_images=[fr2], duration=80, loop=0)
+    with open(ap, "rb") as f:
+        assert b"acTL" in f.read(), "Pillow did not write an APNG"
+    exact.append(("apng.png", 32, 24, fr1.tobytes()))
+
+    # -- ICO entries -------------------------------------------------------
+    def ico_container(entries, kind=1):
+        n = len(entries)
+        out = struct.pack("<HHH", 0, kind, n)
+        off = 6 + 16 * n
+        body = b""
+        for (w, h, bpp, payload) in entries:
+            out += struct.pack(
+                "<BBBBHHII", 0 if w == 256 else w, 0 if h == 256 else h,
+                0, 0, 1, bpp, len(payload), off + len(body))
+            body += payload
+        return out + body
+
+    def dib32(w, h, pix):
+        stride = w * 4
+        rows = b""
+        for yy in range(h - 1, -1, -1):
+            for xx in range(w):
+                r, g, b2, a = pix(xx, yy)
+                rows += bytes((b2, g, r, a))
+        mask = ((w + 31) // 32) * 4
+        hdr = struct.pack("<IiiHHIIiiII", 40, w, 2 * h, 1, 32, 0,
+                          stride * h + mask * h, 0, 0, 0, 0)
+        return hdr + rows + b"\x00" * (mask * h)
+
+    def dib8(w, h, idx, palette):
+        pal = b""
+        for (r, g, b2) in palette:
+            pal += bytes((b2, g, r, 0))
+        stride = (w + 3) & ~3
+        rows = b""
+        for yy in range(h - 1, -1, -1):
+            rows += bytes(idx(xx, yy) for xx in range(w))
+            rows += b"\x00" * (stride - w)
+        mask = ((w + 31) // 32) * 4
+        hdr = struct.pack("<IiiHHIIiiII", 40, w, 2 * h, 1, 8, 0, 0, 0, 0,
+                          len(palette), 0)
+        return hdr + pal + rows + b"\x00" * (mask * h)
+
+    png32 = png_bytes(32, 32, 8, 6, raw_rows(
+        32, 32, 4, 8,
+        lambda x, y: bytes(((x * 8) % 256, (y * 8) % 256, 128, 255))))
+    with open(os.path.join(FIX, "icon_png.ico"), "wb") as f:
+        f.write(ico_container([(32, 32, 32, png32)]))
+    d32 = dib32(16, 16, lambda x, y: (200, 40, 40, 255) if (x + y) % 2
+                else (20, 60, 200, 255))
+    with open(os.path.join(FIX, "icon_bmp32.ico"), "wb") as f:
+        f.write(ico_container([(16, 16, 32, d32)]))
+    palette8 = [(0, 0, 0), (255, 255, 255), (10, 120, 240), (240, 200, 10)]
+    d8 = dib8(16, 16, lambda x, y: (x // 4 + y // 4) % 4, palette8)
+    with open(os.path.join(FIX, "icon_bmp8.ico"), "wb") as f:
+        f.write(ico_container([(16, 16, 8, d8)]))
+    # CUR shares the container, but the entry carries the hot spot in the
+    # planes/bit-count fields; the decoder ignores it.
+    with open(os.path.join(FIX, "icon_cursor.cur"), "wb") as f:
+        f.write(ico_container([(16, 16, 32, d32)], kind=2))
+    print("ico fixtures: icon_png.ico, icon_bmp32.ico, icon_bmp8.ico, icon_cursor.cur; apng.png")
+
     # -- real-world files --------------------------------------------------
     # `image.rs` decodes anything taller/wider than a per-image cap at a
     # power-of-two reduction (nearest neighbour), so references for such

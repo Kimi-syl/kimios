@@ -63,6 +63,8 @@ pub enum Format {
     Webp,
     Svg,
     Bmp,
+    Ico,
+    Cur,
 }
 
 /// Sniff the image container from its first bytes.
@@ -81,6 +83,16 @@ pub fn format(bytes: &[u8]) -> Format {
     }
     if bytes.len() >= 18 && &bytes[..2] == b"BM" {
         return Format::Bmp;
+    }
+    // ICO and CUR share the first ten header bytes; the type field tells them
+    // apart (1 = icon, 2 = cursor).
+    if bytes.len() >= 6 && bytes[0] == 0 && bytes[1] == 0 {
+        if bytes[2] == 1 && bytes[3] == 0 && bytes[4] != 0 {
+            return Format::Ico;
+        }
+        if bytes[2] == 2 && bytes[3] == 0 && bytes[4] != 0 {
+            return Format::Cur;
+        }
     }
     let mut i = 0;
     while i < bytes.len() && i < 64 && (bytes[i] == b' ' || bytes[i] == b'\n' || bytes[i] == b'\r' || bytes[i] == b'\t') {
@@ -152,6 +164,7 @@ pub fn decode_tinted(data: &[u8], store: &mut ImageStore, tint: Option<u32>) -> 
         Format::Gif => gif_decode(data, store),
         Format::Jpeg => jpeg_decode(data, store),
         Format::Bmp => bmp_decode(data, store),
+        Format::Ico | Format::Cur => ico_decode(data, store),
         Format::Webp => webp_decode(data, store),
         Format::Svg => svg_decode(data, store, tint),
         _ => None,
@@ -5121,4 +5134,532 @@ fn grad_pos_value(tok: &[u8], limit: f32, def: f32) -> f32 {
         return if pct { n * 0.01 * limit } else { n };
     }
     def
+}
+
+
+// ---------------------------------------------------------------
+// ICO / CUR: a directory of BMP or PNG payloads.
+// ---------------------------------------------------------------
+
+/// One directory entry, in source order, with the payload already validated.
+struct IconEntry {
+    off: usize,
+    len: usize,
+    w: usize,
+    h: usize,
+    bpp: u16,
+}
+
+fn ico_decode(d: &[u8], store: &mut ImageStore) -> Option<u16> {
+    if d.len() < 6 {
+        return None;
+    }
+    let kind = le16(d, 2);
+    if kind != 1 && kind != 2 {
+        return None;
+    }
+    let count = le16(d, 4) as usize;
+    if count == 0 || count > 64 {
+        return None;
+    }
+    let mut best: Option<IconEntry> = None;
+    let mut i = 0usize;
+    while i < count {
+        let at = 6 + i * 16;
+        if at + 16 > d.len() {
+            return None;
+        }
+        let w = match d[at] {
+            0 => 256,
+            v => v as usize,
+        };
+        let h = match d[at + 1] {
+            0 => 256,
+            v => v as usize,
+        };
+        let bpp = le16(d, at + 6);
+        let len = le32(d, at + 8) as usize;
+        let off = le32(d, at + 12) as usize;
+        i += 1;
+        if w == 0 || h == 0 || w > 256 || h > 256 || len == 0 {
+            continue;
+        }
+        if off >= d.len() || off + len > d.len() {
+            continue;
+        }
+        let better = match &best {
+            None => true,
+            Some(b) => {
+                w * h > b.w * b.h || (w * h == b.w * b.h && bpp > b.bpp)
+            }
+        };
+        if better {
+            best = Some(IconEntry { off, len, w, h, bpp });
+        }
+    }
+    let e = best?;
+    let payload = &d[e.off..e.off + e.len];
+    if payload.len() >= 8 && &payload[..8] == b"\x89PNG\r\n\x1a\n" {
+        // Vista-style PNG entry: decode it like any other PNG. Its own IHDR
+        // carries the real size, which may differ from the directory entry on
+        // purpose for 256 px icons.
+        return png_decode(payload, store);
+    }
+    ico_dib(payload, e.w, e.h, store)
+}
+
+/// Decode one DIB payload (a BMP without the 14-byte file header).
+fn ico_dib(p: &[u8], w: usize, h: usize, store: &mut ImageStore) -> Option<u16> {
+    if p.len() < 44 {
+        return None;
+    }
+    let hdr = le32(p, 0) as usize;
+    if hdr < 40 || hdr > p.len() {
+        return None;
+    }
+    let bpp = le16(p, 14);
+    let compression = le32(p, 16);
+    if compression != 0 {
+        return None; // BI_RGB only, no RLE / bitfields
+    }
+    let bih = le32(p, 8) as usize;
+    if bih != 2 * h && bih != h {
+        return None;
+    }
+    let clr_used = le32(p, 32) as usize;
+    let mut pal = [0u32; 256];
+    let mut pal_n = 0usize;
+    if bpp <= 8 {
+        pal_n = if clr_used == 0 { 1usize << bpp } else { clr_used };
+        if pal_n == 0 || pal_n > 256 || hdr + pal_n * 4 > p.len() {
+            return None;
+        }
+        let mut i = 0usize;
+        while i < pal_n {
+            let b = hdr + i * 4;
+            pal[i] = rgba(p[b + 2], p[b + 1], p[b], 255);
+            i += 1;
+        }
+    } else if bpp != 24 && bpp != 32 {
+        return None;
+    }
+    let stride = ((w * bpp as usize / 8) + 3) & !3;
+    let px_off = hdr + pal_n * 4;
+    let xor_bytes = stride.checked_mul(h)?;
+    if px_off + xor_bytes > p.len() {
+        return None;
+    }
+    let mask_stride = ((w + 31) / 32) * 4;
+    let mask_off = px_off + xor_bytes;
+    let has_mask = mask_stride
+        .checked_mul(h)
+        .map_or(false, |n| mask_off + n <= p.len());
+    // A 32 bpp icon whose alpha plane is entirely zero is opaque: many old
+    // editors wrote BGR0 there and the icon must not vanish.
+    let mut opaque = true;
+    if bpp == 32 {
+        let mut k = 0usize;
+        while k < w * h {
+            let row = px_off + (h - 1 - (k / w)) * stride;
+            if p[row + (k % w) * 4 + 3] != 0 {
+                opaque = false;
+                break;
+            }
+            k += 1;
+        }
+    }
+    let (d, sw, sh) = scale_of(w, h);
+    let (id, off) = store.alloc_scaled(w as i32, h as i32, sw as i32, sh as i32)?;
+    let n = sw * sh;
+    let off = off as usize;
+    if off + n > store.px.len() {
+        return None;
+    }
+    let mut y = 0usize;
+    while y < sh {
+        let sy = y * d;
+        let row = px_off + (h - 1 - sy) * stride;
+        let mrow = mask_off + (h - 1 - sy) * mask_stride;
+        let mut x = 0usize;
+        while x < sw {
+            let sx = x * d;
+            let mut c = match bpp {
+                32 => {
+                    let q = row + sx * 4;
+                    let a = if opaque { 255 } else { p[q + 3] };
+                    rgba(p[q + 2], p[q + 1], p[q], a)
+                }
+                24 => {
+                    let q = row + sx * 3;
+                    rgba(p[q + 2], p[q + 1], p[q], 255)
+                }
+                8 => pal[(p[row + sx] as usize).min(255)],
+                4 => {
+                    let q = row + sx / 2;
+                    let v = if sx & 1 == 0 { p[q] >> 4 } else { p[q] & 0x0f };
+                    pal[v as usize]
+                }
+                _ => {
+                    let q = row + sx / 8;
+                    let v = (p[q] >> (7 - (sx & 7))) & 1;
+                    pal[v as usize]
+                }
+            };
+            // The AND mask says "transparent" with a 1 bit. Colour entries
+            // keep their own alpha when the mask is absent.
+            if has_mask && bpp <= 24 {
+                let v = (p[mrow + sx / 8] >> (7 - (sx & 7))) & 1;
+                if v != 0 {
+                    c &= 0x00ff_ffff;
+                }
+            }
+            store.px[off + y * sw + x] = c;
+            x += 1;
+        }
+        y += 1;
+    }
+    Some(id)
+}
+
+// ---------------------------------------------------------------
+// `<img srcset>` / `sizes` candidate selection.
+//
+// The engine hands in the attribute bytes, the laid-out box width in CSS px
+// and the viewport width (everything assumes DPR 1). The chosen URL is
+// copied into `out` so the caller can resolve it without allocating.
+// ---------------------------------------------------------------
+
+/// Result of `pick_srcset`: length of the URL copied into the caller's
+/// buffer and the width descriptor that was picked (0 when the candidate had
+/// only an `x` descriptor and no `sizes` hint).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SrcPick {
+    pub len: usize,
+    pub width: u32,
+}
+
+fn ss_ws(c: u8) -> bool {
+    c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' || c == 0x0c
+}
+
+/// Parse `[0-9]+(\.[0-9]+)?` at `p`.
+fn ss_number(t: &[u8], p: usize) -> Option<(u32, usize)> {
+    let mut i = p;
+    let mut whole: u32 = 0;
+    let mut any = false;
+    while i < t.len() && t[i].is_ascii_digit() {
+        whole = whole.saturating_mul(10).saturating_add((t[i] - b'0') as u32);
+        any = true;
+        i += 1;
+    }
+    if !any {
+        return None;
+    }
+    if i < t.len() && t[i] == b'.' {
+        i += 1;
+        let mut frac: u32 = 0;
+        let mut scale = 1u32;
+        while i < t.len() && t[i].is_ascii_digit() {
+            if scale <= 1000 {
+                frac = frac * 10 + (t[i] - b'0') as u32;
+                scale *= 10;
+            }
+            i += 1;
+        }
+        if scale > 1 {
+            whole = whole.saturating_add(frac / scale);
+        }
+    }
+    Some((whole, i))
+}
+
+/// Length token: `Npx` or `Nvw` (`N` may be fractional).
+fn ss_length(t: &[u8], p: usize, viewport_w: u32) -> Option<(u32, usize)> {
+    let (n, i) = ss_number(t, p)?;
+    if i + 2 <= t.len() {
+        let unit = &t[i..i + 2];
+        if unit.eq_ignore_ascii_case(b"vw") {
+            return Some(((n as u64 * viewport_w as u64 / 100) as u32, i + 2));
+        }
+        if unit.eq_ignore_ascii_case(b"px") {
+            return Some((n, i + 2));
+        }
+    }
+    None
+}
+
+/// Media condition support for `sizes`: an empty entry, `all`, and the
+/// `(min-width: Npx)` / `(max-width: Npx)` / `(width)` forms. Anything else
+/// (orientation, resolution, `and` chains) does not match.
+fn ss_media(t: &[u8], viewport_w: u32) -> bool {
+    // A `sizes` entry without a condition ("50vw") reaches us as whitespace.
+    if t.iter().all(|&c| ss_ws(c)) {
+        return true;
+    }
+    let mut i = 0usize;
+    let mut saw_any = false;
+    while i < t.len() {
+        if t[i] != b'(' {
+            i += 1;
+            continue;
+        }
+        let mut j = i + 1;
+        while j < t.len() && t[j] != b')' {
+            j += 1;
+        }
+        if j >= t.len() {
+            return false;
+        }
+        let inner = &t[i + 1..j];
+        i = j + 1;
+        saw_any = true;
+        let mut p = 0usize;
+        while p < inner.len() && ss_ws(inner[p]) {
+            p += 1;
+        }
+        let n0 = p;
+        while p < inner.len() && (inner[p] == b'-' || inner[p].is_ascii_alphanumeric()) {
+            p += 1;
+        }
+        let name = &inner[n0..p];
+        while p < inner.len() && ss_ws(inner[p]) {
+            p += 1;
+        }
+        let ok = if p < inner.len() && inner[p] == b':' {
+            p += 1;
+            while p < inner.len() && ss_ws(inner[p]) {
+                p += 1;
+            }
+            match ss_length(inner, p, viewport_w) {
+                Some((v, _)) => {
+                    if name.eq_ignore_ascii_case(b"min-width") {
+                        viewport_w >= v
+                    } else if name.eq_ignore_ascii_case(b"max-width") {
+                        viewport_w <= v
+                    } else {
+                        false
+                    }
+                }
+                None => false,
+            }
+        } else {
+            name.eq_ignore_ascii_case(b"width")
+        };
+        if !ok {
+            return false;
+        }
+    }
+    saw_any || t.is_empty()
+}
+
+/// Effective width requested by a `sizes` attribute, or 0 when there is no
+/// usable hint.
+pub fn sizes_width(sizes: &[u8], viewport_w: u32) -> u32 {
+    let mut i = 0usize;
+    let mut best = 0u32;
+    while i < sizes.len() {
+        // One comma-separated entry.
+        let start = i;
+        let mut depth = 0i32;
+        while i < sizes.len() {
+            let c = sizes[i];
+            if c == b'(' {
+                depth += 1;
+            } else if c == b')' && depth > 0 {
+                depth -= 1;
+            } else if c == b',' && depth == 0 {
+                break;
+            }
+            i += 1;
+        }
+        let entry = &sizes[start..i];
+        if i < sizes.len() {
+            i += 1;
+        }
+        // The value is the last length token in the entry.
+        let mut v = 0u32;
+        let mut p = 0usize;
+        while p < entry.len() {
+            if entry[p].is_ascii_digit() {
+                if let Some((n, q)) = ss_length(entry, p, viewport_w) {
+                    v = n;
+                    p = q;
+                    continue;
+                }
+            }
+            p += 1;
+        }
+        if v == 0 {
+            continue;
+        }
+        // Everything before the last token is the media condition; strip the
+        // token itself by checking the condition on the entry head.
+        let mut end = entry.len();
+        while end > 0 && ss_ws(entry[end - 1]) {
+            end -= 1;
+        }
+        let mut tok = end;
+        while tok > 0 && !ss_ws(entry[tok - 1]) {
+            tok -= 1;
+        }
+        let cond = &entry[..tok];
+        if ss_media(cond, viewport_w) {
+            best = v;
+            break;
+        }
+    }
+    best
+}
+
+/// Host-harness entry point for `pick_srcset` (`tools/host/harness_srcset.c`).
+/// Returns the chosen width descriptor, or -1 when no candidate was found or
+/// the buffer is too small. The C side passes raw attribute bytes.
+///
+/// # Safety
+/// The pointers must be valid for the given lengths; `out` is written with at
+/// most `out_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn kimi_test_srcset(
+    srcset: *const u8,
+    srcset_len: usize,
+    sizes: *const u8,
+    sizes_len: usize,
+    box_w: u32,
+    viewport_w: u32,
+    out: *mut u8,
+    out_len: usize,
+) -> i32 {
+    if srcset.is_null() || sizes.is_null() || out.is_null() {
+        return -1;
+    }
+    let ss = core::slice::from_raw_parts(srcset, srcset_len);
+    let sz = core::slice::from_raw_parts(sizes, sizes_len);
+    let dst = core::slice::from_raw_parts_mut(out, out_len);
+    match pick_srcset(ss, sz, box_w, viewport_w, dst) {
+        Some(p) => p.width as i32,
+        None => -1,
+    }
+}
+
+/// Pick a `srcset` candidate for a box of `box_w` CSS px on a viewport of
+/// `viewport_w` CSS px (DPR 1, which is what the engine renders).
+///
+/// Rules, in order: candidates with a `w` descriptor get that width; an `x`
+/// descriptor means `box_w * x`; no descriptor means `box_w`. The target is
+/// the `sizes` width (or `box_w`): the smallest candidate at least that wide
+/// wins, and when none is that wide the widest one is used. Ties keep the
+/// first candidate, as browsers do.
+pub fn pick_srcset(
+    srcset: &[u8],
+    sizes: &[u8],
+    box_w: u32,
+    viewport_w: u32,
+    out: &mut [u8],
+) -> Option<SrcPick> {
+    let target = {
+        let s = sizes_width(sizes, viewport_w);
+        if s != 0 {
+            s
+        } else {
+            box_w.max(1)
+        }
+    };
+    // Candidate table. 32 entries is well past every real-world srcset and
+    // keeps the function allocation free.
+    let mut offs = [0u32; 32];
+    let mut lens = [0u32; 32];
+    let mut width = [0u32; 32];
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < srcset.len() && n < 32 {
+        while i < srcset.len() && (ss_ws(srcset[i]) || srcset[i] == b',') {
+            i += 1;
+        }
+        if i >= srcset.len() {
+            break;
+        }
+        let start = i;
+        while i < srcset.len() && !ss_ws(srcset[i]) {
+            i += 1;
+        }
+        let mut end = i;
+        // A URL may be immediately followed by a comma instead of a space.
+        while end > start && srcset[end - 1] == b',' {
+            end -= 1;
+        }
+        if end > start {
+            let mut w = box_w.max(1);
+            let mut has_w = false;
+            while i < srcset.len() && srcset[i] != b',' {
+                while i < srcset.len() && ss_ws(srcset[i]) {
+                    i += 1;
+                }
+                if i >= srcset.len() || srcset[i] == b',' {
+                    break;
+                }
+                let tok = i;
+                while i < srcset.len() && !ss_ws(srcset[i]) && srcset[i] != b',' {
+                    i += 1;
+                }
+                let d = &srcset[tok..i];
+                if let Some((num, at)) = ss_number(d, 0) {
+                    if at + 1 <= d.len() {
+                        match d[at] | 0x20 {
+                            b'w' => {
+                                w = num.max(1);
+                                has_w = true;
+                            }
+                            b'x' => {
+                                w = box_w.saturating_mul(num.max(1)).max(1);
+                                has_w = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            let _ = has_w;
+            offs[n] = start as u32;
+            lens[n] = (end - start) as u32;
+            width[n] = w;
+            n += 1;
+        }
+        if i < srcset.len() && srcset[i] == b',' {
+            i += 1;
+        }
+    }
+    if n == 0 {
+        return None;
+    }
+    let mut best = 0usize;
+    let mut best_w = u32::MAX;
+    let mut any_cover = false;
+    let mut k = 0usize;
+    while k < n {
+        if width[k] >= target && width[k] < best_w {
+            best_w = width[k];
+            best = k;
+            any_cover = true;
+        }
+        k += 1;
+    }
+    if !any_cover {
+        best = 0;
+        let mut k = 0usize;
+        while k < n {
+            if width[k] > width[best] {
+                best = k;
+            }
+            k += 1;
+        }
+    }
+    let len = lens[best] as usize;
+    if len > out.len() {
+        return None;
+    }
+    out[..len].copy_from_slice(&srcset[offs[best] as usize..offs[best] as usize + len]);
+    Some(SrcPick {
+        len,
+        width: width[best],
+    })
 }

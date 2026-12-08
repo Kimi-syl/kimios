@@ -165,6 +165,8 @@ fn fmt_name(f: Format) -> &'static str {
         Format::Webp => "webp",
         Format::Svg => "svg",
         Format::Bmp => "bmp",
+        Format::Ico => "ico",
+        Format::Cur => "cur",
     }
 }
 
@@ -660,6 +662,8 @@ fn run() -> bool {
         }
     }
 
+    srcset_tests(&mut st);
+    ico_tests(&mut st, dir);
     svg_tests(&mut st);
     grad_tests(&mut st);
 
@@ -1438,5 +1442,139 @@ fn main() -> ExitCode {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
+    }
+}
+
+
+/// `<img srcset>` / `sizes` selection: pure function, exact expectations.
+fn srcset_tests(st: &mut Stats) {
+    println!("== srcset / sizes ==");
+    let mut url = [0u8; 256];
+    // Two candidates, box covers the 320 px one.
+    let r = web::image::pick_srcset(
+        b"small.jpg 320w, big.jpg 640w",
+        b"",
+        300,
+        480,
+        &mut url,
+    );
+    match r {
+        Some(p) => {
+            st.expect(p.width == 320, "srcset picks 320w for a 300px box", "wrong width");
+            st.expect(
+                &url[..p.len] == b"small.jpg",
+                "srcset copies the chosen URL",
+                "wrong URL bytes",
+            );
+        }
+        None => st.bad("srcset picks 320w for a 300px box", "no candidate"),
+    }
+    // Nothing covers the box: widest wins.
+    let r = web::image::pick_srcset(b"a.jpg 100w, b.jpg 200w", b"", 400, 480, &mut url);
+    st.expect(
+        r.map(|p| p.width) == Some(200),
+        "srcset falls back to the widest candidate",
+        "fallback wrong",
+    );
+    // `sizes` overrides the box: 50vw of 800 = 400 -> 480w candidate.
+    let r = web::image::pick_srcset(
+        b"a.jpg 320w, b.jpg 480w, c.jpg 800w",
+        b"(max-width: 600px) 100vw, 50vw",
+        200,
+        800,
+        &mut url,
+    );
+    st.expect(
+        r.map(|p| p.width) == Some(480),
+        "sizes 50vw of 800px picks 480w",
+        "sizes evaluation wrong",
+    );
+    // Media condition matches the narrow viewport first: 200px, not 50vw.
+    let r = web::image::pick_srcset(
+        b"a.jpg 320w, b.jpg 640w",
+        b"(max-width: 600px) 200px, 50vw",
+        200,
+        480,
+        &mut url,
+    );
+    st.expect(
+        r.map(|p| p.width) == Some(320),
+        "sizes max-width branch picks 320w",
+        "media condition wrong",
+    );
+    st.expect(
+        web::image::sizes_width(b"100vw", 480) == 480,
+        "sizes 100vw equals the viewport",
+        "vw maths wrong",
+    );
+    // `x` descriptors: DPR 1 means box_w * x.
+    let r = web::image::pick_srcset(b"a.jpg 1x, b.jpg 2x", b"", 150, 480, &mut url);
+    st.expect(
+        r.map(|p| p.width) == Some(150),
+        "srcset 1x picks the CSS width",
+        "x descriptor wrong",
+    );
+    // URL with a comma inside, comma separator without spaces.
+    let r = web::image::pick_srcset(
+        b"https://cdn/x,a.jpg 200w,https://cdn/y.jpg 400w",
+        b"",
+        300,
+        480,
+        &mut url,
+    );
+    match r {
+        Some(p) => st.expect(
+            p.width == 400 && &url[..p.len] == b"https://cdn/y.jpg",
+            "srcset keeps URLs containing commas",
+            "comma splitting wrong",
+        ),
+        None => st.bad("srcset keeps URLs containing commas", "no candidate"),
+    }
+    // Empty attribute: no candidate, caller falls back to `src`.
+    st.expect(
+        web::image::pick_srcset(b"   ", b"", 100, 480, &mut url).is_none(),
+        "empty srcset selects nothing",
+        "empty srcset returned a candidate",
+    );
+}
+
+/// ICO: PNG entries and BMP entries (with and without the AND mask).
+fn ico_tests(st: &mut Stats, dir: &str) {
+    println!("== ico ==");
+    for (name, want_fmt) in [
+        ("icon_png.ico", Format::Ico),
+        ("icon_bmp32.ico", Format::Ico),
+        ("icon_bmp8.ico", Format::Ico),
+        ("icon_cursor.cur", Format::Cur),
+    ] {
+        let path = format!("{}{}", dir, name);
+        let data = match fs::read(&path) {
+            Ok(d) => d,
+            Err(e) => {
+                st.bad(name, &format!("read error: {}", e));
+                continue;
+            }
+        };
+        st.expect(
+            format(&data) == want_fmt,
+            &format!("{} sniffs as {}", name, fmt_name(want_fmt)),
+            "format sniff failed",
+        );
+        let mut store = Box::new(ImageStore::new());
+        match decode(&data, &mut store) {
+            Some(id) => {
+                let img = store.get(id).copied().expect("image present");
+                st.expect(
+                    img.w > 0 && img.h > 0 && img.src_w == img.w && img.src_h == img.h,
+                    &format!("{} decodes {}x{}", name, img.w, img.h),
+                    "unexpected dimensions",
+                );
+                let base = img.off as usize;
+                let n = img.px as usize;
+                let opaque = store.px[base..base + n].iter().any(|p| (*p & 0xff) == 0xff);
+                st.expect(opaque, &format!("{} has opaque pixels", name), "all transparent");
+            }
+            None => st.bad(name, "decode returned None"),
+        }
     }
 }
