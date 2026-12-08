@@ -40,41 +40,9 @@ pub type Maps = crate::maps::MapApp;
 /// and `/disk/Camera`, decoded and thumbnailed there.
 pub type Photos = crate::photos::Gallery;
 
-pub struct Files {
-    dir: [u8; 128],
-    dir_len: usize,
-    count: usize,
-    names: [[u8; 48]; 64],
-    name_len: [u8; 64],
-    paths: [[u8; 128]; 64],
-    path_len: [u8; 64],
-    sizes: [u64; 64],
-    is_dir: [bool; 64],
-    scroll: usize,
-    preview: Option<usize>,
-    body: [u8; 768],
-    body_len: usize,
-    binary: bool,
-    status: [u8; 48],
-    status_len: usize,
-    action: Option<usize>,
-    confirm_delete: bool,
-    prompt: u8,
-    prompt_buf: [u8; 48],
-    prompt_len: usize,
-    editor: Option<usize>,
-    edit: [u8; 2048],
-    edit_len: usize,
-    clip_path: [u8; 128],
-    clip_len: usize,
-    clip_name: [u8; 48],
-    clip_name_len: usize,
-    clip_cut: bool,
-    props: Option<usize>,
-    run_show: bool,
-    run_msg: [u8; 200],
-    run_len: usize,
-}
+/// The file browser lives in its own module: real directories under `/disk`,
+/// `/disk/pet` and `/sdcard`, with image and text viewers.
+pub type Files = crate::files_app::FilesApp;
 
 #[derive(Clone, Copy)]
 pub struct Proc {
@@ -965,6 +933,7 @@ pub fn app_busy(apps: &Apps, app: AppKind) -> bool {
     match app {
         AppKind::Maps => apps.maps.busy(),
         AppKind::Photos => apps.photos.busy(),
+        AppKind::Files => apps.files.busy(),
         AppKind::Browser => apps.browser.busy(),
         _ => false,
     }
@@ -2898,414 +2867,6 @@ pub fn busy_overlay(screen: &Screen, label: &str) {
     }
 }
 
-impl Files {
-    fn set_status(&mut self, text: &str) {
-        self.status_len = text.len().min(self.status.len());
-        self.status[..self.status_len].copy_from_slice(&text.as_bytes()[..self.status_len]);
-    }
-
-    fn push_entry(&mut self, name: &[u8], is_dir: bool, path: &[u8], size: u64) {
-        let i = self.count;
-        let nl = name.len().min(47);
-        self.names[i][..nl].copy_from_slice(&name[..nl]);
-        self.name_len[i] = nl as u8;
-        let pl = path.len().min(127);
-        self.paths[i][..pl].copy_from_slice(&path[..pl]);
-        self.path_len[i] = pl as u8;
-        self.is_dir[i] = is_dir;
-        self.sizes[i] = size;
-        self.count += 1;
-    }
-
-    fn refresh(&mut self) {
-        self.count = 0;
-        self.preview = None;
-        self.action = None;
-        self.props = None;
-        self.run_show = false;
-        self.confirm_delete = false;
-        self.scroll = 0;
-        self.status_len = 0;
-        let mut buffer = [0u8; 4096];
-        let dir_len = self.dir_len;
-        let Some(n) = k::listdir(slice_str(&self.dir[..dir_len]), &mut buffer) else {
-            self.set_status("Cannot open directory");
-            return;
-        };
-        if dir_len > 5 {
-            let parent_end = self.dir[..dir_len]
-                .iter()
-                .rposition(|&b| b == b'/')
-                .unwrap_or(0)
-                .max(5);
-            let mut parent = [0u8; 128];
-            parent[..parent_end].copy_from_slice(&self.dir[..parent_end]);
-            self.push_entry(b"..", true, &parent[..parent_end], 0);
-        }
-        for name in buffer[..n].split(|&b| b == 0) {
-            if name.is_empty() || self.count >= 64 {
-                continue;
-            }
-            let is_dir = name.last() == Some(&b'/');
-            let base = if is_dir { &name[..name.len() - 1] } else { name };
-            if base.is_empty() || base.len() > 47 || dir_len + 1 + base.len() >= 128 {
-                continue;
-            }
-            let mut path = [0u8; 128];
-            let mut used = 0;
-            push_str(&mut path, &mut used, &self.dir[..dir_len]);
-            push_str(&mut path, &mut used, b"/");
-            push_str(&mut path, &mut used, base);
-            let size = if is_dir {
-                0
-            } else {
-                k::stat(slice_str(&path[..used])).map_or(0, |(_, size)| size)
-            };
-            self.push_entry(base, is_dir, &path[..used], size);
-        }
-        if n >= buffer.len() {
-            self.set_status("Listing truncated");
-        }
-    }
-
-    fn enter(&mut self, index: usize) {
-        if index >= self.count {
-            return;
-        }
-        if self.is_dir[index] {
-            let len = self.path_len[index] as usize;
-            self.dir[..len].copy_from_slice(&self.paths[index][..len]);
-            self.dir_len = len;
-            self.refresh();
-        } else {
-            self.open_preview(index);
-        }
-    }
-
-    fn go_up(&mut self) {
-        if self.dir_len <= 5 {
-            return;
-        }
-        let end = self.dir[..self.dir_len]
-            .iter()
-            .rposition(|&b| b == b'/')
-            .unwrap_or(0)
-            .max(5);
-        self.dir_len = end;
-        self.refresh();
-    }
-
-    fn go_root(&mut self) {
-        self.dir[..5].copy_from_slice(b"/disk");
-        self.dir_len = 5;
-        self.refresh();
-    }
-
-    fn open_preview(&mut self, index: usize) {
-        if index >= self.count {
-            return;
-        }
-        let path = slice_str(&self.paths[index][..self.path_len[index] as usize]);
-        self.preview = Some(index);
-        self.body_len = 0;
-        self.binary = false;
-        if let Some(handle) = k::open(path) {
-            let count = k::read_file(handle, 0, &mut self.body);
-            k::close(handle);
-            self.body_len = count.min(self.body.len());
-            for &byte in &self.body[..self.body_len] {
-                if byte == 0 {
-                    self.binary = true;
-                    break;
-                }
-            }
-            if !self.binary {
-                for byte in &mut self.body[..self.body_len] {
-                    if *byte == b'\r' || (*byte < 32 && *byte != b'\n' && *byte != b'\t') || *byte > 126 {
-                        *byte = b'.';
-                    }
-                }
-            }
-        }
-    }
-
-    fn path_of(&self, index: usize) -> &str {
-        slice_str(&self.paths[index][..self.path_len[index] as usize])
-    }
-
-    fn is_executable(&self, index: usize) -> bool {
-        if index >= self.count || self.is_dir[index] {
-            return false;
-        }
-        let path = self.path_of(index);
-        if path.starts_with("/disk/bin/") {
-            return true;
-        }
-        self.exec_kind(index) != 0
-    }
-
-    /// 0 = data, 1 = ELF, 2 = Windows PE.
-    fn exec_kind(&self, index: usize) -> u8 {
-        if index >= self.count || self.is_dir[index] {
-            return 0;
-        }
-        let mut magic = [0u8; 4];
-        let Some(h) = k::open(self.path_of(index)) else { return 0 };
-        let n = k::read_file(h, 0, &mut magic);
-        if n == 4 && &magic == b"\x7fELF" {
-            k::close(h);
-            return 1;
-        }
-        if n == 2 && &magic[..2] == b"MZ" {
-            // Walk e_lfanew to check for the PE signature.
-            let mut hdr = [0u8; 4];
-            let mut sig = [0u8; 4];
-            let at = k::read_file(h, 0x3c, &mut hdr);
-            if at == 4 {
-                let off = u32::from_le_bytes(hdr) as usize;
-                if k::read_file(h, off, &mut sig) == 4 && &sig == b"PE\0\0" {
-                    k::close(h);
-                    return 2;
-                }
-            }
-        }
-        k::close(h);
-        0
-    }
-
-    fn close_overlays(&mut self) {
-        self.action = None;
-        self.props = None;
-        self.run_show = false;
-        self.confirm_delete = false;
-        self.prompt = 0;
-        self.prompt_len = 0;
-    }
-
-    fn start_prompt(&mut self, kind: u8, index: Option<usize>) {
-        self.prompt = kind;
-        self.prompt_len = 0;
-        if kind == 1 {
-            if let Some(i) = index {
-                let name = &self.names[i][..self.name_len[i] as usize];
-                let len = name.len().min(48);
-                self.prompt_buf[..len].copy_from_slice(name);
-                self.prompt_len = len;
-            }
-        }
-    }
-
-    fn prompt_push(&mut self, byte: u8) {
-        if self.prompt_len < self.prompt_buf.len() {
-            self.prompt_buf[self.prompt_len] = byte;
-            self.prompt_len += 1;
-        }
-    }
-
-    fn prompt_confirm(&mut self) {
-        if self.prompt_len == 0 {
-            self.set_status("Enter a name first");
-            return;
-        }
-        let mut target = [0u8; 176];
-        let mut used = 0;
-        push_str(&mut target, &mut used, &self.dir[..self.dir_len]);
-        push_str(&mut target, &mut used, b"/");
-        push_str(&mut target, &mut used, &self.prompt_buf[..self.prompt_len]);
-        let target_str = slice_str(&target[..used]);
-        let kind = self.prompt;
-        let ok = match kind {
-            1 => {
-                let Some(i) = self.action else {
-                    self.prompt = 0;
-                    return;
-                };
-                k::rename(self.path_of(i), target_str)
-            }
-            2 => match k::create(target_str) {
-                Some(h) => {
-                    k::close(h);
-                    true
-                }
-                None => false,
-            },
-            3 => k::mkdir(target_str),
-            _ => false,
-        };
-        self.set_status(if ok {
-            match kind { 1 => "Renamed", 2 => "File created", _ => "Folder created" }
-        } else {
-            "Operation failed (name in use?)"
-        });
-        self.prompt = 0;
-        self.prompt_len = 0;
-        self.action = None;
-        self.refresh();
-    }
-
-    fn open_editor(&mut self, index: usize) {
-        if index >= self.count || self.is_dir[index] {
-            return;
-        }
-        self.edit_len = 0;
-        if let Some(h) = k::open(self.path_of(index)) {
-            self.edit_len = k::read_file(h, 0, &mut self.edit);
-            k::close(h);
-        }
-        self.editor = Some(index);
-        self.preview = None;
-        self.action = None;
-        self.status_len = 0;
-    }
-
-    fn editor_save(&mut self) {
-        let Some(index) = self.editor else { return };
-        if index >= self.count {
-            self.editor = None;
-            return;
-        }
-        let written = match k::create(self.path_of(index)) {
-            Some(h) => {
-                let w = k::write_file(h, 0, &self.edit[..self.edit_len]);
-                k::close(h);
-                Some(w)
-            }
-            None => None,
-        };
-        self.set_status(match written {
-            Some(w) if w == self.edit_len => "Saved",
-            Some(_) => "Short write",
-            None => "Save failed",
-        });
-    }
-
-    fn clipboard_set(&mut self, index: usize, cut: bool) {
-        if index >= self.count || self.names[index][..self.name_len[index] as usize] == b".."[..] {
-            return;
-        }
-        let pl = self.path_len[index] as usize;
-        self.clip_path[..pl].copy_from_slice(&self.paths[index][..pl]);
-        self.clip_len = pl;
-        let nl = self.name_len[index] as usize;
-        self.clip_name[..nl].copy_from_slice(&self.names[index][..nl]);
-        self.clip_name_len = nl;
-        self.clip_cut = cut;
-        self.action = None;
-        self.set_status(if cut { "Move: navigate, then Paste" } else { "Copied: navigate, then Paste" });
-    }
-
-    fn paste(&mut self) {
-        if self.clip_len == 0 {
-            return;
-        }
-        let mut dst = [0u8; 176];
-        let mut used = 0;
-        push_str(&mut dst, &mut used, &self.dir[..self.dir_len]);
-        push_str(&mut dst, &mut used, b"/");
-        push_str(&mut dst, &mut used, &self.clip_name[..self.clip_name_len]);
-        let dst_str = slice_str(&dst[..used]);
-        if k::stat(dst_str).is_some() {
-            self.set_status("Destination already exists");
-            return;
-        }
-        let src = slice_str(&self.clip_path[..self.clip_len]);
-        let ok = if self.clip_cut {
-            k::rename(src, dst_str)
-        } else {
-            k::copy_file(src, dst_str)
-        };
-        self.set_status(if ok {
-            if self.clip_cut { "Moved" } else { "Pasted" }
-        } else {
-            "Paste failed"
-        });
-        if ok {
-            self.clip_len = 0;
-            self.clip_name_len = 0;
-        }
-        self.refresh();
-    }
-
-    fn delete_entry(&mut self, index: usize) {
-        if index >= self.count {
-            return;
-        }
-        let ok = if self.is_dir[index] {
-            k::rmdir(self.path_of(index))
-        } else {
-            k::unlink(self.path_of(index))
-        };
-        self.set_status(if ok { "Deleted" } else { "Delete failed (dir not empty?)" });
-        self.action = None;
-        self.confirm_delete = false;
-        self.refresh();
-    }
-
-    fn run_entry(&mut self, index: usize) {
-        if index >= self.count {
-            return;
-        }
-        let mut path_buf = [0u8; 512];
-        let path_len = (self.path_len[index] as usize).min(path_buf.len());
-        path_buf[..path_len].copy_from_slice(&self.paths[index][..path_len]);
-        let kind = self.exec_kind(index);
-        let path = slice_str(&path_buf[..path_len]);
-        let code = if kind == 2 {
-            // Windows program: run it through the Win32 layer and show the
-            // first lines of its output in the overlay.
-            self.run_len = 0;
-            let Some(code) = k::win32_run(path, "", RUN_CAPTURE) else {
-                push_str(&mut self.run_msg, &mut self.run_len, b"Run unavailable on this host");
-                self.run_show = true;
-                self.action = None;
-                self.preview = None;
-                return;
-            };
-            if let Some(h) = k::open(RUN_CAPTURE) {
-                let mut buf = [0u8; 160];
-                let n = k::read_file(h, 0, &mut buf);
-                k::close(h);
-                let n = n.min(buf.len());
-                push_str(&mut self.run_msg, &mut self.run_len, slice_str(&buf[..n]).trim_end().as_bytes());
-            }
-            Some(code as u64)
-        } else {
-            k::run_path(path, "")
-        };
-        match code {
-            Some(code) => {
-                if self.run_len > 0 {
-                    push_str(&mut self.run_msg, &mut self.run_len, b"\n");
-                }
-                push_str(&mut self.run_msg, &mut self.run_len, b"Exited with code ");
-                let mut num = [0u8; 20];
-                push_str(&mut self.run_msg, &mut self.run_len, unsigned(code, &mut num).as_bytes());
-            }
-            None => {
-                push_str(&mut self.run_msg, &mut self.run_len, b"Run unavailable on this host");
-            }
-        }
-        self.run_show = true;
-        self.action = None;
-        self.preview = None;
-    }
-
-    fn export_entry(&mut self, index: usize) {
-        if index >= self.count || self.is_dir[index] {
-            self.set_status("Only files can be exported");
-            return;
-        }
-        let _ = k::mkdir("/disk/export");
-        let mut dst = [0u8; 160];
-        let mut used = 0;
-        push_str(&mut dst, &mut used, b"/disk/export/");
-        push_str(&mut dst, &mut used, &self.names[index][..self.name_len[index] as usize]);
-        let ok = k::copy_file(self.path_of(index), slice_str(&dst[..used]));
-        self.set_status(if ok { "Exported to /disk/export (SAF share TODO)" } else { "Export failed" });
-        self.action = None;
-    }
-}
-
 impl Weather {
     fn set_status(&mut self, text: &str) {
         self.status_len = text.len().min(self.status.len());
@@ -3637,45 +3198,7 @@ impl Apps {
             },
             maps: Maps::new(),
             photos: Photos::new(),
-            files: Files {
-                dir: {
-                    let mut dir = [0u8; 128];
-                    dir[..5].copy_from_slice(b"/disk");
-                    dir
-                },
-                dir_len: 5,
-                count: 0,
-                names: [[0u8; 48]; 64],
-                name_len: [0u8; 64],
-                paths: [[0u8; 128]; 64],
-                path_len: [0u8; 64],
-                sizes: [0u64; 64],
-                is_dir: [false; 64],
-                scroll: 0,
-                preview: None,
-                body: [0u8; 768],
-                body_len: 0,
-                binary: false,
-                status: [0u8; 48],
-                status_len: 0,
-                action: None,
-                confirm_delete: false,
-                prompt: 0,
-                prompt_buf: [0u8; 48],
-                prompt_len: 0,
-                editor: None,
-                edit: [0u8; 2048],
-                edit_len: 0,
-                clip_path: [0u8; 128],
-                clip_len: 0,
-                clip_name: [0u8; 48],
-                clip_name_len: 0,
-                clip_cut: false,
-                props: None,
-                run_show: false,
-                run_msg: [0u8; 200],
-                run_len: 0,
-            },
+            files: Files::new(),
             weather: Weather::new(),
             terminal,
             browser: Browser::new(),
@@ -3716,7 +3239,9 @@ pub fn open(apps: &mut Apps, app: AppKind) {
         AppKind::Notes => apps.notes.refresh(),
         AppKind::Maps => apps.maps.poll(),
         AppKind::Weather => apps.weather.refresh(),
-        AppKind::Files => apps.files.refresh(),
+        AppKind::Files => {
+            apps.files.poll();
+        }
         AppKind::Browser => apps.browser.open(),
         AppKind::Apk => apps.apk.refresh(),
         AppKind::Dvm => apps.dvm.refresh(),
@@ -3733,7 +3258,6 @@ pub fn open(apps: &mut Apps, app: AppKind) {
 /// Long-press hook (shell detects the hold). Returns true when consumed.
 pub fn long_press(apps: &mut Apps, app: AppKind, point: (i64, i64)) -> bool {
     match app {
-        AppKind::Files => files_long_press(apps, point),
         _ => false,
     }
 }
@@ -3763,7 +3287,7 @@ pub fn back(apps: &mut Apps, app: AppKind) -> bool {
                 false
             }
         }
-        AppKind::Files => apps.files.preview.take().is_some(),
+        AppKind::Files => apps.files.back(),
         _ => false,
     }
 }
@@ -3781,35 +3305,8 @@ pub fn nav_back(apps: &mut Apps, app: AppKind) -> bool {
                 false
             }
         }
-        AppKind::Files => {
-            let files = &mut apps.files;
-            if files.prompt != 0 {
-                files.prompt = 0;
-                files.prompt_len = 0;
-                files.action = None;
-                true
-            } else if files.editor.is_some() {
-                files.editor_save();
-                files.editor = None;
-                files.refresh();
-                true
-            } else if files.run_show {
-                files.run_show = false;
-                true
-            } else if files.props.take().is_some() {
-                true
-            } else if files.action.take().is_some() {
-                files.confirm_delete = false;
-                true
-            } else if files.preview.take().is_some() {
-                true
-            } else if files.dir_len > 5 {
-                files.go_up();
-                true
-            } else {
-                false
-            }
-        }
+        AppKind::Files => apps.files.back(),
+
         AppKind::Photos => apps.photos.viewing().is_some(),
         AppKind::Apk => apps.apk.selected.take().is_some(),
         AppKind::Dvm => apps.dvm.selected.take().is_some(),
@@ -3897,7 +3394,7 @@ pub fn text_focused(apps: &Apps, app: AppKind) -> bool {
         AppKind::AiStudio => true,
         AppKind::OpenCode => true,
         AppKind::Browser => apps.browser.editing,
-        AppKind::Files => apps.files.editor.is_some() || apps.files.prompt != 0,
+        AppKind::Files => false,
         AppKind::Market => apps.market.searching || apps.market.av_searching,
         _ => false,
     }
@@ -3917,10 +3414,8 @@ pub fn field_hit(apps: &Apps, app: AppKind, point: (i64, i64), _osk: bool) -> bo
             (point.0 >= 20 && point.0 < 390 && point.1 >= 104 && point.1 <= 148)
                 || (apps.browser.field_focus && in_web_content(point))
         }
-        AppKind::Files => {
-            (apps.files.editor.is_some() && point.1 >= 160 && point.1 <= 614)
-                || (apps.files.prompt != 0 && point.1 >= 300 && point.1 <= 480)
-        }
+        AppKind::Files => false,
+
         AppKind::Market => match apps.market.tab {
             2 => apps.market.searching && point.0 >= 20 && point.0 < 300 && point.1 >= 150 && point.1 <= 186,
             3 => apps.market.av_searching && point.0 >= 20 && point.0 < 244 && point.1 >= 150 && point.1 <= 186,
@@ -3938,7 +3433,6 @@ pub fn key_char(code: u16, shift: bool) -> Option<(u8, bool)> {
 
 pub fn key(apps: &mut Apps, app: AppKind, code: u16, shift: bool) -> bool {
     match app {
-        AppKind::Files => files_key(apps, code, shift),
         AppKind::Plugins => plugins_key(apps, code),
         AppKind::AiStudio => ai_key(apps, code, shift),
         AppKind::OpenCode => oc_key(apps, code, shift),
@@ -4160,7 +3654,9 @@ pub fn tap(screen: &Screen, apps: &mut Apps, app: AppKind, point: (i64, i64), os
         AppKind::Notes => notes_tap(apps, point),
         AppKind::Maps => maps_tap(apps, point),
         AppKind::Photos => photos_tap(apps, point),
-        AppKind::Files => files_tap(apps, point),
+        AppKind::Files => {
+            apps.files.tap(point);
+        }
         AppKind::Weather => weather_tap(apps, point),
         AppKind::Browser => browser_tap(apps, point, osk),
         AppKind::Apk => apk_tap(apps, point),
@@ -4190,8 +3686,10 @@ pub fn tap(screen: &Screen, apps: &mut Apps, app: AppKind, point: (i64, i64), os
 pub fn drag_scroll(apps: &mut Apps, app: AppKind, dy_app: i64, accum: &mut i64) -> bool {
     let tab = apps.market.tab;
     let market_count = apps.market.tab_count(tab);
+    if app == AppKind::Files {
+        return apps.files.drag(-dy_app);
+    }
     let (scroll, count, visible, row_h) = match app {
-        AppKind::Files => (&mut apps.files.scroll, apps.files.count, 17usize, 30i64),
         AppKind::Monitor => (&mut apps.monitor.scroll, apps.monitor.proc_count, 10, 28),
         AppKind::Plugins => (&mut apps.plugins.scroll, apps.plugins.count, PLUGIN_ROWS, PLG_ROW_H),
         AppKind::Market => (&mut apps.market.scroll[tab], market_count, 6, 96),
@@ -4227,16 +3725,8 @@ pub fn scroll_drag_hit(apps: &Apps, app: AppKind, point: (i64, i64), osk: bool) 
         return false;
     }
     match app {
-        AppKind::Files => {
-            let files = &apps.files;
-            files.preview.is_none()
-                && files.editor.is_none()
-                && files.action.is_none()
-                && files.props.is_none()
-                && !files.run_show
-                && files.prompt == 0
-                && point.1 >= 196 && point.1 < 706
-        }
+        AppKind::Files => apps.files.list_hit(point),
+
         AppKind::Monitor => apps.monitor.selected.is_none() && point.1 >= 476 && point.1 < 756,
         AppKind::Plugins => {
             apps.plugins.view == 0
@@ -4354,235 +3844,6 @@ fn maps_tap(apps: &mut Apps, point: (i64, i64)) {
 
 fn photos_tap(apps: &mut Apps, point: (i64, i64)) {
     apps.photos.tap(point);
-}
-
-fn files_row_at(point: (i64, i64)) -> Option<usize> {
-    if point.1 >= 196 && point.1 < 706 && point.0 >= 20 && point.0 < 460 {
-        let row = ((point.1 - 196) / 30) as usize;
-        if row < 17 {
-            return Some(row);
-        }
-    }
-    None
-}
-
-fn files_tap(apps: &mut Apps, point: (i64, i64)) {
-    let files = &mut apps.files;
-    if files.prompt != 0 {
-        if point.1 >= 420 && point.1 <= 464 {
-            if point.0 >= 240 && point.0 <= 336 {
-                files.prompt_confirm();
-            } else if point.0 >= 348 && point.0 <= 444 {
-                files.prompt = 0;
-                files.prompt_len = 0;
-                files.action = None;
-            }
-        }
-        return;
-    }
-    if files.editor.is_some() {
-        if point.1 >= 104 && point.1 <= 148 {
-            if point.0 >= 236 && point.0 <= 340 {
-                files.editor_save();
-            } else if point.0 >= 348 && point.0 <= 456 {
-                files.editor_save();
-                files.editor = None;
-                files.refresh();
-            }
-        }
-        return;
-    }
-    if files.run_show {
-        files.run_show = false;
-        return;
-    }
-    if files.props.is_some() {
-        files.props = None;
-        return;
-    }
-    if let Some(index) = files.action {
-        if point.1 >= 216 && point.1 <= 560 && point.0 >= 56 && point.0 <= 424 {
-            let col = if point.0 < 240 { 0 } else { 1 };
-            let row = ((point.1 - 216) / 70) as usize;
-            if row < 4 {
-                match row * 2 + col {
-                    0 => {
-                        if files.is_dir[index] {
-                            files.action = None;
-                            files.enter(index);
-                        } else {
-                            files.open_preview(index);
-                            if files.binary {
-                                files.set_status("Binary file - cannot edit");
-                                files.preview = None;
-                                files.action = None;
-                            } else {
-                                files.open_editor(index);
-                            }
-                        }
-                    }
-                    1 => files.start_prompt(1, Some(index)),
-                    2 => files.clipboard_set(index, false),
-                    3 => files.clipboard_set(index, true),
-                    4 => {
-                        if files.confirm_delete {
-                            files.delete_entry(index);
-                        } else {
-                            files.confirm_delete = true;
-                        }
-                    }
-                    5 => {
-                        files.props = Some(index);
-                        files.action = None;
-                    }
-                    6 => {
-                        if files.is_executable(index) {
-                            files.run_entry(index);
-                        } else {
-                            files.set_status("Not an executable (ELF or PE)");
-                        }
-                    }
-                    _ => files.export_entry(index),
-                }
-                return;
-            }
-        }
-        if point.1 >= 576 && point.1 <= 620 {
-            files.close_overlays();
-            return;
-        }
-        files.close_overlays();
-        return;
-    }
-    if let Some(index) = files.preview {
-        if point.1 >= 676 && point.1 <= 716 {
-            if point.0 >= 20 && point.0 <= 120 {
-                if !files.binary {
-                    files.open_editor(index);
-                }
-            } else if point.0 >= 130 && point.0 <= 230 {
-                if files.is_executable(index) {
-                    files.run_entry(index);
-                } else {
-                    files.set_status("Not an executable (ELF or PE)");
-                }
-            } else if point.0 >= 240 && point.0 <= 340 {
-                files.export_entry(index);
-                files.preview = None;
-            } else if point.0 >= 350 && point.0 <= 456 {
-                files.props = Some(index);
-                files.preview = None;
-            }
-            return;
-        }
-        files.preview = None;
-        return;
-    }
-    if point.1 >= 150 && point.1 <= 186 {
-        if point.0 >= 20 && point.0 <= 90 {
-            files.go_root();
-        } else if point.0 >= 98 && point.0 <= 174 {
-            files.start_prompt(2, None);
-        } else if point.0 >= 182 && point.0 <= 258 {
-            files.start_prompt(3, None);
-        } else if point.0 >= 266 && point.0 <= 354 {
-            if files.clip_len > 0 {
-                files.paste();
-            } else {
-                let dir = slice_str(&files.dir[..files.dir_len]);
-                if k::import_file(dir) {
-                    files.set_status("Import started - refresh after");
-                } else {
-                    files.set_status("Import unavailable");
-                }
-            }
-        } else if point.0 >= 362 && point.0 <= 456 {
-            files.refresh();
-        }
-        return;
-    }
-    if point.1 >= 708 && point.1 <= 726 && files.clip_len > 0 {
-        files.clip_len = 0;
-        files.clip_name_len = 0;
-        files.set_status("Clipboard cleared");
-        return;
-    }
-    if point.1 >= 728 && point.1 <= 764 {
-        if point.0 >= 20 && point.0 <= 140 {
-            files.scroll = files.scroll.saturating_sub(1);
-        } else if point.0 >= 340 && point.0 <= 460 {
-            if files.scroll + 17 < files.count {
-                files.scroll += 1;
-            }
-        }
-        return;
-    }
-    if let Some(row) = files_row_at(point) {
-        let index = files.scroll + row;
-        if index < files.count {
-            files.enter(index);
-        }
-    }
-}
-
-fn files_long_press(apps: &mut Apps, point: (i64, i64)) -> bool {
-    let files = &mut apps.files;
-    if files.preview.is_some()
-        || files.editor.is_some()
-        || files.prompt != 0
-        || files.action.is_some()
-        || files.props.is_some()
-        || files.run_show
-    {
-        return false;
-    }
-    if let Some(row) = files_row_at(point) {
-        let index = files.scroll + row;
-        if index < files.count && files.names[index][..files.name_len[index] as usize] != b".."[..] {
-            files.action = Some(index);
-            files.confirm_delete = false;
-            return true;
-        }
-    }
-    false
-}
-
-fn files_key(apps: &mut Apps, code: u16, shift: bool) -> bool {
-    let files = &mut apps.files;
-    if files.prompt != 0 {
-        return match key_event(code, shift) {
-            Some((0, true)) => {
-                files.prompt_len = files.prompt_len.saturating_sub(1);
-                true
-            }
-            Some((b'\n', _)) => {
-                files.prompt_confirm();
-                true
-            }
-            Some((byte, _)) => {
-                files.prompt_push(byte);
-                true
-            }
-            None => false,
-        };
-    }
-    if files.editor.is_some() {
-        return match key_event(code, shift) {
-            Some((0, true)) => {
-                files.edit_len = files.edit_len.saturating_sub(1);
-                true
-            }
-            Some((byte, _)) => {
-                if files.edit_len < files.edit.len() {
-                    files.edit[files.edit_len] = byte;
-                    files.edit_len += 1;
-                }
-                true
-            }
-            None => false,
-        };
-    }
-    false
 }
 
 fn weather_tap(apps: &mut Apps, point: (i64, i64)) {
@@ -4779,272 +4040,32 @@ fn draw_maps(screen: &Screen, maps: &mut Maps) {
 }
 
 
+/// Files: the module draws the body inside `area`; this owns the caller-owned
+/// header strip above it (current path, item count), like the photos header.
+fn draw_files(screen: &Screen, files: &crate::files_app::FilesApp, _osk: bool) {
+    let width = screen.width();
+    let height = screen.height();
+    screen.fill(0, 93, width, height - 93, BLACK());
+    screen.fill(0, 93, width, 36, SURFACE());
+    let mut shown = files.path_label();
+    while Screen::text_width(shown, 2) > width - 120 && shown.len() > 1 {
+        shown = &shown[1..];
+    }
+    screen.text(16, 101, shown, 2, TEXT());
+    let mut num = [0u8; 20];
+    let mut line = [0u8; 24];
+    let mut used = 0;
+    push_str(&mut line, &mut used, unsigned(files.item_count() as u64, &mut num).as_bytes());
+    push_str(&mut line, &mut used, b" items");
+    let label = slice_str(&line[..used]);
+    screen.text(width - 16 - Screen::text_width(label, 1), 106, label, 1, MUTED());
+    files.draw(screen, (0, 129, width, height - 129 - 16));
+}
+
 fn draw_photos(screen: &Screen, ui_photos: &mut Photos) {
     ui_photos.draw(screen, false);
 }
 
-
-fn draw_files_editor(screen: &Screen, files: &Files, osk: bool) {
-    let width = screen.width();
-    let index = files.editor.unwrap_or(0);
-    let title = slice_str(&files.names[index][..files.name_len[index] as usize]);
-    let shown = title.len().min(24);
-    screen.text(24, 110, &title[..shown], 2, TEXT());
-    button(screen, 236, 104, 104, 44, "SAVE", RED(), TEXT());
-    button(screen, 348, 104, 108, 44, "CLOSE", SURFACE_HI(), TEXT());
-    let panel_height = if osk { 260 } else { 454 };
-    let text_limit = if osk { 386 } else { 580 };
-    screen.round_rect(20, 160, width - 40, panel_height, 26, SURFACE());
-    let mut x = 40i64;
-    let mut y = 180i64;
-    let mut line_length = 0;
-    for &byte in &files.edit[..files.edit_len] {
-        if byte == b'\n' {
-            x = 40;
-            y += 15;
-            line_length = 0;
-            continue;
-        }
-        if line_length == 50 {
-            x = 40;
-            y += 15;
-            line_length = 0;
-        }
-        if y > text_limit {
-            break;
-        }
-        screen.text(x, y, slice_str(&[byte]), 1, TEXT());
-        x += 8;
-        line_length += 1;
-    }
-    let status_y = if osk { 430 } else { 626 };
-    if files.status_len > 0 {
-        screen.text(24, status_y, slice_str(&files.status[..files.status_len]), 1, GREEN());
-    } else {
-        screen.text(24, status_y, "SAVE writes back to this file", 1, MUTED());
-    }
-    if !osk {
-        let mut buf = [0u8; 20];
-        let size = unsigned(files.edit_len as u64, &mut buf);
-        let mut line = [0u8; 48];
-        let mut used = 0;
-        push_str(&mut line, &mut used, size.as_bytes());
-        push_str(&mut line, &mut used, b" bytes (2048 max) - back saves & closes");
-        screen.text(24, 654, slice_str(&line[..used]), 1, MUTED());
-    }
-}
-
-fn draw_files_prompt(screen: &Screen, files: &Files) {
-    let width = screen.width();
-    screen.fill_blend(0, 93, width, screen.height() - 93, BLACK(), 160);
-    screen.round_rect(40, 300, width - 80, 180, 26, SURFACE_HI());
-    let label = match files.prompt { 1 => "RENAME", 2 => "NEW FILE", _ => "NEW FOLDER" };
-    screen.text(60, 316, label, 2, TEXT());
-    screen.round_rect(60, 352, width - 120, 44, 12, SURFACE());
-    let shown = files.prompt_len.min(40);
-    if shown == 0 {
-        screen.text(72, 366, "name", 1, MUTED());
-    } else {
-        screen.text(72, 366, slice_str(&files.prompt_buf[..shown]), 2, TEXT());
-    }
-    button(screen, 240, 420, 96, 44, "OK", RED(), TEXT());
-    button(screen, 348, 420, 96, 44, "Cancel", SURFACE_MAX(), MUTED());
-}
-
-fn draw_files_action(screen: &Screen, files: &Files, index: usize) {
-    let width = screen.width();
-    screen.fill_blend(0, 93, width, screen.height() - 93, BLACK(), 160);
-    screen.round_rect(40, 196, width - 80, 448, 26, SURFACE_HI());
-    let name = slice_str(&files.names[index][..files.name_len[index] as usize]);
-    let shown = name.len().min(30);
-    screen.text(56, 204, &name[..shown], 1, MUTED());
-    let labels = [
-        if files.is_dir[index] { "Open" } else { "Edit" },
-        "Rename",
-        "Copy",
-        "Move",
-        if files.confirm_delete { "SURE?" } else { "Delete" },
-        "Properties",
-        "Run",
-        "Export",
-    ];
-    for (i, label) in labels.iter().enumerate() {
-        let col = (i % 2) as i64;
-        let row = (i / 2) as i64;
-        let x = 56 + col * 188;
-        let y = 216 + row * 70;
-        let danger = i == 4;
-        let bg = if danger { if files.confirm_delete { RED() } else { RED_DIM() } } else { SURFACE_MAX() };
-        button(screen, x, y, 180, 56, label, bg, TEXT());
-    }
-    button(screen, 150, 576, 180, 44, "Cancel", SURFACE(), MUTED());
-}
-
-fn draw_files_props(screen: &Screen, files: &Files, index: usize) {
-    let width = screen.width();
-    screen.fill_blend(0, 93, width, screen.height() - 93, BLACK(), 160);
-    screen.round_rect(40, 220, width - 80, 340, 26, SURFACE_HI());
-    screen.text(60, 236, "PROPERTIES", 2, TEXT());
-    let name = slice_str(&files.names[index][..files.name_len[index] as usize]);
-    screen.text(60, 280, "Name", 1, MUTED());
-    let shown = name.len().min(34);
-    screen.text(140, 280, &name[..shown], 1, TEXT());
-    screen.text(60, 310, "Path", 1, MUTED());
-    let path = slice_str(&files.paths[index][..files.path_len[index] as usize]);
-    let plen = path.len();
-    screen.text(140, 310, &path[..plen.min(34)], 1, TEXT());
-    if plen > 34 {
-        screen.text(140, 328, &path[34..plen.min(68)], 1, TEXT());
-    }
-    screen.text(60, 358, "Kind", 1, MUTED());
-    let kind = if files.is_dir[index] {
-        "Directory"
-    } else if files.is_executable(index) {
-        "Executable"
-    } else {
-        "File"
-    };
-    screen.text(140, 358, kind, 1, TEXT());
-    screen.text(60, 388, "Size", 1, MUTED());
-    let mut buf = [0u8; 20];
-    let size = unsigned(files.sizes[index], &mut buf);
-    let mut line = [0u8; 32];
-    let mut used = 0;
-    push_str(&mut line, &mut used, size.as_bytes());
-    push_str(&mut line, &mut used, b" bytes");
-    screen.text(140, 388, slice_str(&line[..used]), 1, TEXT());
-    if let Some((kind_id, _)) = k::stat(path) {
-        screen.text(60, 418, "Storage", 1, MUTED());
-        screen.text(140, 418, if kind_id == 1 { "Disk (KimiFS)" } else { "RamFS" }, 1, TEXT());
-    }
-    screen.text(60, 520, "Tap anywhere to close", 1, MUTED());
-}
-
-fn draw_files(screen: &Screen, files: &Files, osk: bool) {
-    let width = screen.width();
-    screen.fill(0, 93, width, screen.height() - 93, BLACK());
-    if files.editor.is_some() {
-        draw_files_editor(screen, files, osk);
-        return;
-    }
-    if let Some(index) = files.preview {
-        screen.round_rect(20, 104, width - 40, 560, 26, SURFACE());
-        let title = slice_str(&files.names[index][..files.name_len[index] as usize]);
-        screen.text(40, 120, title, 2, TEXT());
-        if files.binary {
-            screen.text(40, 160, "Binary file", 1, MUTED());
-        } else {
-            let mut x = 40i64;
-            let mut y = 160i64;
-            let mut column = 0;
-            for &byte in &files.body[..files.body_len] {
-                if byte == b'\n' || column == 54 {
-                    x = 40;
-                    y += 13;
-                    column = 0;
-                    if byte == b'\n' {
-                        continue;
-                    }
-                }
-                if y > 630 {
-                    break;
-                }
-                screen.text(x, y, slice_str(&[byte]), 1, TEXT());
-                x += 8;
-                column += 1;
-            }
-        }
-        screen.text(40, 642, "Tap body to close - long-press list for actions", 1, MUTED());
-        button(screen, 20, 676, 100, 40, "EDIT", if files.binary { SURFACE() } else { SURFACE_HI() }, if files.binary { MUTED() } else { TEXT() });
-        button(screen, 130, 676, 100, 40, "RUN", SURFACE_HI(), TEXT());
-        button(screen, 240, 676, 100, 40, "EXPORT", SURFACE_HI(), TEXT());
-        button(screen, 350, 676, 106, 40, "PROPS", SURFACE_HI(), TEXT());
-        if files.status_len > 0 {
-            screen.text(24, 730, slice_str(&files.status[..files.status_len]), 1, RED());
-        }
-        if let Some(index) = files.action {
-            draw_files_action(screen, files, index);
-        }
-        return;
-    }
-    screen.round_rect(20, 100, width - 40, 42, 21, SURFACE());
-    let dir = slice_str(&files.dir[..files.dir_len]);
-    let start = files.dir_len.saturating_sub(50);
-    screen.text(36, 112, &dir[start..], 1, TEXT());
-    button(screen, 20, 150, 70, 36, "Root", SURFACE_HI(), TEXT());
-    button(screen, 98, 150, 76, 36, "+File", SURFACE_HI(), TEXT());
-    button(screen, 182, 150, 76, 36, "+Dir", SURFACE_HI(), TEXT());
-    if files.clip_len > 0 {
-        button(screen, 266, 150, 88, 36, "Paste", RED(), TEXT());
-    } else {
-        button(screen, 266, 150, 88, 36, "Import", SURFACE_HI(), TEXT());
-    }
-    button(screen, 362, 150, 94, 36, "Refresh", SURFACE_HI(), MUTED());
-    for row in 0..17usize {
-        let index = files.scroll + row;
-        if index >= files.count {
-            break;
-        }
-        let y = 196 + row as i64 * 30;
-        screen.round_rect(20, y, width - 40, 28, 14, if row % 2 == 0 { SURFACE() } else { BLACK() });
-        screen.round_rect(34, y + 7, 14, 14, 3, if files.is_dir[index] { RED_DIM() } else { MUTED() });
-        let label = slice_str(&files.names[index][..files.name_len[index] as usize]);
-        let shown = label.len().min(36);
-        screen.text(60, y + 10, &label[..shown], 1, TEXT());
-        if files.is_dir[index] {
-            screen.text(width - 60, y + 10, "DIR", 1, MUTED());
-        } else {
-            let mut buf = [0u8; 20];
-            let size = unsigned(files.sizes[index], &mut buf);
-            screen.text(width - 28 - Screen::text_width(size, 1), y + 10, size, 1, MUTED());
-        }
-    }
-    if files.count == 0 {
-        screen.text_centered(width / 2, 400, "Empty directory", 2, MUTED());
-    }
-    button(screen, 20, 728, 120, 36, "UP", SURFACE_HI(), MUTED());
-    button(screen, 340, 728, 120, 36, "DOWN", SURFACE_HI(), MUTED());
-    let mut line = [0u8; 48];
-    let mut used = 0;
-    let mut buf = [0u8; 20];
-    push_str(&mut line, &mut used, unsigned(files.count as u64, &mut buf).as_bytes());
-    push_str(&mut line, &mut used, b" items");
-    screen.text_centered(width / 2, 738, slice_str(&line[..used]), 1, MUTED());
-    if files.clip_len > 0 {
-        let mut chip = [0u8; 64];
-        let mut cn = 0;
-        push_str(&mut chip, &mut cn, if files.clip_cut { b"MOVE: " } else { b"COPY: " });
-        let nl = files.clip_name_len.min(36);
-        push_str(&mut chip, &mut cn, &files.clip_name[..nl]);
-        push_str(&mut chip, &mut cn, b" (tap to clear)");
-        screen.text(24, 710, slice_str(&chip[..cn]), 1, RED());
-    } else if files.status_len > 0 {
-        screen.text(24, 712, slice_str(&files.status[..files.status_len]), 1, RED());
-    } else {
-        screen.text(24, 712, "Long-press an entry for actions", 1, MUTED());
-    }
-    if files.run_show {
-        screen.fill_blend(0, 93, width, screen.height() - 93, BLACK(), 160);
-        screen.round_rect(40, 300, width - 80, 160, 26, SURFACE_HI());
-        screen.text(60, 316, "EXECUTE", 2, TEXT());
-        // Two lines: the program's own output, then the exit status.
-        let msg = slice_str(&files.run_msg[..files.run_len]);
-        let (first, rest) = match msg.find('\n') {
-            Some(at) => (&msg[..at], &msg[at + 1..]),
-            None => (msg, ""),
-        };
-        screen.text(60, 356, first, 1, TEXT());
-        screen.text(60, 376, rest, 1, MUTED());
-        screen.text(60, 420, "Tap to close", 1, MUTED());
-    } else if let Some(index) = files.props {
-        draw_files_props(screen, files, index);
-    } else if let Some(index) = files.action {
-        draw_files_action(screen, files, index);
-    }
-    if files.prompt != 0 {
-        draw_files_prompt(screen, files);
-    }
-}
 
 fn weather_temp_text<'a>(weather: &Weather, x10: i64, buf: &'a mut [u8; 20]) -> &'a str {
     let value = if weather.fahrenheit { x10 * 9 / 5 + 320 } else { x10 };
@@ -8010,7 +7031,7 @@ fn draw_market(screen: &Screen, m: &mut Market, osk: bool) {
 #[cfg(not(target_os = "none"))]
 pub fn test_scroll(apps: &Apps, app: AppKind) -> u64 {
     match app {
-        AppKind::Files => apps.files.scroll as u64,
+        AppKind::Files => apps.files.scroll_top() as u64,
         AppKind::Monitor => apps.monitor.scroll as u64,
         AppKind::Plugins => apps.plugins.scroll as u64,
         AppKind::Market => apps.market.scroll[apps.market.tab] as u64,
@@ -8025,7 +7046,6 @@ pub fn test_scroll(apps: &Apps, app: AppKind) -> u64 {
 pub fn test_state(apps: &Apps, app: AppKind) -> u64 {
     match app {
         AppKind::Notes => apps.notes.editing.map_or(0, |i| i as u64 + 1),
-        AppKind::Files => apps.files.preview.map_or(0, |i| i as u64 + 1),
         AppKind::Monitor => apps.monitor.selected.unwrap_or(0),
         AppKind::Plugins => apps.plugins.selected.map_or(0, |i| i as u64 + 1),
         AppKind::Market => {
@@ -8200,17 +7220,7 @@ fn seed_label(prefix: &[u8], i: usize, buf: &mut [u8; 32]) -> usize {
 pub fn test_seed(apps: &mut Apps, app: AppKind) {
     let mut buf = [0u8; 32];
     match app {
-        AppKind::Files => {
-            let files = &mut apps.files;
-            files.count = 40;
-            for i in 0..40 {
-                let n = seed_label(b"file", i, &mut buf);
-                files.names[i][..n].copy_from_slice(&buf[..n]);
-                files.name_len[i] = n as u8;
-                files.is_dir[i] = false;
-                files.sizes[i] = i as u64;
-            }
-        }
+
         AppKind::Notes => {
             let notes = &mut apps.notes;
             notes.count = 16;
