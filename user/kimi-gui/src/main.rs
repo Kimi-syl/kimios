@@ -4577,9 +4577,9 @@ fn draw_recents(screen: &Screen, ui: &Ui, y_offset: i64) {
     let width = screen.width();
     let height = screen.height();
     draw_wallpaper(screen, 0, ui.settings.dark);
-    screen.text(24, screen.sy(60) + y_offset, "RECENTS", 2, TEXT());
-    screen.round_rect(width - 130, screen.sy(52) + y_offset, 106, 36, 18, SURFACE_HI());
-    screen.text_centered(width - 77, screen.sy(62) + y_offset, "Clear all", 1, TEXT());
+    screen.text(24, screen.sy(50) + y_offset, "Recents", 3, TEXT());
+    screen.round_rect(width - 134, screen.sy(50) + y_offset, 110, 40, 20, SURFACE_HI());
+    screen.text_centered(width - 79, screen.sy(62) + y_offset, "Clear all", 2, TEXT());
     if ui.recent_count == 0 {
         screen.text_centered(width / 2, screen.sy(380) + y_offset, "No recent apps", 2, MUTED());
         screen.text_centered(width / 2, screen.sy(420) + y_offset, "Open apps from the home screen", 1, MUTED());
@@ -5600,10 +5600,10 @@ fn recents_card_at(screen: &Screen, ui: &Ui, point: (i64, i64)) -> Option<usize>
 
 fn recents_clear_hit(screen: &Screen, point: (i64, i64)) -> bool {
     let width = screen.width();
-    point.0 >= width - 130
+    point.0 >= width - 134
         && point.0 <= width - 24
-        && point.1 >= screen.sy(52)
-        && point.1 <= screen.sy(88)
+        && point.1 >= screen.sy(50)
+        && point.1 <= screen.sy(90)
 }
 
 fn recents_scroll_hit(screen: &Screen, point: (i64, i64)) -> Option<i64> {
