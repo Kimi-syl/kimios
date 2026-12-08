@@ -240,6 +240,34 @@ static inline long k_sys(long n, long a, long b, long c, long d, long e, long f)
 #define K_NR_EXECVEAT 322
 #define K_SYS_FORK 57
 #define K_SYS_CLONE 56
+// vfork and clone(CLONE_VM|CLONE_VFORK) are emulated as a plain fork: see the
+// filter block below (the in-process exec corrupts a suspended vfork parent).
+#define K_SYS_VFORK 58
+// Legacy path entry points Android's app policy answers with ENOSYS; the
+// handler re-issues them as their (untrapped) *at variants.
+#define K_NR_RENAME 82
+#define K_NR_MKDIR 83
+#define K_NR_RMDIR 84
+#define K_NR_LINK 86
+#define K_NR_UNLINK 87
+#define K_NR_SYMLINK 88
+#define K_NR_READLINK 89
+#define K_NR_CHMOD 90
+#define K_NR_CHOWN 92
+#define K_NR_TRUNCATE 76
+#define K_SYS_MKDIRAT 258
+#define K_SYS_FCHOWNAT 260
+#define K_SYS_UNLINKAT 263
+#define K_SYS_RENAMEAT 264
+#define K_SYS_LINKAT 265
+#define K_SYS_SYMLINKAT 266
+#define K_SYS_FCHMODAT 268
+#define K_SYS_TRUNCATE 76
+#ifndef AT_REMOVEDIR
+#define AT_REMOVEDIR 0x200
+#endif
+#define K_SYS_GETPID 39
+#define K_SYS_CLOCK_GETTIME 228
 // Legacy x86_64 entry points. They are deliberately NOT trapped; the SIGSYS
 // handler forwards to them (or to open(2)) for the path syscalls it does trap,
 // because a syscall that traps while SIGSYS is blocked kills the process.
@@ -1411,6 +1439,17 @@ static void install_sigsys_shim(void) {
     kimi_fatal_diagnose_install();
 }
 
+// A real execve resets every caught disposition to SIG_DFL and empties the
+// signal mask. The emulated exec must do the same: the old image's handlers
+// point into memory that is unmapped at commit time, so the first signal
+// delivered to the new image (busybox ash's SIGCHLD after a posix_spawn)
+// jumps to a dead address and dies with SEGV at a garbage RIP.
+static void k_exec_reset_signals(void) {
+    for (int sig = 1; sig < 65; sig++)
+        k_sig_default(sig);
+    install_sigsys_shim(); // the loader's own trap handlers must survive
+}
+
 // ---------------- seccomp compatibility filter ----------------
 // Android's seccomp policy answers the set-id family with SECCOMP_RET_TRAP.
 // That *is* catchable (proven with tools/dev/probe_seccomp.c: setgid(own)
@@ -1448,6 +1487,7 @@ struct k_sock_fprog {
 #define K_BPF_LD_W_ABS 0x20u
 #define K_BPF_JMP_JEQ_K 0x15u
 #define K_BPF_RET_K 0x06u
+#define K_BPF_JMP_AND_K 0x54u
 #define K_SECCOMP_RET_TRAP 0x00030000u
 #define K_SECCOMP_RET_ALLOW 0x7fff0000u
 #define K_PR_SET_NO_NEW_PRIVS 38
@@ -1579,7 +1619,7 @@ static long install_seccomp_compat(void) {
     //  .. LD nr                       A = nr again for the set-id list
     //  .. set-id pairs
     //  last RET ALLOW
-    static struct k_sock_filter prog[96 + 2 * K_FAKE_COUNT];
+    static struct k_sock_filter prog[160 + 2 * K_FAKE_COUNT];
     unsigned n = 0;
 
     // rt_sigprocmask: our own sanitized call carries the magic oldset pointer
@@ -1653,6 +1693,56 @@ static long install_seccomp_compat(void) {
     prog[n].jf = 0;
     prog[n].k = K_SECCOMP_RET_TRAP;
     n++;
+    // vfork(2) and clone(CLONE_VM|CLONE_VFORK) are trapped and answered with a
+    // real fork: the exec emulation replaces the image in-process, which
+    // corrupts a suspended vfork parent (musl's posix_spawn uses vfork, so
+    // xargs/timeout/tar -z/gzip/`time` SIGSEGV their parent). A clone with
+    // CLONE_THREAD must stay a real clone, so the flag test masks args[0].
+    prog[n].code = K_BPF_LD_W_ABS;
+    prog[n].jt = 0;
+    prog[n].jf = 0;
+    prog[n].k = 0; // A = nr
+    n++;
+    prog[n].code = K_BPF_JMP_JEQ_K;
+    prog[n].jt = 0;
+    prog[n].jf = 1; // not vfork: try clone
+    prog[n].k = (uint32_t)K_SYS_VFORK;
+    n++;
+    prog[n].code = K_BPF_RET_K;
+    prog[n].jt = 0;
+    prog[n].jf = 0;
+    prog[n].k = K_SECCOMP_RET_TRAP;
+    n++;
+    prog[n].code = K_BPF_JMP_JEQ_K;
+    prog[n].jt = 0;
+    prog[n].jf = 5; // not clone: skip the flag test
+    prog[n].k = (uint32_t)K_SYS_CLONE;
+    n++;
+    prog[n].code = K_BPF_LD_W_ABS;
+    prog[n].jt = 0;
+    prog[n].jf = 0;
+    prog[n].k = 16; // low dword of args[0] (clone flags)
+    n++;
+    prog[n].code = K_BPF_JMP_AND_K;
+    prog[n].jt = 0;
+    prog[n].jf = 0;
+    prog[n].k = 0x4100u; // CLONE_VM|CLONE_VFORK|CLONE_THREAD
+    n++;
+    prog[n].code = K_BPF_JMP_JEQ_K;
+    prog[n].jt = 0;
+    prog[n].jf = 1; // a thread: let the kernel create it
+    prog[n].k = 0x4100u; // VM|VFORK without THREAD: emulate as fork
+    n++;
+    prog[n].code = K_BPF_RET_K;
+    prog[n].jt = 0;
+    prog[n].jf = 0;
+    prog[n].k = K_SECCOMP_RET_TRAP;
+    n++;
+    prog[n].code = K_BPF_RET_K;
+    prog[n].jt = 0;
+    prog[n].jf = 0;
+    prog[n].k = K_SECCOMP_RET_ALLOW;
+    n++;
 #if defined(__x86_64__)
     // Path lookups keep the Android namespace when the path resolves there;
     // on ENOENT the handler retries the guest path under the sysroot. This is
@@ -1710,6 +1800,33 @@ static long install_seccomp_compat(void) {
         }
     }
 #endif
+    // Legacy path entry points Android's app policy traps. They are safe to
+    // trap unconditionally: the handler re-issues an untrapped *at variant, so
+    // no magic-path exemption is involved. Two instructions each.
+    {
+        static const uint32_t legacy_path_nrs[] = {
+            K_NR_RENAME, K_NR_MKDIR, K_NR_RMDIR, K_NR_LINK, K_NR_UNLINK,
+            K_NR_SYMLINK, K_NR_READLINK, K_NR_CHMOD, K_NR_CHOWN, K_NR_TRUNCATE,
+        };
+        prog[n].code = K_BPF_LD_W_ABS;
+        prog[n].jt = 0;
+        prog[n].jf = 0;
+        prog[n].k = 0;
+        n++;
+        for (int i = 0; i < (int)(sizeof legacy_path_nrs / sizeof legacy_path_nrs[0]);
+             i++) {
+            prog[n].code = K_BPF_JMP_JEQ_K;
+            prog[n].jt = 0;
+            prog[n].jf = 1;
+            prog[n].k = legacy_path_nrs[i];
+            n++;
+            prog[n].code = K_BPF_RET_K;
+            prog[n].jt = 0;
+            prog[n].jf = 0;
+            prog[n].k = K_SECCOMP_RET_TRAP;
+            n++;
+        }
+    }
     prog[n].code = K_BPF_LD_W_ABS;
     prog[n].jt = 0;
     prog[n].jf = 0;
@@ -1733,13 +1850,23 @@ static long install_seccomp_compat(void) {
     prog[n].k = K_SECCOMP_RET_ALLOW;
     n++;
     struct k_sock_fprog fp;
+    // A silent overflow would make install return -1 and leave the guest
+    // completely unemulated, so fail loudly here instead.
+    if (n > (unsigned)(sizeof prog / sizeof prog[0])) {
+        LOGE("seccomp compat filter program overflow (%u > %zu)", n,
+             sizeof prog / sizeof prog[0]);
+        return -1;
+    }
     fp.len = (uint16_t)n;
     fp.filter = prog;
     long r1 = k_sys(K_SYS_PRCTL, K_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0, 0);
     long r2 = k_sys(K_SYS_PRCTL, K_PR_SET_SECCOMP, K_SECCOMP_MODE_FILTER,
                     (long)(uintptr_t)&fp, 0, 0, 0);
     if (r1 != 0 || r2 != 0)
-        LOGE("seccomp compat filter install failed (nnp=%ld filt=%ld)", r1, r2);
+        LOGE("seccomp compat filter install failed (nnp=%ld filt=%ld, n=%u)", r1,
+             r2, n);
+    else if (g_elf_trace)
+        k_diag("seccomp-install-ok n=", "filter", 0); // marker for the harness
     return r1 != 0 ? r1 : r2;
 }
 
@@ -1894,9 +2021,15 @@ static void k_path_escape_log(const char *p) {
     if (g_trace_fd >= 0) k_write_n(g_trace_fd, buf, n);
     k_write_n(2, buf, n);
 }
+static long k_proc_fake_open(const char *path);
 static long k_guest_open(const char *path, long flags, long mode) {
     long rc;
     if (!path) return k_open_untrapped(path, flags, mode);
+    // /proc files the sandbox denies but the guest expects to read.
+    if ((flags & 3) == 0 && (flags & 0x200000) == 0) { // plain read, not O_PATH
+        long f = k_proc_fake_open(path);
+        if (f >= 0) return f;
+    }
     const char *d = k_disk_resolve(path);
     if (d) return k_open_untrapped(d, flags, mode);
     if (k_path_abs_outside_sysroot(path)) {
@@ -2055,6 +2188,224 @@ static void k_pipe2_probe(void) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Legacy path syscalls (x86_64).
+//
+// Android's app policy traps rename/mkdir/rmdir/link/unlink/symlink/readlink/
+// chmod/chown/truncate and the guest needs the Linux behaviour ("mkdir: can't
+// create directory: Function not implemented"). Each entry point is re-issued
+// through its *at variant, which the same policy allows, using the
+// /disk-then-sysroot fallback chain of k_guest_open.
+enum {
+    K_PATHOP_MKDIR = 1,
+    K_PATHOP_RMDIR,
+    K_PATHOP_UNLINK,
+    K_PATHOP_SYMLINK,
+    K_PATHOP_READLINK,
+    K_PATHOP_RENAME,
+    K_PATHOP_LINK,
+    K_PATHOP_CHMOD,
+    K_PATHOP_CHOWN,
+    K_PATHOP_TRUNCATE
+};
+
+static long k_path_call(int op, const char *p, const char *second, long a2,
+                        long a3, char *buf, long bufsz) {
+    switch (op) {
+    case K_PATHOP_MKDIR:
+        return k_sys(K_SYS_MKDIRAT, AT_FDCWD, (long)(uintptr_t)p, a2, 0, 0, 0);
+    case K_PATHOP_RMDIR:
+        return k_sys(K_SYS_UNLINKAT, AT_FDCWD, (long)(uintptr_t)p, AT_REMOVEDIR,
+                     0, 0, 0);
+    case K_PATHOP_UNLINK:
+        return k_sys(K_SYS_UNLINKAT, AT_FDCWD, (long)(uintptr_t)p, 0, 0, 0, 0);
+    case K_PATHOP_SYMLINK:
+        return k_sys(K_SYS_SYMLINKAT, (long)(uintptr_t)second, AT_FDCWD,
+                     (long)(uintptr_t)p, 0, 0, 0);
+    case K_PATHOP_READLINK:
+        return k_sys(K_SYS_READLINKAT, AT_FDCWD, (long)(uintptr_t)p,
+                     (long)(uintptr_t)buf, bufsz, 0, 0);
+    case K_PATHOP_RENAME:
+        return k_sys(K_SYS_RENAMEAT, AT_FDCWD, (long)(uintptr_t)p, AT_FDCWD,
+                     (long)(uintptr_t)second, 0, 0);
+    case K_PATHOP_LINK:
+        return k_sys(K_SYS_LINKAT, AT_FDCWD, (long)(uintptr_t)p, AT_FDCWD,
+                     (long)(uintptr_t)second, a2, 0);
+    case K_PATHOP_CHMOD:
+        return k_sys(K_SYS_FCHMODAT, AT_FDCWD, (long)(uintptr_t)p, a2, 0, 0, 0);
+    case K_PATHOP_CHOWN:
+        return k_sys(K_SYS_FCHOWNAT, AT_FDCWD, (long)(uintptr_t)p, a2, a3, 0, 0);
+    case K_PATHOP_TRUNCATE:
+        return k_sys(K_SYS_TRUNCATE, (long)(uintptr_t)p, a2, 0, 0, 0, 0);
+    }
+    return -95; // -EOPNOTSUPP
+}
+
+// Map a guest path into the sysroot WITHOUT resolving its final component.
+// k_virt_resolve() follows the whole symlink chain, which is right for
+// open/stat but destroys the meaning of readlink (it answered with the link
+// target, so `tar -cf` reported "bin/sh: cannot read link: not a symlink")
+// and is outright dangerous for unlink/rename (rm would delete the target).
+static const char *k_virt_map(const char *path) {
+    static char out[1024];
+    static char abs[1024];
+    const char *p = path;
+    if (!path || !g_sysroot[0]) return 0;
+    if (path[0] != '/') {
+        long n = k_sys(K_SYS_GETCWD, (long)(uintptr_t)abs, (long)sizeof abs, 0,
+                       0, 0, 0);
+        if (n <= 0 || n >= (long)sizeof abs) return 0;
+        size_t l = (size_t)n - 1; // getcwd returns the length including the NUL
+        size_t r = strlen(path);
+        if (l + 1 + r + 1 > sizeof abs) return 0;
+        abs[l] = '/';
+        __builtin_memcpy(abs + l + 1, path, r + 1);
+        p = abs;
+    }
+    size_t plen = strlen(p);
+    size_t slen = strlen(g_sysroot);
+    if (plen >= slen && strncmp(p, g_sysroot, slen) == 0 &&
+        (plen == slen || p[slen] == '/')) {
+        if (k_join(out, sizeof out, p, 0, 0) != 0) return 0;
+        return out;
+    }
+    if (k_join(out, sizeof out, g_sysroot, p, 0) != 0) return 0;
+    return out;
+}
+
+// readlink(2) answers with the path the filesystem stores, which for a guest
+// is the "/bin/busybox" spelling - not our host path. Translate the answer back
+// into the guest namespace (readlink returns a byte count, no terminator).
+static long k_readlink_to_guest(char *out, long bufsz, long rc) {
+    if (rc <= 0 || !out || bufsz <= 0) return rc;
+    size_t sl = (size_t)k_strlen(g_sysroot);
+    size_t dl = (size_t)k_strlen(g_disk_root);
+    size_t rl = (size_t)rc;
+    if (dl && rl >= dl && __builtin_memcmp(out, g_disk_root, dl) == 0 &&
+        (rl == dl || out[dl] == '/')) {
+        size_t tail = rl - dl;
+        if (5 + tail <= (size_t)bufsz) {
+            __builtin_memmove(out + 5, out + dl, tail);
+            __builtin_memcpy(out, "/disk", 5);
+            return (long)(5 + tail);
+        }
+    }
+    if (sl && rl >= sl && __builtin_memcmp(out, g_sysroot, sl) == 0 &&
+        (rl == sl || out[sl] == '/')) {
+        size_t tail = rl - sl;
+        __builtin_memmove(out, out + sl, tail);
+        return (long)tail;
+    }
+    return rc;
+}
+
+static long k_guest_pathop(int op, const char *path, const char *second, long a2,
+                           long a3, char *buf, long bufsz) {
+    static char pform[3][1024];
+    static char sform[3][1024];
+    int np = 0, ns = 0;
+    long rc = -2;
+    if (!path) return -14; // -EFAULT
+    // Same candidate order as k_guest_open: the /disk mount wins, then the
+    // sysroot copy of a guest-absolute path, then the path exactly as given.
+    // Both sides of a rename/link have to be resolved: the second path is a
+    // host path just as much as the first (rename("/tmp/a","/tmp/b") under the
+    // sysroot failed with ENOENT until the target was mapped too).
+    {
+        const char *d = k_disk_resolve(path);
+        if (d && k_join(pform[np], sizeof pform[0], d, 0, 0) == 0) np++;
+    }
+    {
+        const char *v = k_virt_map(path);
+        if (v && k_join(pform[np], sizeof pform[0], v, 0, 0) == 0) np++;
+    }
+    if (k_join(pform[np], sizeof pform[0], path, 0, 0) == 0) np++;
+    if (second && op == K_PATHOP_SYMLINK) {
+        // A symlink target is guest text, stored verbatim: mapping it would
+        // burn the host location into the link (ln -s /tmp/a /tmp/l produced
+        // "/data/user/0/.../files/disk/alpine/root/tmp/a").
+        if (k_join(sform[0], sizeof sform[0], second, 0, 0) == 0) ns = 1;
+    } else if (second) {
+        const char *d = k_disk_resolve(second);
+        if (d && k_join(sform[ns], sizeof sform[0], d, 0, 0) == 0) ns++;
+        const char *v = k_virt_map(second);
+        if (v && k_join(sform[ns], sizeof sform[0], v, 0, 0) == 0) ns++;
+        if (k_join(sform[ns], sizeof sform[0], second, 0, 0) == 0) ns++;
+    } else {
+        sform[0][0] = 0;
+        ns = 1;
+    }
+    for (int i = 0; i < np; i++) {
+        for (int j = 0; j < ns; j++) {
+            rc = k_path_call(op, pform[i], second ? sform[j] : 0, a2, a3, buf,
+                             bufsz);
+            if (rc != -2) {
+                if (op == K_PATHOP_READLINK) rc = k_readlink_to_guest(buf, bufsz, rc);
+                return rc;
+            }
+        }
+    }
+    k_path_escape_log(path);
+    return rc;
+}
+
+// ---------------------------------------------------------------------------
+// /proc files the sandbox denies but a Linux guest expects. Synthesized from
+// CLOCK_BOOTTIME into a tiny file under <sysroot>/tmp and handed back as the
+// open fd; both are read-once pseudo files, so a fresh file per open is fine.
+static int k_fmt_udec(char *out, uint64_t v) {
+    char d[24];
+    int nd = 0;
+    do {
+        d[nd++] = (char)('0' + (int)(v % 10));
+        v /= 10;
+    } while (v != 0 && nd < (int)sizeof d);
+    for (int i = 0; i < nd; i++) out[i] = d[nd - 1 - i];
+    return nd;
+}
+
+static long k_proc_fake_open(const char *path) {
+    char body[96];
+    char *q = body;
+    const int is_up = strcmp(path, "/proc/uptime") == 0;
+    if (!is_up && strcmp(path, "/proc/loadavg") != 0) return -1;
+    if (!g_sysroot[0]) return -1;
+    long ts[2];
+    ts[0] = 0;
+    ts[1] = 0;
+    // CLOCK_BOOTTIME counts suspend time, like the kernel's uptime.
+    long r = k_sys(K_SYS_CLOCK_GETTIME, 7 /*CLOCK_BOOTTIME*/,
+                   (long)(uintptr_t)ts, 0, 0, 0, 0);
+    uint64_t sec = r == 0 ? (uint64_t)ts[0] : 0;
+    uint64_t ns = r == 0 ? (uint64_t)ts[1] : 0;
+    if (is_up) {
+        q += k_fmt_udec(q, sec);
+        *q++ = '.';
+        unsigned frac = (unsigned)(ns / 10000000ull); // hundredths of a second
+        *q++ = (char)('0' + (int)(frac / 10u));
+        *q++ = (char)('0' + (int)(frac % 10u));
+        *q++ = ' ';
+        q += k_fmt_udec(q, sec - sec / 20u); // idle time, slightly below uptime
+        *q++ = '.';
+        *q++ = '0';
+        *q++ = '0';
+        *q++ = '\n';
+    } else {
+        static const char pre[] = "0.00 0.00 0.00 1/64 ";
+        int i = 0;
+        while (pre[i]) *q++ = pre[i++];
+        q += k_fmt_udec(q, (uint64_t)k_sys(K_SYS_GETPID, 0, 0, 0, 0, 0, 0));
+        *q++ = '\n';
+    }
+    char tmp[1200];
+    if (k_join(tmp, sizeof tmp, g_sysroot, "/tmp/", ".kimi_proc") != 0) return -1;
+    long fd = k_open_untrapped(tmp, 0x242 /* O_RDWR|O_CREAT|O_TRUNC */, 0644);
+    if (fd < 0) return -1;
+    k_write_n(fd, body, (long)(q - body));
+    k_sys(K_SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+    return k_open_untrapped(tmp, 0 /* O_RDONLY */, 0);
+}
+
 static long k_pipe_make(long fds, long flags) {
     long rc;
     if (!fds) return -14; // -EFAULT
@@ -2159,6 +2510,70 @@ static long k_seccomp_emulate(long nr, void *ucv) {
     // child continues from the same ucontext and gets 0 as the fork result.
     case K_SYS_FORK:
         return k_sys(K_SYS_CLONE, K_SIGCHLD, 0, 0, 0, 0, 0);
+    // vfork(2) and clone(CLONE_VM|CLONE_VFORK) are trapped by the compat filter
+    // (see install_seccomp_compat): the exec emulation replaces the image
+    // in-process, which corrupts a suspended vfork parent, and musl's
+    // posix_spawn uses vfork (xargs/timeout/tar -z/gzip/`time` crashed). A real
+    // fork gives the child a private address space; its execve then traps
+    // normally. A clone with CLONE_THREAD never reaches this case, but forward
+    // it unchanged if it does.
+    case K_SYS_VFORK:
+        return k_sys(K_SYS_CLONE, K_SIGCHLD, 0, 0, 0, 0, 0);
+    case K_SYS_CLONE: {
+        long fl = k_sig_arg(ucv, 0);
+        if ((fl & 0x4100L) != 0x4100L)
+            return k_sys(K_SYS_CLONE, fl, k_sig_arg(ucv, 1), k_sig_arg(ucv, 2),
+                         k_sig_arg(ucv, 3), k_sig_arg(ucv, 4), 0);
+        return k_sys(K_SYS_CLONE, K_SIGCHLD, 0, 0, 0, 0, 0);
+    }
+    // Legacy path entry points trapped by Android's app policy: answer them
+    // with the *at variants (see k_guest_pathop for the fallback chain).
+    case K_NR_MKDIR:
+        return k_guest_pathop(K_PATHOP_MKDIR,
+                              (const char *)(uintptr_t)k_sig_arg(ucv, 0), 0,
+                              k_sig_arg(ucv, 1), 0, 0, 0);
+    case K_NR_RMDIR:
+        return k_guest_pathop(K_PATHOP_RMDIR,
+                              (const char *)(uintptr_t)k_sig_arg(ucv, 0), 0, 0,
+                              0, 0, 0);
+    case K_NR_UNLINK:
+        return k_guest_pathop(K_PATHOP_UNLINK,
+                              (const char *)(uintptr_t)k_sig_arg(ucv, 0), 0, 0,
+                              0, 0, 0);
+    case K_NR_SYMLINK: // symlink(target, linkpath)
+        return k_guest_pathop(K_PATHOP_SYMLINK,
+                              (const char *)(uintptr_t)k_sig_arg(ucv, 1),
+                              (const char *)(uintptr_t)k_sig_arg(ucv, 0), 0, 0,
+                              0, 0);
+    case K_NR_READLINK: { // readlink(path, buf, bufsz)
+        char *b = (char *)(uintptr_t)k_sig_arg(ucv, 1);
+        if (!b) return -14;
+        return k_guest_pathop(K_PATHOP_READLINK,
+                              (const char *)(uintptr_t)k_sig_arg(ucv, 0), 0, 0,
+                              0, b, k_sig_arg(ucv, 2));
+    }
+    case K_NR_RENAME: // rename(old, new)
+        return k_guest_pathop(K_PATHOP_RENAME,
+                              (const char *)(uintptr_t)k_sig_arg(ucv, 0),
+                              (const char *)(uintptr_t)k_sig_arg(ucv, 1), 0, 0,
+                              0, 0);
+    case K_NR_LINK: // link(old, new) - no flags argument
+        return k_guest_pathop(K_PATHOP_LINK,
+                              (const char *)(uintptr_t)k_sig_arg(ucv, 0),
+                              (const char *)(uintptr_t)k_sig_arg(ucv, 1), 0, 0,
+                              0, 0);
+    case K_NR_CHMOD: // chmod(path, mode)
+        return k_guest_pathop(K_PATHOP_CHMOD,
+                              (const char *)(uintptr_t)k_sig_arg(ucv, 0), 0,
+                              k_sig_arg(ucv, 1), 0, 0, 0);
+    case K_NR_CHOWN: // chown(path, uid, gid)
+        return k_guest_pathop(K_PATHOP_CHOWN,
+                              (const char *)(uintptr_t)k_sig_arg(ucv, 0), 0,
+                              k_sig_arg(ucv, 1), k_sig_arg(ucv, 2), 0, 0);
+    case K_NR_TRUNCATE: // truncate(path, length)
+        return k_guest_pathop(K_PATHOP_TRUNCATE,
+                              (const char *)(uintptr_t)k_sig_arg(ucv, 0), 0,
+                              k_sig_arg(ucv, 1), 0, 0, 0);
     // dup/dup2/dup3 are trapped by Android's app policy as well, and busybox
     // ash's redirect path retries them forever when they answer -ENOSYS (one
     // "echo x > file" burned a whole CPU on a raw trap loop). Re-implement
@@ -2818,6 +3233,7 @@ static long k_exec_emulate(long nr, void *ucv) {
     k_exec_drop(&g_cur_itp);
     k_exec_keep(&g_cur_exe, &nex);
     if (ip) k_exec_keep(&g_cur_itp, &nitp);
+    k_exec_reset_signals();
     k_exec_redirect(ucv, ip ? ip->entry : nex.entry, sp);
     return 0;
 }
