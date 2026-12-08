@@ -3687,15 +3687,16 @@ fn toggle_shade(screen: &Screen, ui: &mut Ui, clock: [u64; 7], open: bool) {
 fn unlock(screen: &Screen, ui: &mut Ui, clock: [u64; 7]) {
     let height = screen.height();
     if ui.settings.animations {
-        for step in 0..=6 {
-            let offset = height * (100 - ease(step, 6)) / 100;
+        for step in 0..=ANIM_STEPS {
+            let offset = height * (100 - ease(step, ANIM_STEPS)) / 100;
             screen.reset_dirty();
             draw_wallpaper(screen, 0, true);
             draw_lock(screen, clock, 0);
             draw_home(screen, clock, ui, None, offset, true);
             draw_status_bar(screen, clock, ui);
+            screen.fill_alpha(0, 0, screen.width(), screen.height(), 0x0000_0000, anim_scrim(step));
             present_dirty(screen);
-            k::sleep_ms(12);
+            k::sleep_ms(ANIM_MS);
         }
     }
     ui.scene = Scene::Home;
@@ -3721,15 +3722,16 @@ fn open_app(screen: &Screen, ui: &mut Ui, app: AppKind, clock: [u64; 7]) {
     };
     ui.shift = false;
     if ui.settings.animations {
-        for step in 0..=6 {
-            let offset = width * (100 - ease(step, 6)) / 100;
+        for step in 0..=ANIM_STEPS {
+            let offset = width * (100 - ease(step, ANIM_STEPS)) / 100;
             screen.reset_dirty();
             draw_wallpaper(screen, 0, true);
             draw_home(screen, clock, ui, None, 0, true);
             draw_app(screen, ui, app, clock, offset, true);
             draw_status_bar(screen, clock, ui);
+            screen.fill_alpha(0, 0, screen.width(), screen.height(), 0x0000_0000, anim_scrim(step));
             present_dirty(screen);
-            k::sleep_ms(12);
+            k::sleep_ms(ANIM_MS);
         }
     }
     ui.scene = Scene::App(app);
@@ -3764,15 +3766,16 @@ fn close_app(screen: &Screen, ui: &mut Ui, clock: [u64; 7]) {
             apps::browser_pause(&mut ui.apps);
         }
         if ui.settings.animations {
-            for step in 0..=6 {
-                let offset = width * ease(step, 6) / 100;
+            for step in 0..=ANIM_STEPS {
+                let offset = width * ease(step, ANIM_STEPS) / 100;
                 screen.reset_dirty();
                 draw_wallpaper(screen, 0, true);
                 draw_home(screen, clock, ui, None, 0, true);
                 draw_app(screen, ui, app, clock, offset, true);
                 draw_status_bar(screen, clock, ui);
+                screen.fill_alpha(0, 0, width, screen.height(), 0x0000_0000, anim_scrim(step));
                 present_dirty(screen);
-            k::sleep_ms(12);
+                k::sleep_ms(ANIM_MS);
             }
         }
     }
@@ -3800,14 +3803,15 @@ fn open_recents(screen: &Screen, ui: &mut Ui, clock: [u64; 7]) {
     ui.folder_view = None;
     ui.recents_scroll = 0;
     if ui.settings.animations {
-        for step in 0..=6 {
-            let offset = height * (100 - ease(step, 6)) / 100;
+        for step in 0..=ANIM_STEPS {
+            let offset = height * (100 - ease(step, ANIM_STEPS)) / 100;
             screen.reset_dirty();
             draw_wallpaper(screen, 0, ui.settings.dark);
             draw_recents(screen, ui, offset);
             draw_status_bar(screen, clock, ui);
+            screen.fill_alpha(0, 0, screen.width(), screen.height(), 0x0000_0000, anim_scrim(step));
             present_dirty(screen);
-            k::sleep_ms(12);
+            k::sleep_ms(ANIM_MS);
         }
     }
     ui.scene = Scene::Recents;
@@ -3819,14 +3823,15 @@ fn go_home(screen: &Screen, ui: &mut Ui, clock: [u64; 7]) {
     screen.set_app_space(false);
     let height = screen.height();
     if ui.settings.animations {
-        for step in 0..=6 {
-            let offset = height * ease(step, 6) / 100;
+        for step in 0..=ANIM_STEPS {
+            let offset = height * ease(step, ANIM_STEPS) / 100;
             screen.reset_dirty();
             draw_wallpaper(screen, 0, ui.settings.dark);
             draw_recents(screen, ui, offset);
             draw_status_bar(screen, clock, ui);
+            screen.fill_alpha(0, 0, screen.width(), screen.height(), 0x0000_0000, anim_scrim(step));
             present_dirty(screen);
-            k::sleep_ms(12);
+            k::sleep_ms(ANIM_MS);
         }
     }
     ui.scene = Scene::Home;
@@ -5487,7 +5492,24 @@ fn scale(value: u32, dimension: i64) -> i64 {
 
 fn ease(step: i64, total: i64) -> i64 {
     let progress = (step * 100 / total).clamp(0, 100);
-    100 - (100 - progress) * (100 - progress) / 100
+    let left = 100 - progress;
+    100 - left * left * left / 10_000
+}
+
+/// Frames and frame delay of a scene transition. Twelve frames at 14 ms is about
+/// a sixth of a second: long enough to read as a movement, short enough that a
+/// tap on the icon still feels like the thing it opened.
+const ANIM_STEPS: i64 = 12;
+const ANIM_MS: u64 = 14;
+
+/// Darkness laid over a transition frame, peaking halfway through. Without it
+/// the outgoing and incoming scenes meet at a hard vertical seam; with it the
+/// change reads as a deliberate fade-through, which is what makes the switch
+/// feel like the OS moving rather than two windows swapping.
+fn anim_scrim(step: i64) -> u32 {
+    let progress = (step * 100 / ANIM_STEPS).clamp(0, 100);
+    let mid = if progress < 50 { progress } else { 100 - progress };
+    (mid * 12 / 5) as u32
 }
 
 fn format_time(hour: u64, minute: u64, buffer: &mut [u8; 5]) {

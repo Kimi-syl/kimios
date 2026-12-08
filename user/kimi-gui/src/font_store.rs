@@ -407,8 +407,10 @@ static UI24_BLOB: FamilyBlob<UI24_BLOB_LEN> = FamilyBlob(*include_bytes!("../ass
 
 static mut UI24_FONT: Font = Font {
     em: 24,
-    ascent: 26,
-    descent: 7,
+    // The generator reports the glyphs already shifted so the baseline sits
+    // one em below the draw top, matching the 11 px UI atlas.
+    ascent: 24,
+    descent: 6,
     glyphs: &[],
     cmap: &[],
     alpha: &[],
