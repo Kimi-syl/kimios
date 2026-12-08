@@ -25,6 +25,10 @@ mod pet3d;
 mod sha256;
 mod vroid_dl;
 mod web;
+mod icons;
+mod wallpaper;
+mod maps;
+mod photos;
 
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -3939,7 +3943,21 @@ fn draw_wallpaper(screen: &Screen, y_offset: i64, dark: bool) {
     paint_wallpaper(screen, y_offset, dark);
 }
 
+/// Wallpaper style, from `wallpaper`: 0 deep indigo, 1 aurora, 2 dusk,
+/// 3 graphite. The light theme keeps the flat pale backdrop.
+const WALLPAPER_STYLE: u8 = 0;
+
 fn paint_wallpaper(screen: &Screen, y_offset: i64, dark: bool) {
+    if dark {
+        if y_offset == 0 {
+            crate::wallpaper::draw(screen, WALLPAPER_STYLE);
+            return;
+        }
+        // Partial repaint behind an app: the wallpaper module draws whole
+        // screens, so fall back to the flat colour for the band we own.
+        screen.fill(0, y_offset, screen.width(), screen.height() - y_offset, 0x0004_0406);
+        return;
+    }
     let color = if dark { 0x0004_0406 } else { 0x00dc_dce6 };
     screen.fill(0, y_offset, screen.width(), screen.height() - y_offset, color);
     if dark {
@@ -3981,7 +3999,9 @@ fn grid_tail_shift(ui: &Ui, page: usize, index: usize) -> i64 {
     }
     let filled = slots.iter().filter(|s| !matches!(s, Slot::Empty)).count();
     let tail = filled % 4;
-    if tail == 0 || index < filled - tail {
+    // A single leftover icon centred on its own looks like a stray tile, so
+    // only short rows of two or three get centred.
+    if tail < 2 || index < filled - tail {
         return 0;
     }
     (4 - tail) as i64 * 56
@@ -4299,7 +4319,7 @@ fn draw_home(
     }
 
     // Page indicator (three pages).
-    let dots_y = height - 152 + y_offset;
+    let dots_y = height - 142 + y_offset;
     for page in 0..3usize {
         let dx = width / 2 - 24 + page as i64 * 24;
         if page == ui.home_page {
@@ -4514,197 +4534,36 @@ fn draw_app_icon(screen: &Screen, app: AppKind, cx: i64, cy: i64, size: i64, pre
     draw_glyph(screen, app, cx, cy, size, 0x00ff_ffff);
 }
 
-fn draw_glyph(screen: &Screen, app: AppKind, cx: i64, cy: i64, size: i64, color: u32) {
-    let s = size;
-    let thin = (s / 16).max(2);
+/// One icon per app, from the shared 24x24 set, so the home grid, a title
+/// chip, a folder preview and a recents card all show the same glyph.
+fn icon_for(app: AppKind) -> crate::icons::Icon {
+    use crate::icons::Icon;
     match app {
-        AppKind::Music => {
-            screen.circle(cx - s / 10, cy + s / 6, s / 9, color);
-            screen.line(cx - s / 20, cy + s / 8, cx - s / 20, cy - s / 5, s / 12, color);
-            screen.line(cx - s / 20, cy - s / 5, cx + s / 5, cy - s / 4, s / 10, color);
-        }
-        AppKind::Clock => {
-            screen.ring(cx, cy, s / 3, thin + 1, color);
-            screen.line(cx, cy, cx, cy - s / 5, thin, color);
-            screen.line(cx, cy, cx + s / 6, cy, thin, color);
-            screen.circle(cx, cy, s / 24, color);
-        }
-        AppKind::Settings => {
-            for index in 0..8 {
-                let dx = CLOCK_X[index * 7 % 60] * s / 2500;
-                let dy = CLOCK_Y[index * 7 % 60] * s / 2500;
-                let tooth = s / 9;
-                screen.round_rect(
-                    cx + dx - tooth / 2,
-                    cy + dy - tooth / 2,
-                    tooth,
-                    tooth,
-                    tooth / 3,
-                    color,
-                );
-            }
-            screen.ring(cx, cy, s / 3, thin + 1, color);
-            screen.circle(cx, cy, s / 10, color);
-        }
-        AppKind::Calculator => {
-            screen.round_rect(cx - s / 4, cy - s / 3, s / 2, s * 2 / 3, s / 12, color);
-            screen.round_rect(
-                cx - s / 4 + 2,
-                cy - s / 3 + 2,
-                s / 2 - 4,
-                s * 2 / 3 - 4,
-                s / 16,
-                SURFACE_HI(),
-            );
-            for row in 0..3 {
-                for column in 0..3 {
-                    screen.fill(
-                        cx - s / 9 + column * s / 7,
-                        cy - s / 8 + row * s / 7,
-                        s / 14,
-                        s / 14,
-                        color,
-                    );
-                }
-            }
-        }
-        AppKind::Notes => {
-            screen.round_rect(cx - s / 3, cy - s / 3, s * 2 / 3, s * 2 / 3, s / 12, color);
-            screen.round_rect(
-                cx - s / 3 + 2,
-                cy - s / 3 + 2,
-                s * 2 / 3 - 4,
-                s * 2 / 3 - 4,
-                s / 16,
-                SURFACE_HI(),
-            );
-            for row in 0..3 {
-                screen.fill(cx - s / 5, cy - s / 6 + row * s / 6, s * 2 / 5, s / 22, color);
-            }
-        }
-        AppKind::Maps => {
-            screen.ring(cx, cy - s / 8, s / 4, thin, color);
-            screen.line(cx - s / 8, cy + s / 24, cx, cy + s / 3, thin, color);
-            screen.line(cx + s / 8, cy + s / 24, cx, cy + s / 3, thin, color);
-            screen.circle(cx, cy - s / 8, s / 14, color);
-        }
-        AppKind::Photos => {
-            for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
-                screen.circle(
-                    cx + dx * s / 8,
-                    cy + dy * s / 8,
-                    s / 7,
-                    color,
-                );
-            }
-            screen.circle(cx, cy, s / 10, SURFACE_HI());
-        }
-        AppKind::Files => {
-            screen.round_rect(cx - s / 3, cy - s / 5, s * 2 / 3, s / 2, s / 14, color);
-            screen.round_rect(
-                cx - s / 3 + 2,
-                cy - s / 5 + 2,
-                s * 2 / 3 - 4,
-                s / 2 - 4,
-                s / 18,
-                SURFACE_HI(),
-            );
-            screen.fill(cx - s / 3, cy - s / 4, s / 3, s / 12, color);
-        }
-        AppKind::Weather => {
-            let sx = cx - s / 12;
-            let sy = cy - s / 8;
-            screen.circle(sx, sy, s / 7, color);
-            for index in 0..8 {
-                let dx = CLOCK_X[index * 7 % 60] * s / 4200;
-                let dy = CLOCK_Y[index * 7 % 60] * s / 4200;
-                screen.line(
-                    sx + dx,
-                    sy + dy,
-                    sx + dx * 3 / 2,
-                    sy + dy * 3 / 2,
-                    2,
-                    color,
-                );
-            }
-            screen.round_rect(cx - s / 6, cy + s / 12, s / 2, s / 5, s / 18, color);
-        }
-        AppKind::Terminal => {
-            screen.round_rect(cx - s / 3, cy - s / 3, s * 2 / 3, s * 2 / 3, s / 16, color);
-            screen.round_rect(
-                cx - s / 3 + 2,
-                cy - s / 3 + 2,
-                s * 2 / 3 - 4,
-                s * 2 / 3 - 4,
-                s / 18,
-                SURFACE_HI(),
-            );
-            screen.line(cx - s / 6, cy - s / 6, cx, cy, 3, color);
-            screen.line(cx, cy, cx - s / 6, cy + s / 6, 3, color);
-            screen.line(cx + s / 12, cy + s / 6, cx + s / 5, cy + s / 6, 3, color);
-        }
-        AppKind::Browser => {
-            screen.ring(cx, cy, s / 3, thin + 1, color);
-            screen.line(cx - s / 3, cy, cx + s / 3, cy, thin, color);
-            screen.line(cx, cy - s / 3, cx, cy + s / 3, thin, color);
-            screen.ring(cx, cy, s / 6, thin, color);
-        }
-        AppKind::Apk => {
-            screen.round_rect(cx - s / 4, cy - s / 3, s / 2, s * 2 / 3, s / 12, color);
-            screen.round_rect(cx - s / 4 + 2, cy - s / 3 + 2, s / 2 - 4, s * 2 / 3 - 4, s / 16, SURFACE_HI());
-            screen.line(cx - s / 8, cy - s / 6, cx - s / 8, cy + s / 6, 2, color);
-            screen.line(cx + s / 8, cy - s / 6, cx + s / 8, cy + s / 6, 2, color);
-            screen.line(cx - s / 8, cy, cx + s / 8, cy, 2, color);
-        }
-        AppKind::Dvm => {
-            screen.round_rect(cx - s / 3, cy - s / 3, s * 2 / 3, s * 2 / 3, s / 12, color);
-            screen.round_rect(cx - s / 3 + 2, cy - s / 3 + 2, s * 2 / 3 - 4, s * 2 / 3 - 4, s / 16, SURFACE_HI());
-            screen.line(cx - s / 10, cy - s / 6, cx - s / 10, cy + s / 6, 3, color);
-            screen.line(cx - s / 10, cy - s / 6, cx + s / 6, cy, 3, color);
-            screen.line(cx - s / 10, cy + s / 6, cx + s / 6, cy, 3, color);
-        }
-        AppKind::Market => {
-            for (dx, dy) in [(-1, -1), (1, -1), (-1, 1), (1, 1)] {
-                screen.round_rect(cx + dx * s / 5 - s / 8, cy + dy * s / 5 - s / 8, s / 4, s / 4, s / 16, color);
-            }
-        }
-        AppKind::Monitor => {
-            let base = cy + s / 4;
-            for (i, h) in [s / 4, s / 2, s / 3, s * 3 / 5].iter().enumerate() {
-                let bx = cx - s / 3 + i as i64 * s / 5;
-                screen.round_rect(bx, base - h, s / 7, *h, s / 20, color);
-            }
-            screen.fill(cx - s / 3, base + 2, s * 2 / 3, 2, color);
-        }
-        AppKind::Plugins => {
-            screen.round_rect(cx - s / 3, cy - s / 6, s * 2 / 3, s / 2, s / 12, color);
-            screen.circle(cx, cy - s / 6, s / 8, color);
-            screen.circle(cx + s / 3, cy + s / 12, s / 8, color);
-            screen.circle(cx - s / 3, cy + s / 12, s / 8, SURFACE_HI());
-        }
-        AppKind::Pet => {
-            // Little whale: rounded body, fin, eye.
-            screen.round_rect(cx - s / 3, cy - s / 5, s * 2 / 3, s / 2, s / 4, color);
-            screen.circle(cx - s / 3, cy + s / 14, s / 7, color);
-            screen.circle(cx + s / 8, cy - s / 22, s / 12, SURFACE_HI());
-            screen.fill(cx + s / 4, cy + s / 6, s / 5, s / 14, color);
-        }
-        AppKind::AiStudio => {
-            screen.round_rect(cx - s / 3, cy - s / 3, s * 2 / 3, s / 2, s / 8, color);
-            screen.fill(cx - s / 8, cy + s / 6, s / 6, s / 8, color);
-            screen.line(cx, cy - s / 5, cx, cy + s / 12, 3, SURFACE_HI());
-            screen.line(cx - s / 6, cy - s / 12, cx + s / 6, cy - s / 12, 3, SURFACE_HI());
-            screen.circle(cx + s / 4, cy - s / 4, s / 14, RED());
-        }
-        AppKind::OpenCode => {
-            screen.round_rect(cx - s / 3, cy - s / 3, s * 2 / 3, s * 2 / 3, s / 10, color);
-            screen.round_rect(cx - s / 3 + 2, cy - s / 3 + 2, s * 2 / 3 - 4, s * 2 / 3 - 4, s / 12, SURFACE_HI());
-            screen.line(cx - s / 6, cy, cx + s / 6, cy, 3, color);
-            screen.line(cx, cy - s / 6, cx, cy + s / 6, 3, color);
-            screen.circle(cx, cy, s / 6, color);
-            screen.circle(cx, cy, s / 12, SURFACE_HI());
-        }
+        AppKind::Music => Icon::Music,
+        AppKind::Clock => Icon::Clock,
+        AppKind::Settings => Icon::Settings,
+        AppKind::Calculator => Icon::Calculator,
+        AppKind::Notes => Icon::Notes,
+        AppKind::Maps => Icon::Maps,
+        AppKind::Photos => Icon::Photos,
+        AppKind::Files => Icon::Files,
+        AppKind::Weather => Icon::Weather,
+        AppKind::Terminal => Icon::Terminal,
+        AppKind::Browser => Icon::Browser,
+        AppKind::Apk => Icon::Files,
+        AppKind::Dvm => Icon::Terminal,
+        AppKind::Market => Icon::Market,
+        AppKind::Monitor => Icon::Settings,
+        AppKind::Plugins => Icon::More,
+        AppKind::AiStudio => Icon::Chat,
+        AppKind::OpenCode => Icon::Terminal,
+        AppKind::Pet => Icon::Pet,
     }
+}
+
+fn draw_glyph(screen: &Screen, app: AppKind, cx: i64, cy: i64, size: i64, color: u32) {
+    let size = size.max(8);
+    crate::icons::draw(screen, icon_for(app), cx - size / 2, cy - size / 2, size, color);
 }
 
 fn draw_play(screen: &Screen, cx: i64, cy: i64, playing: bool) {
@@ -5426,7 +5285,7 @@ fn grid_center(width: i64, height: i64, index: usize) -> (i64, i64) {
 
 fn home_page_hit(screen: &Screen, point: (i64, i64)) -> Option<usize> {
     let width = screen.width();
-    let dots_y = screen.height() - 152;
+    let dots_y = screen.height() - 142;
     if (point.1 - dots_y).abs() > 16 {
         return None;
     }

@@ -4151,7 +4151,16 @@ fn format_date(clock: [u64; 7], buffer: &mut [u8; 20]) -> &str {
 
 fn button(screen: &Screen, x: i64, y: i64, width: i64, height: i64, label: &str, color: u32, text_color: u32) {
     screen.round_rect(x, y, width, height, height / 2, color);
-    screen.text_centered(x + width / 2, y + height / 2 - 8, label, 2, text_color);
+    // Fit the label to the pill instead of letting it spill over the edge: the
+    // tighter of the two paddings wins, and a label that still does not fit is
+    // drawn one step smaller rather than clipped.
+    let room = (width - 14).max(0);
+    let mut scale = 2;
+    while scale > 1 && Screen::text_width(label, scale) > room {
+        scale -= 1;
+    }
+    let baseline = y + height / 2 - if scale == 2 { 8 } else { 4 };
+    screen.text_centered(x + width / 2, baseline, label, scale, text_color);
 }
 
 pub fn tap(screen: &Screen, apps: &mut Apps, app: AppKind, point: (i64, i64), osk: bool, _clock: [u64; 7]) {

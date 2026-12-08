@@ -24,6 +24,51 @@ fn advance_units(font: &Font, ch: char, glyph: &font_data::Glyph) -> i64 {
     }
 }
 
+/// Em size at which text switches to the 24 px title atlas. Callers pass
+/// `11 * scale`, so this is scale 2 and up (titles, big numbers); scale-1 body
+/// text stays on the 12 px atlas it was tuned for.
+const BIG_EM: i64 = 20;
+
+/// Resolve one character to the face and glyph that draw (or measure) it. At
+/// `BIG_EM` and above the 24 px atlas wins when it has the glyph, so a title is
+/// rasterised at (nearly) its drawn size instead of being upscaled from 12 px;
+/// below that, and for uncovered codepoints, the caller's face is used, then the
+/// bundled CJK fallback.
+fn resolve_glyph<'a>(
+    ch: char,
+    size: i64,
+    base: &'a Font,
+) -> Option<(&'a Font, &'a font_data::Glyph)> {
+    if size >= BIG_EM {
+        if let Some(big) = crate::font_store::ui24() {
+            if let Some(g) = big.glyph_for(ch as u32) {
+                return Some((big, g));
+            }
+        }
+    }
+    if let Some(g) = base.glyph_for(ch as u32) {
+        return Some((base, g));
+    }
+    if let Some(fb) = crate::font_store::cjk() {
+        if let Some(g) = fb.glyph_for(ch as u32) {
+            return Some((fb, g));
+        }
+    }
+    None
+}
+
+/// Advance in the primary font's em units: the pen is tracked at 1/primary-em
+/// resolution, so a glyph drawn by a different face (24 px atlas, CJK fallback)
+/// has its advance converted before it is accumulated.
+fn scale_advance(primary: &Font, face: &Font, ch: char, glyph: &font_data::Glyph) -> i64 {
+    let adv = advance_units(face, ch, glyph);
+    if face.em == primary.em {
+        adv
+    } else {
+        adv * primary.em as i64 / face.em as i64
+    }
+}
+
 pub struct Screen {
     pixels: *mut u32,
     physical_width: i64,
@@ -532,8 +577,24 @@ impl Screen {
         let y0 = self.map_y(y).max(0);
         let y1 = self.map_y(y + height).min(self.physical_height);
         let total = (y1 - y0).max(1);
+        // Interpolate in 16-bit fixed point and dither the last fraction of a
+        // step across a 4-row repeating pattern. Without this a near-black
+        // gradient over 1900 physical rows quantises to ~8-row bands, which is
+        // exactly what made the home backdrop look stripy.
         for row in y0..y1 {
-            let color = lerp_color(top, bottom, ((row - y0) * 255 / total) as u32);
+            let t = (row - y0) * 65535 / total;
+            let mut color = 0u32;
+            let mut shift = 0u32;
+            while shift < 24 {
+                let a = ((top >> shift) & 0xff) as i64;
+                let b = ((bottom >> shift) & 0xff) as i64;
+                let fp = a * (65535 - t) + b * t;
+                // Ordered dither: one quarter of a code step, cycling 0,1,2,3.
+                let dither = ((row & 3) * 16384) as i64;
+                let v = ((fp + dither) / 65535).clamp(0, 255) as u32;
+                color |= (v & 0xff) << shift;
+                shift += 8;
+            }
             self.phys_fill(x0, row, x1 - x0, 1, color);
         }
     }
@@ -726,35 +787,26 @@ impl Screen {
             // space record would then put `?` in every word gap. Keep the same
             // floor `layout::char_px` uses so wrapping and painting agree.
             if ch == ' ' {
-                let adv = match font.glyph_for(0x20) {
-                    Some(g) => (g.advance as i64).max(em / 4),
+                let adv = match resolve_glyph(' ', size, font) {
+                    Some((face, g)) => scale_advance(font, face, ' ', g),
                     None => em / 3,
                 };
                 pen_fp += adv * size;
                 continue;
             }
-            // Fall back to the bundled CJK atlas for codepoints the UI font has
-            // no glyph for (Japanese Hub model names).
-            let mut use_font = font;
-            let mut glyph = font.glyph_for(ch as u32);
-            if glyph.is_none() {
-                if let Some(fb) = crate::font_store::cjk() {
-                    if let Some(g) = fb.glyph_for(ch as u32) {
-                        use_font = fb;
-                        glyph = Some(g);
-                    }
-                }
-            }
-            let Some(glyph) = glyph else {
+            // Fall back to the 24 px title atlas for big text and to the
+            // bundled CJK atlas for codepoints the Latin faces do not cover
+            // (Japanese Hub model names).
+            let Some((use_font, glyph)) = resolve_glyph(ch, size, font) else {
                 // No live font can draw this codepoint (rare hanzi outside GB2312
-                // level 1, emoji, private use). Draw the primary font's `?` so a
+                // level 1, emoji, private use). Draw the placeholder `?` so a
                 // reader sees that a character is missing instead of silently
                 // losing it, and keep the pen advancing at the same rate.
-                if let Some(q) = font.glyph_for(b'?' as u32) {
+                if let Some((pf, q)) = resolve_glyph('?', size, font) {
                     if q.w > 0 && q.h > 0 {
-                        self.draw_font_glyph(font, q, pen_fp / em, y, size, color);
+                        self.draw_font_glyph(pf, q, pen_fp / em, y, size, color);
                     }
-                    pen_fp += advance_units(font, '?', q) * size;
+                    pen_fp += scale_advance(font, pf, '?', q) * size;
                 } else {
                     pen_fp += (size * 4 / 10) * em;
                 }
@@ -763,15 +815,7 @@ impl Screen {
             if glyph.w > 0 && glyph.h > 0 {
                 self.draw_font_glyph(use_font, glyph, pen_fp / em, y, size, color);
             }
-            // `pen_fp` is in 1/em units of the PRIMARY font, so a fallback
-            // advance (expressed in the fallback's own em) is converted first.
-            let adv = advance_units(use_font, ch, glyph);
-            let adv = if use_font.em == font.em {
-                adv
-            } else {
-                adv * em / use_font.em as i64
-            };
-            pen_fp += adv * size;
+            pen_fp += scale_advance(font, use_font, ch, glyph) * size;
         }
         pen_fp / em
     }
@@ -835,11 +879,13 @@ impl Screen {
     pub fn font_width(text: &str, size: i64, font: &Font) -> i64 {
         let em = font.em as i64;
         // Accumulate in 1/em px to stay exactly consistent with `font_text`,
-        // which matters for `text_centered` alignment of small text.
+        // which matters for `text_centered` alignment of small text. The face
+        // picker is the same one the painter uses, so a big title measures in
+        // the 24 px atlas exactly as it is drawn.
         let mut width_fp = 0i64;
         for ch in text.chars() {
-            match font.glyph_for(ch as u32) {
-                Some(g) => width_fp += advance_units(font, ch, g) * size,
+            match resolve_glyph(ch, size, font) {
+                Some((face, g)) => width_fp += scale_advance(font, face, ch, g) * size,
                 None => width_fp += (size * 4 / 10) * em,
             }
         }
@@ -881,4 +927,53 @@ fn lerp_color(top: u32, bottom: u32, t: u32) -> u32 {
         ((a * (255 - t) + b * t) / 255) & 0xff
     };
     (mix(16) << 16) | (mix(8) << 8) | mix(0)
+}
+
+/// Harness check for the 24 px title atlas. One bit per check:
+/// 0 the atlas loaded, 1 'A' present, 2 'g' present, 3 '%' present,
+/// 4 U+2014 em dash present, 5 `Glyph` is 16 bytes, 6 "Market" measures wider
+/// at 24 px than at 12 px, 7 the 24 px 'M' has ink in its first atlas row.
+/// Returns 0 when the atlas did not attach, so a missing blob fails loudly.
+#[no_mangle]
+pub extern "C" fn kimi_test_font_big() -> u64 {
+    let Some(big) = crate::font_store::ui24() else {
+        return 0;
+    };
+    let mut bits = 1u64;
+    if big.glyph_for(b'A' as u32).is_some() {
+        bits |= 1 << 1;
+    }
+    if big.glyph_for(b'g' as u32).is_some() {
+        bits |= 1 << 2;
+    }
+    if big.glyph_for(b'%' as u32).is_some() {
+        bits |= 1 << 3;
+    }
+    if big.glyph_for(0x2014).is_some() {
+        bits |= 1 << 4;
+    }
+    if core::mem::size_of::<font_data::Glyph>() == 16 {
+        bits |= 1 << 5;
+    }
+    let small = Screen::font_width("Market", 12, crate::theme::ui_font());
+    let large = Screen::font_width("Market", 24, big);
+    if large > small {
+        bits |= 1 << 6;
+    }
+    if let Some(m) = big.glyph_for(b'M' as u32) {
+        let row = m.w as usize;
+        let start = m.offset as usize;
+        if m.w > 0 && m.h > 0 && start + row <= big.alpha.len() {
+            let mut ink = false;
+            for i in 0..row {
+                if big.alpha[start + i] > 0 {
+                    ink = true;
+                }
+            }
+            if ink {
+                bits |= 1 << 7;
+            }
+        }
+    }
+    bits
 }
