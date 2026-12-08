@@ -42,6 +42,10 @@ static REQUEST_APP: AtomicU64 = AtomicU64::new(0);
 /// thread while the GUI loop is drawing.
 static mut REQUEST_URL: [u8; 512] = [0; 512];
 static REQUEST_URL_LEN: AtomicU64 = AtomicU64::new(0);
+/// The Android back key, forwarded by the activity. The guest owns what "back"
+/// means (keyboard, page history, app history, home), so the key must not
+/// finish the activity the way it would in a normal app.
+static REQUEST_BACK: AtomicU64 = AtomicU64::new(0);
 
 fn appkind_from_u64(v: u64) -> Option<AppKind> {
     Some(match v {
@@ -885,6 +889,17 @@ fn gui_run() -> ! {
                 dirty = true;
             }
         }
+        if REQUEST_BACK.swap(0, Ordering::Relaxed) > 0 {
+            match ui.scene {
+                Scene::App(app) => go_back(&screen, &mut ui, clock, app),
+                Scene::Home => {}
+                Scene::Recents => {
+                    ui.scene = Scene::Home;
+                    dirty = true;
+                }
+                Scene::Lock => {}
+            }
+        }
         if now.saturating_sub(ui.fps_window_ms) >= 1000 {
             ui.fps_x10 = (ui.loop_count * 10).min(9990);
             ui.loop_count = 0;
@@ -1109,6 +1124,15 @@ pub extern "C" fn kimi_request_url(ptr: u64, len: u64) -> u64 {
         core::ptr::copy_nonoverlapping(src.as_ptr(), dst, n);
     }
     REQUEST_URL_LEN.store(n as u64, Ordering::Relaxed);
+    1
+}
+
+/// Frontend hook: the Android back key. The guest decides what it means, so
+/// the activity can stop finish()ing itself on every press.
+#[no_mangle]
+#[cfg(not(target_os = "none"))]
+pub extern "C" fn kimi_request_back() -> u64 {
+    REQUEST_BACK.store(1, Ordering::Relaxed);
     1
 }
 
@@ -2603,20 +2627,7 @@ fn handle(screen: &Screen, ui: &mut Ui, event: k::InputEvent, clock: [u64; 7]) -
                             || (gesture.mode == GMode::EdgeRight && dx < 0))
                     {
                         if let Scene::App(app) = ui.scene {
-                            if ui.osk {
-                                ui.osk = false;
-                                ui.shift = false;
-                                ui.symbols = false;
-                                render(screen, ui, clock);
-                            } else if app == AppKind::Browser && apps::browser_can_back(&ui.apps) {
-                                apps::browser_web_back(&mut ui.apps);
-                                render(screen, ui, clock);
-                            } else if apps::nav_back(&mut ui.apps, app) {
-                                ui.osk = apps::text_focused(&ui.apps, app);
-                                render(screen, ui, clock);
-                            } else {
-                                close_app(screen, ui, clock);
-                            }
+                            go_back(screen, ui, clock, app);
                             handled = true;
                         }
                     }
@@ -3457,6 +3468,26 @@ fn open_app(screen: &Screen, ui: &mut Ui, app: AppKind, clock: [u64; 7]) {
     ui.scene = Scene::App(app);
     ui.paint_bg = true;
     render(screen, ui, clock);
+}
+
+/// One step back inside the open app. Shared by the edge gesture and the
+/// Android back key so both behave the same: first close the keyboard, then
+/// walk the app's own history, then return to the home screen.
+fn go_back(screen: &Screen, ui: &mut Ui, clock: [u64; 7], app: AppKind) {
+    if ui.osk {
+        ui.osk = false;
+        ui.shift = false;
+        ui.symbols = false;
+        render(screen, ui, clock);
+    } else if app == AppKind::Browser && apps::browser_can_back(&ui.apps) {
+        apps::browser_web_back(&mut ui.apps);
+        render(screen, ui, clock);
+    } else if apps::nav_back(&mut ui.apps, app) {
+        ui.osk = apps::text_focused(&ui.apps, app);
+        render(screen, ui, clock);
+    } else {
+        close_app(screen, ui, clock);
+    }
 }
 
 fn close_app(screen: &Screen, ui: &mut Ui, clock: [u64; 7]) {

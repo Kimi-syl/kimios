@@ -77,6 +77,15 @@ public class MainActivity extends Activity
     }
 
     @Override
+    public void onBackPressed() {
+        // The guest owns "back": it closes the on-screen keyboard, walks the
+        // browser or app history, and only then returns to the home screen.
+        // Finishing the activity here (the platform default) drops the reader
+        // out of KimiOS to the stock launcher, which is never what they want.
+        KimiBridge.nativeRequestBack();
+    }
+
+    @Override
     protected void onActivityResult(int requestCode, int resultCode, android.content.Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == KimiBridge.REQ_IMPORT) KimiBridge.handleImportResult(resultCode, data);

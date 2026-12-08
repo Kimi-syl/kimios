@@ -57,6 +57,10 @@ public final class KimiBridge {
     /** Open {@code url} in the in-guest browser (intent extra "url"). */
     public static native int nativeOpenInBrowser(String url);
 
+    /** Forward the Android back key to the guest, which decides what "back"
+     *  means here: close the keyboard, walk the page or app history, go home. */
+    public static native int nativeRequestBack();
+
     /** Test hook: drive the VRoid Hub OAuth callback capture with a synthetic
      *  kimios:// redirect (intent extra "oauthcap"). 1 = started. */
     public static native int nativeOAuthCapture();

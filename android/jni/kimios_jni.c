@@ -1782,6 +1782,7 @@ Java_com_kimios_libos_KimiBridge_nativeOpenApp(JNIEnv *env, jclass cls, jint kin
 // Frontend entry for "am start --es url https://example.com": hands the
 // address to the GUI thread, which opens it in the in-guest browser.
 extern uint64_t kimi_request_url(uint64_t, uint64_t);
+extern uint64_t kimi_request_back(void);
 JNIEXPORT jint JNICALL
 Java_com_kimios_libos_KimiBridge_nativeOpenInBrowser(JNIEnv *env, jclass cls, jstring url) {
     (void)cls;
@@ -1791,6 +1792,15 @@ Java_com_kimios_libos_KimiBridge_nativeOpenInBrowser(JNIEnv *env, jclass cls, js
     jsize n = (*env)->GetStringUTFLength(env, url);
     kimi_request_url((uint64_t)(uintptr_t)text, (uint64_t)n);
     (*env)->ReleaseStringUTFChars(env, url, text);
+    return 0;
+}
+
+// The Android back key reaches the guest instead of finishing the activity:
+// the guest closes its keyboard, walks the page/app history, or goes home.
+JNIEXPORT jint JNICALL
+Java_com_kimios_libos_KimiBridge_nativeRequestBack(JNIEnv *env, jclass cls) {
+    (void)env; (void)cls;
+    kimi_request_back();
     return 0;
 }
 
