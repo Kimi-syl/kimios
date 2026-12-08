@@ -2930,6 +2930,14 @@ fn handle(screen: &Screen, ui: &mut Ui, event: k::InputEvent, clock: [u64; 7]) -
                 true
             } else {
                 istamp(k::IBOX_HANDLER, k::cntpct());
+                // A dialog that appears over the shell (an Android update
+                // prompt, a permission sheet) can swallow the matching UP, so the
+                // next DOWN would be paired with a press from a minute ago and
+                // the finger would behave as if it were already down. Anything
+                // older than a few seconds is stale press, not a press.
+                if !ui.gesture.active || k::uptime_ms().saturating_sub(ui.gesture.start_ms) > 3000 {
+                    ui.press = None;
+                }
                 ui.press = Some(ui.touch);
                 apps::maps_touch_begin();
                 ui.scroll_accum = 0;
@@ -3762,6 +3770,9 @@ fn go_back(screen: &Screen, ui: &mut Ui, clock: [u64; 7], app: AppKind) {
 fn close_app(screen: &Screen, ui: &mut Ui, clock: [u64; 7]) {
     let width = screen.width();
     if let Scene::App(app) = ui.scene {
+        // Grab the frame before the transition starts, so the switcher shows
+        // the app as the user last saw it.
+        capture_shot(screen, app);
         if app == AppKind::Browser {
             apps::browser_pause(&mut ui.apps);
         }
@@ -3793,6 +3804,9 @@ fn close_app(screen: &Screen, ui: &mut Ui, clock: [u64; 7]) {
 fn open_recents(screen: &Screen, ui: &mut Ui, clock: [u64; 7]) {
     if let Scene::App(AppKind::Browser) = ui.scene {
         apps::browser_pause(&mut ui.apps);
+    }
+    if let Scene::App(app) = ui.scene {
+        capture_shot(screen, app);
     }
     screen.set_app_space(false);
     let height = screen.height();
@@ -4396,6 +4410,59 @@ fn draw_home(
     draw_home_indicator(screen);
 }
 
+
+/// Size of one recents thumbnail, captured from the framebuffer as an app is
+/// left. A quarter of the logical canvas is enough to recognise a screen at a
+/// glance, and three of them cost about 1.1 MiB.
+const SHOT_W: usize = 240;
+const SHOT_H: usize = 400;
+
+static mut SHOTS: [[u32; SHOT_W * SHOT_H]; 3] = [[0; SHOT_W * SHOT_H]; 3];
+/// `AppKind` index + 1 per slot, 0 meaning empty.
+static mut SHOT_APP: [u8; 3] = [0; 3];
+
+/// Copy the visible frame into the recents ring for `app`. Sampling is
+/// nearest-neighbour through `Screen::pixel`, which takes logical coordinates
+/// and does the logical-to-physical mapping itself. The stored pixels are
+/// packed in the RGBA byte order `Screen::image_scaled` expects (it reads alpha
+/// from the low byte) because the framebuffer is 0xAARRGGBB.
+fn capture_shot(screen: &Screen, app: AppKind) {
+    let slot = app as usize % 3;
+    let w = screen.width();
+    let h = screen.height();
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    unsafe {
+        let buf = core::ptr::addr_of_mut!(SHOTS[slot]) as *mut u32;
+        for ty in 0..SHOT_H {
+            let py = (ty as i64 * h) / SHOT_H as i64;
+            for tx in 0..SHOT_W {
+                let px = (tx as i64 * w) / SHOT_W as i64;
+                let p = screen.pixel(px, py);
+                let r = (p >> 16) & 0xff;
+                let g = (p >> 8) & 0xff;
+                let b = p & 0xff;
+                *buf.add(ty * SHOT_W + tx) = (r << 24) | (g << 16) | (b << 8) | 0xff;
+            }
+        }
+        *core::ptr::addr_of_mut!(SHOT_APP[slot]) = app as u8 + 1;
+    }
+}
+
+/// The captured thumbnail for `app`, if the switcher has one.
+fn shot_for(app: AppKind) -> Option<&'static [u32]> {
+    unsafe {
+        for slot in 0..3usize {
+            if *core::ptr::addr_of!(SHOT_APP[slot]) == app as u8 + 1 {
+                let buf = core::ptr::addr_of!(SHOTS[slot]) as *const u32;
+                return Some(core::slice::from_raw_parts(buf, SHOT_W * SHOT_H));
+            }
+        }
+    }
+    None
+}
+
 fn slot_label(ui: &Ui, slot: Slot) -> &str {
     match slot {
         Slot::App(app) => app.label(),
@@ -4483,12 +4550,35 @@ fn draw_recents(screen: &Screen, ui: &Ui, y_offset: i64) {
         let y = screen.sy(120) + y_offset + row as i64 * (screen.sy(150) + 12);
         let card_h = screen.sy(150);
         screen.round_rect(40, y, width - 80, card_h, 24, SURFACE());
-        screen.gradient(56, y + 14, width - 112, card_h - 28, SURFACE_HI(), SURFACE());
-        draw_app_icon(screen, app, 92, y + card_h / 2, 56, false);
-        screen.text(140, y + 24, app.label(), 2, TEXT());
-        screen.text(140, y + 56, "Tap to open", 1, MUTED());
-        screen.text(140, y + 78, "Swipe away to dismiss", 1, OUTLINE());
-        draw_glyph(screen, app, width - 90, y + card_h / 2, 44, OUTLINE());
+        let thumb = (52, y + 12, 102, card_h - 24);
+        match shot_for(app) {
+            Some(shot) => screen.image_scaled(
+                thumb.0,
+                thumb.1,
+                thumb.2,
+                thumb.3,
+                shot,
+                SHOT_W as i64,
+                SHOT_H as i64,
+                [thumb.0, thumb.1, thumb.0 + thumb.2, thumb.1 + thumb.3],
+            ),
+            None => {
+                screen.round_rect(thumb.0, thumb.1, thumb.2, thumb.3, 16, SURFACE_HI());
+                draw_app_icon(
+                    screen,
+                    app,
+                    thumb.0 + thumb.2 / 2,
+                    thumb.1 + thumb.3 / 2,
+                    48,
+                    false,
+                );
+            }
+        }
+        draw_app_icon(screen, app, 176, y + 44, 34, false);
+        screen.text(202, y + 24, app.label(), 2, TEXT());
+        screen.text(202, y + 56, "Tap to open", 1, MUTED());
+        screen.text(202, y + 78, "Swipe away to dismiss", 1, OUTLINE());
+        draw_glyph(screen, app, width - 84, y + 42, 30, OUTLINE());
     }
     if ui.recent_count > 4 {
         button_home(screen, 40, height - 170 + y_offset, 90, 36, "up", SURFACE_HI(), MUTED());
