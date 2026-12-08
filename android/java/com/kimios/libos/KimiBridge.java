@@ -61,6 +61,14 @@ public final class KimiBridge {
      *  means here: close the keyboard, walk the page or app history, go home. */
     public static native int nativeRequestBack();
 
+    /** Is a Hub token refresh due? Pure state in the guest: no network, so a
+     *  watchdog thread can poll it while the GUI thread keeps painting. */
+    public static native int nativeRefreshPending();
+
+    /** Run the due Hub token refresh. Blocks for the length of the POST, so
+     *  call it from a worker thread, never from the GUI thread. */
+    public static native int nativeRefreshToken();
+
     /** Test hook: drive the VRoid Hub OAuth callback capture with a synthetic
      *  kimios:// redirect (intent extra "oauthcap"). 1 = started. */
     public static native int nativeOAuthCapture();

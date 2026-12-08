@@ -256,6 +256,26 @@ fn perform_refresh(force: bool) -> bool {
 
 pub fn refresh_if_needed() -> bool { perform_refresh(false) }
 
+/// True when a refresh is due, without touching the network.
+///
+/// The GUI loop must never wait on a token request: on a slow link the POST
+/// blocks the draw thread and the splash stays on screen for tens of seconds.
+/// The Java side calls [`refresh_blocking`] on its own thread while this
+/// returns true.
+pub fn refresh_due() -> bool {
+    if status() != Status::SignedIn { return false; }
+    if REFRESH_PHASE.load(Ordering::Relaxed) != 0 { return false; }
+    if unsafe { TOKENS.refresh() }.is_empty() || unsafe { !TOKENS.valid() } { return false; }
+    if !token_expiring_soon() { return false; }
+    let fails = REFRESH_FAILS.load(Ordering::Relaxed);
+    let backoff = REFRESH_RETRY_MS << fails.min(4);
+    let last = REFRESH_ATTEMPT_MS.load(Ordering::Relaxed);
+    !(last != 0 && k::uptime_ms().saturating_sub(last) < backoff)
+}
+
+/// Run a due refresh. Blocks on the network, so worker threads only.
+pub fn refresh_blocking() -> bool { perform_refresh(false) }
+
 /// Force a refresh (e.g. after a 401 from the Hub API).
 pub fn refresh_now() -> bool {
     if unsafe { TOKENS.refresh() }.is_empty() { return false; }

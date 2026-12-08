@@ -220,13 +220,22 @@ pub fn pet_size_step(up: bool) -> usize {
 }
 
 /// The font used for proportional UI text (`Screen::text`).
+///
+/// The default face is the sans atlas generated into `assets/sans.kfont`
+/// (Arial at 12 px): the built-in bitmap face is a serif, and mixing a serif
+/// shell with the sans pages the browser draws made the whole UI read as
+/// dated. 0 therefore means "sans"; the other indices stay as user choices and
+/// fall back to the built-in face when the atlas is missing.
 pub fn ui_font() -> &'static Font {
     match FONT.load(Ordering::Relaxed) {
         1 => &font_data::DOT,
         2 => &font_data::MONO,
         3 => &font_data::PIXEL,
         4 => crate::font_store::font().unwrap_or(&font_data::SANS),
-        _ => &font_data::SANS,
+        _ => match crate::font_store::sans() {
+            Some(f) => f,
+            None => &font_data::SANS,
+        },
     }
 }
 

@@ -913,7 +913,12 @@ fn gui_run() -> ! {
         }
         if now.saturating_sub(ui.last_hub_poll_ms) >= 1000 {
             ui.last_hub_poll_ms = now;
-            dirty |= oauthflow::refresh_if_needed();
+            // Token refresh is network I/O: the Java side runs it on its own
+            // thread (see MainActivity's kimi-token thread), so the draw loop
+            // only notices that it is due and keeps painting.
+            if oauthflow::refresh_due() {
+                dirty = true;
+            }
             dirty |= vroid_dl::poll();
         }
         // The Browser polls every frame: a page load or a picture landing has
@@ -1125,6 +1130,20 @@ pub extern "C" fn kimi_request_url(ptr: u64, len: u64) -> u64 {
     }
     REQUEST_URL_LEN.store(n as u64, Ordering::Relaxed);
     1
+}
+
+/// Frontend hook: is a Hub token refresh due? Pure state, no network, so the
+/// Java watchdog can ask while the GUI thread keeps painting.
+#[no_mangle]
+pub extern "C" fn kimi_refresh_pending() -> u64 {
+    if oauthflow::refresh_due() { 1 } else { 0 }
+}
+
+/// Frontend hook: run the due refresh. Blocks for the duration of the POST,
+/// so it must be called from a worker thread (MainActivity's "kimi-token").
+#[no_mangle]
+pub extern "C" fn kimi_refresh_token() -> u64 {
+    if oauthflow::refresh_blocking() { 1 } else { 0 }
 }
 
 /// Frontend hook: the Android back key. The guest decides what it means, so
@@ -3757,7 +3776,7 @@ fn grid_right_bottom(ui: &Ui, height: i64) -> i64 {
     let mut last_row = 0usize;
     let mut any = false;
     if ui.home_page == 2 {
-        return top + spacing / 2 + 2 * spacing + icon / 2 + 24;
+        return top + spacing / 2 + 2 * spacing + icon / 2 + 40;
     }
     for (index, slot) in ui.layout.page(ui.home_page).iter().enumerate() {
         if matches!(slot, Slot::Empty) || index % 4 < 2 {
@@ -3770,13 +3789,17 @@ fn grid_right_bottom(ui: &Ui, height: i64) -> i64 {
         return top;
     }
     let cy = top + spacing / 2 + last_row as i64 * spacing;
-    cy + icon / 2 + 24
+    // Clear the label band under the last row, not just the icon: the pet is
+    // drawn with its own outline margin, and 24 px clipped the label of the
+    // bottom-right app.
+    cy + icon / 2 + 40
 }
 
 fn pet3d_rect(width: i64, height: i64, y_offset: i64, clear_y: i64) -> (i64, i64, i64, i64) {
     let pct = crate::theme::pet_size() as i64;
     // Stand on top of the dock instead of behind it, so the feet stay visible.
-    let foot = height - 124;
+    let dock_top = height - 120;
+    let foot = dock_top - 8;
     let room = (foot - clear_y).max(96);
     let hgt = (110 * pct.min(160) / 100).clamp(60, 190).min(room);
     let wid = hgt * 3 / 4;
@@ -4077,15 +4100,14 @@ fn draw_home(
     format_date(clock, &mut date);
     screen.text(48, screen.sy(94) + y_offset, cstr_of(&date), 1, MUTED());
     let mut temp_buf = [0u8; 20];
-    let (temp_text, glance_cond, has_weather) = match apps::home_weather(&ui.apps.weather) {
-        Some((temp, cond)) => (format_i64(temp, &mut temp_buf), cond, true),
-        None => ("--", "NO DATA", false),
-    };
-    let cond_len = glance_cond.len().min(12);
-    // A missing reading should read as absence, not as a red alarm.
-    let temp_color = if has_weather { RED() } else { MUTED() };
-    screen.text(width - 48 - Screen::text_width(temp_text, 3), screen.sy(60) + y_offset, temp_text, 3, temp_color);
-    screen.text(width - 76, screen.sy(96) + y_offset, &glance_cond[..cond_len], 1, MUTED());
+    // With no reading there is nothing to say: an empty card reads better than
+    // a dash and "NO DATA", which looks like a broken app.
+    if let Some((temp, cond)) = apps::home_weather(&ui.apps.weather) {
+        let temp_text = format_i64(temp, &mut temp_buf);
+        let cond_len = cond.len().min(12);
+        screen.text(width - 48 - Screen::text_width(temp_text, 3), screen.sy(60) + y_offset, temp_text, 3, RED());
+        screen.text(width - 76, screen.sy(96) + y_offset, &cond[..cond_len], 1, MUTED());
+    }
 
     if !compact && ui.edit_mode && !ui.searching {
         screen.text(24, screen.sy(162) + y_offset, "Hold & drag to rearrange", 1, MUTED());

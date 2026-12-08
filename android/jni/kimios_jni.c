@@ -1804,6 +1804,24 @@ Java_com_kimios_libos_KimiBridge_nativeRequestBack(JNIEnv *env, jclass cls) {
     return 0;
 }
 
+// Hub token refresh: the POST blocks, so Java asks "pending?" from its
+// watchdog thread and then calls the blocking entry there. Doing it on the GUI
+// thread froze the splash for tens of seconds on a slow link.
+extern uint64_t kimi_refresh_pending(void);
+extern uint64_t kimi_refresh_token(void);
+
+JNIEXPORT jint JNICALL
+Java_com_kimios_libos_KimiBridge_nativeRefreshPending(JNIEnv *env, jclass cls) {
+    (void)env; (void)cls;
+    return (jint)kimi_refresh_pending();
+}
+
+JNIEXPORT jint JNICALL
+Java_com_kimios_libos_KimiBridge_nativeRefreshToken(JNIEnv *env, jclass cls) {
+    (void)env; (void)cls;
+    return (jint)kimi_refresh_token();
+}
+
 // Test/bridge entry for the VRoid Hub OAuth callback capture (intent extra
 // "oauthcap"). Drives a synthetic kimios:// redirect through the WebView.
 extern uint64_t kimi_test_oauth_capture(void);

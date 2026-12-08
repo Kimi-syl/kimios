@@ -64,6 +64,26 @@ public class MainActivity extends Activity
         new Thread(new Runnable() {
             @Override public void run() { Models.ensure(MainActivity.this); }
         }, "kimi-models").start();
+        // Hub token refresh talks to the network, and the guest only checks
+        // whether one is due, so the blocking half runs here instead of in the
+        // draw loop (where it froze the splash for tens of seconds on a slow
+        // link). Fifteen seconds is well inside the one-minute refresh window.
+        new Thread(new Runnable() {
+            @Override public void run() {
+                for (;;) {
+                    try {
+                        if (KimiBridge.nativeRefreshPending() != 0) {
+                            KimiBridge.nativeRefreshToken();
+                        }
+                        Thread.sleep(15000);
+                    } catch (InterruptedException e) {
+                        return;
+                    } catch (Throwable t) {
+                        return;
+                    }
+                }
+            }
+        }, "kimi-token").start();
         maybeRunGuest(getIntent());
     }
 
