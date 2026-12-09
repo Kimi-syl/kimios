@@ -517,16 +517,38 @@ KIMI_WINAPI w32_bool shim_BackupSeek(w32_handle h, w32_dword low, w32_dword high
 }
 
 KIMI_WINAPI w32_bool shim_ReadConsoleOutputW(w32_handle h, void *buf, w32_dword size,
-                                 w32_dword coord, void *region)
+                                 w32_dword coord, const void *region)
 {
-    /* The screen is a stream, not a cell matrix: fill blanks and succeed so
-     * callers that only sample the terminal keep running. */
+    /* The screen is a stream, not a cell matrix: fill the requested
+     * destination cells with blanks.  "size" is the buffer's COORD (columns in
+     * the low word, rows in the high word), not a cell count - the previous
+     * code multiplied the packed COORD by 4 as if it were a cell count, so a
+     * table wider than one column (vim's 80x25 buffer -> 0x0019_0050 -> a
+     * 6.5 MB memset into an 8000-byte buffer) stomped the guest heap. */
+    const int16_t *r = (const int16_t *)region;
+    int16_t bx, by, width, height, left, top, right, bottom;
+    int64_t at, cells;
+
     (void)h;
-    (void)size;
-    (void)coord;
-    (void)region;
-    if (buf && size)
-        memset(buf, 0, (size_t)size * 4);
+    if (buf == NULL || r == NULL)
+        return 0;
+    bx = (int16_t)(coord & 0xFFFF);
+    by = (int16_t)(coord >> 16);
+    width = (int16_t)(size & 0xFFFF);
+    height = (int16_t)(size >> 16);
+    left = r[0];
+    top = r[1];
+    right = r[2];
+    bottom = r[3];
+    if (width <= 0 || height <= 0 || right < left || bottom < top)
+        return 0;
+    at = (int64_t)by * width + bx;
+    cells = (int64_t)(right - left + 1) * (bottom - top + 1);
+    if (at < 0 || at >= (int64_t)width * height || cells <= 0)
+        return 0;
+    if (cells > (int64_t)width * height - at)
+        cells = (int64_t)width * height - at;
+    memset((char *)buf + at * 4, 0, (size_t)cells * 4);
     kimi_dbg("console: ReadConsoleOutputW returns blanks\n");
     return 1;
 }

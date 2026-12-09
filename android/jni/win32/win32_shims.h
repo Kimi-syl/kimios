@@ -2032,7 +2032,7 @@ KIMI_WINAPI w32_bool shim_CreateTimerQueueTimer(w32_handle *timer, w32_handle qu
 KIMI_WINAPI w32_bool shim_DeleteTimerQueueTimer(w32_handle queue, w32_handle timer, w32_handle event);
 KIMI_WINAPI w32_bool shim_BackupRead(w32_handle h, void *buffer, w32_dword count, w32_dword *read, w32_bool abort, w32_bool *context);
 KIMI_WINAPI w32_bool shim_BackupSeek(w32_handle h, w32_dword low, w32_dword high, w32_dword *moved_low, w32_dword *moved_high, void *context);
-KIMI_WINAPI w32_bool shim_ReadConsoleOutputW(w32_handle h, void *buf, w32_dword size, w32_dword coord, void *region);
+KIMI_WINAPI w32_bool shim_ReadConsoleOutputW(w32_handle h, void *buf, w32_dword size, w32_dword coord, const void *region);
 KIMI_WINAPI w32_bool shim_ScrollConsoleScreenBufferA(w32_handle h, const void *scroll, const void *clip, w32_dword coord, const void *fill);
 KIMI_WINAPI w32_handle shim_LocalHandle(const void *ptr);
 KIMI_WINAPI w32_bool shim_DebugBreakProcess(w32_handle process);

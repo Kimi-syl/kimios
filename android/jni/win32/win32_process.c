@@ -286,6 +286,151 @@ uint16_t *kimi_guest_cmdline_w(kimi_w32_ctx *c)
     return c->cmdline_w;
 }
 
+/* ------------------------------------------------------- CommandLineToArgvW
+ *
+ * shell32's CommandLineToArgvW rebuilds a wide argv from a command line
+ * string.  It used to be a silent NULL stub here, which is not a legal
+ * result for a non-empty command line: vim calls it while initialising its
+ * console state and keeps the returned array, so the NULL propagated into
+ * vim64.dll's option struct and crashed later at RVA 0x1d6054
+ * (`mov (%rdx),%rdx` with rdx = NULL).  This is the real parser, not a
+ * NULL guard: Windows guarantees a non-NULL array for non-empty input, and
+ * programs are entitled to that.  The layout matches Windows - one block
+ * holding the pointer array followed by the NUL terminated strings - so a
+ * guest LocalFree() releases it. */
+
+static void cltaw_put(uint16_t *out, size_t *at, uint16_t ch)
+{
+    if (out)
+        out[*at] = ch;
+    (*at)++;
+}
+
+#define CLTAW_SPACE(ch) ((ch) == 0x20 || (ch) == 0x09)
+
+/* Parse one argument starting at *pp.  Returns 1 when an argument was
+ * consumed (possibly empty), 0 at end of line.  `out` may be NULL for the
+ * counting pass.  First-argument rules follow the documented Windows
+ * behaviour: no backslash escaping, quotes may open and close. */
+static int cltaw_arg(const uint16_t **pp, int first, uint16_t *out, size_t *at)
+{
+    const uint16_t *p = *pp;
+    int in_quotes = 0;
+
+    while (CLTAW_SPACE(*p))
+        p++;
+    if (!*p) {
+        *pp = p;
+        return 0;
+    }
+
+    if (first) {
+        if (*p == '"') {
+            in_quotes = 1;
+            p++;
+        }
+        while (*p) {
+            uint16_t ch = *p;
+
+            if (ch == '"') {
+                in_quotes = !in_quotes;
+                p++;
+                continue;
+            }
+            if (!in_quotes && CLTAW_SPACE(ch))
+                break;
+            cltaw_put(out, at, ch);
+            p++;
+        }
+    } else {
+        while (*p) {
+            uint16_t ch = *p;
+
+            if (!in_quotes && CLTAW_SPACE(ch))
+                break;
+            if (ch == '"') {
+                if (in_quotes && p[1] == '"') {
+                    cltaw_put(out, at, '"');
+                    p += 2;
+                    continue;
+                }
+                in_quotes = !in_quotes;
+                p++;
+                continue;
+            }
+            if (ch == '\\') {
+                size_t n = 0, i;
+
+                while (p[n] == '\\')
+                    n++;
+                if (p[n] == '"') {
+                    for (i = 0; i < n / 2; i++)
+                        cltaw_put(out, at, '\\');
+                    if (n & 1) {
+                        cltaw_put(out, at, '"');
+                        p += n + 1;
+                    } else {
+                        in_quotes = !in_quotes;
+                        p += n + 1;
+                    }
+                    continue;
+                }
+                for (i = 0; i < n; i++)
+                    cltaw_put(out, at, '\\');
+                p += n;
+                continue;
+            }
+            cltaw_put(out, at, ch);
+            p++;
+        }
+    }
+    while (CLTAW_SPACE(*p))
+        p++;
+    *pp = p;
+    return 1;
+}
+
+KIMI_WINAPI void *shim_shell32_CommandLineToArgvW(const uint16_t *cmd, w32_long *argc)
+{
+    const uint16_t *p;
+    uint16_t *block, **vec;
+    size_t nargs = 0, chars = 0, i;
+
+    if (argc)
+        *argc = 0;
+    if (!cmd || !*cmd)
+        return NULL;
+
+    p = cmd;
+    while (cltaw_arg(&p, nargs == 0, NULL, &chars))
+        nargs++;
+
+    block = (uint16_t *)kimi_heap_alloc((nargs + 1) * sizeof(uint16_t *) +
+                                            (chars + nargs + 1) * sizeof(uint16_t),
+                                        8);
+    if (!block)
+        return NULL;
+    vec = (uint16_t **)block;
+
+    {
+        uint16_t *str = (uint16_t *)((char *)block +
+                                     (nargs + 1) * sizeof(uint16_t *));
+        size_t at = 0;
+
+        p = cmd;
+        for (i = 0; i < nargs; i++) {
+            vec[i] = str + at;
+            (void)cltaw_arg(&p, i == 0, str, &at);
+            str[at++] = 0;
+        }
+        vec[nargs] = NULL;
+    }
+
+    if (argc)
+        *argc = (w32_long)nargs;
+    return vec;
+}
+
 /* --------------------------------------------------------- construction */
 
 static uint64_t selftid(void)
@@ -692,10 +837,6 @@ static void crash_handler(int sig, siginfo_t *si, void *uc)
         raise(sig);
         return;
     }
-    c->in_guest = 0;
-    c->jump_reason = 2;
-    c->fatal_sig = sig;
-    c->fatal_addr = (uint64_t)(uintptr_t)(si ? si->si_addr : NULL);
     c->fatal_pc = 0;
 #if defined(__x86_64__) && defined(REG_RIP)
     if (uc) {
@@ -704,6 +845,35 @@ static void crash_handler(int sig, siginfo_t *si, void *uc)
         c->fatal_pc = (uint64_t)u->uc_mcontext.gregs[REG_RIP];
     }
 #endif
+    /* MSVC `__fastfail`: `mov ecx,code; int 0x29`.  On Windows the intent is a
+     * deliberate process termination (STATUS_STACK_BUFFER_OVERRUN 0xC0000409),
+     * not a recoverable crash, so honor it as a defined guest exit instead of
+     * unwinding as a fatal fault.  The check is instruction-based and fails
+     * closed: anything else still takes the crash path below. */
+    if (c->fatal_pc && (sig == SIGSEGV || sig == SIGILL)) {
+        const uint8_t *ip = (const uint8_t *)(uintptr_t)c->fatal_pc;
+
+        if (ip[0] == 0xcd && ip[1] == 0x29) {
+            uint32_t code = 0;
+
+#if defined(__x86_64__) && defined(REG_RCX)
+            if (uc)
+                code = (uint32_t)((ucontext_t *)uc)->uc_mcontext.gregs[REG_RCX];
+#endif
+            kimi_dbg("guest fastfail code=%u at pc %#llx (process terminated)\n",
+                     (unsigned)code, (unsigned long long)c->fatal_pc);
+            c->in_guest = 0;
+            c->jump_reason = 1;
+            c->fatal_sig = 0;
+            c->fatal_addr = 0;
+            c->exit_code = 0xC0000409u;
+            siglongjmp(c->jb, 1);
+        }
+    }
+    c->in_guest = 0;
+    c->jump_reason = 2;
+    c->fatal_sig = sig;
+    c->fatal_addr = (uint64_t)(uintptr_t)(si ? si->si_addr : NULL);
     siglongjmp(c->jb, 1);
 }
 

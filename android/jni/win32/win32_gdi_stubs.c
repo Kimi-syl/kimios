@@ -114,8 +114,8 @@ KIMI_WINAPI w32_long shim_shell32_Shell_NotifyIconA(w32_dword msg, const void *d
 KIMI_WINAPI w32_handle shim_shell32_ShellExecuteW(w32_handle hwnd, const uint16_t *op, const uint16_t *file, const uint16_t *params, const uint16_t *dir, w32_long show)
 { (void)hwnd; (void)op; (void)file; (void)params; (void)dir; (void)show;
   kimi_dbg("shell32: ShellExecuteW unavailable (no shell)\n"); return (w32_handle)0; }
-void *shim_shell32_CommandLineToArgvW(const uint16_t *cmd, w32_long *argc)
-{ (void)cmd; if (argc) *argc = 0; return NULL; }
+/* CommandLineToArgvW lives in win32_process.c: it must be a real parser (vet
+ * programs rebuild their argv from it) rather than a stub. */
 KIMI_WINAPI w32_handle shim_shell32_ExtractIconA(w32_handle inst, const char *exe, w32_long index)
 { (void)inst; (void)exe; (void)index; return (w32_handle)0; }
 KIMI_WINAPI w32_dword shim_shell32_DragQueryFileW(w32_handle drop, w32_dword index, uint16_t *buf, w32_dword cap)

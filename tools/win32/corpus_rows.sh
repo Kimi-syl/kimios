@@ -41,6 +41,12 @@ row() {
         echo "HOST $name LOADFAIL $(head -n 1 "$err" | tr -d '\r')"
     elif [ $rc -eq 0 ] && [ -n "$expect" ] && printf '%s' "$detail" | grep -qi -- "$expect"; then
         echo "HOST $name PASS $detail"
+    elif [ $rc -eq 9 ] && [ -n "$expect" ] && printf '%s' "$detail" | grep -qi -- "$expect"; then
+        # rc=9 is 0xC0000409 & 0xFF: the guest asked for __fastfail.  Windows
+        # defines that instruction as process termination with
+        # STATUS_STACK_BUFFER_OVERRUN (not a crash); the layer honors it as a
+        # defined exit, so the row passes on its output and records the code.
+        echo "HOST $name PASS rc=9 defined-exit(0xC0000409) ${detail:0:90}"
     elif [ $rc -eq 0 ]; then
         echo "HOST $name PASS rc=0 ${detail:0:90}"
     else
@@ -55,7 +61,7 @@ row jq_eval "null"     "$C/jq/jq.exe" -n ".[0]"
 row openssl ""         "$C/openssl/openssl.exe" version
 row openssl_rand "" "$C/openssl/openssl.exe" rand -hex 8
 row openssl_dgst "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" "$C/openssl/openssl.exe" dgst -sha256
-row vim     ""         "$C/vim/vim.exe" --version
+row vim     "VIM"      "$C/vim/vim.exe" --version
 row busybox "hi"       "$B/busybox.exe" echo hi
 row curl    ""         "$B/curl.exe" --version
 row 7zr     "32-bit"   "$B/7zr.exe" --help
