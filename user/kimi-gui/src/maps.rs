@@ -689,69 +689,6 @@ struct Glide {
 /// Self-contained slippy map. Host wiring: `new`, then per frame `poll` and
 /// `draw`, plus `tap`/`drag`/`pinch` and `busy` to keep repainting while tiles
 /// load.
-#[allow(dead_code)]
-// --- temporary pinch tracing (remove before handing back) -------------------
-fn dbg_push(b: &mut [u8], p: &mut usize, s: &[u8]) {
-    for &c in s {
-        if *p < b.len() {
-            b[*p] = c;
-            *p += 1;
-        }
-    }
-}
-
-fn dbg_int(b: &mut [u8], p: &mut usize, v: i64) {
-    let mut tmp = [0u8; 20];
-    let mut n = 0usize;
-    let neg = v < 0;
-    let mut u = if neg { -(v as i128) as u128 } else { v as u128 };
-    if u == 0 {
-        dbg_push(b, p, b"0");
-        return;
-    }
-    while u > 0 && n < tmp.len() {
-        tmp[n] = b'0' + (u % 10) as u8;
-        n += 1;
-        u /= 10;
-    }
-    if neg {
-        dbg_push(b, p, b"-");
-    }
-    while n > 0 {
-        n -= 1;
-        dbg_push(b, p, &[tmp[n]]);
-    }
-}
-
-fn dbg_pinch(d: i64, applied: i64, zoom: i64, acc: i64) {
-    let mut b = [0u8; 128];
-    let mut p = 0usize;
-    dbg_push(&mut b, &mut p, b"[pinch] d=");
-    dbg_int(&mut b, &mut p, d);
-    dbg_push(&mut b, &mut p, b" applied=");
-    dbg_int(&mut b, &mut p, applied);
-    dbg_push(&mut b, &mut p, b" z=");
-    dbg_int(&mut b, &mut p, zoom);
-    dbg_push(&mut b, &mut p, b" acc=");
-    dbg_int(&mut b, &mut p, acc);
-    dbg_push(&mut b, &mut p, b"\n");
-    k::print(core::str::from_utf8(&b[..p]).unwrap_or(""));
-}
-
-
-fn dbg_zoom(tag: &[u8], old: u8, new: u8) {
-    let mut b = [0u8; 64];
-    let mut p = 0usize;
-    dbg_push(&mut b, &mut p, b"[");
-    dbg_push(&mut b, &mut p, tag);
-    dbg_push(&mut b, &mut p, b"] ");
-    dbg_int(&mut b, &mut p, old as i64);
-    dbg_push(&mut b, &mut p, b" -> ");
-    dbg_int(&mut b, &mut p, new as i64);
-    dbg_push(&mut b, &mut p, b"\n");
-    k::print(core::str::from_utf8(&b[..p]).unwrap_or(""));
-}
-
 pub struct MapApp {
     /// Latitude in 1e-7 degrees (fixed point keeps the struct `Copy`-cheap).
     lat7: i64,
@@ -877,7 +814,6 @@ impl MapApp {
 
     pub fn set_zoom(&mut self, z: u8) {
         let z = z.clamp(MIN_ZOOM, MAX_ZOOM);
-        dbg_zoom(b"set_zoom", self.zoom, z);
         if z == self.zoom {
             return;
         }
@@ -895,7 +831,6 @@ impl MapApp {
     fn zoom_at(&mut self, z: u8, anchor: (i64, i64)) {
         let z = z.clamp(MIN_ZOOM, MAX_ZOOM);
         let old = self.zoom;
-        dbg_zoom(b"zoom_at", old, z);
         if z == old {
             return;
         }
@@ -993,7 +928,6 @@ impl MapApp {
         self.pinch_ms = now;
         self.pinch_applied = applied;
         self.pinch_acc = (d - applied * PINCH_STEP_PCT).clamp(-24, 24);
-        dbg_pinch(d as i64, applied as i64, self.zoom as i64, self.pinch_acc as i64);
     }
 
     /// True while the pinch layer is still scaled away from 1.0.
@@ -1783,7 +1717,6 @@ impl MapApp {
         // The shell turns the end of a pinch into a click at the lift point.
         // That is not a tap: a pinch must not drop a pin or arm a double tap.
         if self.pinch_ms != 0 && now.saturating_sub(self.pinch_ms) < DOUBLE_TAP_MS + 100 {
-            k::print("[pinch] tap suppressed\n");
             self.pinch_ms = 0;
             self.tap_ms = 0;
             return;
@@ -1821,7 +1754,6 @@ impl MapApp {
         // so one spread climbed a level per event (z13 -> z19 on the emulator)
         // instead of one level per 25 % of finger travel.
         if self.pinch_ms != 0 && k::uptime_ms().saturating_sub(self.pinch_ms) < PINCH_GESTURE_MS {
-            k::print("[pinch] drag ignored (gesture live)\n");
             return;
         }
         self.pan(dx, dy);
@@ -1830,10 +1762,14 @@ impl MapApp {
         // A drag is not a tap: drop the armed tap so a quick tap right after a
         // pan cannot turn into a double-tap zoom.
         self.tap_ms = 0;
-        // A drag also ends any pinch scaling: the fingers are panning now.
-        self.pinch_acc = 0;
-        self.pinch_applied = 0;
-        self.pinch_ms = 0;
+        // Do NOT clear the pinch bookkeeping here. The shell also reports a pan
+        // delta for the first finger during a two-finger move, and this runs
+        // between pinch events: clearing `pinch_applied` made the next pinch
+        // event re-apply a step (one spread climbed a level per event, z13 ->
+        // z17 on the emulator). A new gesture is detected from `delta_pct`.
+        // Fast real gestures never reach this point anyway: the guard above
+        // returns while a pinch event is fresh. A pan *does* keep its velocity
+        // and the tap is dropped; the pinch state settles from `poll`.
     }
 }
 
