@@ -37,6 +37,17 @@ static mut LSN_N: usize = 0;
 /// Scratch used to rebuild inline style / class attribute text.
 static mut SCRATCH: [u8; 4096] = [0; 4096];
 
+/// Attributes written from JavaScript that have no dedicated `Node` field
+/// (`data-*`, `aria-*`, `role`, `disabled`, ...). The fixed fields cover what
+/// the cascade and the painter read; everything else lives in this small
+/// ring so `setAttribute`/`getAttribute`/`removeAttribute` round-trip like a
+/// real DOM and `[data-*]` selectors can find them.
+pub const MAX_EXTRA_ATTRS: usize = 64;
+static mut EXTRA_NODE: [u16; MAX_EXTRA_ATTRS] = [0; MAX_EXTRA_ATTRS];
+static mut EXTRA_NAME: [Str; MAX_EXTRA_ATTRS] = [Str::EMPTY; MAX_EXTRA_ATTRS];
+static mut EXTRA_VAL: [Str; MAX_EXTRA_ATTRS] = [Str::EMPTY; MAX_EXTRA_ATTRS];
+static mut EXTRA_N: usize = 0;
+
 /// Static bytes held by the wrapper cache, listeners and scratch buffers.
 pub fn static_bytes() -> u64 {
     (core::mem::size_of::<u16>() * MAX_WRAPPED
@@ -45,6 +56,8 @@ pub fn static_bytes() -> u64 {
         + core::mem::size_of::<u16>() * MAX_LISTENERS
         + core::mem::size_of::<u8>() * MAX_LISTENERS
         + core::mem::size_of::<u16>() * MAX_LISTENERS
+        + core::mem::size_of::<u16>() * MAX_EXTRA_ATTRS
+        + core::mem::size_of::<Str>() * MAX_EXTRA_ATTRS * 2
         + 4096) as u64
 }
 
@@ -54,6 +67,74 @@ pub fn reset() {
     unsafe {
         WRAP_N = 0;
         LSN_N = 0;
+        EXTRA_N = 0;
+    }
+}
+
+/// `data-extra` attribute read; fixed `Node` fields take priority.
+fn extra_attr_get(dom: &Dom, node: u16, name: &[u8]) -> Option<Str> {
+    let n = unsafe { EXTRA_N.min(MAX_EXTRA_ATTRS) };
+    let mut i = 0usize;
+    while i < n {
+        // SAFETY: `i < EXTRA_N <= MAX_EXTRA_ATTRS`.
+        let (sn, sname, sval) =
+            unsafe { (EXTRA_NODE[i], EXTRA_NAME[i], EXTRA_VAL[i]) };
+        if sn == node && dom.bytes(sname).eq_ignore_ascii_case(name) {
+            return Some(sval);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Store an arbitrary attribute; replaces an existing value or evicts the
+/// oldest entry when the table is full.
+fn extra_attr_set(dom: &mut Dom, node: u16, name: &[u8], val: &[u8]) {
+    let sname = dom.intern(name);
+    let sval = dom.intern(val);
+    let n = unsafe { EXTRA_N };
+    let mut i = 0usize;
+    while i < n && i < MAX_EXTRA_ATTRS {
+        // SAFETY: `i < n <= MAX_EXTRA_ATTRS`.
+        let (sn, existing) = unsafe { (EXTRA_NODE[i], EXTRA_NAME[i]) };
+        if sn == node && dom.bytes(existing).eq_ignore_ascii_case(name) {
+            unsafe {
+                EXTRA_VAL[i] = sval;
+            }
+            return;
+        }
+        i += 1;
+    }
+    let slot = if n < MAX_EXTRA_ATTRS { n } else { 0 };
+    // SAFETY: `slot < MAX_EXTRA_ATTRS`, plain single-threaded writes.
+    unsafe {
+        EXTRA_NODE[slot] = node;
+        EXTRA_NAME[slot] = sname;
+        EXTRA_VAL[slot] = sval;
+        if n < MAX_EXTRA_ATTRS {
+            EXTRA_N = n + 1;
+        }
+    }
+}
+
+fn extra_attr_remove(dom: &Dom, node: u16, name: &[u8]) {
+    let n = unsafe { EXTRA_N.min(MAX_EXTRA_ATTRS) };
+    let mut i = 0usize;
+    while i < n {
+        // SAFETY: `i < n <= MAX_EXTRA_ATTRS`.
+        let (sn, sname) = unsafe { (EXTRA_NODE[i], EXTRA_NAME[i]) };
+        if sn == node && dom.bytes(sname).eq_ignore_ascii_case(name) {
+            let last = n - 1;
+            // SAFETY: swap-remove inside the table bounds.
+            unsafe {
+                EXTRA_NODE[i] = EXTRA_NODE[last];
+                EXTRA_NAME[i] = EXTRA_NAME[last];
+                EXTRA_VAL[i] = EXTRA_VAL[last];
+                EXTRA_N = last;
+            }
+            return;
+        }
+        i += 1;
     }
 }
 
@@ -353,6 +434,91 @@ pub fn child_count(dom: &Dom, node: u16) -> usize {
     n
 }
 
+fn wrap_elem(n: u16) -> Value {
+    if n == NIL {
+        Value::Null
+    } else {
+        wrap(n)
+    }
+}
+
+/// First element child (`element.firstElementChild`).
+pub fn first_element_child(dom: &Dom, node: u16) -> Value {
+    if !valid(dom, node) {
+        return Value::Null;
+    }
+    let mut kid = dom.node(node).first;
+    let mut guard = 0usize;
+    while kid != NIL && guard < 8192 {
+        guard += 1;
+        if valid(dom, kid) && dom.node(kid).is_element() {
+            return wrap(kid);
+        }
+        kid = dom.node(kid).next;
+    }
+    Value::Null
+}
+
+/// Last element child (`element.lastElementChild`).
+pub fn last_element_child(dom: &Dom, node: u16) -> Value {
+    if !valid(dom, node) {
+        return Value::Null;
+    }
+    let mut last = NIL;
+    let mut kid = dom.node(node).first;
+    let mut guard = 0usize;
+    while kid != NIL && guard < 8192 {
+        guard += 1;
+        if valid(dom, kid) && dom.node(kid).is_element() {
+            last = kid;
+        }
+        kid = dom.node(kid).next;
+    }
+    wrap_elem(last)
+}
+
+/// Next element sibling (`element.nextElementSibling`).
+pub fn next_element_sibling(dom: &Dom, node: u16) -> Value {
+    if !valid(dom, node) {
+        return Value::Null;
+    }
+    let mut kid = dom.node(node).next;
+    let mut guard = 0usize;
+    while kid != NIL && guard < 8192 {
+        guard += 1;
+        if valid(dom, kid) && dom.node(kid).is_element() {
+            return wrap(kid);
+        }
+        kid = dom.node(kid).next;
+    }
+    Value::Null
+}
+
+/// Previous element sibling (`element.previousElementSibling`).
+pub fn previous_element_sibling(dom: &Dom, node: u16) -> Value {
+    if !valid(dom, node) {
+        return Value::Null;
+    }
+    let parent = dom.node(node).parent;
+    if !valid(dom, parent) {
+        return Value::Null;
+    }
+    let mut prev = NIL;
+    let mut kid = dom.node(parent).first;
+    let mut guard = 0usize;
+    while kid != NIL && guard < 8192 {
+        guard += 1;
+        if kid == node {
+            return wrap_elem(prev);
+        }
+        if valid(dom, kid) && dom.node(kid).is_element() {
+            prev = kid;
+        }
+        kid = dom.node(kid).next;
+    }
+    Value::Null
+}
+
 /// The `idx`-th element child of `node`.
 pub fn child_at(dom: &Dom, node: u16, idx: usize) -> Value {
     if !valid(dom, node) {
@@ -423,7 +589,7 @@ fn attr_str(dom: &Dom, node: u16, name: &[u8]) -> Option<Str> {
     } else if name.eq_ignore_ascii_case(b"type") {
         Some(nd.kind)
     } else {
-        None
+        extra_attr_get(dom, node, name)
     }
 }
 
@@ -483,6 +649,8 @@ pub fn attr_set(dom: &mut Dom, node: u16, name: &[u8], val: &[u8]) {
         nd.value = s;
     } else if name.eq_ignore_ascii_case(b"type") {
         nd.kind = s;
+    } else {
+        extra_attr_set(dom, node, name, val);
     }
 }
 
@@ -511,7 +679,32 @@ pub fn attr_remove(dom: &mut Dom, node: u16, name: &[u8]) {
         nd.name = Str::EMPTY;
     } else if name.eq_ignore_ascii_case(b"value") {
         nd.value = Str::EMPTY;
+    } else {
+        extra_attr_remove(dom, node, name);
     }
+}
+
+/// Number of class tokens in `class="..."`.
+pub fn class_count(dom: &Dom, node: u16) -> usize {
+    if !valid(dom, node) {
+        return 0;
+    }
+    let b = dom.bytes(dom.node(node).class);
+    let mut i = 0usize;
+    let mut n = 0usize;
+    while i < b.len() {
+        while i < b.len() && is_space(b[i]) {
+            i += 1;
+        }
+        let s = i;
+        while i < b.len() && !is_space(b[i]) {
+            i += 1;
+        }
+        if i > s {
+            n += 1;
+        }
+    }
+    n
 }
 
 // ---------------------------------------------------------------------------
@@ -750,11 +943,14 @@ struct Compound<'a> {
     id: &'a [u8],
     classes: [&'a [u8]; 3],
     nclass: usize,
-    /// Attribute selector: `[name]` or `[name=value]`. Empty when unused.
+    /// Attribute selector: `[name]`, `[name=value]`, `[name^=v]`, `[name$=v]`,
+    /// `[name*=v]` or `[name~=v]`. Empty when unused.
     attr: [u8; 24],
     alen: usize,
     aval: [u8; 48],
     avlen: usize,
+    /// Attribute operator: 0 = presence, `=`/`^`/`$`/`*`/`~` otherwise.
+    aop: u8,
 }
 
 fn parse_compound(text: &[u8]) -> Compound<'_> {
@@ -767,6 +963,7 @@ fn parse_compound(text: &[u8]) -> Compound<'_> {
         alen: 0,
         aval: [0; 48],
         avlen: 0,
+        aop: 0,
     };
     let mut i = 0usize;
     let ts = i;
@@ -805,10 +1002,22 @@ fn parse_compound(text: &[u8]) -> Compound<'_> {
                 }
             }
         } else if ch == b'[' {
-            // Attribute selector, `[name]`, `[name=value]` or `[name="value"]`.
+            // Attribute selector: `[name]`, `[name=value]`, `[name^="v"]`,
+            // `[name$="v"]`, `[name*="v"]`, `[name~="v"]`.
             i += 1;
+            while i < text.len() && is_space(text[i]) {
+                i += 1;
+            }
             let ns = i;
-            while i < text.len() && text[i] != b']' && text[i] != b'=' && !is_space(text[i]) {
+            while i < text.len()
+                && text[i] != b']'
+                && text[i] != b'='
+                && text[i] != b'^'
+                && text[i] != b'$'
+                && text[i] != b'*'
+                && text[i] != b'~'
+                && !is_space(text[i])
+            {
                 i += 1;
             }
             let name_len = (i - ns).min(c.attr.len());
@@ -817,8 +1026,15 @@ fn parse_compound(text: &[u8]) -> Compound<'_> {
             while i < text.len() && is_space(text[i]) {
                 i += 1;
             }
-            if i < text.len() && text[i] == b'=' {
-                i += 1;
+            if i < text.len() && text[i] != b']' {
+                let op = text[i];
+                if op == b'=' {
+                    c.aop = b'=';
+                    i += 1;
+                } else if i + 1 < text.len() && text[i + 1] == b'=' {
+                    c.aop = op;
+                    i += 2;
+                }
                 while i < text.len() && is_space(text[i]) {
                     i += 1;
                 }
@@ -888,36 +1104,92 @@ fn compound_matches(dom: &Dom, node: u16, c: &Compound<'_>) -> bool {
             Some(s) => dom.bytes(s),
             None => return false,
         };
-        if c.avlen > 0 && !val.eq_ignore_ascii_case(&c.aval[..c.avlen]) {
-            return false;
+        if c.aop != 0 {
+            let want = &c.aval[..c.avlen];
+            let ok = match c.aop {
+                b'=' => val.len() == want.len() && val.eq_ignore_ascii_case(want),
+                b'^' => val.len() >= want.len() && val[..want.len()].eq_ignore_ascii_case(want),
+                b'$' => {
+                    val.len() >= want.len()
+                        && val[val.len() - want.len()..].eq_ignore_ascii_case(want)
+                }
+                b'*' => contains_ci(val, want),
+                b'~' => word_in_list(val, want),
+                _ => false,
+            };
+            if !ok {
+                return false;
+            }
         }
     }
     true
 }
 
-fn selector_matches(
-    dom: &Dom,
-    node: u16,
-    subject: &Compound<'_>,
-    anc: &Compound<'_>,
-    has_anc: bool,
-    direct_parent: bool,
-) -> bool {
-    if !compound_matches(dom, node, subject) {
-        return false;
-    }
-    if !has_anc {
+fn contains_ci(hay: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
         return true;
     }
-    if direct_parent {
-        let parent = dom.node(node).parent;
-        return valid(dom, parent) && compound_matches(dom, parent, anc);
+    if needle.len() > hay.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i + needle.len() <= hay.len() {
+        if hay[i..i + needle.len()].eq_ignore_ascii_case(needle) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Space separated token list (the `~=` attribute operator).
+fn word_in_list(hay: &[u8], needle: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < hay.len() {
+        while i < hay.len() && is_space(hay[i]) {
+            i += 1;
+        }
+        let s = i;
+        while i < hay.len() && !is_space(hay[i]) {
+            i += 1;
+        }
+        if i > s && hay[s..i].eq_ignore_ascii_case(needle) {
+            return true;
+        }
+    }
+    false
+}
+
+const MAX_CHAIN: usize = 3;
+
+/// True when `node` matches compound `idx` of a complex selector and the
+/// compounds left of it match ancestors (descendant) or the direct parent
+/// (child combinator, `comb[idx-1] == 1`).
+fn chain_matches(
+    dom: &Dom,
+    node: u16,
+    parts: &[&[u8]; MAX_CHAIN],
+    comb: &[u8; MAX_CHAIN],
+    idx: usize,
+) -> bool {
+    if !valid(dom, node) || !dom.node(node).is_element() {
+        return false;
+    }
+    let c = parse_compound(parts[idx]);
+    if !compound_matches(dom, node, &c) {
+        return false;
+    }
+    if idx == 0 {
+        return true;
+    }
+    if comb[idx - 1] == 1 {
+        return chain_matches(dom, dom.node(node).parent, parts, comb, idx - 1);
     }
     let mut cur = dom.node(node).parent;
     let mut guard = 0usize;
     while valid(dom, cur) && guard < 4096 {
         guard += 1;
-        if compound_matches(dom, cur, anc) {
+        if chain_matches(dom, cur, parts, comb, idx - 1) {
             return true;
         }
         cur = dom.node(cur).parent;
@@ -925,111 +1197,217 @@ fn selector_matches(
     false
 }
 
-/// Split "ancestor subject" keeping bracket contents intact. The third field is
-/// true for the child combinator (`anc > subject`).
-fn split_selector(sel: &[u8]) -> (&[u8], &[u8], bool) {
+/// Split a complex selector into at most `MAX_CHAIN` compounds. `comb[k]` is
+/// the combinator between compound `k` and `k+1` (0 descendant, 1 child).
+fn split_chain<'a>(
+    sel: &'a [u8],
+    parts: &mut [&'a [u8]; MAX_CHAIN],
+    comb: &mut [u8; MAX_CHAIN],
+) -> usize {
     let s = trim_ascii(sel);
+    let mut n = 0usize;
     let mut depth = 0i32;
-    let mut i = s.len();
-    while i > 0 {
-        i -= 1;
-        match s[i] {
-            b']' => depth += 1,
-            b'[' => depth -= 1,
-            _ if depth != 0 => {}
-            b'>' => {
-                let left = trim_ascii(&s[..i]);
-                let right = trim_ascii(&s[i + 1..]);
-                if !left.is_empty() && !right.is_empty() {
-                    return (left, right, true);
-                }
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut pending_child = false;
+    while i <= s.len() {
+        let at_end = i == s.len();
+        let ch = if at_end { 0u8 } else { s[i] };
+        let mut boundary = at_end;
+        if !at_end {
+            if ch == b'[' {
+                depth += 1;
+            } else if ch == b']' {
+                depth = if depth > 0 { depth - 1 } else { 0 };
+            } else if depth == 0 && (ch == b'>' || ch == b' ') {
+                boundary = true;
             }
-            b' ' if depth == 0 => {
-                let left = trim_ascii(&s[..i]);
-                let right = trim_ascii(&s[i + 1..]);
-                if left.is_empty() || right.is_empty() {
-                    continue;
-                }
-                // "a > b": the rightmost separator is a space, the ancestor
-                // still carries the child marker.
-                if left.len() >= 1 && left[left.len() - 1] == b'>' {
-                    return (trim_ascii(&left[..left.len() - 1]), right, true);
-                }
-                return (left, right, false);
-            }
-            _ => {}
         }
+        if boundary {
+            let part = trim_ascii(&s[start..i]);
+            if !part.is_empty() {
+                if n > 0 && n <= MAX_CHAIN {
+                    comb[n - 1] = if pending_child { 1 } else { 0 };
+                }
+                if n < MAX_CHAIN {
+                    parts[n] = part;
+                }
+                n += 1;
+            }
+            if at_end {
+                break;
+            }
+            if ch == b'>' {
+                pending_child = true;
+            }
+            i += 1;
+            while i < s.len() && s[i] == b' ' {
+                i += 1;
+            }
+            start = i;
+            continue;
+        }
+        i += 1;
     }
-    (b"", s, false)
+    n.min(MAX_CHAIN)
 }
 
-/// Query descendants of `root` (excluding `root` itself).
+fn is_descendant(dom: &Dom, node: u16, root: u16) -> bool {
+    let mut cur = dom.node(node).parent;
+    let mut guard = 0usize;
+    while valid(dom, cur) && guard < 4096 {
+        guard += 1;
+        if cur == root {
+            return true;
+        }
+        cur = dom.node(cur).parent;
+    }
+    false
+}
+
+fn already_listed(out: &[u16], n: usize, node: u16) -> bool {
+    let mut i = 0usize;
+    while i < n && i < out.len() {
+        if out[i] == node {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Query descendants of `root` (excluding `root` itself). Supports comma
+/// separated selector lists and up to `MAX_CHAIN` compounds joined by
+/// descendant/child combinators. Results are in document order, deduplicated.
 pub fn query(dom: &Dom, root: u16, sel: &[u8], out: &mut [u16], first_only: bool) -> usize {
     if !valid(dom, root) || out.is_empty() {
         return 0;
     }
-    let (anc_text, subj_text, child) = split_selector(sel);
-    if subj_text.is_empty() {
+    let mut total = 0usize;
+    let mut best = NIL;
+    let mut seg_start = 0usize;
+    let mut depth = 0i32;
+    let mut i = 0usize;
+    while i <= sel.len() {
+        let at_end = i == sel.len();
+        let ch = if at_end { 0u8 } else { sel[i] };
+        if !at_end {
+            if ch == b'[' || ch == b'(' {
+                depth += 1;
+            } else if ch == b']' || ch == b')' {
+                depth -= 1;
+            }
+        }
+        let boundary = at_end || (depth == 0 && ch == b',');
+        if boundary {
+            let sub = trim_ascii(&sel[seg_start..i]);
+            seg_start = i + 1;
+            if !sub.is_empty() {
+                let mut parts: [&[u8]; MAX_CHAIN] = [b"", b"", b""];
+                let mut comb = [0u8; MAX_CHAIN];
+                let n = split_chain(sub, &mut parts, &mut comb);
+                if n > 0 {
+                    let mut cur = root.saturating_add(1);
+                    while (cur as usize) < dom.count {
+                        let node = cur;
+                        if dom.node(node).is_element()
+                            && is_descendant(dom, node, root)
+                            && chain_matches(dom, node, &parts, &comb, n - 1)
+                        {
+                            if first_only {
+                                if best == NIL || node < best {
+                                    best = node;
+                                }
+                                break;
+                            }
+                            if total < out.len() && !already_listed(out, total, node) {
+                                out[total] = node;
+                                total += 1;
+                            }
+                        }
+                        cur = match cur.checked_add(1) {
+                            Some(c) => c,
+                            None => break,
+                        };
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    if first_only {
+        if best != NIL {
+            out[0] = best;
+            return 1;
+        }
         return 0;
     }
-    let subject = parse_compound(subj_text);
-    let has_anc = !anc_text.is_empty();
-    let anc = parse_compound(anc_text);
+    total
+}
+
+/// Collect elements under `root` whose class list contains `name`.
+pub fn by_class(dom: &Dom, root: u16, name: &[u8], out: &mut [u16]) -> usize {
     let mut n = 0usize;
-    let mut stack = [NIL; 64];
-    let mut sp = 0usize;
-    let mut kids = [NIL; 64];
-    let mut c = 0usize;
-    let mut kid = dom.node(root).first;
-    while kid != NIL && c < kids.len() {
-        if valid(dom, kid) {
-            kids[c] = kid;
-            c += 1;
-        }
-        kid = dom.node(kid).next;
-    }
-    while c > 0 && sp < stack.len() {
-        c -= 1;
-        stack[sp] = kids[c];
-        sp += 1;
-    }
-    let mut guard = 0usize;
-    while sp > 0 && guard < 200_000 {
-        guard += 1;
-        sp -= 1;
-        let cur = stack[sp];
-        if !valid(dom, cur) {
-            continue;
-        }
-        if dom.node(cur).is_element()
-            && selector_matches(dom, cur, &subject, &anc, has_anc, child)
+    let mut cur = root.saturating_add(1);
+    while (cur as usize) < dom.count {
+        let node = cur;
+        if dom.node(node).is_element()
+            && is_descendant(dom, node, root)
+            && class_list_contains(dom, node, name)
         {
             if n < out.len() {
-                out[n] = cur;
+                out[n] = node;
                 n += 1;
             }
-            if first_only {
-                return n;
-            }
         }
-        let mut kids = [NIL; 64];
-        let mut c = 0usize;
-        let mut kid = dom.node(cur).first;
-        while kid != NIL && c < kids.len() && guard < 200_000 {
-            guard += 1;
-            if valid(dom, kid) {
-                kids[c] = kid;
-                c += 1;
-            }
-            kid = dom.node(kid).next;
-        }
-        while c > 0 && sp < stack.len() {
-            c -= 1;
-            stack[sp] = kids[c];
-            sp += 1;
-        }
+        cur = match cur.checked_add(1) {
+            Some(c) => c,
+            None => break,
+        };
     }
     n
+}
+
+/// Collect elements under `root` with element name `tag` (`*` matches all).
+pub fn by_tag(dom: &Dom, root: u16, tag: &[u8], out: &mut [u16]) -> usize {
+    let mut n = 0usize;
+    let mut cur = root.saturating_add(1);
+    while (cur as usize) < dom.count {
+        let node = cur;
+        if dom.node(node).is_element() && is_descendant(dom, node, root) {
+            let matches = match dom.node(node).tag.name() {
+                Some(n) => tag == b"*" || n.as_bytes().eq_ignore_ascii_case(tag),
+                None => false,
+            };
+            if matches && n < out.len() {
+                out[n] = node;
+                n += 1;
+            }
+        }
+        cur = match cur.checked_add(1) {
+            Some(c) => c,
+            None => break,
+        };
+    }
+    n
+}
+
+fn class_list_contains(dom: &Dom, node: u16, name: &[u8]) -> bool {
+    let b = dom.bytes(dom.node(node).class);
+    let mut i = 0usize;
+    while i < b.len() {
+        while i < b.len() && is_space(b[i]) {
+            i += 1;
+        }
+        let s = i;
+        while i < b.len() && !is_space(b[i]) {
+            i += 1;
+        }
+        if i > s && b[s..i].eq_ignore_ascii_case(name) {
+            return true;
+        }
+    }
+    false
 }
 
 /// `document.getElementById`; returns the number of matches written.

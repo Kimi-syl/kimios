@@ -137,6 +137,32 @@ int main(int argc, char **argv) {
         }
     }
 
+    /* Round 15: selector lists, attribute selectors, collections and element
+     * navigation, exercised by js_dom2.html next to the fixture under test. */
+    char p2[640];
+    const char *slash = strrchr(path, '/');
+    if (slash != NULL) {
+        int dirlen = (int)(slash - path) + 1;
+        snprintf(p2, sizeof p2, "%.*sjs_dom2.html", dirlen, path);
+    } else {
+        snprintf(p2, sizeof p2, "%s", "js_dom2.html");
+    }
+    if (load(p2)) {
+        check("selector list (#root p)", has("|q1=2"));
+        check("selector list union (p, span)", has("|q2=4"));
+        check("child combinator (#root > span)", has("|q3=1"));
+        check("two-level descendant (#tier1 p)", has("|q4=1"));
+        check("attribute equals selector", has("|at=2"));
+        check("setAttribute/getAttribute round-trip", has("|dx=7"));
+        check("getElementsByClassName length", has("|byclass=3"));
+        check("getElementsByTagName length", has("|bytag=3"));
+        check("firstElementChild", has("|first=one"));
+        check("lastElementChild", has("|last=three"));
+        check("nextElementSibling", has("|next=two"));
+        check("previousElementSibling", has("|prev=two"));
+        check("classList.length counts tokens", has("|clen=3"));
+    }
+
     printf("[dom] %d check(s), %d failure(s)\n", checks, failed);
     printf("[dom] %s\n", failed == 0 ? "PASS" : "FAIL");
     /* Explicit exit: some engines leave the interpreter shim's state alive and

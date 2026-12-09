@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><title>dom selectors</title></head>
+<body>
+<div id="root">
+  <p class="a" data-k="1">one</p>
+  <p class="a b" data-k="2">two</p>
+  <span class="a">three</span>
+</div>
+<div id="tier1"><div id="tier2"><p id="deep">deep</p></div></div>
+<div id="out"></div>
+<script>
+function say(s) {
+  var o = document.getElementById('out');
+  o.textContent = o.textContent + '|' + s;
+}
+say('q1=' + document.querySelectorAll('#root p').length);
+say('q2=' + document.querySelectorAll('p, span').length);
+say('q3=' + document.querySelectorAll('#root > span').length);
+say('q4=' + document.querySelectorAll('#tier1 p').length);
+var p2 = document.querySelectorAll('#root p')[1];
+p2.setAttribute('data-k', '2');
+var el = document.querySelector('p.a[data-k="2"]');
+say('at=' + (el ? el.getAttribute('data-k') : 'none'));
+var cls = document.querySelector('span.a');
+cls.setAttribute('data-x', '7');
+say('dx=' + cls.getAttribute('data-x'));
+say('byclass=' + document.getElementsByClassName('a').length);
+say('bytag=' + document.getElementsByTagName('p').length);
+var root = document.getElementById('root');
+var first = root.firstElementChild;
+var last = root.lastElementChild;
+var nxt = first.nextElementSibling;
+var prv = last.previousElementSibling;
+say('first=' + first.textContent);
+say('last=' + last.textContent);
+say('next=' + (nxt ? nxt.textContent : 'none'));
+say('prev=' + (prv ? prv.textContent : 'none'));
+cls.classList.add('c1');
+cls.classList.add('c2');
+say('clen=' + cls.classList.length);
+</script>
+</body>
+</html>

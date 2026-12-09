@@ -5787,9 +5787,64 @@ fn top_colon_idx(src: &[u8], s: usize, e: usize) -> Option<usize> {
     None
 }
 
+/// Skip spaces and `/* ... */` comments in `src[i..e]`, returning the first
+/// index that is neither.
+fn supports_skip_ws(src: &[u8], mut i: usize, e: usize) -> usize {
+    while i < e {
+        if is_space_byte(src[i]) {
+            i += 1;
+        } else if src[i] == b'/' && i + 1 < e && src[i + 1] == b'*' {
+            let next = skip_comment(src, i);
+            if next <= i {
+                return e;
+            }
+            i = next.min(e);
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+/// Trim spaces and comments from both ends of `src[s..e]`. Comments are
+/// legal between the operands of an `@supports` condition, so both the
+/// scanner and the operand trimmer have to look through them.
+fn trim_supports(src: &[u8], s: usize, e: usize) -> (usize, usize) {
+    let e = e.min(src.len());
+    let mut a = s.min(e);
+    a = supports_skip_ws(src, a, e);
+    let mut b = e;
+    loop {
+        if b <= a {
+            break;
+        }
+        if is_space_byte(src[b - 1]) {
+            b -= 1;
+            continue;
+        }
+        if b >= a + 4 && src[b - 2] == b'*' && src[b - 1] == b'/' {
+            let mut j = b - 2;
+            let mut found = false;
+            while j >= a + 1 {
+                if src[j - 1] == b'/' && src[j] == b'*' {
+                    b = j - 1;
+                    found = true;
+                    break;
+                }
+                j -= 1;
+            }
+            if found {
+                continue;
+            }
+        }
+        break;
+    }
+    (a, b)
+}
+
 /// One `@supports` feature test, e.g. `(display: grid)`.
 fn supports_feature(src: &[u8], name_s: usize, name_e: usize, val_s: usize, val_e: usize) -> bool {
-    let (a, b) = trim_range(src, name_s, name_e);
+    let (a, b) = trim_supports(src, name_s, name_e);
     if b <= a {
         return false;
     }
@@ -5797,7 +5852,7 @@ fn supports_feature(src: &[u8], name_s: usize, name_e: usize, val_s: usize, val_
     if prop_for_name(name) == Prop::Unknown {
         return false;
     }
-    let (va, vb) = trim_range(src, val_s, val_e);
+    let (va, vb) = trim_supports(src, val_s, val_e);
     if vb <= va {
         // `(display)` tests the property alone.
         return true;
@@ -5835,20 +5890,25 @@ fn supports_feature(src: &[u8], name_s: usize, name_e: usize, val_s: usize, val_
 }
 
 /// A single operand of an `and`/`or` chain.
+///
+/// The operand may be wrapped in any number of parentheses and prefixed with
+/// `not` at any of those levels (`(not (display: x))`, `((not (display: x)))`),
+/// so negation and unwrapping are decided in a loop: each unwrap exposes the
+/// next operand, including a leading `not`.
 fn supports_atom(src: &[u8], s0: usize, e0: usize) -> bool {
-    let (mut a, mut b) = trim_range(src, s0, e0);
-    if b <= a {
-        return false;
-    }
-    if word_at(src, a, b, b"not") {
-        let mut k = a + 3;
-        while k < b && is_space_byte(src[k]) {
-            k += 1;
+    let (mut a, mut b) = trim_supports(src, s0, e0);
+    loop {
+        if b <= a {
+            return false;
         }
-        return !supports_atom(src, k, b);
-    }
-    // Strip one pair of parentheses that wraps the whole operand.
-    if src[a] == b'(' {
+        if word_at(src, a, b, b"not") {
+            let k = supports_skip_ws(src, a + 3, b);
+            return !supports_atom(src, k, b);
+        }
+        if src[a] != b'(' {
+            break;
+        }
+        // Strip one pair of parentheses that wraps the whole operand.
         let mut depth = 0i32;
         let mut k = a;
         let mut close = usize::MAX;
@@ -5864,14 +5924,12 @@ fn supports_atom(src: &[u8], s0: usize, e0: usize) -> bool {
             }
             k += 1;
         }
-        if close != usize::MAX && close + 1 == b {
-            let (a2, b2) = trim_range(src, a + 1, close);
-            a = a2;
-            b = b2;
-            if b <= a {
-                return false;
-            }
+        if close == usize::MAX || close + 1 != b {
+            break;
         }
+        let (a2, b2) = trim_supports(src, a + 1, close);
+        a = a2;
+        b = b2;
     }
     if let Some(ci) = top_colon_idx(src, a, b) {
         return supports_feature(src, a, ci, ci + 1, b);
@@ -5897,6 +5955,10 @@ fn has_top_level_bool_word(src: &[u8], s: usize, e: usize) -> bool {
     let mut i = s;
     let mut depth = 0i32;
     while i < e {
+        if src[i] == b'/' && i + 1 < e && src[i + 1] == b'*' {
+            i = skip_comment(src, i).min(e);
+            continue;
+        }
         match src[i] {
             b'(' | b'[' => depth += 1,
             b')' | b']' => depth = (depth - 1).max(0),
@@ -5912,7 +5974,7 @@ fn has_top_level_bool_word(src: &[u8], s: usize, e: usize) -> bool {
 
 /// `and` binds tighter than `or`.
 fn supports_and_list(src: &[u8], s0: usize, e0: usize) -> bool {
-    let (s, e) = trim_range(src, s0, e0);
+    let (s, e) = trim_supports(src, s0, e0);
     if e <= s {
         return false;
     }
@@ -5920,6 +5982,10 @@ fn supports_and_list(src: &[u8], s0: usize, e0: usize) -> bool {
     let mut i = s;
     let mut depth = 0i32;
     while i < e {
+        if src[i] == b'/' && i + 1 < e && src[i + 1] == b'*' {
+            i = skip_comment(src, i).min(e);
+            continue;
+        }
         match src[i] {
             b'(' | b'[' => depth += 1,
             b')' | b']' => depth = (depth - 1).max(0),
@@ -5940,7 +6006,7 @@ fn supports_and_list(src: &[u8], s0: usize, e0: usize) -> bool {
 
 /// Evaluate an `@supports` prelude.
 fn supports_eval(src: &[u8], s0: usize, e0: usize) -> bool {
-    let (s, e) = trim_range(src, s0, e0);
+    let (s, e) = trim_supports(src, s0, e0);
     if e <= s {
         return false;
     }
@@ -5948,6 +6014,10 @@ fn supports_eval(src: &[u8], s0: usize, e0: usize) -> bool {
     let mut i = s;
     let mut depth = 0i32;
     while i < e {
+        if src[i] == b'/' && i + 1 < e && src[i + 1] == b'*' {
+            i = skip_comment(src, i).min(e);
+            continue;
+        }
         match src[i] {
             b'(' | b'[' => depth += 1,
             b')' | b']' => depth = (depth - 1).max(0),

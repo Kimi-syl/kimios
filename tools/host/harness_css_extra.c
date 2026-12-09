@@ -118,6 +118,32 @@ int main(int argc, char **argv) {
                              (uint64_t)(uintptr_t)text, sizeof text - 1);
     check("inline onclick runs", strstr(text, "clicked") != NULL, 1);
 
+    /* @supports regression fixture: parenthesized negation, comments inside a
+       prelude and nested @supports blocks. The condition must be evaluated,
+       and a skipped body must never be parsed as style rules. */
+    snprintf(path, sizeof path, "%s/pages/css_supports.html", dir);
+    f = fopen(path, "rb");
+    if (!f) {
+        printf("[css_extra] FAIL cannot open %s\n", path);
+        failed++;
+    } else {
+        page_len = fread(page, 1, sizeof page - 1, f);
+        fclose(f);
+        page[page_len] = 0;
+        (void)kimi_test_render_page(page, (unsigned long)page_len,
+                                    "file:///disk/preview.html", fb, sizeof fb);
+        check("supports and(not inline-grid) skipped", style_of("supA", 10), 0x112233);
+        check("supports and(not unknown) applied", style_of("supB", 10), 0x778899);
+        check("supports wrapped (not ...) applied", style_of("supC", 10), 0xaabbcc);
+        check("supports unsupported value skipped", style_of("supD", 10), 0x000000);
+        check("supports nested both true applied", style_of("supE", 10), 0x123123);
+        check("supports nested inner false skipped", style_of("supF", 10), 0x000000);
+        check("supports comment in prelude applied", style_of("supG", 10), 0x006600);
+        check("supports not(or) skipped", style_of("supH", 10), 0x000000);
+        check("supports not of false applied", style_of("supI", 10), 0x665500);
+        check("supports skipped body not rules", style_of("supJ", 10), 0x000000);
+    }
+
     printf("[css_extra] %d check(s), %d failure(s)\n", checks, failed);
     printf("[css_extra] %s\n", failed == 0 ? "PASS" : "FAIL");
     fflush(stdout);

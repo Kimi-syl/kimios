@@ -304,6 +304,9 @@ pub const N_PROMISE_THEN: u8 = 65;
 pub const N_PROMISE_CATCH: u8 = 66;
 /// `new XMLHttpRequest()`: builds the request object the other methods use.
 pub const N_XHR_NEW: u8 = 67;
+// Round 15: DOM collections and element navigation.
+pub const N_DOC_BY_CLASS: u8 = 68;
+pub const N_DOC_BY_TAG: u8 = 69;
 
 pub fn native_value(id: u8) -> Value {
     Value::Func(NATIVE_BASE | id as u16)
@@ -1613,6 +1616,12 @@ impl<'a> Interp<'a> {
                 if name.eq_ascii(b"querySelectorAll") {
                     return native_value(N_DOC_QUERY_ALL);
                 }
+                if name.eq_ascii(b"getElementsByClassName") {
+                    return native_value(N_DOC_BY_CLASS);
+                }
+                if name.eq_ascii(b"getElementsByTagName") {
+                    return native_value(N_DOC_BY_TAG);
+                }
                 if name.eq_ascii(b"createElement") {
                     return native_value(N_DOC_CREATE_EL);
                 }
@@ -1707,7 +1716,7 @@ impl<'a> Interp<'a> {
         }
         if kind == value::OBJ_CLASSLIST {
             if name.eq_ascii(b"length") {
-                return Value::Num(super::dom::child_count(dom, node) as f64);
+                return Value::Num(super::dom::class_count(dom, node) as f64);
             }
             return Value::Undefined;
         }
@@ -1740,6 +1749,18 @@ impl<'a> Interp<'a> {
         }
         if name.eq_ascii(b"parentNode") {
             return super::dom::parent_of(dom, node);
+        }
+        if name.eq_ascii(b"firstElementChild") {
+            return super::dom::first_element_child(dom, node);
+        }
+        if name.eq_ascii(b"lastElementChild") {
+            return super::dom::last_element_child(dom, node);
+        }
+        if name.eq_ascii(b"nextElementSibling") {
+            return super::dom::next_element_sibling(dom, node);
+        }
+        if name.eq_ascii(b"previousElementSibling") {
+            return super::dom::previous_element_sibling(dom, node);
         }
         if name.eq_ascii(b"value") {
             return Value::Str(value::arena_alloc(dom.bytes(nd.value)));
@@ -2328,6 +2349,30 @@ impl<'a> Interp<'a> {
                     }
                     Ok(Value::Obj(a))
                 }
+            }
+            N_DOC_BY_CLASS | N_DOC_BY_TAG => {
+                let s = self.to_str(a0);
+                let arg = s.bytes();
+                let mut hits = [crate::web::NIL; 128];
+                let n = match self.io.dom() {
+                    Some(dom) => {
+                        let body = dom.find(dom.root, crate::web::Tag::Body);
+                        let root = if body == crate::web::NIL { dom.root } else { body };
+                        if id == N_DOC_BY_CLASS {
+                            super::dom::by_class(dom, root, arg, &mut hits)
+                        } else {
+                            super::dom::by_tag(dom, root, arg, &mut hits)
+                        }
+                    }
+                    None => 0,
+                };
+                let a = value::arr_new();
+                let mut i = 0usize;
+                while i < n {
+                    value::arr_push(a, super::dom::wrap(hits[i]));
+                    i += 1;
+                }
+                Ok(Value::Obj(a))
             }
             N_DOC_CREATE_EL => {
                 let s = self.to_str(a0);
