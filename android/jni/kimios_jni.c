@@ -79,7 +79,7 @@ static jmethodID g_fetch_async_ex_slot_mid, g_fetch_progress_slot_mid;
 static jmethodID g_fetch_post_async_mid;
 static jmethodID g_fetch_mid, g_local_time_mid, g_location_mid, g_open_url_mid,
                  g_audio_mid, g_audio_query_mid, g_import_mid,
-                 g_sysinfo_mid, g_proclist_mid;
+                 g_sysinfo_mid, g_proclist_mid, g_brightness_mid;
 static jmethodID g_web_init_mid, g_web_buf_mid, g_web_render_mid, g_web_touch_mid,
                  g_web_load_mid, g_web_back_mid, g_web_fwd_mid, g_web_reload_mid,
                  g_web_url_mid, g_web_title_mid, g_web_canback_mid, g_web_canfwd_mid,
@@ -193,6 +193,17 @@ static uint64_t call_ii_long(jmethodID mid, jint a, jint b) {
     if (!env) return ERROR;
     uint64_t r = ERROR;
     jlong v = (*env)->CallStaticLongMethod(env, g_bridge, mid, a, b);
+    if (!(*env)->ExceptionCheck(env)) r = (uint64_t)v;
+    gui_done(env, attached);
+    return r;
+}
+// (I)J
+static uint64_t call_i_long(jmethodID mid, jint a) {
+    if (!g_bridge || !mid) return ERROR;
+    int attached = 0; JNIEnv *env = gui_env(&attached);
+    if (!env) return ERROR;
+    uint64_t r = ERROR;
+    jlong v = (*env)->CallStaticLongMethod(env, g_bridge, mid, a);
     if (!(*env)->ExceptionCheck(env)) r = (uint64_t)v;
     gui_done(env, attached);
     return r;
@@ -717,8 +728,9 @@ struct fetch_async_ex_req {
     uint64_t hdr_ptr, hdr_len;
 };
 
-static uint64_t fs_fetch_async_ex_common(struct fetch_async_ex_req *rq, uint64_t slot) {
-    char url[1024], dest[512], cookie[1024], hdr[512], p[512], hp[512];
+static uint64_t fs_fetch_async_ex_common(struct fetch_async_ex_req *rq, uint64_t slot,
+                                          uint64_t reqhdr_ptr, uint64_t reqhdr_len) {
+    char url[1024], dest[512], cookie[1024], hdr[512], reqhdr[512], p[512], hp[512], rqp[512];
     if (!rq) return ERROR;
     if (!str_arg(rq->url_ptr, rq->url_len, url, sizeof url)) return ERROR;
     if (!str_arg(rq->dest_ptr, rq->dest_len, dest, sizeof dest)) return ERROR;
@@ -726,6 +738,8 @@ static uint64_t fs_fetch_async_ex_common(struct fetch_async_ex_req *rq, uint64_t
     if (rq->cookie_len && !str_arg(rq->cookie_ptr, rq->cookie_len, cookie, sizeof cookie)) return ERROR;
     hdr[0] = '\0';
     if (rq->hdr_len && !str_arg(rq->hdr_ptr, rq->hdr_len, hdr, sizeof hdr)) return ERROR;
+    reqhdr[0] = '\0';
+    if (reqhdr_len && !str_arg(reqhdr_ptr, reqhdr_len, reqhdr, sizeof reqhdr)) return ERROR;
     if (strncmp(dest, "/disk/", 6)) return ERROR;
     if (!safe_rel(dest + 6)) return ERROR;
     disk_path(dest + 6, p, sizeof p);
@@ -735,43 +749,53 @@ static uint64_t fs_fetch_async_ex_common(struct fetch_async_ex_req *rq, uint64_t
         if (!safe_rel(hdr + 6)) return ERROR;
         disk_path(hdr + 6, hp, sizeof hp);
     }
+    rqp[0] = '\0';
+    if (reqhdr[0]) {
+        if (strncmp(reqhdr, "/disk/", 6)) return ERROR;
+        if (!safe_rel(reqhdr + 6)) return ERROR;
+        disk_path(reqhdr + 6, rqp, sizeof rqp);
+    }
     if (!g_bridge) return ERROR;
     if (slot == 0 ? !g_fetch_async_ex_mid : !g_fetch_async_ex_slot_mid) return ERROR;
-    LOG("fetchAsyncEx slot=%d url='%s' dest='%s' cookie=%ds hdr='%s'",
-        (int)slot, url, p, (int)strlen(cookie), hp);
+    LOG("fetchAsyncEx slot=%d url='%s' dest='%s' cookie=%ds hdr='%s' reqhdr='%s'",
+        (int)slot, url, p, (int)strlen(cookie), hp, rqp);
     int attached = 0; JNIEnv *env = gui_env(&attached);
     if (!env) return ERROR;
     jstring ju = (*env)->NewStringUTF(env, url);
     jstring jd = (*env)->NewStringUTF(env, p);
     jstring jc = cookie[0] ? (*env)->NewStringUTF(env, cookie) : NULL;
     jstring jh = hp[0] ? (*env)->NewStringUTF(env, hp) : NULL;
+    jstring jr = rqp[0] ? (*env)->NewStringUTF(env, rqp) : NULL;
     if (!(*env)->ExceptionCheck(env)) {
         if (slot == 0)
             (*env)->CallStaticLongMethod(env, g_bridge, g_fetch_async_ex_mid, ju, jd, jc, jh);
         else
             (*env)->CallStaticLongMethod(env, g_bridge, g_fetch_async_ex_slot_mid,
-                                         ju, jd, jc, jh, (jlong)slot);
+                                         ju, jd, jc, jh, jr, (jlong)slot);
     }
     if (ju) (*env)->DeleteLocalRef(env, ju);
     if (jd) (*env)->DeleteLocalRef(env, jd);
     if (jc) (*env)->DeleteLocalRef(env, jc);
     if (jh) (*env)->DeleteLocalRef(env, jh);
+    if (jr) (*env)->DeleteLocalRef(env, jr);
     gui_done(env, attached);
     return 0;
 }
 
 // SYS 65: legacy shape, always slot 0.
 static uint64_t fs_fetch_async_ex(uint64_t a0) {
-    return fs_fetch_async_ex_common((struct fetch_async_ex_req *)(uintptr_t)a0, 0);
+    return fs_fetch_async_ex_common((struct fetch_async_ex_req *)(uintptr_t)a0, 0, 0, 0);
 }
 
-// SYS 66: same request plus a trailing `slot` word.
+// SYS 66: same request plus a trailing `slot` word and an optional
+// request-header file (`/disk/...`, up to eight `Name: value` lines).
 struct fetch_async_slot_req {
     uint64_t url_ptr, url_len;
     uint64_t dest_ptr, dest_len;
     uint64_t cookie_ptr, cookie_len;
     uint64_t hdr_ptr, hdr_len;
     uint64_t slot;
+    uint64_t reqhdr_ptr, reqhdr_len;
 };
 
 static uint64_t fs_fetch_async_ex_slot(uint64_t a0) {
@@ -782,7 +806,7 @@ static uint64_t fs_fetch_async_ex_slot(uint64_t a0) {
     base.dest_ptr = rq->dest_ptr; base.dest_len = rq->dest_len;
     base.cookie_ptr = rq->cookie_ptr; base.cookie_len = rq->cookie_len;
     base.hdr_ptr = rq->hdr_ptr; base.hdr_len = rq->hdr_len;
-    return fs_fetch_async_ex_common(&base, rq->slot);
+    return fs_fetch_async_ex_common(&base, rq->slot, rq->reqhdr_ptr, rq->reqhdr_len);
 }
 
 // SYS 68: async POST into a download slot. Same shape as SYS 66 plus the body
@@ -796,11 +820,13 @@ struct fetch_async_post_req {
     uint64_t cookie_ptr, cookie_len;
     uint64_t hdr_ptr, hdr_len;
     uint64_t slot;
+    uint64_t reqhdr_ptr, reqhdr_len;
 };
 
 static uint64_t fs_fetch_async_post_slot(uint64_t a0) {
     struct fetch_async_post_req *rq = (struct fetch_async_post_req *)(uintptr_t)a0;
-    char url[1024], dest[512], body[4096], ctype[128], cookie[1024], hdr[512], p[512], hp[512];
+    char url[1024], dest[512], body[4096], ctype[128], cookie[1024], hdr[512];
+    char reqhdr[512], p[512], hp[512], rqp[512];
     if (!rq || rq->slot >= FETCH_SLOTS) return ERROR;
     if (!str_arg(rq->url_ptr, rq->url_len, url, sizeof url)) return ERROR;
     if (!str_arg(rq->dest_ptr, rq->dest_len, dest, sizeof dest)) return ERROR;
@@ -811,6 +837,8 @@ static uint64_t fs_fetch_async_post_slot(uint64_t a0) {
     if (rq->cookie_len && !str_arg(rq->cookie_ptr, rq->cookie_len, cookie, sizeof cookie)) return ERROR;
     hdr[0] = '\0';
     if (rq->hdr_len && !str_arg(rq->hdr_ptr, rq->hdr_len, hdr, sizeof hdr)) return ERROR;
+    reqhdr[0] = '\0';
+    if (rq->reqhdr_len && !str_arg(rq->reqhdr_ptr, rq->reqhdr_len, reqhdr, sizeof reqhdr)) return ERROR;
     if (strncmp(dest, "/disk/", 6)) return ERROR;
     if (!safe_rel(dest + 6)) return ERROR;
     disk_path(dest + 6, p, sizeof p);
@@ -820,8 +848,15 @@ static uint64_t fs_fetch_async_post_slot(uint64_t a0) {
         if (!safe_rel(hdr + 6)) return ERROR;
         disk_path(hdr + 6, hp, sizeof hp);
     }
+    rqp[0] = '\0';
+    if (reqhdr[0]) {
+        if (strncmp(reqhdr, "/disk/", 6)) return ERROR;
+        if (!safe_rel(reqhdr + 6)) return ERROR;
+        disk_path(reqhdr + 6, rqp, sizeof rqp);
+    }
     if (!g_bridge || !g_fetch_post_async_mid) return ERROR;
-    LOG("fetchAsyncPost slot=%d url='%s' dest='%s' body=%dB", (int)rq->slot, url, p, (int)strlen(body));
+    LOG("fetchAsyncPost slot=%d url='%s' dest='%s' body=%dB reqhdr='%s'",
+        (int)rq->slot, url, p, (int)strlen(body), rqp);
     int attached = 0; JNIEnv *env = gui_env(&attached);
     if (!env) return ERROR;
     jstring ju = (*env)->NewStringUTF(env, url);
@@ -830,15 +865,17 @@ static uint64_t fs_fetch_async_post_slot(uint64_t a0) {
     jstring jc = ctype[0] ? (*env)->NewStringUTF(env, ctype) : NULL;
     jstring jk = cookie[0] ? (*env)->NewStringUTF(env, cookie) : NULL;
     jstring jh = hp[0] ? (*env)->NewStringUTF(env, hp) : NULL;
+    jstring jr = rqp[0] ? (*env)->NewStringUTF(env, rqp) : NULL;
     if (!(*env)->ExceptionCheck(env))
         (*env)->CallStaticLongMethod(env, g_bridge, g_fetch_post_async_mid,
-                                     ju, jd, jb, jc, jk, jh, (jint)rq->slot);
+                                     ju, jd, jb, jc, jk, jh, jr, (jint)rq->slot);
     if (ju) (*env)->DeleteLocalRef(env, ju);
     if (jd) (*env)->DeleteLocalRef(env, jd);
     if (jb) (*env)->DeleteLocalRef(env, jb);
     if (jc) (*env)->DeleteLocalRef(env, jc);
     if (jk) (*env)->DeleteLocalRef(env, jk);
     if (jh) (*env)->DeleteLocalRef(env, jh);
+    if (jr) (*env)->DeleteLocalRef(env, jr);
     gui_done(env, attached);
     return 0;
 }
@@ -1678,6 +1715,7 @@ uint64_t kimi_host_syscall(uint64_t n, uint64_t a0, uint64_t a1, uint64_t a2, ui
     case 66: return fs_fetch_async_ex_slot(a0);      // SYS_FETCH_ASYNC_SLOT
     case 67: return fs_fetch_progress_slot(a0, a1);  // SYS_FETCH_PROGRESS_SLOT
     case 68: return fs_fetch_async_post_slot(a0);    // SYS_FETCH_ASYNC_POST
+    case 69: return call_i_long(g_brightness_mid, (jint)a0); // SYS_SET_WINDOW_BRIGHTNESS
     default: LOG("unhandled syscall %llu", (unsigned long long)n); return ERROR;
     }
 }
@@ -1703,8 +1741,8 @@ Java_com_kimios_libos_KimiBridge_nativeInit(JNIEnv *env, jclass cls, jstring fil
         g_fetch_mid       = (*env)->GetStaticMethodID(env, g_bridge, "nativeFetchUrl",  "(Ljava/lang/String;Ljava/lang/String;)J");
         g_fetch_async_mid = (*env)->GetStaticMethodID(env, g_bridge, "nativeFetchAsync","(Ljava/lang/String;Ljava/lang/String;)J");
         g_fetch_async_ex_mid = (*env)->GetStaticMethodID(env, g_bridge, "nativeFetchAsyncEx","(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)J");
-        g_fetch_async_ex_slot_mid = (*env)->GetStaticMethodID(env, g_bridge, "nativeFetchAsyncExSlot","(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)J");
-    g_fetch_post_async_mid = (*env)->GetStaticMethodID(env, g_bridge, "nativeFetchPostAsyncSlot","(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)J");
+        g_fetch_async_ex_slot_mid = (*env)->GetStaticMethodID(env, g_bridge, "nativeFetchAsyncExSlot","(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)J");
+    g_fetch_post_async_mid = (*env)->GetStaticMethodID(env, g_bridge, "nativeFetchPostAsyncSlot","(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)J");
         g_fetch_progress_slot_mid = (*env)->GetStaticMethodID(env, g_bridge, "nativeFetchProgressSlot","(I)[J");
         g_fetch_auth_mid = (*env)->GetStaticMethodID(env, g_bridge, "nativeFetchAuth","(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)J");
     g_fetch_hdr_mid = (*env)->GetStaticMethodID(env, g_bridge, "nativeFetchHdr","(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)J");
@@ -1720,6 +1758,7 @@ Java_com_kimios_libos_KimiBridge_nativeInit(JNIEnv *env, jclass cls, jstring fil
         g_import_mid      = (*env)->GetStaticMethodID(env, g_bridge, "nativeImportFile", "(Ljava/lang/String;)J");
         g_sysinfo_mid     = (*env)->GetStaticMethodID(env, g_bridge, "nativeSysInfo",  "()[J");
         g_proclist_mid    = (*env)->GetStaticMethodID(env, g_bridge, "nativeProcList", "(I)[J");
+        g_brightness_mid  = (*env)->GetStaticMethodID(env, g_bridge, "nativeSetWindowBrightness", "(I)J");
         g_web_init_mid     = (*env)->GetStaticMethodID(env, g_bridge, "nativeWebInit",        "(II)J");
         g_web_buf_mid      = (*env)->GetStaticMethodID(env, g_bridge, "nativeWebBuf",         "()Ljava/nio/ByteBuffer;");
         g_web_render_mid   = (*env)->GetStaticMethodID(env, g_bridge, "nativeWebRender",      "(Z)J");

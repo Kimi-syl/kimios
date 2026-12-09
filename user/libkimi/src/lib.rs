@@ -688,6 +688,22 @@ pub fn fetch_async_ex(url: &str, dest: &str, cookie: &str, hdrs_out: &str) -> bo
 /// can be in flight at once. Same cookie/header-capture semantics as
 /// `fetch_async_ex`.
 pub fn fetch_async_slot(url: &str, dest: &str, cookie: &str, hdrs_out: &str, slot: u64) -> bool {
+    fetch_async_slot_h(url, dest, cookie, hdrs_out, "", slot)
+}
+
+/// Async HTTP(S) GET with an extra request-header file. `req_hdrs` is a
+/// `/disk/...` path holding up to eight `Name: value` lines; the host forwards
+/// only its own whitelist of safe headers (`Content-Type`, `Accept`,
+/// `Accept-Language`, `Authorization`, `X-Requested-With`, `Cache-Control`),
+/// and only on the first hop. An empty string means "no extra headers".
+pub fn fetch_async_slot_h(
+    url: &str,
+    dest: &str,
+    cookie: &str,
+    hdrs_out: &str,
+    req_hdrs: &str,
+    slot: u64,
+) -> bool {
     #[repr(C)]
     struct Req {
         up: u64, ul: u64,
@@ -695,6 +711,7 @@ pub fn fetch_async_slot(url: &str, dest: &str, cookie: &str, hdrs_out: &str, slo
         cp: u64, cl: u64,
         hp: u64, hl: u64,
         slot: u64,
+        rp: u64, rl: u64,
     }
     let req = Req {
         up: url.as_ptr() as u64, ul: url.len() as u64,
@@ -702,6 +719,7 @@ pub fn fetch_async_slot(url: &str, dest: &str, cookie: &str, hdrs_out: &str, slo
         cp: cookie.as_ptr() as u64, cl: cookie.len() as u64,
         hp: hdrs_out.as_ptr() as u64, hl: hdrs_out.len() as u64,
         slot,
+        rp: req_hdrs.as_ptr() as u64, rl: req_hdrs.len() as u64,
     };
     syscall3(SYS_FETCH_ASYNC_SLOT, &req as *const _ as u64, 0, 0) != ERROR
 }
@@ -719,6 +737,22 @@ pub fn fetch_async_post_slot(
     hdrs_out: &str,
     slot: u64,
 ) -> bool {
+    fetch_async_post_slot_h(url, dest, body, ctype, cookie, hdrs_out, "", slot)
+}
+
+/// Async HTTP(S) POST with an extra request-header file (see
+/// `fetch_async_slot_h`). `Content-Type` travels as `ctype`; putting it in the
+/// header file as well is harmless because the host does not duplicate it.
+pub fn fetch_async_post_slot_h(
+    url: &str,
+    dest: &str,
+    body: &str,
+    ctype: &str,
+    cookie: &str,
+    hdrs_out: &str,
+    req_hdrs: &str,
+    slot: u64,
+) -> bool {
     #[repr(C)]
     struct Req {
         up: u64, ul: u64,
@@ -728,6 +762,7 @@ pub fn fetch_async_post_slot(
         cp: u64, cl: u64,
         hp: u64, hl: u64,
         slot: u64,
+        rp: u64, rl: u64,
     }
     let req = Req {
         up: url.as_ptr() as u64, ul: url.len() as u64,
@@ -737,6 +772,7 @@ pub fn fetch_async_post_slot(
         cp: cookie.as_ptr() as u64, cl: cookie.len() as u64,
         hp: hdrs_out.as_ptr() as u64, hl: hdrs_out.len() as u64,
         slot,
+        rp: req_hdrs.as_ptr() as u64, rl: req_hdrs.len() as u64,
     };
     syscall3(SYS_FETCH_ASYNC_POST, &req as *const _ as u64, 0, 0) != ERROR
 }
@@ -957,6 +993,9 @@ pub fn web_resume() -> bool { syscall3(SYS_WEB, 14, 0, 0) == 0 }
 
 /// System monitor (P2). Host-only real stats from /proc + statvfs.
 pub const SYS_SYSINFO: u64 = 49;
+/// Apply a 0..100 brightness to the current window (SYS_SET_WINDOW_BRIGHTNESS).
+/// Backed by Java `KimiBridge.nativeSetWindowBrightness` -> Window.setAttributes.
+pub const SYS_SET_WINDOW_BRIGHTNESS: u64 = 69;
 pub const SYS_PROCLIST: u64 = 50;
 pub const SYS_RUN_PATH: u64 = 51;
 pub const SYS_COPY: u64 = 52;
@@ -994,10 +1033,74 @@ pub fn ui_read(out: &mut [u8]) -> Option<usize> {
 }
 
 /// `[cpu_pct_x10, ram_total_kb, ram_used_kb, storage_total_kb, storage_used_kb,
-/// uptime_s, proc_count, battery_pct, battery_charging, reserved]`.
+/// uptime_s, proc_count, battery_pct, battery_charging, battery_block]`.
+///
+/// `battery_block` packs the battery/ETA state so a missing battery never
+/// reads as 0 %: `bit0` = a battery is reported, `bits 8..15` = level 0..100,
+/// `bit16` = charging, `bits 32..47` = rough minutes to empty (0 = unknown,
+/// only meaningful while discharging).
 pub fn sysinfo() -> Option<[u64; 10]> {
     let mut f = [0u64; 10];
     if syscall3(SYS_SYSINFO, f.as_mut_ptr() as u64, 0, 0) == ERROR { None } else { Some(f) }
+}
+
+/// Battery level percent (0..100), or `None` when the platform does not
+/// report one. Prefer this over `sysinfo()[7]`, which cannot distinguish an
+/// absent battery from a real 0 %.
+pub fn battery_level() -> Option<u8> {
+    let f = sysinfo()?;
+    if f[9] & 1 == 0 { None } else { Some(((f[9] >> 8) & 0xff) as u8) }
+}
+
+/// `Some(true)` while charging, `Some(false)` while on battery, `None` when
+/// the platform does not report a battery state.
+pub fn charging() -> Option<bool> {
+    let f = sysinfo()?;
+    if f[9] & 1 == 0 { None } else { Some((f[9] >> 16) & 1 == 1) }
+}
+
+/// Rough minutes until empty, when discharging and the platform can estimate
+/// it. `None` while charging, when the battery is absent, or when the estimate
+/// is unknown.
+pub fn battery_time_left_min() -> Option<u64> {
+    let f = sysinfo()?;
+    if f[9] & 1 == 0 || (f[9] >> 16) & 1 == 1 {
+        return None;
+    }
+    let m = (f[9] >> 32) & 0xffff;
+    if m == 0 { None } else { Some(m) }
+}
+
+/// `(total_kb, used_kb)` of the storage that holds `/disk`, or `None` when the
+/// platform cannot stat it (the host harness can also force this).
+pub fn storage_kb() -> Option<(u64, u64)> {
+    let f = sysinfo()?;
+    if f[3] == 0 { None } else { Some((f[3], f[4])) }
+}
+
+/// Free storage in KiB (`total - used`), or `None` like [`storage_kb`].
+pub fn storage_free_kb() -> Option<u64> {
+    match storage_kb() {
+        Some((total, used)) => Some(total.saturating_sub(used)),
+        None => None,
+    }
+}
+
+/// `(total_kb, used_kb)` of physical RAM, or `None` when unknown.
+pub fn ram_kb() -> Option<(u64, u64)> {
+    let f = sysinfo()?;
+    if f[1] == 0 { None } else { Some((f[1], f[2])) }
+}
+
+/// Apply a 0..100 brightness to the current window (the activity's window, not
+/// the system setting; no WRITE_SETTINGS permission needed). Returns `true`
+/// only when the platform confirmed it: the Java side posts to the UI thread
+/// and reports 0 on failure, so a guest can tell "not applied" from "applied".
+/// 0 maps to the darkest non-system value (0.01) so "0" never means "follow
+/// the system".
+pub fn set_window_brightness(percent: u8) -> bool {
+    let v = if percent > 100 { 100 } else { percent };
+    syscall3(SYS_SET_WINDOW_BRIGHTNESS, v as u64, 0, 0) != ERROR
 }
 
 /// Process list: `out` holds N records of 8 u64 each:

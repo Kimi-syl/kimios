@@ -23,6 +23,12 @@ extern unsigned long long kimi_test_render_page(const char *html, unsigned long 
                                                 unsigned long cap);
 extern uint64_t kimi_test_body_text(uint64_t out, uint64_t cap);
 extern void kimi_fs_root(const char *root);
+/* Request recorded by the mocked download slot (kimi_host_fs.c). */
+extern const char *kimi_host_fetch_url(void);
+extern const char *kimi_host_fetch_body(void);
+extern const char *kimi_host_fetch_ctype(void);
+extern const char *kimi_host_fetch_reqhdr(void);
+extern int kimi_host_fetch_count(void);
 
 static int checks;
 static int failed;
@@ -55,6 +61,21 @@ static void render(const char *dir, const char *name) {
     long n = read_fixture(dir, name);
     unsigned long w = kimi_test_render_page(page, (unsigned long)n,
                                             "file:///disk/preview.html", fb, sizeof fb);
+    text[0] = 0;
+    if (w > 0) {
+        uint64_t tn = kimi_test_body_text((uint64_t)(uintptr_t)text, sizeof text - 1);
+        if (tn < sizeof text) {
+            text[tn] = 0;
+        }
+    }
+    printf("[jsfetch] %s text: %s\n", name, text);
+}
+
+/* Render with an explicit document URL so a same-origin `http(s)` fetch is
+ * allowed (the slot transport only runs for network URLs). */
+static void render_base(const char *dir, const char *name, const char *base) {
+    long n = read_fixture(dir, name);
+    unsigned long w = kimi_test_render_page(page, (unsigned long)n, base, fb, sizeof fb);
     text[0] = 0;
     if (w > 0) {
         uint64_t tn = kimi_test_body_text((uint64_t)(uintptr_t)text, sizeof text - 1);
@@ -100,6 +121,45 @@ int main(int argc, char **argv) {
     render(dir, "js_xhr.html");
     check("xhr onload ran with status 200", has("xhr 200"));
     check("xhr responseText holds the body", has("has alpha"));
+
+    /* POST through the reserved slot: body and Content-Type must reach the
+     * transport, the JSON response must decode, and a 404 must resolve with
+     * ok === false instead of rejecting. */
+    render_base(dir, "js_fetch_post.html", "https://example.test/page.html");
+    check("post fetch resolved with status 200", has("status 200"));
+    check("post response body decoded as json", has("count 2"));
+    check("404 resolves with ok false", has("ok false code 404"));
+    check("404 does not reject", !has("rejected"));
+    check("post body forwarded", strcmp(kimi_host_fetch_body(), "name=kimi&mode=post") == 0);
+    check("post content type forwarded",
+          strcmp(kimi_host_fetch_ctype(), "application/x-www-form-urlencoded") == 0);
+    check("slot transport used", kimi_host_fetch_count() >= 2);
+
+    /* XHR now travels on the same fetch transport: status/responseURL come from
+     * the captured headers and the request headers go through the whitelist. */
+    render_base(dir, "js_xhr_headers.html", "https://example.test/page.html");
+    check("xhr via fetch transport reports 200", has("xhr2 200"));
+    check("xhr responseURL is the request url", has("url https://example.test/api.json"));
+    check("xhr getResponseHeader sees content-type", has("hdr application/json"));
+    const char *rh = kimi_host_fetch_reqhdr();
+    check("xhr whitelisted header forwarded", strstr(rh, "X-Requested-With: kimi-xhr") != NULL);
+    check("xhr authorization forwarded", strstr(rh, "Authorization: Bearer t0ken") != NULL);
+    check("xhr cookie not forwarded", strstr(rh, "Cookie") == NULL);
+    check("xhr non-whitelisted header dropped", strstr(rh, "Dropped-Header") == NULL);
+
+    /* fetch init headers: the whitelist admits Accept, drops the unknown name. */
+    int before = kimi_host_fetch_count();
+    render_base(dir, "js_fetch_headers.html", "https://example.test/page.html");
+    check("fetch headers reached the transport", kimi_host_fetch_count() == before + 1);
+    check("fetch accept forwarded", strstr(kimi_host_fetch_reqhdr(), "Accept: application/json") != NULL);
+    check("fetch unknown header dropped", strstr(kimi_host_fetch_reqhdr(), "X-Bogus") == NULL);
+    check("fetch response url is the request url", has("fname true code 200"));
+
+    /* A queued XHR + fetch pair on the single transfer slot: both complete. */
+    render_base(dir, "js_queue.html", "https://example.test/page.html");
+    check("queued xhr completed", has("both "));
+    check("queued xhr status", has("x200"));
+    check("queued fetch status", has("f200"));
 
     printf("[jsfetch] %d check(s), %d failure(s)\n", checks, failed);
     if (failed) {

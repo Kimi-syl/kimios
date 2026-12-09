@@ -16,6 +16,7 @@
 
 pub mod dom;
 pub mod eval;
+pub mod fetch;
 pub mod lex;
 pub mod net;
 pub mod parse;
@@ -116,6 +117,7 @@ pub fn reset() {
     platform::reset();
     // Pending fetches and promise chains belong to the page as well.
     net::reset();
+    fetch::reset();
     eval::reset_promises();
 }
 

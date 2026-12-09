@@ -301,7 +301,7 @@ public final class KimiBridge {
 
     /** Start a background HTTP(S) GET -> file, updating dlDone/dlTotal. */
     public static long nativeFetchAsync(String url, String dest) {
-        return nativeFetchAsyncExSlot(url, dest, null, null, 0);
+        return nativeFetchAsyncExSlot(url, dest, null, null, null, 0);
     }
 
     /** Same as {@link #nativeFetchAsync(String,String)} but sends `cookie` (a
@@ -311,16 +311,23 @@ public final class KimiBridge {
      *  HttpURLConnection hides the 302's Set-Cookie otherwise. */
     public static long nativeFetchAsyncEx(final String url, final String dest,
                                           final String cookie, final String headerFile) {
-        return nativeFetchAsyncExSlot(url, dest, cookie, headerFile, 0);
+        return nativeFetchAsyncExSlot(url, dest, cookie, headerFile, null, 0);
     }
 
     /** Same as {@link #nativeFetchAsyncEx} but in download slot `slot`
      *  (0..FETCH_SLOTS-1). Each slot keeps its own destination file and its own
-     *  progress triple, so several requests can run concurrently. */
+     *  progress triple, so several requests can run concurrently.
+     *
+     *  `requestHeaderFile` is an optional guest file holding up to eight
+     *  `Name: value` lines. It is read once, before connecting, and only the
+     *  browser's whitelist of request headers is forwarded - on the first hop
+     *  only, because a redirect target must not receive the bearer token. A
+     *  missing or empty file means "no extra request headers". */
     public static long nativeFetchAsyncExSlot(final String url, final String dest,
                                               final String cookie, final String headerFile,
+                                              final String requestHeaderFile,
                                               final int slot) {
-        return startFetch(url, dest, null, null, cookie, headerFile, slot);
+        return startFetch(url, dest, null, null, cookie, headerFile, requestHeaderFile, slot);
     }
 
     /** Asynchronous POST: `body` (UTF-8 text) goes out on the first hop and the
@@ -329,13 +336,15 @@ public final class KimiBridge {
     public static long nativeFetchPostAsyncSlot(final String url, final String dest,
                                                 final String body, final String contentType,
                                                 final String cookie, final String headerFile,
+                                                final String requestHeaderFile,
                                                 final int slot) {
-        return startFetch(url, dest, body, contentType, cookie, headerFile, slot);
+        return startFetch(url, dest, body, contentType, cookie, headerFile, requestHeaderFile, slot);
     }
 
     private static long startFetch(final String url, final String dest, final String body,
                                    final String contentType, final String cookie,
-                                   final String headerFile, final int slot) {
+                                   final String headerFile, final String requestHeaderFile,
+                                   final int slot) {
         if (slot < 0 || slot >= FETCH_SLOTS) return -1;
         dlDone.set(slot, 0);
         dlTotal.set(slot, 0);
@@ -352,6 +361,10 @@ public final class KimiBridge {
                         try { hw = new java.io.FileWriter(headerFile, false); }
                         catch (Throwable ignored) { hw = null; }
                     }
+                    // Request headers are read once, before connect(), and only
+                    // the whitelist survives; they are applied on hop 0 only.
+                    final java.util.LinkedHashMap<String, String> extra =
+                        readRequestHeaders(requestHeaderFile);
                     // Tickets the server hands us along the chain, in order.
                     java.util.LinkedHashMap<String, String> jar =
                         new java.util.LinkedHashMap<String, String>();
@@ -378,6 +391,12 @@ public final class KimiBridge {
                             ck.append(e.getKey()).append('=').append(e.getValue());
                         }
                         if (ck.length() > 0) c.setRequestProperty("Cookie", ck.toString());
+                        // Whitelisted request headers only on the first hop: a
+                        // redirect target must never receive the bearer token.
+                        if (hop == 0 && extra != null) {
+                            for (java.util.Map.Entry<String, String> e : extra.entrySet())
+                                c.setRequestProperty(e.getKey(), e.getValue());
+                        }
                         if (hop == 0 && b != null) {
                             byte[] bytes = b.getBytes("UTF-8");
                             c.setDoOutput(true);
@@ -452,6 +471,50 @@ public final class KimiBridge {
             }
         }, "kimi-dl-" + slot).start();
         return 0;
+    }
+
+    /** Request headers the guest may ask us to forward. Everything else in the
+     *  request-header file is dropped silently: Cookie, Host, Content-Length and
+     *  Connection belong to the transport and must never come from a page. */
+    private static final String[] REQ_HDR_OK = {
+        "accept", "accept-language", "authorization", "x-requested-with", "cache-control"
+    };
+
+    /** Read up to eight `Name: value` lines from a guest file; a missing or
+     *  empty file yields null. Names are matched case-insensitively against
+     *  {@link #REQ_HDR_OK}; unknown names, bad lines and over-long values are
+     *  dropped. Content-Type is deliberately excluded - the POST path already
+     *  sets it and duplicating it would send two values. */
+    private static java.util.LinkedHashMap<String, String> readRequestHeaders(String path) {
+        if (path == null || path.length() == 0) return null;
+        java.util.LinkedHashMap<String, String> out =
+            new java.util.LinkedHashMap<String, String>();
+        java.io.BufferedReader r = null;
+        try {
+            r = new java.io.BufferedReader(new java.io.FileReader(path));
+            String line;
+            int count = 0;
+            while ((line = r.readLine()) != null && count < 8) {
+                int colon = line.indexOf(':');
+                if (colon <= 0) continue;
+                String name = line.substring(0, colon).trim();
+                String value = line.substring(colon + 1).trim();
+                if (name.length() == 0 || name.length() > 32) continue;
+                if (value.length() > 256) value = value.substring(0, 256);
+                String lower = name.toLowerCase(java.util.Locale.US);
+                boolean allowed = false;
+                for (int i = 0; i < REQ_HDR_OK.length; i++)
+                    if (REQ_HDR_OK[i].equals(lower)) allowed = true;
+                if (!allowed) continue;
+                if (out.containsKey(lower)) continue;
+                out.put(lower, value);
+                count++;
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            try { if (r != null) r.close(); } catch (Throwable ignored) { }
+        }
+        return out.isEmpty() ? null : out;
     }
 
     /** [done, total, state] for download slot 0 (legacy callers). */
@@ -638,6 +701,41 @@ public final class KimiBridge {
             android.util.Log.e("KimiOS", "openUrl failed: " + e);
             return -1;
         }
+    }
+
+    /** Called from C (SYS_SET_WINDOW_BRIGHTNESS=69): apply 0..100 to the current
+     *  window (not the system setting, so no WRITE_SETTINGS permission). The
+     *  value maps to screenBrightness 0.01..1.0 (0 is never "follow system").
+     *  Returns 1 when the window accepted the change, 0 otherwise. Idempotent. */
+    public static long nativeSetWindowBrightness(int percent) {
+        Activity a = activity;
+        if (a == null) return 0;
+        final Activity act = a;
+        final int p = Math.max(0, Math.min(100, percent));
+        final float v = p <= 0 ? 0.01f : (p >= 100 ? 1.0f : p / 100.0f);
+        final java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
+        final boolean[] ok = new boolean[1];
+        act.runOnUiThread(new Runnable() {
+            @Override public void run() {
+                try {
+                    android.view.Window w = act.getWindow();
+                    android.view.WindowManager.LayoutParams lp = w.getAttributes();
+                    lp.screenBrightness = v;
+                    w.setAttributes(lp);
+                    ok[0] = true;
+                } catch (Throwable t) {
+                    ok[0] = false;
+                }
+                done.countDown();
+            }
+        });
+        try {
+            done.await(300, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            return 0;
+        }
+        return ok[0] ? 1 : 0;
     }
 
     // ---- SYS_WEB=48: embedded offscreen browser (KimiWeb). Called from C on
@@ -980,7 +1078,9 @@ public final class KimiBridge {
 
     /** Called from C (SYS_SYSINFO): real system stats as
      *  [cpu_pct_x10, ram_total_kb, ram_used_kb, storage_total_kb, storage_used_kb,
-     *   uptime_s, proc_count, battery_pct, battery_charging, reserved]. */
+     *   uptime_s, proc_count, battery_pct, battery_charging, battery_block].
+     *  battery_block: bit0 = a battery was reported, bits 8..15 = level,
+     *  bit16 = charging, bits 32..47 = rough minutes to empty (0 = unknown). */
     public static long[] nativeSysInfo() {
         long[] r = new long[10];
         r[0] = cpuPctX10();
@@ -1020,6 +1120,30 @@ public final class KimiBridge {
                     if (level >= 0 && scale > 0) r[7] = level * 100L / scale;
                     r[8] = (status == android.os.BatteryManager.BATTERY_STATUS_CHARGING
                             || status == android.os.BatteryManager.BATTERY_STATUS_FULL) ? 1 : 0;
+                    // r[9]: bit0 present, bits 8..15 level, bit16 charging,
+                    // bits 32..47 rough minutes to empty (0 = unknown).
+                    long mins = 0;
+                    if (r[8] == 0) {
+                        try {
+                            android.os.BatteryManager bm =
+                                    (android.os.BatteryManager) ctx.getSystemService(
+                                            Context.BATTERY_SERVICE);
+                            if (bm != null) {
+                                int counter = bm.getIntProperty(
+                                        android.os.BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER);
+                                int current = bm.getIntProperty(
+                                        android.os.BatteryManager.BATTERY_PROPERTY_CURRENT_NOW);
+                                long draw = current < 0 ? -(long) current : (long) current;
+                                if (counter > 0 && draw > 0) {
+                                    long m = (counter * 60L) / draw; // uAh / uA = h
+                                    if (m > 0 && m < 0xffff) mins = m;
+                                }
+                            }
+                        } catch (Exception ignored) {}
+                    }
+                    long block = 1L | ((r[7] & 0xffL) << 8) | ((r[8] & 1L) << 16);
+                    block |= (mins & 0xffffL) << 32;
+                    r[9] = block;
                 }
             } catch (Exception ignored) {}
         }

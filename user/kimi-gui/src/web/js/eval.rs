@@ -304,6 +304,12 @@ pub const N_PROMISE_THEN: u8 = 65;
 pub const N_PROMISE_CATCH: u8 = 66;
 /// `new XMLHttpRequest()`: builds the request object the other methods use.
 pub const N_XHR_NEW: u8 = 67;
+/// `xhr.setRequestHeader(name, value)`.
+pub const N_XHR_SET_HDR: u8 = 71;
+/// `xhr.getAllResponseHeaders()`.
+pub const N_XHR_GET_ALL: u8 = 72;
+/// `xhr.getResponseHeader(name)`.
+pub const N_XHR_GET_HDR: u8 = 73;
 // Round 15: DOM collections and element navigation.
 pub const N_DOC_BY_CLASS: u8 = 68;
 pub const N_DOC_BY_TAG: u8 = 69;
@@ -1310,7 +1316,10 @@ impl<'a> Interp<'a> {
     }
 
     fn response_body(i: u8) -> JStr {
-        value::arena_alloc(super::net::resp_bytes(i))
+        if i < 8 {
+            return JStr::EMPTY;
+        }
+        value::arena_alloc(super::fetch::decoded((i - 8) as usize))
     }
 
     /// Fire the `XMLHttpRequest` handlers recorded as object properties.
@@ -1323,58 +1332,82 @@ impl<'a> Interp<'a> {
         }
     }
 
-    fn xhr_complete(&mut self, xhr: u16, i: u8, failed: bool) {
-        let failed_v = Value::Bool(failed);
+    /// The transfer behind an XHR finished: publish the response fields and
+    /// fire `readystatechange`/`load`/`error`. `FETCH_SLOT` is one-shot, so the
+    /// 2 -> 3 -> 4 transitions all happen in this frame; the handlers still see
+    /// them in order, which is what pages actually depend on.
+    fn xhr_complete(&mut self, xhr: u16, i: usize, failed: bool) {
+        let slot = super::fetch::promise(i);
+        let _ = slot;
         let ready = value::arena_str("readyState");
         let status = value::arena_str("status");
         let text = value::arena_str("responseText");
         let response = value::arena_str("response");
+        let rurl = value::arena_str("responseURL");
+        let fi = value::arena_str("__fi");
+        value::prop_set(xhr, fi, Value::Num(i as f64 + 1.0));
+        value::prop_set(xhr, ready, Value::Num(2.0));
+        self.xhr_fire(xhr, b"onreadystatechange");
+        value::prop_set(xhr, ready, Value::Num(3.0));
+        self.xhr_fire(xhr, b"onreadystatechange");
         value::prop_set(xhr, ready, Value::Num(4.0));
         value::prop_set(
             xhr,
             status,
-            Value::Num(if failed { 0.0 } else { super::net::status(i) as f64 }),
+            Value::Num(if failed { 0.0 } else { super::fetch::status(i) as f64 }),
+        );
+        value::prop_set(
+            xhr,
+            rurl,
+            Value::Str(value::arena_alloc(if failed {
+                super::fetch::url_of(i)
+            } else {
+                super::fetch::response_url(i)
+            })),
         );
         if !failed {
-            let body = Self::response_body(i);
+            let body = value::arena_alloc(super::fetch::decoded(i));
             value::prop_set(xhr, text, Value::Str(body));
             value::prop_set(xhr, response, Value::Str(body));
         } else {
             value::prop_set(xhr, text, Value::Str(JStr::EMPTY));
         }
-        self.xhr_fire(xhr, b"readystatechange");
         self.xhr_fire(xhr, b"onreadystatechange");
         if failed {
             self.xhr_fire(xhr, b"onerror");
         } else {
             self.xhr_fire(xhr, b"onload");
         }
-        let _ = failed_v;
     }
 
     /// Resolve the requests whose body arrived (called from the engine pump).
     pub fn pump_network(&mut self) -> bool {
         let mut ran = false;
+        // One JS fetch transfer at a time on the reserved slot; starting it is
+        // progress even before it completes, so the engine keeps pumping.
+        if super::fetch::pump() {
+            ran = true;
+        }
         let mut guard = 0u32;
-        while guard < 16 {
+        while guard < 8 {
             guard += 1;
-            let Some(i) = super::net::next_ready() else {
+            let Some(i) = super::fetch::next_ready() else {
                 break;
             };
-            let failed = super::net::state(i) == super::net::ST_FAILED;
-            let slot = super::net::slot_of(i);
-            let xhr = super::net::xhr_of(i);
+            let slot = super::fetch::promise(i);
+            let failed = super::fetch::failed(i);
+            let xhr = super::fetch::xhr_of(i);
             if xhr != NIL16 {
                 self.xhr_complete(xhr, i, failed);
             } else if slot != NIL16 {
                 let v = if failed {
                     Value::Null
                 } else {
-                    Self::response_value(i)
+                    Self::response_value(8 + i as u8)
                 };
                 self.settle(slot, v, failed);
             }
-            super::net::done(i);
+            super::fetch::consume(i);
             ran = true;
         }
         if ran {
@@ -1544,20 +1577,22 @@ impl<'a> Interp<'a> {
             }
             value::OBJ_RESPONSE => {
                 let i = value::obj_aux(o) as u8;
-                let failed = super::net::state(i) == super::net::ST_FAILED;
+                // `fetch` responses are encoded with their index offset by 8 so
+                // One object kind serves every `fetch` response.
+                let fi = (i - 8) as usize;
+                let failed = super::fetch::failed(fi);
+                let status = if failed { 0 } else { super::fetch::status(fi) };
                 match name.bytes() {
-                    b"ok" => Value::Bool(!failed && super::net::status(i) < 400),
-                    b"status" => Value::Num(if failed {
-                        0.0
+                    b"ok" => Value::Bool(!failed && status < 400),
+                    b"status" => Value::Num(status as f64),
+                    b"statusText" => {
+                        Value::Str(value::arena_str(super::fetch::status_text(status)))
+                    }
+                    b"url" => Value::Str(value::arena_alloc(if failed {
+                        super::fetch::url_of(fi)
                     } else {
-                        super::net::status(i) as f64
-                    }),
-                    b"statusText" => Value::Str(value::arena_str(if failed {
-                        "Network request failed"
-                    } else {
-                        "OK"
+                        super::fetch::response_url(fi)
                     })),
-                    b"url" => Value::Str(value::arena_alloc(super::net::url(i))),
                     b"headers" => {
                         Value::Obj(value::obj_new_aux(value::OBJ_HEADERS, i as u16))
                     }
@@ -1582,7 +1617,16 @@ impl<'a> Interp<'a> {
                 if name.eq_ascii(b"abort") {
                     return native_value(N_XHR_ABORT);
                 }
-                if name.eq_ascii(b"setRequestHeader") || name.eq_ascii(b"addEventListener") {
+                if name.eq_ascii(b"setRequestHeader") {
+                    return native_value(N_XHR_SET_HDR);
+                }
+                if name.eq_ascii(b"getAllResponseHeaders") {
+                    return native_value(N_XHR_GET_ALL);
+                }
+                if name.eq_ascii(b"getResponseHeader") {
+                    return native_value(N_XHR_GET_HDR);
+                }
+                if name.eq_ascii(b"addEventListener") {
                     return native_value(N_MEDIA_NOP);
                 }
                 let v = value::prop_get(o, name);
@@ -1594,6 +1638,9 @@ impl<'a> Interp<'a> {
                 }
                 if name.eq_ascii(b"status") {
                     return Value::Num(0.0);
+                }
+                if name.eq_ascii(b"responseURL") {
+                    return Value::Str(JStr::EMPTY);
                 }
                 if name.eq_ascii(b"responseText") || name.eq_ascii(b"response") {
                     return Value::Str(JStr::EMPTY);
@@ -2600,24 +2647,51 @@ impl<'a> Interp<'a> {
                 let Some(s) = slot_new() else {
                     return Err(JErr::new(ERR_OVERFLOW));
                 };
-                // Only `{ body }` is honoured; headers/method are recorded but
-                // the transport below is a plain GET of one file.
+                // `{ method, body, headers }`: a POST request forwards the body and its
+                // Content-Type; `headers` is passed through the transport
+                // whitelist (see `fetch::header_allowed`).
+                let mut post = false;
                 let mut body: &[u8] = b"";
+                let mut ctype: &[u8] = b"";
+                let mut pairs: [(&[u8], &[u8]); super::fetch::MAX_REQ_HDRS] =
+                    [(b"", b""); super::fetch::MAX_REQ_HDRS];
+                let mut np = 0usize;
                 if let Value::Obj(o) = a1 {
                     if value::obj_kind(o) == value::OBJ_PLAIN {
+                        if let Value::Str(m) = value::prop_get(o, value::arena_str("method")) {
+                            post = m.eq_ascii(b"POST");
+                        }
                         if let Value::Str(b) = value::prop_get(o, value::arena_str("body")) {
                             body = b.bytes();
+                        }
+                        if let Value::Obj(h) = value::prop_get(o, value::arena_str("headers")) {
+                            if value::obj_kind(h) == value::OBJ_PLAIN {
+                                let mut k = value::obj_first_prop(h);
+                                while k != NIL16 && np < super::fetch::MAX_REQ_HDRS {
+                                    let Some(p) = value::prop_at(k) else {
+                                        break;
+                                    };
+                                    if let Value::Str(v) = p.val {
+                                        if p.name.bytes().eq_ignore_ascii_case(b"content-type") {
+                                            ctype = v.bytes();
+                                        } else {
+                                            pairs[np] = (p.name.bytes(), v.bytes());
+                                            np += 1;
+                                        }
+                                    }
+                                    k = p.next;
+                                }
+                            }
                         }
                     }
                 }
                 let promise = slot_promise(s);
-                match super::net::begin(u.bytes(), body, s, NIL16) {
-                    Some(_) => Ok(promise),
-                    None => {
-                        self.io.log(2, b"fetch: too many requests");
-                        Ok(self.rejected(Value::Null))
-                    }
+                let idx = super::fetch::begin_h(u.bytes(), post, body, ctype, &pairs[..np], s);
+                if idx >= super::fetch::MAX_FETCH {
+                    self.io.log(2, b"fetch: too many requests");
+                    return Ok(self.rejected(Value::Null));
                 }
+                Ok(promise)
             }
             N_RESP_TEXT => {
                 let i = self.response_index()?;
@@ -2626,7 +2700,7 @@ impl<'a> Interp<'a> {
             }
             N_RESP_JSON => {
                 let i = self.response_index()?;
-                let body = super::net::resp_bytes(i);
+                let body = super::fetch::decoded((i - 8) as usize);
                 match value::json_parse(value::arena_alloc(body)) {
                     Some(v) => Ok(self.resolved(v)),
                     None => {
@@ -2641,8 +2715,10 @@ impl<'a> Interp<'a> {
                     Value::Str(s) => s,
                     _ => return Ok(Value::Null),
                 };
-                if name.eq_ascii(b"content-type") && super::net::resp_len(i) > 0 {
-                    return Ok(Value::Str(value::arena_str("application/json")));
+                let mut buf = [0u8; 256];
+                let n = super::fetch::header((i - 8) as usize, name.bytes(), &mut buf);
+                if n > 0 {
+                    return Ok(Value::Str(value::arena_alloc(&buf[..n])));
                 }
                 Ok(Value::Null)
             }
@@ -2652,12 +2728,35 @@ impl<'a> Interp<'a> {
                     Value::Obj(o) if value::obj_kind(o) == value::OBJ_XHR => o,
                     _ => return Err(JErr::new(ERR_TYPE)),
                 };
+                let method = match a0 {
+                    Value::Str(s) => s,
+                    _ => JStr::EMPTY,
+                };
                 let url = match Self::arg(args, 1) {
                     Value::Str(s) => s,
                     _ => JStr::EMPTY,
                 };
+                value::prop_set(xhr, value::arena_str("__method"), Value::Str(method));
                 value::prop_set(xhr, value::arena_str("__url"), Value::Str(url));
                 value::prop_set(xhr, value::arena_str("readyState"), Value::Num(1.0));
+                super::fetch::xhr_headers_clear(xhr);
+                self.xhr_fire(xhr, b"onreadystatechange");
+                Ok(Value::Undefined)
+            }
+            N_XHR_SET_HDR => {
+                let xhr = match self.this {
+                    Value::Obj(o) if value::obj_kind(o) == value::OBJ_XHR => o,
+                    _ => return Err(JErr::new(ERR_TYPE)),
+                };
+                let name = match a0 {
+                    Value::Str(s) => s,
+                    _ => return Ok(Value::Undefined),
+                };
+                let value = match Self::arg(args, 1) {
+                    Value::Str(s) => s,
+                    _ => return Ok(Value::Undefined),
+                };
+                super::fetch::xhr_header_add(xhr, name.bytes(), value.bytes());
                 Ok(Value::Undefined)
             }
             N_XHR_SEND => {
@@ -2669,17 +2768,93 @@ impl<'a> Interp<'a> {
                     Value::Str(s) => s,
                     _ => return Err(JErr::new(ERR_TYPE)),
                 };
-                let body: &[u8] = match a0 {
-                    Value::Str(s) => s.bytes(),
-                    _ => b"",
+                let method = match value::prop_get(xhr, value::arena_str("__method")) {
+                    Value::Str(s) => s,
+                    _ => JStr::EMPTY,
                 };
-                match super::net::begin(url.bytes(), body, NIL16, xhr) {
-                    Some(_) => Ok(Value::Undefined),
-                    None => {
-                        self.io.log(2, b"xhr: too many requests");
-                        Ok(Value::Undefined)
+                let post = method.eq_ascii(b"POST") || method.eq_ascii(b"PUT");
+                let body: &[u8] = if post {
+                    match a0 {
+                        Value::Str(s) => s.bytes(),
+                        _ => b"",
                     }
+                } else {
+                    b""
+                };
+                let ctype: &[u8] = if post { b"text/plain;charset=UTF-8" } else { b"" };
+                let mut pairs: [(&[u8], &[u8]); super::fetch::MAX_REQ_HDRS] =
+                    [(b"", b""); super::fetch::MAX_REQ_HDRS];
+                let mut np = 0usize;
+                let hn = super::fetch::xhr_header_count(xhr);
+                let mut k = 0usize;
+                while k < hn {
+                    pairs[np] = super::fetch::xhr_header_at(xhr, k);
+                    np += 1;
+                    k += 1;
                 }
+                let idx =
+                    super::fetch::begin_xhr(url.bytes(), post, body, ctype, &pairs[..np], xhr);
+                if idx >= super::fetch::MAX_FETCH {
+                    self.io.log(2, b"xhr: too many requests");
+                    value::prop_set(xhr, value::arena_str("readyState"), Value::Num(4.0));
+                    value::prop_set(xhr, value::arena_str("status"), Value::Num(0.0));
+                    self.xhr_fire(xhr, b"onreadystatechange");
+                    self.xhr_fire(xhr, b"onerror");
+                } else {
+                    value::prop_set(xhr, value::arena_str("readyState"), Value::Num(1.0));
+                }
+                Ok(Value::Undefined)
+            }
+            N_XHR_GET_ALL => {
+                let xhr = match self.this {
+                    Value::Obj(o) if value::obj_kind(o) == value::OBJ_XHR => o,
+                    _ => return Ok(Value::Str(JStr::EMPTY)),
+                };
+                let fi = match value::prop_get(xhr, value::arena_str("__fi")) {
+                    Value::Num(n) if n > 0.0 => (n as usize) - 1,
+                    _ => return Ok(Value::Str(JStr::EMPTY)),
+                };
+                let block = super::fetch::header_block(fi);
+                // Skip the STATUS line: the JS API exposes response headers
+                // only, "HTTP/1.1 200 OK" would confuse pages that parse it.
+                let mut start = 0usize;
+                while start < block.len() && block[start] != b'\n' {
+                    start += 1;
+                }
+                if start < block.len() {
+                    start += 1;
+                }
+                let mut buf = [0u8; 2048];
+                let mut n = 0usize;
+                while start < block.len() && n < buf.len() {
+                    buf[n] = block[start];
+                    n += 1;
+                    start += 1;
+                }
+                match core::str::from_utf8(&buf[..n]) {
+                    Ok(s) => Ok(Value::Str(value::arena_str(s))),
+                    Err(_) => Ok(Value::Str(JStr::EMPTY)),
+                }
+            }
+            N_XHR_GET_HDR => {
+                let xhr = match self.this {
+                    Value::Obj(o) if value::obj_kind(o) == value::OBJ_XHR => o,
+                    _ => return Ok(Value::Null),
+                };
+                let name = match a0 {
+                    Value::Str(s) => s,
+                    _ => return Ok(Value::Null),
+                };
+                let fi = match value::prop_get(xhr, value::arena_str("__fi")) {
+                    Value::Num(n) if n > 0.0 => (n as usize) - 1,
+                    _ => return Ok(Value::Null),
+                };
+                let mut buf = [0u8; 256];
+                let n = super::fetch::header(fi, name.bytes(), &mut buf);
+                if n > 0 {
+                    return Ok(Value::Str(value::arena_alloc(&buf[..n])));
+                }
+                Ok(Value::Null)
             }
             N_XHR_ABORT => {
                 if let Value::Obj(o) = self.this {
