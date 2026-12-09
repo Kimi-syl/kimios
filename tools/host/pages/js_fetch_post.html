@@ -1,0 +1,24 @@
+<!doctype html>
+<html><head><title>fetch post</title></head>
+<body>
+<h2 id="t">before</h2>
+<p id="m">pending</p>
+<p id="b">none</p>
+<script>
+fetch('https://example.test/api.json', {
+    method: 'POST',
+    body: 'name=kimi&mode=post',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' }
+}).then(function (r) {
+    document.getElementById('t').textContent = 'status ' + r.status;
+    return r.json();
+}).then(function (d) {
+    document.getElementById('b').textContent = 'count ' + d.count;
+});
+fetch('https://example.test/missing.json').then(function (r) {
+    document.getElementById('m').textContent = 'ok ' + r.ok + ' code ' + r.status;
+}, function (e) {
+    document.getElementById('m').textContent = 'rejected';
+});
+</script>
+</body></html>

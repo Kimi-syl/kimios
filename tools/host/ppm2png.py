@@ -21,8 +21,9 @@ while len(vals) < 3:
         j += 1
     vals.append(int(data[i:j]))
     i = j
-while data[i:i + 1] in b" \t\r\n":
-    i += 1
+# The P6 spec puts exactly one whitespace byte after maxval; a wider skip
+# eats the first pixel byte and produces a truncated PNG.
+i += 1
 w, h, _maxv = vals
 px = data[i:i + w * h * 3]
 raw = b""

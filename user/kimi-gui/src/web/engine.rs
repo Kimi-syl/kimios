@@ -295,6 +295,12 @@ impl Engine {
         self.vp.scroll_y = 0;
         self.set_url(url);
         self.images.clear();
+        // The image maps and the gradient cache hold indices into the arena
+        // that clear() just rewound; keeping them would hand the next document
+        // stale keys that point at another page's pixels.
+        imap_reset();
+        bmap_reset();
+        ggrad_reset();
         self.sheet.clear();
         self.ok = html::parse(&mut self.dom, bytes);
         // Inline scripts run before anything reads the DOM, so a page that
@@ -336,7 +342,15 @@ impl Engine {
             lh,
             &mut self.frags,
         );
+        // Same decoration pass as a re-layout: a page whose only stylesheet is
+        // inline never sees `recompute` again, so without this its background
+        // images and gradients would stay unstyled forever.
+        imap_apply(&mut self.frags);
+        bmap_apply(&mut self.frags);
         self.scale_frags();
+        // Rasterise gradients in device pixels: a ramp stretched from the CSS
+        // box would repeat rows at a non-unit zoom and band visibly.
+        apply_bg_grads(&mut self.frags, &self.dom, &self.styles, &mut self.images);
         if self.frags.height > MAX_DOC_HEIGHT {
             self.frags.height = MAX_DOC_HEIGHT;
         }
@@ -1468,8 +1482,10 @@ fn sheet_log_num(line: &mut [u8; 64], at: &mut usize, mut v: u64) {
         layout::build(&self.dom, &self.styles, &self.images, lw, lh, &mut self.frags);
         imap_apply(&mut self.frags);
         bmap_apply(&mut self.frags);
-        apply_bg_grads(&mut self.frags, &self.dom, &self.styles, &mut self.images);
         self.scale_frags();
+        // Rasterise gradients in device pixels: a ramp stretched from the CSS
+        // box would repeat rows at a non-unit zoom and band visibly.
+        apply_bg_grads(&mut self.frags, &self.dom, &self.styles, &mut self.images);
         if self.frags.height > MAX_DOC_HEIGHT {
             self.frags.height = MAX_DOC_HEIGHT;
         }
@@ -1493,8 +1509,10 @@ fn sheet_log_num(line: &mut [u8; 64], at: &mut usize, mut v: u64) {
         // ones the map remembers instead of downloading everything again.
         imap_apply(&mut self.frags);
         bmap_apply(&mut self.frags);
-        apply_bg_grads(&mut self.frags, &self.dom, &self.styles, &mut self.images);
         self.scale_frags();
+        // Rasterise gradients in device pixels: a ramp stretched from the CSS
+        // box would repeat rows at a non-unit zoom and band visibly.
+        apply_bg_grads(&mut self.frags, &self.dom, &self.styles, &mut self.images);
         if self.frags.height > MAX_DOC_HEIGHT {
             self.frags.height = MAX_DOC_HEIGHT;
         }
@@ -1729,8 +1747,10 @@ fn sheet_log_num(line: &mut [u8; 64], at: &mut usize, mut v: u64) {
         // images and gradients and leaves the placeholder boxes behind.
         imap_apply(&mut self.frags);
         bmap_apply(&mut self.frags);
-        apply_bg_grads(&mut self.frags, &self.dom, &self.styles, &mut self.images);
         self.scale_frags();
+        // Rasterise gradients in device pixels: a ramp stretched from the CSS
+        // box would repeat rows at a non-unit zoom and band visibly.
+        apply_bg_grads(&mut self.frags, &self.dom, &self.styles, &mut self.images);
         if self.frags.height > MAX_DOC_HEIGHT {
             self.frags.height = MAX_DOC_HEIGHT;
         }
@@ -4536,6 +4556,111 @@ pub extern "C" fn kimi_test_measure(text: *const u8, len: usize, px: i32) -> u64
     ((paint_w.max(0) as u64).min(0xFFFF_FFFF) << 32) | (css_w.max(0) as u64).min(0xFFFF_FFFF)
 }
 
+/// Probe: counters of the last `apply_bg_grads` sweep, one byte each:
+/// Bg frags seen / carrying background-image text / holding gradient syntax /
+/// rasterised.
+#[no_mangle]
+pub extern "C" fn kimi_test_grad_dbg() -> u64 {
+    unsafe {
+        let tab = core::ptr::addr_of!(GGRAD_DBG);
+        let mut out = 0u64;
+        let mut i = 0usize;
+        while i < 4 {
+            out |= ((*tab)[i].min(255) as u64) << (8 * i);
+            i += 1;
+        }
+        out
+    }
+}
+
+/// Probe: the raw `background-image` text a node's computed style carries.
+///
+/// Returns `(len << 32) | flagged_gradient`. Used by the gradient harness to
+/// tell "the cascade dropped the gradient" apart from "the rasteriser failed".
+#[no_mangle]
+pub extern "C" fn kimi_test_bg_text(node: u16, out: *mut u8, cap: usize) -> u64 {
+    if out.is_null() || cap == 0 {
+        return 0;
+    }
+    let e = engine();
+    let st = e.styles.get(node);
+    let text = crate::web::css::grid_text(&e.dom, st.bg_img);
+    let n = text.len().min(cap);
+    unsafe {
+        core::ptr::copy_nonoverlapping(text.as_ptr(), out, n);
+    }
+    (n as u64) << 32 | if is_gradient(text) { 1 } else { 0 }
+}
+
+/// Probe: the raw `transform` text a node's computed style carries (debug aid
+/// for the static-transform harness; returns the byte count).
+#[no_mangle]
+pub extern "C" fn kimi_test_tf_text(node: u16, out: *mut u8, cap: usize) -> u64 {
+    if out.is_null() || cap == 0 {
+        return 0;
+    }
+    let e = engine();
+    let st = e.styles.get(node);
+    let text = crate::web::css::grid_text(&e.dom, st.tf);
+    let n = text.len().min(cap);
+    unsafe {
+        core::ptr::copy_nonoverlapping(text.as_ptr(), out, n);
+    }
+    n as u64
+}
+
+/// Probe: parse a CSS gradient text and report the resulting spec shape.
+///
+/// Returns `(ok << 63) | (n << 56) | (kind << 48) | (x1*10 << 32) | (y1*10 << 16) | (x2*10)`.
+#[no_mangle]
+pub extern "C" fn kimi_test_grad_parse(text: *const u8, len: usize) -> u64 {
+    if text.is_null() || len == 0 || len > 4096 {
+        return 0;
+    }
+    let t = unsafe { core::slice::from_raw_parts(text, len) };
+    let mut spec = image::GradSpec::new();
+    let ok = css_gradient_spec(t, 100.0, 40.0, &mut spec);
+    let mut out = (spec.n as u64) << 56 | (spec.kind as u64) << 48;
+    out |= ((spec.x1 * 10.0) as i64 as u64 & 0xffff) << 32;
+    out |= ((spec.y1 * 10.0) as i64 as u64 & 0xffff) << 16;
+    out |= ((spec.x2 * 10.0) as i64 as u64) & 0xffff;
+    if ok {
+        out |= 1u64 << 63;
+    }
+    out
+}
+
+/// Probe: parsed gradient detail. `out` receives one u64 per stop:
+/// `(color << 32) | (position in 1/10000ths)`. Returns the stop count, or 0
+/// when the text does not parse as a gradient.
+#[no_mangle]
+pub extern "C" fn kimi_test_grad_stops(
+    text: *const u8,
+    len: usize,
+    out: *mut u64,
+    cap: usize,
+) -> u64 {
+    if text.is_null() || len == 0 || len > 4096 || out.is_null() || cap == 0 {
+        return 0;
+    }
+    let t = unsafe { core::slice::from_raw_parts(text, len) };
+    let mut spec = image::GradSpec::new();
+    if !css_gradient_spec(t, 100.0, 40.0, &mut spec) {
+        return 0;
+    }
+    let n = (spec.n as usize).min(cap).min(image::GRAD_MAX_STOPS);
+    let mut i = 0usize;
+    while i < n {
+        let s = spec.stops[i];
+        let p = (s.off * 10000.0) as i64;
+        unsafe {
+            *out.add(i) = ((s.color as u64) << 32) | (p as u64 & 0xffff_ffff);
+        }
+        i += 1;
+    }
+    n as u64
+}
+
 /// Probe: text content of the current document's body, space separated. Lets a
 /// host harness assert what a script did without a screenshot. Text inside
 /// `<script>`/`<style>`/`<title>` is skipped, like the painter does.
@@ -4867,7 +4992,7 @@ fn bmap_apply(frags: &mut FragList) {
 /// Gradients used as `background-image` (CSS gradients interned as raw text by
 /// the cascade). Each Bg fragment gets a ramp image sized to its own box; the
 /// ramps are cached by (text hash, width, height) so settle passes reuse them.
-const GGRAD_MAX: usize = 6;
+const GGRAD_MAX: usize = 32;
 static mut GGRAD: [(u32, u16, u16, u16); GGRAD_MAX] = [(0, 0, 0, 0); GGRAD_MAX];
 
 fn ggrad_reset() {
@@ -4878,6 +5003,7 @@ fn ggrad_reset() {
             (*tab)[i] = (0, 0, 0, 0);
             i += 1;
         }
+        *core::ptr::addr_of_mut!(GGRAD_DBG) = [0; 4];
     }
 }
 
@@ -4936,6 +5062,652 @@ fn ggrad_hash(s: &[u8]) -> u32 {
     }
 }
 
+// ---------------------------------------------------------------------------
+// CSS gradients: `background-image: linear-gradient(...)` / `radial-gradient`
+// ---------------------------------------------------------------------------
+//
+// The cache below stores one rasterised ramp per (text, width, height). The
+// parser lives here rather than in `image.rs` because it needs percentages,
+// corner keywords and the `at <position>` syntax, none of which the decoder
+// side cares about. Geometry is computed in the raster space the ramp is
+// sampled in: pixel (x, y) of a `w` x `h` box.
+
+/// Top-level comma-separated parts of one gradient argument list.
+const GRAD_ARG_MAX: usize = 16;
+
+fn g_space(c: u8) -> bool {
+    c == b' ' || c == b'\t' || c == b'\n' || c == b'\r'
+}
+
+fn g_trim(s: &[u8]) -> &[u8] {
+    trim_bytes(s)
+}
+
+/// Newton's method; `f32::sqrt` lives in std, not core.
+pub(crate) fn g_sqrt(x: f32) -> f32 {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    let mut r = x;
+    let mut i = 0usize;
+    while i < 16 {
+        r = 0.5 * (r + x / r);
+        i += 1;
+    }
+    r
+}
+
+fn g_after_ci<'a>(s: &'a [u8], pre: &[u8]) -> Option<&'a [u8]> {
+    if s.len() >= pre.len() && eq_ci(&s[..pre.len()], pre) {
+        Some(&s[pre.len()..])
+    } else {
+        None
+    }
+}
+
+/// Leading numeric value and its unit suffix ("40%", "-.5", "12px", "45deg").
+fn g_number(t: &[u8]) -> Option<(f32, &[u8])> {
+    let mut i = 0usize;
+    let mut neg = false;
+    if i < t.len() && (t[i] == b'+' || t[i] == b'-') {
+        neg = t[i] == b'-';
+        i += 1;
+    }
+    let mut val = 0.0f32;
+    let mut digits = 0usize;
+    while i < t.len() && t[i].is_ascii_digit() {
+        val = val * 10.0 + (t[i] - b'0') as f32;
+        i += 1;
+        digits += 1;
+    }
+    if i < t.len() && t[i] == b'.' {
+        i += 1;
+        let mut scale = 0.1f32;
+        while i < t.len() && t[i].is_ascii_digit() {
+            val += (t[i] - b'0') as f32 * scale;
+            scale *= 0.1;
+            i += 1;
+            digits += 1;
+        }
+    }
+    if digits == 0 {
+        return None;
+    }
+    Some((if neg { -val } else { val }, &t[i..]))
+}
+
+pub(crate) fn g_sin(x: f32) -> f32 {
+    let two_pi = 6.2831855f32;
+    let mut t = x;
+    let mut guard = 0usize;
+    while t > 3.1415927f32 && guard < 64 {
+        t -= two_pi;
+        guard += 1;
+    }
+    while t < -3.1415927f32 && guard < 128 {
+        t += two_pi;
+        guard += 1;
+    }
+    let t2 = t * t;
+    t * (1.0
+        - t2 * (1.0 / 6.0
+            - t2 * (1.0 / 120.0 - t2 * (1.0 / 5040.0 - t2 * (1.0 / 362880.0)))))
+}
+
+pub(crate) fn g_cos(x: f32) -> f32 {
+    let two_pi = 6.2831855f32;
+    let mut t = x;
+    let mut guard = 0usize;
+    while t > 3.1415927f32 && guard < 64 {
+        t -= two_pi;
+        guard += 1;
+    }
+    while t < -3.1415927f32 && guard < 128 {
+        t += two_pi;
+        guard += 1;
+    }
+    let t2 = t * t;
+    1.0 - t2 * (0.5 - t2 * (1.0 / 24.0 - t2 * (1.0 / 720.0 - t2 * (1.0 / 40320.0))))
+}
+
+/// Split on top-level commas (parentheses inside `rgb(...)` do not count).
+fn g_split(s: &[u8], out: &mut [(usize, usize); GRAD_ARG_MAX]) -> usize {
+    let mut n = 0usize;
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < s.len() {
+        let c = s[i];
+        if c == b'(' {
+            depth += 1;
+        } else if c == b')' && depth > 0 {
+            depth -= 1;
+        } else if c == b',' && depth == 0 {
+            if n < GRAD_ARG_MAX {
+                out[n] = (start, i);
+                n += 1;
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if n < GRAD_ARG_MAX {
+        out[n] = (start, s.len());
+        n += 1;
+    }
+    n
+}
+
+fn g_color(part: &[u8]) -> Option<u32> {
+    let p = g_trim(part);
+    if p.is_empty() {
+        return None;
+    }
+    if p.eq_ignore_ascii_case(b"transparent") {
+        return Some(0);
+    }
+    // Style colours pack as 0xAARRGGBB; the gradient store is 0xRRGGBBAA.
+    let c = crate::web::css::parse_color_value(p)?;
+    Some((c << 8) | (c >> 24))
+}
+
+/// One stop position: `40%`, `12px`, or a bare number treated as percent.
+fn g_stop_pos(s: &[u8], ramp: f32) -> Option<f32> {
+    let t = g_trim(s);
+    let (v, unit) = g_number(t)?;
+    if unit.is_empty() || eq_ci(unit, b"%") {
+        Some(v / 100.0)
+    } else if eq_ci(unit, b"px") {
+        Some(if ramp > 0.5 { v / ramp } else { 0.0 })
+    } else {
+        None
+    }
+}
+
+/// Parse the colour-stop list; fills up to `GRAD_MAX_STOPS` stops, resolving
+/// missing positions the way CSS does (first 0, last 1, evenly between).
+fn g_stops(
+    inner: &[u8],
+    ranges: &[(usize, usize); GRAD_ARG_MAX],
+    first: usize,
+    n: usize,
+    ramp: f32,
+    spec: &mut image::GradSpec,
+) -> bool {
+    let max = image::GRAD_MAX_STOPS;
+    let mut colors = [0u32; image::GRAD_MAX_STOPS];
+    let mut pos = [0.0f32; image::GRAD_MAX_STOPS];
+    let mut fixed = [false; image::GRAD_MAX_STOPS];
+    let mut count = 0usize;
+    let mut i = first;
+    while i < n {
+        let a = g_trim(&inner[ranges[i].0..ranges[i].1]);
+        if a.is_empty() {
+            i += 1;
+            continue;
+        }
+        if count < max {
+            if let Some(c) = g_color(a) {
+                colors[count] = c;
+                pos[count] = 0.0;
+                fixed[count] = false;
+                count += 1;
+            } else {
+                // "red 40%" / "#0f0 40%": split at the last top-level space.
+                let mut cut = 0usize;
+                let mut depth = 0i32;
+                let mut k = 0usize;
+                while k < a.len() {
+                    let c = a[k];
+                    if c == b'(' {
+                        depth += 1;
+                    } else if c == b')' && depth > 0 {
+                        depth -= 1;
+                    } else if g_space(c) && depth == 0 {
+                        let mut j = k;
+                        while j < a.len() && g_space(a[j]) {
+                            j += 1;
+                        }
+                        if j < a.len() {
+                            cut = j;
+                        }
+                    }
+                    k += 1;
+                }
+                let (col, at) = if cut > 0 {
+                    (&a[..cut], Some(&a[cut..]))
+                } else {
+                    (a, None)
+                };
+                match (g_color(g_trim(col)), at.and_then(|p| g_stop_pos(p, ramp))) {
+                    (Some(c), Some(p)) => {
+                        colors[count] = c;
+                        pos[count] = p;
+                        fixed[count] = true;
+                        count += 1;
+                    }
+                    (Some(c), None) => {
+                        colors[count] = c;
+                        pos[count] = 0.0;
+                        fixed[count] = false;
+                        count += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        i += 1;
+    }
+    if count == 0 {
+        return false;
+    }
+    if !fixed[0] {
+        pos[0] = 0.0;
+        fixed[0] = true;
+    }
+    if !fixed[count - 1] {
+        pos[count - 1] = 1.0;
+        fixed[count - 1] = true;
+    }
+    let mut k = 0usize;
+    while k < count {
+        if fixed[k] {
+            k += 1;
+            continue;
+        }
+        let mut j = k;
+        while j < count && !fixed[j] {
+            j += 1;
+        }
+        let lo = pos[k - 1];
+        let hi = pos[j];
+        let steps = (j - k + 1) as f32;
+        let mut m = k;
+        while m < j {
+            pos[m] = lo + (hi - lo) * ((m - k + 1) as f32 / steps);
+            m += 1;
+        }
+        k = j;
+    }
+    // CSS requires non-decreasing stops; a smaller value is pulled up.
+    let mut prev = 0.0f32;
+    let mut m = 0usize;
+    while m < count {
+        if pos[m] < prev {
+            pos[m] = prev;
+        } else {
+            prev = pos[m];
+        }
+        spec.add_stop(pos[m], colors[m]);
+        m += 1;
+    }
+    true
+}
+
+/// Direction part of a linear gradient: `180deg`, `to bottom`, `to top right`.
+/// Returns a unit vector in screen space (y grows downwards) or None when the
+/// argument is not a direction (i.e. the first colour stop).
+/// True when the argument looks like an angle (a bare number or a number with
+/// an angle unit). Used to reject malformed `linear-gradient(45foo, ...)`
+/// instead of treating the garbage as a colour stop.
+fn g_looks_like_angle(arg: &[u8]) -> bool {
+    let t = g_trim(arg);
+    match g_number(t) {
+        Some((_, unit)) => {
+            unit.is_empty()
+                || eq_ci(unit, b"deg")
+                || eq_ci(unit, b"grad")
+                || eq_ci(unit, b"rad")
+                || eq_ci(unit, b"turn")
+        }
+        None => false,
+    }
+}
+
+fn g_direction(arg: &[u8]) -> Option<(f32, f32)> {
+    let t = g_trim(arg);
+    if t.is_empty() {
+        return None;
+    }
+    if let Some(rest) = g_after_ci(t, b"to ") {
+        let mut x = 0.0f32;
+        let mut y = 0.0f32;
+        let mut seen = false;
+        let mut start = 0usize;
+        let mut i = 0usize;
+        while i <= rest.len() {
+            if i == rest.len() || g_space(rest[i]) {
+                let w = g_trim(&rest[start..i]);
+                if !w.is_empty() {
+                    if eq_ci(w, b"top") {
+                        y = -1.0;
+                        seen = true;
+                    } else if eq_ci(w, b"bottom") {
+                        y = 1.0;
+                        seen = true;
+                    } else if eq_ci(w, b"left") {
+                        x = -1.0;
+                        seen = true;
+                    } else if eq_ci(w, b"right") {
+                        x = 1.0;
+                        seen = true;
+                    } else {
+                        return None;
+                    }
+                }
+                start = i + 1;
+            }
+            i += 1;
+        }
+        if !seen || (x == 0.0 && y == 0.0) {
+            return None;
+        }
+        // Corners are not unit length; normalise for a 45-degree diagonal.
+        let len = g_sqrt(x * x + y * y);
+        if len > 0.0 {
+            return Some((x / len, y / len));
+        }
+        return None;
+    }
+    let (v, unit) = g_number(t)?;
+    let rad = if unit.eq_ignore_ascii_case(b"deg") || unit.is_empty() {
+        v * 3.1415927 / 180.0
+    } else if unit.eq_ignore_ascii_case(b"grad") {
+        v * 3.1415927 / 200.0
+    } else if unit.eq_ignore_ascii_case(b"rad") {
+        v
+    } else if unit.eq_ignore_ascii_case(b"turn") {
+        v * 6.2831855
+    } else {
+        return None;
+    };
+    // 0deg points up, 90deg to the right; screen y grows downwards.
+    Some((g_sin(rad), -g_cos(rad)))
+}
+
+/// Linear gradient geometry: the gradient line runs through the box centre
+/// along the direction, long enough to cover the whole box.
+fn g_linear_spec(w: f32, h: f32, ranges: &[(usize, usize); GRAD_ARG_MAX], n: usize, inner: &[u8], spec: &mut image::GradSpec) -> bool {
+    let mut first = 0usize;
+    let mut dx = 0.0f32;
+    let mut dy = 1.0f32;
+    if n > 0 {
+        let a = g_trim(&inner[ranges[0].0..ranges[0].1]);
+        if let Some((ux, uy)) = g_direction(a) {
+            dx = ux;
+            dy = uy;
+            first = 1;
+        } else if g_after_ci(a, b"to ").is_some() || g_looks_like_angle(a) {
+            // An angle or `to <side>` prefix that does not parse makes the
+            // whole image invalid rather than silently starting at a stop.
+            return false;
+        }
+    }
+    if first >= n {
+        return false;
+    }
+    let lx = if dx < 0.0 { -dx } else { dx };
+    let ly = if dy < 0.0 { -dy } else { dy };
+    let len = w * lx + h * ly;
+    if len <= 0.5 {
+        return false;
+    }
+    let cx = w * 0.5;
+    let cy = h * 0.5;
+    spec.kind = 0;
+    spec.x1 = cx - dx * len * 0.5;
+    spec.y1 = cy - dy * len * 0.5;
+    spec.x2 = cx + dx * len * 0.5;
+    spec.y2 = cy + dy * len * 0.5;
+    g_stops(inner, ranges, first, n, len, spec)
+}
+
+/// Split an argument at a standalone (case-insensitive) keyword, returning the
+/// part before it and the part after it.
+fn g_split_kw<'a>(s: &'a [u8], kw: &[u8]) -> Option<(&'a [u8], Option<&'a [u8]>)> {
+    let mut i = 0usize;
+    while i < s.len() {
+        if (i == 0 || g_space(s[i - 1])) && i + kw.len() <= s.len() && eq_ci(&s[i..i + kw.len()], kw) {
+            let end = i + kw.len();
+            if end == s.len() || g_space(s[end]) {
+                let before = g_trim(&s[..i]);
+                let after = if end < s.len() {
+                    Some(g_trim(&s[end..]))
+                } else {
+                    None
+                };
+                return Some((before, after));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Shape keyword of a radial gradient: `Some(1)` circle, `Some(2)` ellipse,
+/// `Some(3)` no shape keyword but a valid size token.
+fn g_shape(arg: &[u8]) -> Option<(u8, f32)> {
+    let t = g_trim(arg);
+    if eq_ci(t, b"circle") {
+        return Some((1, 0.0));
+    }
+    if eq_ci(t, b"ellipse") {
+        return Some((2, 0.0));
+    }
+    let sizes: [&[u8]; 4] = [
+        b"closest-side",
+        b"farthest-side",
+        b"closest-corner",
+        b"farthest-corner",
+    ];
+    let mut i = 0usize;
+    while i < sizes.len() {
+        if eq_ci(t, sizes[i]) {
+            return Some((0, 0.0));
+        }
+        i += 1;
+    }
+    // An explicit radius ("20px", "50%") keeps the default shape.
+    if let Some((v, unit)) = g_number(t) {
+        if eq_ci(unit, b"px") || eq_ci(unit, b"%") || unit.is_empty() {
+            return Some((3, v));
+        }
+    }
+    None
+}
+
+/// `at <position>`: keyword or percentage pairs, default centre.
+fn g_position(arg: &[u8]) -> Option<(f32, f32)> {
+    let mut x = 0.5f32;
+    let mut y = 0.5f32;
+    let mut seen_x = false;
+    let mut seen_y = false;
+    let mut any = false;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i <= arg.len() {
+        if i == arg.len() || g_space(arg[i]) {
+            let w = g_trim(&arg[start..i]);
+            if !w.is_empty() {
+                any = true;
+                if eq_ci(w, b"left") {
+                    x = 0.0;
+                    seen_x = true;
+                } else if eq_ci(w, b"right") {
+                    x = 1.0;
+                    seen_x = true;
+                } else if eq_ci(w, b"top") {
+                    y = 0.0;
+                    seen_y = true;
+                } else if eq_ci(w, b"bottom") {
+                    y = 1.0;
+                    seen_y = true;
+                } else if eq_ci(w, b"center") {
+                    // centre on the axis that has not been fixed yet
+                    if !seen_x {
+                        x = 0.5;
+                        seen_x = true;
+                    } else if !seen_y {
+                        y = 0.5;
+                        seen_y = true;
+                    }
+                } else if let Some((v, unit)) = g_number(w) {
+                    let p = if eq_ci(unit, b"%") || unit.is_empty() {
+                        v / 100.0
+                    } else {
+                        // Position lengths need the box size; unsupported here.
+                        return None;
+                    };
+                    if !seen_x {
+                        x = p;
+                        seen_x = true;
+                    } else if !seen_y {
+                        y = p;
+                        seen_y = true;
+                    } else {
+                        return None;
+                    }
+                } else {
+                    return None;
+                }
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if !any {
+        return None;
+    }
+    Some((x, y))
+}
+
+/// Radial gradient: circle uses `min(w, h) / 2`, ellipse the box half extents.
+fn g_radial_spec(w: f32, h: f32, ranges: &[(usize, usize); GRAD_ARG_MAX], n: usize, inner: &[u8], spec: &mut image::GradSpec) -> bool {
+    let mut shape = 1u8;
+    let mut pos = (0.5f32, 0.5f32);
+    let mut first = 0usize;
+    let mut i = 0usize;
+    while i < n {
+        let a = g_trim(&inner[ranges[i].0..ranges[i].1]);
+        if g_color(a).is_some() {
+            break;
+        }
+        let mut handled = false;
+        if let Some((before, after)) = g_split_kw(a, b"at") {
+            if !before.is_empty() {
+                match g_shape(before) {
+                    Some((s, _)) => {
+                        if s == 1 || s == 2 {
+                            shape = s;
+                        }
+                    }
+                    // An unknown shape word makes the whole image invalid.
+                    None => return false,
+                }
+            }
+            match after {
+                Some(after) => match g_position(after) {
+                    Some(p) => pos = p,
+                    None => return false,
+                },
+                None => return false,
+            }
+            handled = true;
+        } else if let Some((s, _)) = g_shape(a) {
+            if s == 1 || s == 2 {
+                shape = s;
+            }
+            handled = true;
+        } else {
+            // The first argument is not a shape word and not a colour stop:
+            // the gradient is invalid.
+            return false;
+        }
+        if !handled {
+            break;
+        }
+        first += 1;
+        i += 1;
+    }
+    if first >= n {
+        return false;
+    }
+    spec.kind = 1;
+    spec.cx = w * pos.0;
+    spec.cy = h * pos.1;
+    if shape == 2 {
+        spec.rx = w * 0.5;
+        spec.ry = h * 0.5;
+    } else {
+        let r = if w < h { w } else { h } * 0.5;
+        spec.rx = r;
+        spec.ry = r;
+    }
+    let ramp = if spec.rx > 0.5 { spec.rx } else { spec.ry };
+    g_stops(inner, ranges, first, n, ramp, spec)
+}
+
+/// Parse `background-image` gradient text into a `GradSpec` in the raster
+/// space `w` x `h` pixels. Unsupported syntax returns false, which the caller
+/// turns into a plain background colour.
+fn css_gradient_spec(text: &[u8], w: f32, h: f32, spec: &mut image::GradSpec) -> bool {
+    let t = g_trim(text);
+    if t.len() < 2 || w <= 0.0 || h <= 0.0 {
+        return false;
+    }
+    let heads: [(&[u8], u8, bool); 8] = [
+        (b"linear-gradient(", 0, false),
+        (b"radial-gradient(", 1, false),
+        (b"repeating-linear-gradient(", 0, true),
+        (b"repeating-radial-gradient(", 1, true),
+        (b"-webkit-linear-gradient(", 0, false),
+        (b"-webkit-radial-gradient(", 1, false),
+        (b"-moz-linear-gradient(", 0, false),
+        (b"-moz-radial-gradient(", 1, false),
+    ];
+    let mut hi = 0usize;
+    let mut kind = 0u8;
+    let mut repeat = false;
+    let mut found = false;
+    while hi < heads.len() {
+        let (pre, k, rep) = heads[hi];
+        if let Some(rest) = g_after_ci(t, pre) {
+            kind = k;
+            repeat = rep;
+            found = true;
+            // The text ends with the closing parenthesis.
+            let mut end = rest.len();
+            while end > 0 && g_space(rest[end - 1]) {
+                end -= 1;
+            }
+            if end > 0 && rest[end - 1] == b')' {
+                end -= 1;
+            }
+            let inner = &rest[..end];
+            let mut ranges = [(0usize, 0usize); GRAD_ARG_MAX];
+            let n = g_split(inner, &mut ranges);
+            if n == 0 {
+                return false;
+            }
+            let ok = if kind == 0 {
+                g_linear_spec(w, h, &ranges, n, inner, spec)
+            } else {
+                g_radial_spec(w, h, &ranges, n, inner, spec)
+            };
+            if !ok || spec.n == 0 {
+                return false;
+            }
+            if repeat {
+                spec.period = 1.0;
+                spec.spread = 2;
+            }
+            return true;
+        }
+        hi += 1;
+    }
+    let _ = found;
+    false
+}
 /// Rasterise a CSS gradient for a w x h box and return its image store key.
 fn ggrad_image(store: &mut ImageStore, text: &[u8], w: i32, h: i32) -> Option<u16> {
     if w <= 0 || h <= 0 || text.is_empty() {
@@ -4956,7 +5728,7 @@ fn ggrad_image(store: &mut ImageStore, text: &[u8], w: i32, h: i32) -> Option<u1
         guard += 1;
     }
     let mut spec = image::GradSpec::new();
-    if !image::css_gradient(text, gw, gh, &mut spec) {
+    if !css_gradient_spec(text, gw as f32, gh as f32, &mut spec) {
         return None;
     }
     let hsh = ggrad_hash(text) ^ ((gw as u32) << 12) ^ (gh as u32) | 1;
@@ -5030,22 +5802,38 @@ fn apply_bg_grads(frags: &mut FragList, dom: &Dom, styles: &Styles, images: &mut
             i += 1;
             continue;
         }
+        unsafe {
+            (*core::ptr::addr_of_mut!(GGRAD_DBG))[0] += 1;
+        }
         let st = styles.get(frag.node);
         if st.bg_img.is_empty() {
             i += 1;
             continue;
+        }
+        unsafe {
+            (*core::ptr::addr_of_mut!(GGRAD_DBG))[1] += 1;
         }
         let text = crate::web::css::grid_text(dom, st.bg_img);
         if !is_gradient(text) {
             i += 1;
             continue;
         }
+        unsafe {
+            (*core::ptr::addr_of_mut!(GGRAD_DBG))[2] += 1;
+        }
         if let Some(key) = ggrad_image(images, text, frag.rect.w, frag.rect.h) {
             frags.items[i].img = (key.saturating_add(1)) & BMAP_KEY_MASK;
+            unsafe {
+                (*core::ptr::addr_of_mut!(GGRAD_DBG))[3] += 1;
+            }
         }
         i += 1;
     }
 }
+
+/// Counters feeding the gradient harness: Bg frags seen / carrying
+/// background-image text / holding gradient syntax / rasterised.
+static mut GGRAD_DBG: [u32; 4] = [0; 4];
 
 /// Decimal formatting without an allocator, used by the device debug dump.
 fn dbg_u32(buf: &mut [u8], at: usize, mut value: u64) -> usize {
@@ -5473,9 +6261,16 @@ fn import_src_buf() -> &'static mut [u8] {
 static mut SHEET_DIR: [u8; 512] = [0; 512];
 static mut SHEET_DIR_LEN: usize = 0;
 
-/// How deep `@import` chains are followed.  Browsers have no formal limit;
-/// eight levels is far more than real sheets use and bound the recursion.
-const IMPORT_DEPTH_MAX: u8 = 8;
+/// How deep `@import` chains are followed.  Four levels matches the practical
+/// limit real sheets stay inside and bounds the recursion; a sheet imported
+/// past the limit is dropped (its rules never reach the cascade).
+const IMPORT_DEPTH_MAX: u8 = 4;
+
+/// Bounded visited set for `@import` expansion: a sheet imported twice (a
+/// diamond, not a cycle) is expanded once, at its first position, which keeps
+/// source-order last-wins semantics.  8 entries is more than any real sheet
+/// tree needs and keeps the recursion allocation-free.
+const IMPORT_SEEN_MAX: usize = 8;
 
 /// Index just past the last `/` in `url` (0 when there is none).
 fn dir_len(url: &[u8]) -> usize {
@@ -5500,9 +6295,10 @@ fn import_hash(path: &[u8]) -> u32 {
 }
 
 /// If `src[i]` starts an `@import` rule, return the byte range of its URL
-/// (quoted, `url(...)` or bare `url()`) plus the index just past the rule's
-/// terminating `;`.
-fn import_target(src: &[u8], i: usize) -> Option<(usize, usize, usize)> {
+/// (quoted, `url(...)` or bare), the index just past the rule's terminating
+/// `;`, and the byte range of the trailing media condition (an empty range
+/// when the rule has no condition).
+fn import_target(src: &[u8], i: usize) -> Option<(usize, usize, usize, usize, usize)> {
     if i >= src.len() || src[i] != b'@' {
         return None;
     }
@@ -5515,7 +6311,10 @@ fn import_target(src: &[u8], i: usize) -> Option<(usize, usize, usize)> {
     while j < src.len() && (src[j] as char).is_ascii_whitespace() {
         j += 1;
     }
+    let mut url_form = false;
+    let mut quoted = false;
     let (start, end) = if j + 4 <= src.len() && src[j..j + 4].eq_ignore_ascii_case(b"url(") {
+        url_form = true;
         let mut k = j + 4;
         while k < src.len() && (src[k] as char).is_ascii_whitespace() {
             k += 1;
@@ -5527,6 +6326,7 @@ fn import_target(src: &[u8], i: usize) -> Option<(usize, usize, usize)> {
             while k < src.len() && src[k] != q {
                 k += 1;
             }
+            quoted = true;
             (s, k)
         } else {
             let s = k;
@@ -5546,20 +6346,41 @@ fn import_target(src: &[u8], i: usize) -> Option<(usize, usize, usize)> {
         while k < src.len() && src[k] != q {
             k += 1;
         }
+        quoted = true;
         (s, k)
     } else {
         return None;
     };
-    // Find the end of the statement.  `url(...)` is already closed above, so a
-    // plain `;` scan is enough; a stray `{` means this was not an @import.
-    let mut k = end;
+    // Find the end of the statement.  `end` points at the closing quote (or the
+    // trimmed end of an unquoted URL), so skip the quote and, for `url(...)`,
+    // the closing paren: neither belongs to the media condition.
+    let mut stmt = if quoted { end + 1 } else { end };
+    if url_form {
+        while stmt < src.len() && (src[stmt] as char).is_ascii_whitespace() {
+            stmt += 1;
+        }
+        if stmt < src.len() && src[stmt] == b')' {
+            stmt += 1;
+        }
+    }
+    let mut k = stmt;
     while k < src.len() && src[k] != b';' && src[k] != b'{' {
         k += 1;
     }
     if k >= src.len() || src[k] == b'{' {
         return None;
     }
-    Some((start, end, k + 1))
+    // The media condition (if any) runs from the end of the URL to the `;`;
+    // trim the surrounding whitespace so `@media <cond>` can be built verbatim.
+    let mut cs = stmt;
+    let mut ce = k;
+    while cs < ce && (src[cs] as char).is_ascii_whitespace() {
+        cs += 1;
+    }
+    while ce > cs && (src[ce - 1] as char).is_ascii_whitespace() {
+        ce -= 1;
+    }
+    Some((start, end, k + 1, cs, ce))
 }
 
 /// Copy `src` into `out`, replacing every top-level `@import` with the rules
@@ -5585,13 +6406,23 @@ fn has_at_import(src: &[u8]) -> bool {
     false
 }
 
+/// Append `bytes` to `out` at `*o`, clipping at the buffer end.  Used for the
+/// synthetic `@media ... { ... }` wrapper around a media-qualified import.
+fn import_push(out: &mut [u8], o: &mut usize, bytes: &[u8]) {
+    let room = out.len().saturating_sub(*o);
+    let n = bytes.len().min(room);
+    let at = *o;
+    out[at..at + n].copy_from_slice(&bytes[..n]);
+    *o += n;
+}
+
 fn expand_css_imports(
     dom: &mut crate::web::Dom,
     src: &[u8],
     base: &[u8],
     out: &mut [u8],
     depth: u8,
-    seen: &mut [u32; 8],
+    seen: &mut [u32; IMPORT_SEEN_MAX],
 ) -> usize {
     let mut o = 0usize;
     let mut i = 0usize;
@@ -5635,7 +6466,7 @@ fn expand_css_imports(
             braces -= 1;
         }
         if c == b'@' && braces <= 0 {
-            if let Some((ts, te, end)) = import_target(src, i) {
+            if let Some((ts, te, end, cs, ce)) = import_target(src, i) {
                 // Only same-origin/local imports can be fetched synchronously;
                 // a remote import is dropped rather than stalling the page.
                 if depth < IMPORT_DEPTH_MAX && te > ts {
@@ -5645,13 +6476,23 @@ fn expand_css_imports(
                         if let Ok(url_str) = core::str::from_utf8(&url[..n]) {
                             if let Some(local) = local_path(url_str) {
                                 let h = import_hash(local.as_bytes());
+                                // Global visited set: a diamond import
+                                // expands once (first occurrence wins, which
+                                // keeps source-order last-wins semantics) and
+                                // a cycle stops after one visit.  0 is an
+                                // empty slot.
                                 let mut dup = false;
-                                let mut s = 0usize;
-                                while s < depth as usize {
+                                let mut slot = IMPORT_SEEN_MAX;
+                                for s in 0..IMPORT_SEEN_MAX {
+                                    if seen[s] == 0 {
+                                        if slot == IMPORT_SEEN_MAX {
+                                            slot = s;
+                                        }
+                                        continue;
+                                    }
                                     if seen[s] == h {
                                         dup = true;
                                     }
-                                    s += 1;
                                 }
                                 if !dup {
                                     let got = {
@@ -5677,7 +6518,22 @@ fn expand_css_imports(
                                             let sub_src = unsafe {
                                                 core::slice::from_raw_parts(ptr, len)
                                             };
-                                            seen[depth as usize] = h;
+                                            if slot < IMPORT_SEEN_MAX {
+                                                seen[slot] = h;
+                                            }
+                                            // A media-qualified @import only
+                                            // applies inside its condition:
+                                            // wrap the imported bytes in
+                                            // @media and reuse the sheet's own
+                                            // evaluator (media types and
+                                            // comma-separated lists are already
+                                            // handled there).
+                                            let wrapped = ce > cs;
+                                            if wrapped {
+                                                import_push(out, &mut o, b"@media ");
+                                                import_push(out, &mut o, &src[cs..ce]);
+                                                import_push(out, &mut o, b" {\n");
+                                            }
                                             let wrote = expand_css_imports(
                                                 dom,
                                                 sub_src,
@@ -5687,6 +6543,9 @@ fn expand_css_imports(
                                                 seen,
                                             );
                                             o += wrote;
+                                            if wrapped {
+                                                import_push(out, &mut o, b"\n}\n");
+                                            }
                                         }
                                     }
                                 }

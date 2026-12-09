@@ -101,7 +101,7 @@ fn set_rem_base(px: i32) {
 /// in the enum, so adding a variant after it must move this constant's anchor
 /// too: the `const _` check below fails the build if `ALL_PROPS` then names a
 /// property with no cascade slot.
-const NPROPS: usize = Prop::TransitionDelay as usize + 1;
+const NPROPS: usize = Prop::TransformOrigin as usize + 1;
 
 /// Every property the cascade can carry must have a slot above.
 const _: () = assert!(ALL_PROPS.len() <= NPROPS);
@@ -3271,7 +3271,7 @@ impl Cascade {
     }
 }
 
-const ALL_PROPS: [Prop; 86] = [
+const ALL_PROPS: [Prop; 88] = [
     Prop::Unknown,
     Prop::Color,
     Prop::BgColor,
@@ -3377,11 +3377,14 @@ const ALL_PROPS: [Prop; 86] = [
     Prop::TransitionDuration,
     Prop::TransitionTimingFunction,
     Prop::TransitionDelay,
+    // Static transforms: paint-only, parsed by the painter into a matrix.
+    Prop::Transform,
+    Prop::TransformOrigin,
 ];
 
 // Order in which winning declarations are applied. Flex factors and generated
 // content apply last; `content` only ever fires for `::before`/`::after` rules.
-const APPLY_ORDER: [Prop; 82] = [
+const APPLY_ORDER: [Prop; 84] = [
     Prop::Display,
     // `flex-direction` and `justify-content` apply after `display` so a
     // `display: flex; flex-direction: column` pair ends with `flex = 2`.
@@ -3479,6 +3482,9 @@ const APPLY_ORDER: [Prop; 82] = [
     Prop::TransitionDuration,
     Prop::TransitionTimingFunction,
     Prop::TransitionDelay,
+    // Static transforms are paint-only: the painter reads the raw text.
+    Prop::Transform,
+    Prop::TransformOrigin,
 ];
 
 fn apply_val(dom: Option<&Dom>, s: &mut Style, prop: Prop, val: Val, base_fs: i16, vw: i32, vh: i32) {
@@ -3987,6 +3993,34 @@ fn apply_val(dom: Option<&Dom>, s: &mut Style, prop: Prop, val: Val, base_fs: i1
                 if let Some(idx) = neg_index(val) {
                     if let Some(t) = grid_str_at(idx) {
                         s.box_shadow = t;
+                    }
+                }
+            }
+            _ => {}
+        },
+        // Static transforms: the raw declaration text is kept verbatim and parsed
+        // by the painter (which falls back to identity on anything unknown).
+        Prop::Transform => match val {
+            Val::None => s.tf = Str::EMPTY,
+            Val::Px(_) => {
+                if let Some(idx) = neg_index(val) {
+                    if let Some(t) = grid_str_at(idx) {
+                        unsafe {
+                            TF_APPLIED += 1;
+                        }
+                        s.tf = t;
+                    }
+                }
+            }
+            _ => {}
+        },
+        // `transform-origin`: raw text, default 50% 50% when empty.
+        Prop::TransformOrigin => match val {
+            Val::None => s.tf_origin = Str::EMPTY,
+            Val::Px(_) => {
+                if let Some(idx) = neg_index(val) {
+                    if let Some(t) = grid_str_at(idx) {
+                        s.tf_origin = t;
                     }
                 }
             }
@@ -6366,7 +6400,9 @@ fn parse_hide(name: &[u8], value: &[u8]) -> Option<(usize, u8)> {
         return Some((HIDE_OPACITY, if h == 0 { HIDE_ON } else { HIDE_OFF }));
     }
     if name.eq_ignore_ascii_case(b"transform") {
-        return Some((HIDE_TRANSFORM, transform_kind(value)));
+        // Recorded by `parse_declaration` directly (it must also reach the
+        // real cascade for the painter), so `parse_hide` does not consume it.
+        return None;
     }
     if name.eq_ignore_ascii_case(b"left")
         || name.eq_ignore_ascii_case(b"right")
@@ -6935,6 +6971,9 @@ fn copy_prop(dst: &mut Style, p: Prop, src: &Style) {
         Prop::TextOverflow => dst.text_overflow = src.text_overflow,
         Prop::BoxShadow => dst.box_shadow = src.box_shadow,
         Prop::ZIndex => dst.z_index = src.z_index,
+        // Static transforms travel with the computed style as raw text.
+        Prop::Transform => dst.tf = src.tf,
+        Prop::TransformOrigin => dst.tf_origin = src.tf_origin,
         Prop::NoOp => {}
         Prop::GridCols => dst.grid_cols = src.grid_cols,
         Prop::GridColSpan => dst.grid_col_span = src.grid_col_span,
@@ -7331,6 +7370,16 @@ fn parse_declaration(
                 order,
             );
         }
+    }
+    // `transform` feeds the paint matrix *and* the legacy hidden-box
+    // heuristic (a far percentage translate hides the box). Record the
+    // visibility channel here without consuming the declaration, so it also
+    // falls through to the real cascade below.
+    if name.eq_ignore_ascii_case(b"transform") {
+        unsafe {
+            TF_OFFERS += 1;
+        }
+        c.offer_hide(HIDE_TRANSFORM, transform_kind(value), spec, order);
     }
     if let Some((ch, kind)) = parse_hide(name, value) {
         c.offer_hide(ch, kind, spec, order);
@@ -8013,6 +8062,19 @@ fn parse_declaration(
         // Background tiling sub-values: the raw text is kept for web-image,
         // which assembles them into `Style::bg_spec` (`size;position;repeat`).
         Prop::BgRepeat | Prop::BgPos | Prop::BgSize => {
+            let t = trim_bytes(value);
+            if t.eq_ignore_ascii_case(b"none") || t.is_empty() {
+                c.offer(prop, Val::None, spec, order);
+                return;
+            }
+            if let Some(v) = raw_text_val(value, vbase, 0, value.len()) {
+                c.offer(prop, neg_handle(v), spec, order);
+            }
+        }
+        // `transform` / `transform-origin`: raw text for the painter, which
+        // parses it into a 2x3 matrix. `none` clears (identity); an
+        // unparsable value also degrades to identity in the painter.
+        Prop::Transform | Prop::TransformOrigin => {
             let t = trim_bytes(value);
             if t.eq_ignore_ascii_case(b"none") || t.is_empty() {
                 c.offer(prop, Val::None, spec, order);
@@ -9376,6 +9438,11 @@ fn prop_for_name(name: &[u8]) -> Prop {
         Prop::TransitionTimingFunction
     } else if name.eq_ignore_ascii_case(b"transition-delay") {
         Prop::TransitionDelay
+    } else if name.eq_ignore_ascii_case(b"transform") {
+        // Raw declaration text: the painter composes the matrix.
+        Prop::Transform
+    } else if name.eq_ignore_ascii_case(b"transform-origin") {
+        Prop::TransformOrigin
     } else if ignored_prop(name) {
         // Parsed and deliberately dropped: paint-only or unimplemented.
         Prop::NoOp
@@ -9713,8 +9780,7 @@ fn ignored_prop(name: &[u8]) -> bool {
         b"animation-direction",
         b"animation-fill-mode",
         b"animation-play-state",
-        b"transform",
-        b"transform-origin",
+        // `transform` / `transform-origin` are real props now (paint-only).
         b"transform-style",
         b"perspective",
         b"perspective-origin",
@@ -11375,7 +11441,7 @@ fn blend_over(bg: u32, fg: u32, alpha: u32) -> u32 {
     (mix(16) << 16) | (mix(8) << 8) | mix(0)
 }
 
-fn parse_color_value(v: &[u8]) -> Option<u32> {
+pub(crate) fn parse_color_value(v: &[u8]) -> Option<u32> {
     let t = trim_bytes(v);
     if t.is_empty() {
         return None;
@@ -11771,6 +11837,25 @@ fn strip_important(src: &[u8], vs: usize, ve: usize) -> (usize, usize) {
         }
     }
     trim_range(src, vs, e)
+}
+
+// Debug counters for the transform plumbing: offers = declarations parsed
+// into `Prop::Transform`, applied = cascade writes into `Style::tf`. Read by
+// `kimi_test_tf_counts`; both stay at 0 in a release device build that never
+// parses a transform declaration.
+static mut TF_OFFERS: u32 = 0;
+static mut TF_APPLIED: u32 = 0;
+
+#[no_mangle]
+pub extern "C" fn kimi_test_tf_counts(out: *mut u64, cap: usize) -> u64 {
+    if out.is_null() || cap < 2 {
+        return 0;
+    }
+    unsafe {
+        *out = TF_OFFERS as u64;
+        *out.add(1) = TF_APPLIED as u64;
+    }
+    2
 }
 
 

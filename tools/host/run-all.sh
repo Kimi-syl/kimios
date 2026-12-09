@@ -212,6 +212,15 @@ if [ -f "$HERE/harness_ui48.c" ]; then
     qemu-aarch64-static "$HOME/harness-out/ui48" || fail=1
 fi
 
+# Static 2D transforms: `transform` parsing and the paint matrix. Runs colour
+# probes on transformed fixture boxes (translate, scale, rotate, origin, bad).
+if [ -f "$HERE/harness_css_xform.c" ]; then
+    $CC -o "$HOME/harness-out/css_xform" "$HERE/harness_css_xform.c" "$STUB" "$LIB" \
+        -lpthread -lm -static || { echo "LINK FAILED: css_xform"; fail=1; }
+    echo "--- css_xform"
+    qemu-aarch64-static "$HOME/harness-out/css_xform" "$HERE/pages" || fail=1
+fi
+
 # JS DOM and events: scripts query, create and mutate elements, and an onclick
 # handler runs through Engine::dispatch_click. Needs the FS bridge because the
 # page is loaded through the real engine.

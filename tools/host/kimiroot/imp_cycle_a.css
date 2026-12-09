@@ -1,0 +1,5 @@
+/* Cycle half of the @import fixture: a imports b, b imports a again. */
+@import url("file:///disk/imp_cycle_b.css");
+.deep { color: #00aa00; }
+/* Loses to the page's own .base rule below (later stylesheet, same tag). */
+.base { color: #ff00ff; }

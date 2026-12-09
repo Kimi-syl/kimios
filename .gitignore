@@ -55,3 +55,6 @@ tools/host/kimiroot/static/
 /assets/models/*.vrm
 /tools/host/out/
 
+
+# harness scratch output
+tools/host/kimiroot/tmp/

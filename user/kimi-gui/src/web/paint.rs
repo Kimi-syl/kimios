@@ -28,7 +28,7 @@
 //!
 //! `font_text` coordinates are CSS (logical) px; the Screen maps them itself.
 
-use super::{Dom, Frag, FragKind, FragList, Image, ImageStore, Rect, Str, Styles};
+use super::{Dom, Frag, FragKind, FragList, Image, ImageStore, Rect, Str, Style, Styles};
 
 /// Fragments whose paint order is classified into the bitmask (2 bits each).
 /// A longer document falls back to the direct ancestor walk per fragment.
@@ -423,6 +423,12 @@ pub fn draw(
                 // `opacity` multiplies into the background alpha; a
                 // shadow keeps its own soft alpha untouched.
                 let bg_a = ((st.bg_alpha as u32 * st.opacity as u32 + 127) / 255) as u32;
+                // A static transform repaints the whole box quad instead of
+                // the layout rect; layout itself is untouched.
+                if let Some(m) = tf_matrix(dom, &st, x0, y0, x1, y1) {
+                    paint_tf_bg(screen, images, &st, frag.img, &m, x0, y0, x1, y1, bg_a, clip);
+                    continue;
+                }
                 // Outer `box-shadow` paints behind the box (item 3).
                 if st.box_shadow.len > 0 {
                     paint_shadows(screen, dom, &st, x0, y0, x1, y1, &clip, false);
@@ -433,10 +439,15 @@ pub fn draw(
                     // the picture (SVG masks already carry the element's
                     // background colour) and recorded it on this fragment.
                     let is_mask = frag.img & super::engine::BMAP_MASK_BIT != 0;
+                    let radius = st.radius.max(0) as i64;
+                    let inside =
+                        x0 >= clip[0] && y0 >= clip[1] && x1 <= clip[2] && y1 <= clip[3];
+                    let spec_text = crate::web::css::grid_text(dom, st.bg_spec);
+                    // Gradients have no intrinsic size: CSS paints them across
+                    // the whole background positioning area, ignoring
+                    // background-size / -repeat.
+                    let grad = is_gradient_text(crate::web::css::grid_text(dom, st.bg_img));
                     if !is_mask {
-                        let radius = st.radius.max(0) as i64;
-                        let inside =
-                            x0 >= clip[0] && y0 >= clip[1] && x1 <= clip[2] && y1 <= clip[3];
                         if radius > 0 && inside && bg_a >= 255 {
                             screen.round_rect(x0, y0, x1 - x0, y1 - y0, radius, st.bg);
                         } else if bg_a > 0 {
@@ -460,9 +471,42 @@ pub fn draw(
                             draw_image(screen, images, img, dx, dy, dw, dh, clip);
                         } else {
                             // Rasterised gradients and background pictures use
-                            // background-size / -position / -repeat.
-                            let spec = parse_bg_spec(crate::web::css::grid_text(dom, st.bg_spec));
-                            draw_bg_image(screen, images, img, x0, y0, x1, y1, clip, &spec);
+                            // background-size / -position / -repeat. A rounded
+                            // box clips its background the same way the solid
+                            // colour above is clipped (`border-radius`), which
+                            // a plain rectangle blit cannot express.
+                            let (sw, sh) = bitmap_size(img);
+                            let n = sw.saturating_mul(sh);
+                            let off = img.off as usize;
+                            let fits =
+                                n > 0 && (n as usize) <= images.px.len().saturating_sub(off);
+                            if radius > 0 && inside && (grad || spec_text.is_empty()) && fits {
+                                screen.image_rounded(
+                                    x0,
+                                    y0,
+                                    x1 - x0,
+                                    y1 - y0,
+                                    &images.px[off..off + n as usize],
+                                    sw,
+                                    sh,
+                                    radius,
+                                    clip,
+                                );
+                            } else if grad && fits {
+                                screen.image_scaled(
+                                    x0,
+                                    y0,
+                                    x1 - x0,
+                                    y1 - y0,
+                                    &images.px[off..off + n as usize],
+                                    sw,
+                                    sh,
+                                    clip,
+                                );
+                            } else {
+                                let spec = parse_bg_spec(spec_text);
+                                draw_bg_image(screen, images, img, x0, y0, x1, y1, clip, &spec);
+                            }
                         }
                     }
                     continue;
@@ -513,6 +557,12 @@ pub fn draw(
                 };
                 let radius = st.radius.max(0) as i64;
                 let inside = x0 >= clip[0] && y0 >= clip[1] && x1 <= clip[2] && y1 <= clip[3];
+                // Transformed borders follow the same visual-only rule as
+                // backgrounds; rotated borders are skipped (documented).
+                if let Some(m) = tf_matrix(dom, &st, x0, y0, x1, y1) {
+                    paint_tf_border(screen, &m, x0, y0, x1, y1, bt, br, bb, bl, color, clip);
+                    continue;
+                }
                 let uniform = bt == br && br == bb && bb == bl;
                 if radius > 0 && inside && uniform && bt > 0 && st.bg_alpha >= 255 {
                     // Rounded outline: outer ring in the border colour, then
@@ -2213,6 +2263,678 @@ fn bitmap_size(img: &Image) -> (i64, i64) {
     let w = if img.src_w > 0 { img.src_w as i64 } else { img.w as i64 };
     let h = if img.src_h > 0 { img.src_h as i64 } else { img.h as i64 };
     (w, h)
+}
+
+// ---------------------------------------------------------------------------
+// Static CSS transforms (`transform` / `transform-origin`)
+//
+// A transform is visual only: layout boxes and flow are untouched. The painter
+// composes the translate/scale/rotate families into one 2x3 matrix, maps the
+// box quad through it and rasterises the result. Axis-aligned results reuse
+// the rounded-rect / image paths; arbitrary rotations are scanline-filled with
+// the background colour. Rotated text and transformed child content are out of
+// this round's scope.
+// ---------------------------------------------------------------------------
+
+/// A 2x3 affine matrix: x' = a*x + c*y + e, y' = b*x + d*y + f.
+#[derive(Clone, Copy)]
+struct Mat2 {
+    a: f32,
+    b: f32,
+    c: f32,
+    d: f32,
+    e: f32,
+    f: f32,
+}
+
+impl Mat2 {
+    const IDENTITY: Mat2 = Mat2 {
+        a: 1.0,
+        b: 0.0,
+        c: 0.0,
+        d: 1.0,
+        e: 0.0,
+        f: 0.0,
+    };
+}
+
+/// Compose two matrices: the returned matrix applies `m` first, then `n`.
+fn tf_mul(m: Mat2, n: Mat2) -> Mat2 {
+    Mat2 {
+        a: n.a * m.a + n.c * m.b,
+        b: n.b * m.a + n.d * m.b,
+        c: n.a * m.c + n.c * m.d,
+        d: n.b * m.c + n.d * m.d,
+        e: n.a * m.e + n.c * m.f + n.e,
+        f: n.b * m.e + n.d * m.f + n.f,
+    }
+}
+
+fn tf_apply(m: &Mat2, x: f32, y: f32) -> (f32, f32) {
+    (m.a * x + m.c * y + m.e, m.b * x + m.d * y + m.f)
+}
+
+fn tf_abs(v: f32) -> f32 {
+    if v < 0.0 {
+        -v
+    } else {
+        v
+    }
+}
+
+fn tf_floor(v: f32) -> i64 {
+    let t = v as i64;
+    if (t as f32) > v {
+        t - 1
+    } else {
+        t
+    }
+}
+
+fn tf_ceil(v: f32) -> i64 {
+    let t = v as i64;
+    if (t as f32) < v {
+        t + 1
+    } else {
+        t
+    }
+}
+
+/// Skip whitespace and argument separators.
+fn tf_ws(b: &[u8], mut i: usize) -> usize {
+    while i < b.len() {
+        let c = b[i];
+        if c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' || c == b',' {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+/// Read an identifier ([A-Za-z-]*) starting at `i`, returning its bounds.
+fn tf_ident(b: &[u8], i: usize) -> (usize, usize) {
+    let mut j = i;
+    while j < b.len() && (b[j].is_ascii_alphabetic() || b[j] == b'-') {
+        j += 1;
+    }
+    (i, j)
+}
+
+/// Length units understood by the transform parser.
+const TF_UNIT_NONE: u8 = 0;
+const TF_UNIT_PCT: u8 = 1;
+const TF_UNIT_PX: u8 = 2;
+const TF_UNIT_DEG: u8 = 3;
+const TF_UNIT_RAD: u8 = 4;
+const TF_UNIT_GRAD: u8 = 5;
+const TF_UNIT_TURN: u8 = 6;
+
+/// Parse one number plus its unit at `*i`; advances `*i` past it.
+fn tf_num_at(b: &[u8], i: &mut usize) -> Option<(f32, u8)> {
+    let mut j = tf_ws(b, *i);
+    let mut neg = false;
+    if j < b.len() && (b[j] == b'-' || b[j] == b'+') {
+        neg = b[j] == b'-';
+        j += 1;
+    }
+    let mut int_part: f32 = 0.0;
+    let mut any = false;
+    while j < b.len() && b[j].is_ascii_digit() {
+        int_part = int_part * 10.0 + (b[j] - b'0') as f32;
+        j += 1;
+        any = true;
+    }
+    let mut frac: f32 = 0.0;
+    let mut scale: f32 = 1.0;
+    if j < b.len() && b[j] == b'.' {
+        j += 1;
+        while j < b.len() && b[j].is_ascii_digit() {
+            frac = frac * 10.0 + (b[j] - b'0') as f32;
+            scale *= 10.0;
+            j += 1;
+            any = true;
+        }
+    }
+    if !any {
+        return None;
+    }
+    let mut v = int_part + frac / scale;
+    if neg {
+        v = -v;
+    }
+    let mut unit = TF_UNIT_NONE;
+    if j < b.len() && b[j] == b'%' {
+        unit = TF_UNIT_PCT;
+        j += 1;
+    } else if j < b.len() && b[j].is_ascii_alphabetic() {
+        let (_, e) = tf_ident(b, j);
+        let u = &b[j..e];
+        if u.eq_ignore_ascii_case(b"px") {
+            unit = TF_UNIT_PX;
+        } else if u.eq_ignore_ascii_case(b"deg") {
+            unit = TF_UNIT_DEG;
+        } else if u.eq_ignore_ascii_case(b"rad") {
+            unit = TF_UNIT_RAD;
+        } else if u.eq_ignore_ascii_case(b"grad") {
+            unit = TF_UNIT_GRAD;
+        } else if u.eq_ignore_ascii_case(b"turn") {
+            unit = TF_UNIT_TURN;
+        } else {
+            // Unknown units (`em`, `vw`, ...) are not supported: fall back to
+            // identity instead of guessing a wrong length.
+            return None;
+        }
+        j = e;
+    }
+    *i = j;
+    Some((v, unit))
+}
+
+/// Resolve a translate length against the box extent for `%`.
+fn tf_length(v: f32, unit: u8, extent: f32) -> Option<f32> {
+    match unit {
+        TF_UNIT_NONE | TF_UNIT_PX => Some(v),
+        TF_UNIT_PCT => Some(v * extent * 0.01),
+        _ => None,
+    }
+}
+
+/// Resolve an angle to radians.
+fn tf_angle(v: f32, unit: u8) -> Option<f32> {
+    let deg = match unit {
+        TF_UNIT_NONE | TF_UNIT_DEG => v,
+        TF_UNIT_RAD => v * 57.295_78,
+        TF_UNIT_GRAD => v * 0.9,
+        TF_UNIT_TURN => v * 360.0,
+        _ => return None,
+    };
+    Some(deg * 0.017_453_292)
+}
+
+/// One transform function as a matrix, or `None` for anything unsupported.
+fn tf_func(name: &[u8], args: &[u8], w: f32, h: f32) -> Option<Mat2> {
+    if name.eq_ignore_ascii_case(b"translate") {
+        let mut i = 0usize;
+        let (x, ux) = tf_num_at(args, &mut i)?;
+        let x = tf_length(x, ux, w)?;
+        let y = match tf_num_at(args, &mut i) {
+            Some((v, u)) => tf_length(v, u, h)?,
+            None => 0.0,
+        };
+        return Some(Mat2 {
+            e: x,
+            f: y,
+            ..Mat2::IDENTITY
+        });
+    }
+    if name.eq_ignore_ascii_case(b"translatex") {
+        let mut i = 0usize;
+        let (x, ux) = tf_num_at(args, &mut i)?;
+        return Some(Mat2 {
+            e: tf_length(x, ux, w)?,
+            ..Mat2::IDENTITY
+        });
+    }
+    if name.eq_ignore_ascii_case(b"translatey") {
+        let mut i = 0usize;
+        let (y, uy) = tf_num_at(args, &mut i)?;
+        return Some(Mat2 {
+            f: tf_length(y, uy, h)?,
+            ..Mat2::IDENTITY
+        });
+    }
+    if name.eq_ignore_ascii_case(b"scale") {
+        let mut i = 0usize;
+        let (sx, ux) = tf_num_at(args, &mut i)?;
+        if ux != TF_UNIT_NONE {
+            return None;
+        }
+        let sy = match tf_num_at(args, &mut i) {
+            Some((v, u)) => {
+                if u != TF_UNIT_NONE {
+                    return None;
+                }
+                v
+            }
+            None => sx,
+        };
+        return Some(Mat2 {
+            a: sx,
+            d: sy,
+            ..Mat2::IDENTITY
+        });
+    }
+    if name.eq_ignore_ascii_case(b"scalex") {
+        let mut i = 0usize;
+        let (sx, ux) = tf_num_at(args, &mut i)?;
+        if ux != TF_UNIT_NONE {
+            return None;
+        }
+        return Some(Mat2 {
+            a: sx,
+            d: 1.0,
+            ..Mat2::IDENTITY
+        });
+    }
+    if name.eq_ignore_ascii_case(b"scaley") {
+        let mut i = 0usize;
+        let (sy, uy) = tf_num_at(args, &mut i)?;
+        if uy != TF_UNIT_NONE {
+            return None;
+        }
+        return Some(Mat2 {
+            a: 1.0,
+            d: sy,
+            ..Mat2::IDENTITY
+        });
+    }
+    if name.eq_ignore_ascii_case(b"rotate") {
+        let mut i = 0usize;
+        let (v, u) = tf_num_at(args, &mut i)?;
+        let rad = tf_angle(v, u)?;
+        let (s, c) = (super::engine::g_sin(rad), super::engine::g_cos(rad));
+        return Some(Mat2 {
+            a: c,
+            b: s,
+            c: -s,
+            d: c,
+            e: 0.0,
+            f: 0.0,
+        });
+    }
+    // matrix(), skew(), perspective() and friends are out of scope: identity.
+    None
+}
+
+/// Compose a whole `transform` value; `None` means "leave the box untouched".
+fn tf_parse(text: &[u8], w: f32, h: f32) -> Option<Mat2> {
+    let mut m = Mat2::IDENTITY;
+    let mut i = 0usize;
+    let mut guard = 0usize;
+    loop {
+        i = tf_ws(text, i);
+        if i >= text.len() {
+            break;
+        }
+        if guard >= 8 {
+            return None;
+        }
+        guard += 1;
+        let (ns, ne) = tf_ident(text, i);
+        if ns == ne {
+            return None;
+        }
+        i = tf_ws(text, ne);
+        if i >= text.len() || text[i] != b'(' {
+            return None;
+        }
+        let mut depth = 1usize;
+        let mut j = i + 1;
+        while j < text.len() {
+            if text[j] == b'(' {
+                depth += 1;
+            } else if text[j] == b')' {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            j += 1;
+        }
+        if depth != 0 || j >= text.len() {
+            return None;
+        }
+        let f = tf_func(&text[ns..ne], &text[i + 1..j], w, h)?;
+        m = tf_mul(m, f);
+        i = j + 1;
+    }
+    Some(m)
+}
+
+/// Resolve `transform-origin` to an offset in px from the box's top-left.
+fn tf_origin_xy(text: &[u8], w: f32, h: f32) -> (f32, f32) {
+    // Token axis: 1 = x keyword/percent, 2 = y keyword, 0 = bare number.
+    let mut axis = [0u8; 2];
+    let mut px = [false; 2];
+    let mut val = [0f32; 2];
+    let mut n = 0usize;
+    let mut i = 0usize;
+    let mut guard = 0usize;
+    while n < 2 && guard < 4 {
+        guard += 1;
+        i = tf_ws(text, i);
+        if i >= text.len() {
+            break;
+        }
+        let (s, e) = tf_ident(text, i);
+        if s != e {
+            let kw = &text[s..e];
+            i = e;
+            if kw.eq_ignore_ascii_case(b"left") {
+                axis[n] = 1;
+                val[n] = 0.0;
+            } else if kw.eq_ignore_ascii_case(b"right") {
+                axis[n] = 1;
+                val[n] = 1.0;
+            } else if kw.eq_ignore_ascii_case(b"center") {
+                axis[n] = 0;
+                val[n] = 0.5;
+            } else if kw.eq_ignore_ascii_case(b"top") {
+                axis[n] = 2;
+                val[n] = 0.0;
+            } else if kw.eq_ignore_ascii_case(b"bottom") {
+                axis[n] = 2;
+                val[n] = 1.0;
+            } else {
+                break;
+            }
+            n += 1;
+        } else if let Some((v, u)) = tf_num_at(text, &mut i) {
+            if u == TF_UNIT_PCT {
+                axis[n] = 0;
+                val[n] = v * 0.01;
+            } else if u == TF_UNIT_PX || u == TF_UNIT_NONE {
+                // CSS allows a unitless 0 for a length.
+                px[n] = true;
+                val[n] = v;
+            } else {
+                break;
+            }
+            n += 1;
+        } else {
+            break;
+        }
+    }
+    let x_of = |k: usize, w: f32| if px[k] { val[k] } else { val[k] * w };
+    let y_of = |k: usize, h: f32| if px[k] { val[k] } else { val[k] * h };
+    let (mut x, mut y) = (w * 0.5, h * 0.5);
+    match n {
+        0 => {}
+        1 => {
+            if axis[0] == 2 {
+                y = y_of(0, h);
+            } else {
+                x = x_of(0, w);
+            }
+        }
+        _ => {
+            if axis[0] == 2 && axis[1] != 2 {
+                y = y_of(0, h);
+                x = x_of(1, w);
+            } else {
+                x = x_of(0, w);
+                y = y_of(1, h);
+            }
+        }
+    }
+    (x, y)
+}
+
+/// Build an element's paint matrix (origin folded in), or `None` when the box
+/// has no usable transform. Fixed/sticky boxes keep their existing pipeline.
+fn tf_matrix(dom: &Dom, st: &Style, x0: i64, y0: i64, x1: i64, y1: i64) -> Option<Mat2> {
+    if st.position == 3 || st.position == 4 {
+        return None;
+    }
+    let text = super::css::grid_text(dom, st.tf);
+    if text.is_empty() {
+        return None;
+    }
+    let w = (x1 - x0) as f32;
+    let h = (y1 - y0) as f32;
+    let m = tf_parse(text, w, h)?;
+    let otext = super::css::grid_text(dom, st.tf_origin);
+    let (ox, oy) = if otext.is_empty() {
+        (w * 0.5, h * 0.5)
+    } else {
+        tf_origin_xy(otext, w, h)
+    };
+    // p' = origin + M * (p - origin). The origin arrives relative to the box,
+    // while paint maps absolute (content-space) coordinates, so fold the box
+    // top-left in before building the translation part.
+    let oax = x0 as f32 + ox;
+    let oay = y0 as f32 + oy;
+    Some(Mat2 {
+        a: m.a,
+        b: m.b,
+        c: m.c,
+        d: m.d,
+        e: oax + m.e - (m.a * oax + m.c * oay),
+        f: oay + m.f - (m.b * oax + m.d * oay),
+    })
+}
+
+/// Axis-aligned mapping (including 90/270 degree rotations)?
+fn tf_is_axis(m: &Mat2) -> bool {
+    (tf_abs(m.b) < 0.001 && tf_abs(m.c) < 0.001) || (tf_abs(m.a) < 0.001 && tf_abs(m.d) < 0.001)
+}
+
+fn tf_bbox(m: &Mat2, x0: i64, y0: i64, x1: i64, y1: i64) -> (i64, i64, i64, i64) {
+    let (ax, ay) = tf_apply(m, x0 as f32, y0 as f32);
+    let (bx, by) = tf_apply(m, x1 as f32, y0 as f32);
+    let (cx, cy) = tf_apply(m, x0 as f32, y1 as f32);
+    let (dx, dy) = tf_apply(m, x1 as f32, y1 as f32);
+    let nx0 = tf_floor(ax.min(bx).min(cx).min(dx));
+    let ny0 = tf_floor(ay.min(by).min(cy).min(dy));
+    let nx1 = tf_ceil(ax.max(bx).max(cx).max(dx));
+    let ny1 = tf_ceil(ay.max(by).max(cy).max(dy));
+    (nx0, ny0, nx1, ny1)
+}
+
+fn tf_quad(m: &Mat2, x0: i64, y0: i64, x1: i64, y1: i64) -> [(f32, f32); 4] {
+    [
+        tf_apply(m, x0 as f32, y0 as f32),
+        tf_apply(m, x1 as f32, y0 as f32),
+        tf_apply(m, x1 as f32, y1 as f32),
+        tf_apply(m, x0 as f32, y1 as f32),
+    ]
+}
+
+/// Scanline-fill a convex quad with one colour (used for rotated boxes).
+fn fill_quad(
+    screen: &crate::draw::Screen,
+    q: &[(f32, f32); 4],
+    color: u32,
+    alpha: u32,
+    clip: [i64; 4],
+) {
+    if alpha == 0 {
+        return;
+    }
+    let mut ymin = q[0].1;
+    let mut ymax = q[0].1;
+    for k in 1..4 {
+        if q[k].1 < ymin {
+            ymin = q[k].1;
+        }
+        if q[k].1 > ymax {
+            ymax = q[k].1;
+        }
+    }
+    let y_start = tf_floor(ymin).max(clip[1]);
+    let y_end = tf_ceil(ymax).min(clip[3]);
+    let mut y = y_start;
+    while y < y_end {
+        let cy = y as f32 + 0.5;
+        let mut xs = [0f32; 4];
+        let mut n = 0usize;
+        let mut k = 0usize;
+        while k < 4 {
+            let (ax, ay) = q[k];
+            let (bx, by) = q[(k + 1) & 3];
+            if (ay <= cy && by > cy) || (by <= cy && ay > cy) {
+                let t = (cy - ay) / (by - ay);
+                xs[n] = ax + (bx - ax) * t;
+                n += 1;
+            }
+            k += 1;
+        }
+        let mut a = 0usize;
+        while a + 1 < n {
+            let mut b = a + 1;
+            while b < n {
+                if xs[b] < xs[a] {
+                    let t = xs[a];
+                    xs[a] = xs[b];
+                    xs[b] = t;
+                }
+                b += 1;
+            }
+            a += 1;
+        }
+        let mut k = 0usize;
+        while k + 1 < n {
+            let span0 = tf_ceil(xs[k]).max(clip[0]);
+            let span1 = tf_ceil(xs[k + 1]).min(clip[2]);
+            if span1 > span0 {
+                fill_rect(screen, span0, y, span1 - span0, 1, clip, color, alpha);
+            }
+            k += 2;
+        }
+        y += 1;
+    }
+}
+
+/// Paint a transformed box background (colour, CSS image or gradient).
+fn paint_tf_bg(
+    screen: &crate::draw::Screen,
+    images: &ImageStore,
+    st: &Style,
+    img_word: u16,
+    m: &Mat2,
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+    bg_a: u32,
+    clip: [i64; 4],
+) {
+    if !tf_is_axis(m) {
+        // Arbitrary rotation: background colour only (images/gradients stay
+        // untransformed for now).
+        fill_quad(screen, &tf_quad(m, x0, y0, x1, y1), st.bg, bg_a, clip);
+        return;
+    }
+    let (nx0, ny0, nx1, ny1) = tf_bbox(m, x0, y0, x1, y1);
+    if nx1 <= nx0 || ny1 <= ny0 {
+        return;
+    }
+    let radius = st.radius.max(0) as i64;
+    let inside = nx0 >= clip[0] && ny0 >= clip[1] && nx1 <= clip[2] && ny1 <= clip[3];
+    if bg_a > 0 {
+        if radius > 0 && inside && bg_a >= 255 {
+            screen.round_rect(nx0, ny0, nx1 - nx0, ny1 - ny0, radius, st.bg);
+        } else {
+            fill_rect(screen, nx0, ny0, nx1 - nx0, ny1 - ny0, clip, st.bg, bg_a);
+        }
+    }
+    let bg_key = img_word & super::engine::BMAP_KEY_MASK;
+    let is_mask = img_word & super::engine::BMAP_MASK_BIT != 0;
+    if bg_key == 0 || is_mask {
+        return;
+    }
+    if let Some(img) = resolve_image(images, bg_key) {
+        let (sw, sh) = bitmap_size(img);
+        let n = sw.saturating_mul(sh);
+        let off = img.off as usize;
+        if n > 0 && (n as usize) <= images.px.len().saturating_sub(off) {
+            if radius > 0 && inside {
+                screen.image_rounded(
+                    nx0,
+                    ny0,
+                    nx1 - nx0,
+                    ny1 - ny0,
+                    &images.px[off..off + n as usize],
+                    sw,
+                    sh,
+                    radius,
+                    clip,
+                );
+            } else {
+                screen.image_scaled(
+                    nx0,
+                    ny0,
+                    nx1 - nx0,
+                    ny1 - ny0,
+                    &images.px[off..off + n as usize],
+                    sw,
+                    sh,
+                    clip,
+                );
+            }
+        }
+    }
+}
+
+/// Paint a transformed box border. Only axis-aligned mappings are supported;
+/// rotated borders are skipped (documented limitation of this round).
+fn paint_tf_border(
+    screen: &crate::draw::Screen,
+    m: &Mat2,
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+    bt: i64,
+    br: i64,
+    bb: i64,
+    bl: i64,
+    color: u32,
+    clip: [i64; 4],
+) {
+    if !tf_is_axis(m) {
+        return;
+    }
+    let (nx0, ny0, nx1, ny1) = tf_bbox(m, x0, y0, x1, y1);
+    if bt > 0 {
+        fill_rect(screen, nx0, ny0, nx1 - nx0, bt, clip, color, 255);
+    }
+    if bb > 0 {
+        fill_rect(screen, nx0, ny1 - bb, nx1 - nx0, bb, clip, color, 255);
+    }
+    if bl > 0 {
+        fill_rect(screen, nx0, ny0, bl, ny1 - ny0, clip, color, 255);
+    }
+    if br > 0 {
+        fill_rect(screen, nx1 - br, ny0, br, ny1 - ny0, clip, color, 255);
+    }
+}
+
+/// True when a `background-image` value is a CSS gradient function. The
+/// engine rasterises these itself; unlike a picture they have no intrinsic
+/// size, so the painter stretches them across the box instead of honouring
+/// `background-size` / `background-repeat`.
+fn is_gradient_text(b: &[u8]) -> bool {
+    let mut t = b;
+    while let Some((c, rest)) = t.split_first() {
+        if *c == b' ' || *c == b'\t' || *c == b'\n' || *c == b'\r' {
+            t = rest;
+        } else {
+            break;
+        }
+    }
+    // Vendor prefixes are accepted the same way the engine's parser accepts
+    // them.
+    for prefix in [
+        &b"-webkit-"[..],
+        &b"-moz-"[..],
+        &b"-o-"[..],
+        &b"-ms-"[..],
+        &b""[..],
+    ] {
+        if let Some(rest) = t.strip_prefix(prefix) {
+            if starts_ci(rest, b"linear-gradient(")
+                || starts_ci(rest, b"radial-gradient(")
+                || starts_ci(rest, b"repeating-linear-gradient(")
+                || starts_ci(rest, b"repeating-radial-gradient(")
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// `background-size` / `background-position` / `background-repeat` parsed from

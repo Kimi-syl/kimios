@@ -1,0 +1,6 @@
+/* Back edge to a (cycle) plus a media-qualified import that must not apply at
+ * the 440 px host width. */
+@import url("file:///disk/imp_cycle_a.css");
+@import url("file:///disk/imp_media_off.css") (min-width: 900px);
+@import url("file:///disk/imp_media_on.css") (max-width: 600px);
+.mediaoff { color: #00ff00; }

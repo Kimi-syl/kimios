@@ -1,0 +1,2 @@
+/* Second branch of the diamond: imports the same shared leaf. */
+@import url("file:///disk/imp_src_shared.css");

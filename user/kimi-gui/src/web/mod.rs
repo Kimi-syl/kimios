@@ -994,6 +994,14 @@ pub struct Style {
     /// `transition-timing-function`: 0 linear, 1 ease, 2 ease-in, 3 ease-out,
     /// 4 ease-in-out.
     pub transition_ease: u8,
+    /// `transform` raw declaration text (e.g. `translate(4px, 2px) rotate(3deg)`).
+    /// The painter parses it into a 2x3 matrix; empty means identity. Only the
+    /// `translate`/`scale`/`rotate` families are understood, and anything the
+    /// parser cannot read falls back to identity, never to a wrong matrix.
+    pub tf: Str,
+    /// `transform-origin` raw text, one or two values (keyword, percentage or
+    /// px); empty means the CSS default `50% 50%`.
+    pub tf_origin: Str,
 }
 
 impl Style {
@@ -1086,6 +1094,8 @@ impl Style {
         transition_ms: 0,
         transition_delay: 0,
         transition_ease: 0,
+        tf: Str::EMPTY,
+        tf_origin: Str::EMPTY,
     };
 
     /// Line box height in CSS px.
@@ -1331,6 +1341,10 @@ pub enum Prop {
     TransitionTimingFunction,
     /// `transition-delay` -> `Style.transition_delay` (`Val::Px`, ms).
     TransitionDelay,
+    /// Static visual transform, parsed by the painter into a 2x3 matrix.
+    Transform,
+    /// Origin point for [`Prop::Transform`] (`transform-origin`).
+    TransformOrigin,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
