@@ -58,3 +58,4 @@ tools/host/kimiroot/static/
 
 # harness scratch output
 tools/host/kimiroot/tmp/
+_scratch/
