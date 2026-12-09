@@ -1430,9 +1430,15 @@ impl NotesApp {
         if x >= bx && x <= bx + CTRL && y >= by && y <= by + CTRL {
             return self.create_note();
         }
-        // Trash strip at the bottom of the list.
+        // Trash strip at the bottom of the list (only while it has something in
+        // it, matching what the draw path shows).
         let tsy = ay + ah - STATUS_H - TRASH_STRIP_H - 2;
-        if y >= tsy && y <= tsy + TRASH_STRIP_H && x >= ax + PAD && x <= ax + PAD + 160 {
+        if self.trash_count > 0
+            && y >= tsy
+            && y <= tsy + TRASH_STRIP_H
+            && x >= ax + PAD
+            && x <= ax + PAD + 176
+        {
             self.trash_view = true;
             self.searching = false;
             self.dirty = true;
@@ -1658,6 +1664,11 @@ impl NotesApp {
     }
 
     fn draw_trash_strip(&self, screen: &Screen, area: (i64, i64, i64, i64)) {
+        // Nothing to recover: the row keeps its space (the list maths depend on
+        // it) but a permanent "Trash: 0" chip is noise.
+        if self.trash_count == 0 {
+            return;
+        }
         let (ax, ay, aw, ah) = area;
         let sy = ay + ah - STATUS_H - TRASH_STRIP_H - 2;
         let mut line = [0u8; 24];
@@ -1666,8 +1677,8 @@ impl NotesApp {
         n += 7;
         n = push_num(&mut line, n, self.trash_count as u64);
         let s = core::str::from_utf8(&line[..n]).unwrap_or("");
-        screen.round_rect(ax + 8, sy, 140, TRASH_STRIP_H, 12, theme::SURFACE());
-        screen.text(ax + 8 + 12, sy + 8, s, 1, theme::MUTED());
+        screen.round_rect(ax + 8, sy, 168, TRASH_STRIP_H, 15, theme::SURFACE());
+        screen.text(ax + 20, sy + 5, s, 2, theme::MUTED());
         let _ = aw;
     }
 

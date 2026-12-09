@@ -332,6 +332,50 @@ pub fn scrim(screen: &Screen, y: i64, h: i64, strength: u8) {
     }
 }
 
+/// The two ends of a style's vertical gradient, without the glows. Kept next to
+/// `band` so the Settings picker and the real wallpaper can never drift apart.
+fn palette(style: u8) -> (u32, u32) {
+    match style % 4 {
+        0 => (
+            mix(theme::PANEL(), 0x2e3070, 205),
+            mix(theme::PANEL(), 0x04040a, 245),
+        ),
+        1 => (
+            mix(theme::PANEL(), 0x072026, 240),
+            mix(theme::PANEL(), 0x03060e, 240),
+        ),
+        2 => {
+            // Dusk follows the palette, so the swatch has to as well: pale warm
+            // sky on a light theme, embers on a dark one.
+            if lum(theme::PANEL()) > 128 {
+                (
+                    mix(theme::PANEL(), 0xfff1e2, 235),
+                    mix(theme::PANEL(), 0xd9b3a6, 220),
+                )
+            } else {
+                (
+                    mix(theme::PANEL(), 0x4a2a2e, 235),
+                    mix(theme::PANEL(), 0x140c0e, 245),
+                )
+            }
+        }
+        _ => (
+            mix(theme::PANEL(), 0x24242a, 240),
+            mix(theme::PANEL(), 0x08080b, 240),
+        ),
+    }
+}
+
+/// A miniature of `style` for the Settings wallpaper picker: rounded tile in the
+/// style's own two tones, so the swatch actually shows what it selects.
+pub fn swatch(screen: &Screen, style: u8, x: i64, y: i64, w: i64, h: i64) {
+    let (top, bottom) = palette(style);
+    screen.round_rect(x, y, w, h, 9, top);
+    // The lower band carries the bottom tone; overlapping the rounded base means
+    // the corners stay clean without needing a clip.
+    screen.round_rect(x, y + h * 55 / 100, w, h - h * 55 / 100, 9, bottom);
+}
+
 // --- host contact sheet --------------------------------------------------
 
 /// 480x800 sheet buffer, test-only: BSS, untouched by the shell.

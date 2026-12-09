@@ -706,6 +706,41 @@ pub fn fetch_async_slot(url: &str, dest: &str, cookie: &str, hdrs_out: &str, slo
     syscall3(SYS_FETCH_ASYNC_SLOT, &req as *const _ as u64, 0, 0) != ERROR
 }
 
+/// Async HTTP(S) POST into one of the parallel download slots. `body` is UTF-8
+/// text (form or JSON); `ctype` defaults to `application/x-www-form-urlencoded`
+/// on the host when empty. Progress and the response-header capture work
+/// exactly like `fetch_async_slot`, so the caller polls the same slot triple.
+pub fn fetch_async_post_slot(
+    url: &str,
+    dest: &str,
+    body: &str,
+    ctype: &str,
+    cookie: &str,
+    hdrs_out: &str,
+    slot: u64,
+) -> bool {
+    #[repr(C)]
+    struct Req {
+        up: u64, ul: u64,
+        dp: u64, dl: u64,
+        bp: u64, bl: u64,
+        tp: u64, tl: u64,
+        cp: u64, cl: u64,
+        hp: u64, hl: u64,
+        slot: u64,
+    }
+    let req = Req {
+        up: url.as_ptr() as u64, ul: url.len() as u64,
+        dp: dest.as_ptr() as u64, dl: dest.len() as u64,
+        bp: body.as_ptr() as u64, bl: body.len() as u64,
+        tp: ctype.as_ptr() as u64, tl: ctype.len() as u64,
+        cp: cookie.as_ptr() as u64, cl: cookie.len() as u64,
+        hp: hdrs_out.as_ptr() as u64, hl: hdrs_out.len() as u64,
+        slot,
+    };
+    syscall3(SYS_FETCH_ASYNC_POST, &req as *const _ as u64, 0, 0) != ERROR
+}
+
 /// Authenticated HTTPS GET of `url` -> `/disk/...` dest with a Bearer token.
 /// Returns bytes written or None. Host-only (Java does the TLS + header).
 pub fn fetch_auth(url: &str, dest: &str, key: &str) -> Option<u64> {
@@ -947,6 +982,8 @@ pub const SYS_FETCH_ASYNC_EX: u64 = 65;
 pub const SYS_FETCH_ASYNC_SLOT: u64 = 66;
 /// Progress triple for one download slot (arg1 = slot).
 pub const SYS_FETCH_PROGRESS_SLOT: u64 = 67;
+/// Async POST into a download slot: `fetch(url, {method:"POST", body})`.
+pub const SYS_FETCH_ASYNC_POST: u64 = 68;
 
 /// Instant UI-element snapshot from the host accessibility layer (Android
 /// AccessibilityService). Writes a text snapshot into `out`; returns the byte

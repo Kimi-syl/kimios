@@ -320,11 +320,27 @@ public final class KimiBridge {
     public static long nativeFetchAsyncExSlot(final String url, final String dest,
                                               final String cookie, final String headerFile,
                                               final int slot) {
+        return startFetch(url, dest, null, null, cookie, headerFile, slot);
+    }
+
+    /** Asynchronous POST: `body` (UTF-8 text) goes out on the first hop and the
+     *  response streams to `dest`, with the same slot/progress semantics as the
+     *  GET variants so the guest polls one download slot either way. */
+    public static long nativeFetchPostAsyncSlot(final String url, final String dest,
+                                                final String body, final String contentType,
+                                                final String cookie, final String headerFile,
+                                                final int slot) {
+        return startFetch(url, dest, body, contentType, cookie, headerFile, slot);
+    }
+
+    private static long startFetch(final String url, final String dest, final String body,
+                                   final String contentType, final String cookie,
+                                   final String headerFile, final int slot) {
         if (slot < 0 || slot >= FETCH_SLOTS) return -1;
         dlDone.set(slot, 0);
         dlTotal.set(slot, 0);
         dlState.set(slot, 1);
-        final String u = url, d = dest;
+        final String u = url, d = dest, b = body, ct = contentType;
         new Thread(new Runnable() {
             @Override public void run() {
                 java.io.FileWriter hw = null;
@@ -362,6 +378,17 @@ public final class KimiBridge {
                             ck.append(e.getKey()).append('=').append(e.getValue());
                         }
                         if (ck.length() > 0) c.setRequestProperty("Cookie", ck.toString());
+                        if (hop == 0 && b != null) {
+                            byte[] bytes = b.getBytes("UTF-8");
+                            c.setDoOutput(true);
+                            c.setRequestMethod("POST");
+                            c.setRequestProperty("Content-Type",
+                                ct != null ? ct : "application/x-www-form-urlencoded");
+                            c.setFixedLengthStreamingMode(bytes.length);
+                            java.io.OutputStream os = c.getOutputStream();
+                            try { os.write(bytes); os.flush(); }
+                            finally { try { os.close(); } catch (Throwable ignored) { } }
+                        }
                         code = c.getResponseCode();
                         // Absorb this hop's cookies before deciding what to do.
                         java.util.List<String> sc = c.getHeaderFields().get("Set-Cookie");

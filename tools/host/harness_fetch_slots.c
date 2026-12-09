@@ -21,6 +21,7 @@
 #define SLOTS 4
 
 extern uint64_t kimi_test_fetch_slots(void);
+extern uint64_t kimi_test_fetch_post(void);
 
 /* Each slot has its own destination, url and progress triple, exactly like the
  * Java side after the change (LongArray/IntArray per slot). */
@@ -36,6 +37,9 @@ struct slot_state {
 static struct slot_state slot[SLOTS];
 static int slot_requests[SLOTS]; /* SYS_FETCH_ASYNC_SLOT calls per slot */
 static int legacy_requests;      /* SYS_FETCH_ASYNC_EX calls (slot 0) */
+static int post_requests;        /* SYS_FETCH_ASYNC_POST calls */
+static char post_body[256];
+static char post_ctype[128];
 
 uint64_t kimi_host_cntpct(void) { return 0; }
 
@@ -107,6 +111,17 @@ uint64_t kimi_host_syscall(uint64_t n, uint64_t a0, uint64_t a1, uint64_t a2,
         tick((int)a1, o);
         return 0;
     }
+    case 68: { /* SYS_FETCH_ASYNC_POST: 13 words, slot last */
+        uint64_t *r = (uint64_t *)(uintptr_t)a0;
+        if (!r) return (uint64_t)-1;
+        int s = (int)r[12];
+        if (s < 0 || s >= SLOTS) return (uint64_t)-1;
+        post_requests++;
+        copy_str(post_body, sizeof post_body, r[4], r[5]);
+        copy_str(post_ctype, sizeof post_ctype, r[6], r[7]);
+        start(s, r[0], r[1], r[2], r[3], r[8], r[9], r[10], r[11]);
+        return 0;
+    }
     default:
         return (uint64_t)-1;
     }
@@ -148,6 +163,20 @@ int main(void) {
           "slot 1 progress independent");
     check(slot[3].total == 2500 && slot[3].done == 800 && slot[3].state == 1,
           "slot 3 progress independent");
+
+    /* Slot 2 is the only one still idle, so the POST test uses it. */
+    printf("--- fetch slots: async POST\n");
+    uint64_t post_err = kimi_test_fetch_post();
+    check(post_err == 0, "libkimi POST wrapper returned 0");
+    check(post_requests == 1, "bridge saw exactly one POST");
+    check(!strcmp(post_body, "q=cat%20pics&p=2"), "body forwarded verbatim");
+    check(!strcmp(post_ctype, "application/x-www-form-urlencoded"), "content type forwarded");
+    check(slot[2].used == 1, "POST started its slot");
+    check(!strcmp(slot[2].url, "https://t/search"), "POST url");
+    check(!strcmp(slot[2].dest, "/disk/tmp/p.bin"), "POST dest");
+    check(!strcmp(slot[2].cookie, "c=2"), "POST cookie");
+    check(!strcmp(slot[2].hdr, "/disk/tmp/p.hdr"), "POST header file");
+    check(slot[2].state == 1, "POST slot running");
 
     if (failures) {
         printf("FAILED: %d check(s)\n", failures);

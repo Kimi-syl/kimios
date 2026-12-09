@@ -1649,6 +1649,34 @@ pub extern "C" fn kimi_test_pet_pack(jp: u64, jl: u64, pp: u64, pl: u64) -> u64 
         err
     }
 
+    /// Host-only test hook: drive the async POST slot wrapper. The C harness
+    /// inspects its mock record, so this only has to prove the request left
+    /// libkimi with the body, content type and slot we passed.
+    #[no_mangle]
+    #[cfg(not(target_os = "none"))]
+    pub extern "C" fn kimi_test_fetch_post() -> u64 {
+        if !k::fetch_async_post_slot(
+            "https://t/search",
+            "/disk/tmp/p.bin",
+            "q=cat%20pics&p=2",
+            "application/x-www-form-urlencoded",
+            "c=2",
+            "/disk/tmp/p.hdr",
+            2,
+        ) {
+            return 1;
+        }
+        let mut p = [0u64; 3];
+        if !k::fetch_progress_slot(2, &mut p) {
+            return 2;
+        }
+        // The mock starts a download in the running state.
+        if p[2] != 1 {
+            return 3;
+        }
+        0
+    }
+
     /// Host-only test hook: gunzip one file to another and byte-compare it to a
     /// reference. Returns 0 only when the output has the expected length and
     /// every byte matches.
@@ -5748,16 +5776,16 @@ fn draw_settings(screen: &Screen, settings: &Settings, x_offset: i64) {
     screen.fill(x + 40, 560, width - 80, 1, OUTLINE());
     settings_disc(screen, x + 58, 596, 0x0060_a8fa, Icon::Pet, 0x0000_0000);
     screen.text(x + 88, 578, "Desktop pet", 2, TEXT());
-    screen.text(x + 88, 606, "A little whale keeps you company", 1, MUTED());
+    screen.text(x + 88, 606, "Your 3D model on the home screen", 1, MUTED());
     draw_switch(screen, x + width - 92, 580, settings.pet);
 
     screen.round_rect(x + 20, 658, width - 40, 56, 28, SURFACE());
     screen.text(x + 44, 672, "Wallpaper", 2, TEXT());
     screen.text(x + 44, 696, "Tap a style", 1, MUTED());
-    let swatch = [0x0010_1418u32, 0x0030_478c, 0x0035_1f3a, 0x0020_2026];
-    for (index, color) in swatch.iter().enumerate() {
+    for index in 0..4usize {
         let sx = wallpaper_swatch_x(x, width, index);
-        screen.round_rect(sx, 672, 28, 28, 9, *color);
+        // The tile shows the style itself, not a flat approximation of it.
+        crate::wallpaper::swatch(screen, index as u8, sx, 672, 28, 28);
         if settings.wallpaper as usize == index {
             screen.ring(sx + 14, 686, 16, 2, crate::theme::ACCENT());
         }
