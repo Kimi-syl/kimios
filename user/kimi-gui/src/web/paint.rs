@@ -29,6 +29,7 @@
 //! `font_text` coordinates are CSS (logical) px; the Screen maps them itself.
 
 use super::{Dom, Frag, FragKind, FragList, Image, ImageStore, Rect, Str, Style, Styles};
+use libkimi as k;
 
 /// Fragments whose paint order is classified into the bitmask (2 bits each).
 /// A longer document falls back to the direct ancestor walk per fragment.
@@ -424,8 +425,9 @@ pub fn draw(
                 // shadow keeps its own soft alpha untouched.
                 let bg_a = ((st.bg_alpha as u32 * st.opacity as u32 + 127) / 255) as u32;
                 // A static transform repaints the whole box quad instead of
-                // the layout rect; layout itself is untouched.
-                if let Some(m) = tf_matrix(dom, &st, x0, y0, x1, y1) {
+                // the layout rect; layout itself is untouched. A transform
+                // timeline (if the cascade declared one) rides on top.
+                if let Some(m) = tf_animated(frag.node, dom, &st, x0, y0, x1, y1) {
                     paint_tf_bg(screen, images, &st, frag.img, &m, x0, y0, x1, y1, bg_a, clip);
                     continue;
                 }
@@ -559,7 +561,7 @@ pub fn draw(
                 let inside = x0 >= clip[0] && y0 >= clip[1] && x1 <= clip[2] && y1 <= clip[3];
                 // Transformed borders follow the same visual-only rule as
                 // backgrounds; rotated borders are skipped (documented).
-                if let Some(m) = tf_matrix(dom, &st, x0, y0, x1, y1) {
+                if let Some(m) = tf_animated(frag.node, dom, &st, x0, y0, x1, y1) {
                     paint_tf_border(screen, &m, x0, y0, x1, y1, bt, br, bb, bl, color, clip);
                     continue;
                 }
@@ -2704,6 +2706,302 @@ fn tf_matrix(dom: &Dom, st: &Style, x0: i64, y0: i64, x1: i64, y1: i64) -> Optio
         e: oax + m.e - (m.a * oax + m.c * oay),
         f: oay + m.f - (m.b * oax + m.d * oay),
     })
+}
+
+// ---------------------------------------------------------------------------
+// Transform transitions (paint-layer timeline)
+// ---------------------------------------------------------------------------
+// The cascade cannot own transform interpolation: a matrix depends on the
+// box's own geometry (percentage translations, `transform-origin`), which only
+// the painter knows. So the painter remembers, per node, the matrix it last
+// drew and the declaration text that produced it. When the declared text
+// changes it snapshots the matrix currently on screen and eases towards the
+// new one, so a class flip halfway through continues from what the user sees.
+// A reflow that only moves or resizes the box keeps the same text and snaps,
+// so scrolling or a neighbouring image arriving never spawns a fake
+// transition. Time comes from `k::uptime_ms()`, and the shell's animation
+// setting collapses everything to the target value.
+
+#[derive(Clone, Copy)]
+struct TfAnim {
+    node: u16,
+    used: bool,
+    /// Declared `transform` / `transform-origin` handles of the target.
+    tf: Str,
+    origin: Str,
+    from: Mat2,
+    to: Mat2,
+    /// Uptime when the delay ends (delay is folded in when the anim starts).
+    start_ms: u64,
+    dur_ms: u32,
+    delay_ms: u32,
+    ease: u8,
+    bez: [i16; 4],
+}
+
+impl TfAnim {
+    const EMPTY: TfAnim = TfAnim {
+        node: 0,
+        used: false,
+        tf: Str::EMPTY,
+        origin: Str::EMPTY,
+        from: Mat2::IDENTITY,
+        to: Mat2::IDENTITY,
+        start_ms: 0,
+        dur_ms: 0,
+        delay_ms: 0,
+        ease: 0,
+        bez: [0, 0, 0, 0],
+    };
+}
+
+const TF_ANIM_CAP: usize = 64;
+static mut TF_ANIMS: [TfAnim; TF_ANIM_CAP] = [TfAnim::EMPTY; TF_ANIM_CAP];
+static mut TF_ANIM_N: usize = 0;
+
+fn tf_find(node: u16) -> Option<usize> {
+    let n = unsafe { TF_ANIM_N };
+    let mut i = 0usize;
+    while i < n {
+        let e = unsafe { *core::ptr::addr_of!(TF_ANIMS[i]) };
+        if e.used && e.node == node {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn tf_alloc(node: u16) -> Option<usize> {
+    let n = unsafe { TF_ANIM_N };
+    let mut i = 0usize;
+    while i < n {
+        if !unsafe { (*core::ptr::addr_of!(TF_ANIMS[i])).used } {
+            return Some(i);
+        }
+        i += 1;
+    }
+    if n >= TF_ANIM_CAP {
+        return None;
+    }
+    unsafe {
+        TF_ANIM_N = n + 1;
+    }
+    Some(n)
+}
+
+fn tf_lerp_m(a: &Mat2, b: &Mat2, t: i32) -> Mat2 {
+    let f = t as f32 / 1000.0;
+    Mat2 {
+        a: a.a + (b.a - a.a) * f,
+        b: a.b + (b.b - a.b) * f,
+        c: a.c + (b.c - a.c) * f,
+        d: a.d + (b.d - a.d) * f,
+        e: a.e + (b.e - a.e) * f,
+        f: a.f + (b.f - a.f) * f,
+    }
+}
+
+fn tf_mat_eq(a: &Mat2, b: &Mat2) -> bool {
+    tf_abs(a.a - b.a) < 0.01
+        && tf_abs(a.b - b.b) < 0.01
+        && tf_abs(a.c - b.c) < 0.01
+        && tf_abs(a.d - b.d) < 0.01
+        && tf_abs(a.e - b.e) < 0.01
+        && tf_abs(a.f - b.f) < 0.01
+}
+
+fn tf_is_ident(m: &Mat2) -> bool {
+    tf_abs(m.a - 1.0) < 0.001
+        && tf_abs(m.b) < 0.001
+        && tf_abs(m.c) < 0.001
+        && tf_abs(m.d - 1.0) < 0.001
+        && tf_abs(m.e) < 0.001
+        && tf_abs(m.f) < 0.001
+}
+
+fn tf_cur(idx: usize, now: u64) -> Mat2 {
+    let e = unsafe { *core::ptr::addr_of!(TF_ANIMS[idx]) };
+    if !e.used || e.dur_ms == 0 || !crate::theme::animations() {
+        return e.to;
+    }
+    let start = e.start_ms.saturating_add(e.delay_ms as u64);
+    if now < start {
+        return e.from;
+    }
+    let el = now - start;
+    if el >= e.dur_ms as u64 {
+        return e.to;
+    }
+    let t = ((el * 1000) / e.dur_ms as u64) as i32;
+    let eased = super::engine::ease_value(e.ease, e.bez, t);
+    tf_lerp_m(&e.from, &e.to, eased)
+}
+
+/// True while any transform timeline is still moving (the engine's settle
+/// loop uses this to keep asking for repaint ticks).
+pub(crate) fn tf_anim_active() -> bool {
+    if !crate::theme::animations() {
+        return false;
+    }
+    let now = k::uptime_ms();
+    let n = unsafe { TF_ANIM_N };
+    let mut i = 0usize;
+    while i < n {
+        let e = unsafe { *core::ptr::addr_of!(TF_ANIMS[i]) };
+        if e.used && e.dur_ms > 0 {
+            let end = e
+                .start_ms
+                .saturating_add(e.delay_ms as u64)
+                .saturating_add(e.dur_ms as u64);
+            if now < end {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// How many transform timelines are allocated (the host harness counts them
+/// together with the style-property timelines).
+pub(crate) fn tf_anim_count() -> u64 {
+    if !crate::theme::animations() {
+        return 0;
+    }
+    let now = k::uptime_ms();
+    let n = unsafe { TF_ANIM_N };
+    let mut count = 0u64;
+    let mut i = 0usize;
+    while i < n {
+        let e = unsafe { *core::ptr::addr_of!(TF_ANIMS[i]) };
+        if e.used && e.dur_ms > 0 {
+            let end = e
+                .start_ms
+                .saturating_add(e.delay_ms as u64)
+                .saturating_add(e.dur_ms as u64);
+            if now < end {
+                count += 1;
+            }
+        }
+        i += 1;
+    }
+    count
+}
+
+/// Drop every transform timeline entry (new document, test scenario).
+pub(crate) fn tf_reset() {
+    unsafe {
+        TF_ANIM_N = 0;
+    }
+}
+
+/// Matrix paint should use for this box right now, if it differs from the
+/// layout rect. `None` means "paint the box as laid out".
+fn tf_animated(
+    node: u16,
+    dom: &Dom,
+    st: &Style,
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+) -> Option<Mat2> {
+    let target = tf_matrix(dom, st, x0, y0, x1, y1).unwrap_or(Mat2::IDENTITY);
+    let now = k::uptime_ms();
+    let mut idx = match tf_find(node) {
+        Some(i) => i,
+        None => {
+            // Nothing has ever animated on this node: only start tracking it
+            // when a transform change could actually transition. A box that
+            // declares a transform transition but paints at identity is not
+            // a timeline; tracking it would count as a phantom animation.
+            if tf_is_ident(&target) {
+                return None;
+            }
+            if st.transition_mask & super::css::TRANS_TRANSFORM == 0
+                || st.transition_ms == 0
+                || !crate::theme::animations()
+            {
+                return Some(target);
+            }
+            match tf_alloc(node) {
+                Some(i) => i,
+                None => return if tf_is_ident(&target) { None } else { Some(target) },
+            }
+        }
+    };
+    let e = unsafe { *core::ptr::addr_of!(TF_ANIMS[idx]) };
+    let same_decl = e.used
+        && e.tf.off == st.tf.off
+        && e.tf.len == st.tf.len
+        && e.origin.off == st.tf_origin.off
+        && e.origin.len == st.tf_origin.len;
+    let mut next = e;
+    if !same_decl {
+        // The declared transform changed: ease from what is on screen now.
+        let cur = tf_cur(idx, now);
+        let mask_ok = st.transition_mask & super::css::TRANS_TRANSFORM != 0;
+        let dur = if mask_ok && crate::theme::animations() {
+            st.transition_ms as u32
+        } else {
+            0
+        };
+        next.node = node;
+        next.used = true;
+        next.tf = st.tf;
+        next.origin = st.tf_origin;
+        next.from = cur;
+        next.to = target;
+        next.start_ms = now;
+        next.dur_ms = dur;
+        next.delay_ms = st.transition_delay as u32;
+        next.ease = st.transition_ease;
+        next.bez = crate::web::css::bez_at(st.transition_bez);
+    } else if !tf_mat_eq(&e.to, &target) {
+        // Same declaration, different box geometry (a reflow): follow it
+        // without animating.
+        next.from = target;
+        next.to = target;
+        next.dur_ms = 0;
+        next.start_ms = now;
+    } else {
+        // Nothing to do: hand back the current frame value.
+        let m = tf_cur(idx, now);
+        return if tf_is_ident(&m) { None } else { Some(m) };
+    }
+    unsafe {
+        *core::ptr::addr_of_mut!(TF_ANIMS[idx]) = next;
+    }
+    let m = tf_cur(idx, now);
+    if tf_is_ident(&m) {
+        None
+    } else {
+        Some(m)
+    }
+}
+
+/// Host test hook: the transform matrix paint would use for `node` right now,
+/// as six i32 thousandths (a, b, c, d, e, f; 1000 = 1.0). Returns 1 when a
+/// timeline entry exists for the node, 0 otherwise.
+#[no_mangle]
+pub extern "C" fn kimi_test_tf_matrix(node: u64, out: u64) -> u64 {
+    if out == 0 {
+        return 0;
+    }
+    let idx = match tf_find(node as u16) {
+        Some(i) => i,
+        None => return 0,
+    };
+    let m = tf_cur(idx, k::uptime_ms());
+    let dst = unsafe { core::slice::from_raw_parts_mut(out as *mut i32, 6) };
+    dst[0] = (m.a * 1000.0) as i32;
+    dst[1] = (m.b * 1000.0) as i32;
+    dst[2] = (m.c * 1000.0) as i32;
+    dst[3] = (m.d * 1000.0) as i32;
+    dst[4] = (m.e * 1000.0) as i32;
+    dst[5] = (m.f * 1000.0) as i32;
+    1
 }
 
 /// Axis-aligned mapping (including 90/270 degree rotations)?

@@ -21,6 +21,7 @@ pub mod lex;
 pub mod net;
 pub mod parse;
 pub mod platform;
+pub mod storage;
 pub mod value;
 
 use crate::web::{Dom, NIL};
@@ -113,7 +114,8 @@ pub fn reset() {
     // The page global lived in the env heap that was just cleared.
     eval::reset_page_globals();
     // Storage, cookies, the recorded history URL and pending timers are all
-    // page-scoped, so a new document starts with none of them.
+    // page-scoped. `platform::reset` flushes persisted storage first;
+    // `sessionStorage` deliberately survives a same-process navigation.
     platform::reset();
     // Pending fetches and promise chains belong to the page as well.
     net::reset();
@@ -124,6 +126,8 @@ pub fn reset() {
 /// Drain promise callbacks and timer callbacks. Called by the engine pump
 /// after a network body arrives, and once after every script batch.
 pub fn pump_jobs(io: &mut dyn Io) -> bool {
+    // Give the storage debounce a chance to land while the page is alive.
+    storage::flush_if_due();
     let mut it = eval::Interp::new(io, deadline_now());
     let mut ran = false;
     let mut guard = 0u32;

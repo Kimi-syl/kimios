@@ -992,8 +992,16 @@ pub struct Style {
     /// `transition-delay` in milliseconds.
     pub transition_delay: u16,
     /// `transition-timing-function`: 0 linear, 1 ease, 2 ease-in, 3 ease-out,
-    /// 4 ease-in-out.
+    /// 4 ease-in-out, 5 `cubic-bezier(...)` (control points looked up through
+    /// [`Style::transition_bez`]).
     pub transition_ease: u8,
+    /// 1-based index into the stylesheet's `cubic-bezier(...)` table (0 = no
+    /// curve). Stored as an index rather than four numbers to keep [`Style`]
+    /// one byte larger instead of eight: it costs 32 KiB per 4096 nodes, and
+    /// the node table is the largest fixed allocation in the engine. CSS lets
+    /// the y coordinates leave 0..1 (an overshooting curve); only x must stay
+    /// inside it. Meaningful only when `transition_ease == 5`.
+    pub transition_bez: u8,
     /// `transform` raw declaration text (e.g. `translate(4px, 2px) rotate(3deg)`).
     /// The painter parses it into a 2x3 matrix; empty means identity. Only the
     /// `translate`/`scale`/`rotate` families are understood, and anything the
@@ -1094,6 +1102,7 @@ impl Style {
         transition_ms: 0,
         transition_delay: 0,
         transition_ease: 0,
+        transition_bez: 0,
         tf: Str::EMPTY,
         tf_origin: Str::EMPTY,
     };
@@ -1341,6 +1350,10 @@ pub enum Prop {
     TransitionTimingFunction,
     /// `transition-delay` -> `Style.transition_delay` (`Val::Px`, ms).
     TransitionDelay,
+    /// `cubic-bezier(a,b,c,d)` control points -> `Style.transition_bez`.
+    /// A value is `Val::Px(index)` into the parser's bezier table; it is only
+    /// offered together with `Prop::TransitionTimingFunction`.
+    TransitionBez,
     /// Static visual transform, parsed by the painter into a 2x3 matrix.
     Transform,
     /// Origin point for [`Prop::Transform`] (`transform-origin`).

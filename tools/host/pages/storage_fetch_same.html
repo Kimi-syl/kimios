@@ -1,0 +1,13 @@
+<!doctype html>
+<html><head><title>cookie fetch</title></head>
+<body>
+<p id="o">none</p>
+<script>
+document.cookie = 'c=9; Max-Age=3600';
+fetch('https://example.test/api.json').then(function (r) {
+    return r.text();
+}).then(function (t) {
+    document.getElementById('o').textContent = 'same ' + (t.indexOf('count') >= 0 ? 'body' : 'nobody');
+});
+</script>
+</body></html>

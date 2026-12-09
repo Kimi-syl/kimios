@@ -1,0 +1,18 @@
+<!doctype html>
+<html><head><title>storage read</title></head>
+<body>
+<p id="o">none</p>
+<script>
+var esc = localStorage.getItem('esc');
+var s = sessionStorage.getItem('s');
+var o = 'k=' + localStorage.getItem('k');
+o = o + '|s=' + (s === null ? 'none' : s);
+o = o + '|sk=' + sessionStorage.getItem('k');
+o = o + '|n=' + localStorage.length;
+o = o + '|esc=' + (esc === null ? 'none' : esc.length);
+o = o + '|tab=' + (esc !== null && esc.indexOf('\t') >= 0);
+o = o + '|nl=' + (esc !== null && esc.indexOf('\n') >= 0);
+o = o + '|miss=' + localStorage.getItem('nope');
+document.getElementById('o').textContent = o;
+</script>
+</body></html>

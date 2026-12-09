@@ -3054,6 +3054,16 @@ pub extern "C" fn kimi_test_browser_target(text: u64, len: u64, out: u64, cap: u
     (n as u64) << 8 | 1
 }
 
+/// Simulate an app restart for the storage harness: flush the pending writes,
+/// then forget the in-memory `localStorage` table and cookie jar so the next
+/// access re-loads them from `/disk/web/`. Host tests only.
+#[no_mangle]
+pub extern "C" fn kimi_test_storage_restart() -> u64 {
+    crate::web::js::storage::forget_and_reload();
+    crate::web::cookies::forget_and_reload();
+    1
+}
+
 /// Render one HTML document through the real Browser app and copy the
 /// 480x800 logical framebuffer out as `u32` XRGB pixels. Host render tests
 /// only; returns the number of bytes written (0 when `cap` is too small).
@@ -4068,7 +4078,12 @@ fn tapped(screen: &Screen, ui: &mut Ui, point: (i64, i64), clock: [u64; 7]) {
                 }
             }
             if back_hit(screen, app_point) {
-                if apps::nav_back(&mut ui.apps, app) {
+                // A Settings sheet's back chip sits under the shell's app
+                // header button, so close the page before the whole app.
+                if app == AppKind::Settings && ui.settings_pages.back() {
+                    ui.paint_bg = true;
+                    render(screen, ui, clock);
+                } else if apps::nav_back(&mut ui.apps, app) {
                     ui.osk = apps::text_focused(&ui.apps, app);
                     render(screen, ui, clock);
                 } else {
@@ -4929,11 +4944,41 @@ fn draw_status_bar(screen: &Screen, clock: [u64; 7], ui: &Ui) {
         icons::draw(screen, icons::Icon::Dnd, width - 138, 6, 15, TEXT());
     }
     icons::draw(screen, icons::Icon::Wifi, width - 74, 6, 15, TEXT());
-    icons::draw(screen, icons::Icon::Battery, width - 40, 5, 17, TEXT());
-    if ui.settings.torch {
-        // Charging bolt, drawn small enough to sit inside the battery outline.
-        screen.fill(width - 24, 9, 3, 9, GREEN());
-        screen.fill(width - 26, 13, 3, 3, GREEN());
+
+    // Battery: the level is the platform's business. When the platform cannot
+    // answer, draw the empty shell rather than inventing a percentage, and let
+    // the colour carry the only judgement a status bar should make: low is red.
+    let level = k::battery_level();
+    let charging = k::charging().unwrap_or(false);
+    let body_w = 24i64;
+    let body_h = 12i64;
+    let body_x = width - 16 - body_w;
+    let body_y = 7i64;
+    let ink = if charging {
+        GREEN()
+    } else {
+        match level {
+            Some(l) if l <= 15 => RED(),
+            _ => TEXT(),
+        }
+    };
+    screen.line(body_x, body_y, body_x + body_w, body_y, 1, ink);
+    screen.line(body_x, body_y + body_h, body_x + body_w, body_y + body_h, 1, ink);
+    screen.line(body_x, body_y, body_x, body_y + body_h, 2, ink);
+    screen.line(body_x + body_w, body_y, body_x + body_w, body_y + body_h, 2, ink);
+    // Terminal nub on the right.
+    screen.fill(body_x + body_w + 1, body_y + 4, 2, 4, ink);
+    if let Some(percent) = level {
+        let inner = body_w - 4;
+        let fill = (inner * percent as i64 / 100).max(if percent > 0 { 1 } else { 0 });
+        screen.fill(body_x + 2, body_y + 2, fill, body_h - 4, ink);
+    }
+    if charging {
+        // A bolt cut out of the green fill, the way Android draws it.
+        let cx = body_x + body_w / 2;
+        screen.line(cx + 3, body_y + 2, cx - 2, body_y + 6, 2, BLACK());
+        screen.line(cx - 2, body_y + 6, cx + 2, body_y + 6, 2, BLACK());
+        screen.line(cx + 2, body_y + 6, cx - 3, body_y + body_h - 2, 2, BLACK());
     }
 }
 

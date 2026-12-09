@@ -1,43 +1,25 @@
 //! Page-scoped platform objects the browser exposes to scripts.
 //!
-//! Everything here is in memory only: `localStorage` survives a page load inside
-//! one document, then `reset()` drops it. Nothing is written to disk, so a
-//! navigation starts with empty storage again (documented browser limitation).
+//! Storage and cookies are persisted (see `super::storage` and
+//! `crate::web::cookies`): `localStorage` and `document.cookie` survive a page
+//! reload and an app restart, while `sessionStorage` lives in memory for the
+//! length of the process and survives client-side navigation.
 //!
 //! The objects are deliberately dumb: strings live in the JavaScript string
-//! arena, the maps are fixed arrays, and there is no persistence, no quota
-//! negotiation and no cross-tab synchronisation.
+//! arena, the timers are fixed arrays, and there is no cross-tab
+//! synchronisation and no quota negotiation beyond the fixed caps.
 
+use super::storage;
 use super::value::{self, JStr, Value};
 use super::eval;
 
-pub const STORE_LOCAL: u8 = 0;
-pub const STORE_SESSION: u8 = 1;
+pub const STORE_LOCAL: u8 = storage::KIND_LOCAL;
+pub const STORE_SESSION: u8 = storage::KIND_SESSION;
 
-const MAX_KEYS: usize = 64;
-const STORE_BUDGET: usize = 8 * 1024;
 const MAX_TIMERS: usize = 32;
 
 const TIMER_TIMEOUT: u8 = 0;
 const TIMER_RAF: u8 = 1;
-
-#[derive(Clone, Copy)]
-struct Entry {
-    key: JStr,
-    val: JStr,
-    kind: u8,
-    used: bool,
-}
-
-const ENTRY_EMPTY: Entry = Entry {
-    key: JStr::EMPTY,
-    val: JStr::EMPTY,
-    kind: 0,
-    used: false,
-};
-
-static mut ENTRIES: [Entry; MAX_KEYS] = [ENTRY_EMPTY; MAX_KEYS];
-static mut ENTRY_BYTES: usize = 0;
 
 #[derive(Clone, Copy)]
 struct Timer {
@@ -53,9 +35,6 @@ const TIMER_EMPTY: Timer = Timer {
 };
 
 static mut TIMERS: [Timer; MAX_TIMERS] = [TIMER_EMPTY; MAX_TIMERS];
-
-/// Page cookies as one `name=value; name=value` string.
-static mut COOKIE: JStr = JStr::EMPTY;
 
 /// URL recorded by `history.pushState`/`replaceState`, when one was set.
 static mut NAV_HREF: JStr = JStr::EMPTY;
@@ -80,12 +59,11 @@ static mut LOCAL_OBJ: u16 = 0xFFFF;
 static mut SESSION_OBJ: u16 = 0xFFFF;
 
 /// Drop every page-scoped object. Called from `js::reset()` on page load.
+/// Persisted storage is flushed first; `sessionStorage` deliberately survives.
 pub fn reset() {
+    storage::unload();
     unsafe {
-        ENTRIES = [ENTRY_EMPTY; MAX_KEYS];
-        ENTRY_BYTES = 0;
         TIMERS = [TIMER_EMPTY; MAX_TIMERS];
-        COOKIE = JStr::EMPTY;
         NAV_HREF = JStr::EMPTY;
         PENDING_NAV = JStr::EMPTY;
         // `PAGE_URL` is owned by the engine and set before the script pass, so
@@ -103,120 +81,31 @@ pub fn reset() {
 // Storage
 // ---------------------------------------------------------------------------
 
-fn entry_slot(kind: u8, key: JStr) -> Option<usize> {
-    let kb = key.bytes();
-    let mut i = 0usize;
-    while i < MAX_KEYS {
-        let e = unsafe { ENTRIES[i] };
-        if e.used && e.kind == kind && e.key.eq_ascii(kb) {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
-
-fn free_slot() -> Option<usize> {
-    let mut i = 0usize;
-    while i < MAX_KEYS {
-        if !unsafe { ENTRIES[i] }.used {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
-
 /// `localStorage.setItem`/`sessionStorage.setItem`. Silent when full: the
 /// platform must never turn a quota problem into a script exception.
 pub fn storage_set(kind: u8, key: JStr, val: JStr) {
-    let need = key.bytes().len() + val.bytes().len() + 16;
-    let have = unsafe { ENTRY_BYTES };
-    if have.saturating_add(need) > STORE_BUDGET {
-        return;
-    }
-    let slot = match entry_slot(kind, key).or_else(free_slot) {
-        Some(s) => s,
-        None => return,
-    };
-    let prev = unsafe { ENTRIES[slot] };
-    let mut bytes = if prev.used {
-        prev.key.bytes().len() + prev.val.bytes().len()
-    } else {
-        0
-    };
-    unsafe {
-        ENTRIES[slot] = Entry {
-            key,
-            val,
-            kind,
-            used: true,
-        };
-        bytes = have - bytes.min(have) + key.bytes().len() + val.bytes().len();
-        ENTRY_BYTES = bytes;
-    }
+    storage::set(kind, key.bytes(), val.bytes());
+    storage::flush_if_due();
 }
 
 pub fn storage_get(kind: u8, key: JStr) -> Value {
-    match entry_slot(kind, key) {
-        Some(s) => Value::Str(unsafe { ENTRIES[s] }.val),
-        None => Value::Null,
-    }
+    storage::get_value(kind, key)
 }
 
 pub fn storage_remove(kind: u8, key: JStr) {
-    if let Some(s) = entry_slot(kind, key) {
-        let e = unsafe { ENTRIES[s] };
-        let bytes = e.key.bytes().len() + e.val.bytes().len();
-        unsafe {
-            ENTRIES[s] = ENTRY_EMPTY;
-            ENTRY_BYTES = ENTRY_BYTES.saturating_sub(bytes);
-        }
-    }
+    storage::remove(kind, key.bytes());
 }
 
 pub fn storage_clear(kind: u8) {
-    let mut i = 0usize;
-    while i < MAX_KEYS {
-        let e = unsafe { ENTRIES[i] };
-        if e.used && e.kind == kind {
-            unsafe {
-                ENTRIES[i] = ENTRY_EMPTY;
-                ENTRY_BYTES = ENTRY_BYTES
-                    .saturating_sub(e.key.bytes().len() + e.val.bytes().len());
-            }
-        }
-        i += 1;
-    }
+    storage::clear(kind);
 }
 
 pub fn storage_len(kind: u8) -> u32 {
-    let mut n = 0u32;
-    let mut i = 0usize;
-    while i < MAX_KEYS {
-        let e = unsafe { ENTRIES[i] };
-        if e.used && e.kind == kind {
-            n += 1;
-        }
-        i += 1;
-    }
-    n
+    storage::len(kind)
 }
 
 pub fn storage_key(kind: u8, index: u32) -> Value {
-    let mut seen = 0u32;
-    let mut i = 0usize;
-    while i < MAX_KEYS {
-        let e = unsafe { ENTRIES[i] };
-        if e.used && e.kind == kind {
-            if seen == index {
-                return Value::Str(e.key);
-            }
-            seen += 1;
-        }
-        i += 1;
-    }
-    Value::Null
+    storage::key_value(kind, index)
 }
 
 pub fn storage_object(kind: u8) -> Value {
@@ -245,28 +134,27 @@ pub fn storage_object(kind: u8) -> Value {
 // Cookies
 // ---------------------------------------------------------------------------
 
+/// `document.cookie`: the non-HttpOnly cookies of the current page origin.
 pub fn cookie() -> JStr {
-    unsafe { COOKIE }
+    let mut buf = [0u8; 512];
+    let n = crate::web::cookies::js_get(page_url_str(), &mut buf);
+    if n == 0 {
+        return JStr::EMPTY;
+    }
+    value::arena_alloc(&buf[..n])
 }
 
-/// Append one `name=value` pair. No path/domain filtering, no expiry: this is a
-/// page-scoped string, exactly enough for the feature-detection checks scripts
-/// do before touching cookies for real.
+/// `document.cookie = "<one cookie>"`: parse and persist one cookie, honouring
+/// `Max-Age`, `Expires`, `HttpOnly` and `Secure` (path is ignored).
 pub fn cookie_append(pair: JStr) {
     if pair.bytes().is_empty() {
         return;
     }
-    let prev = unsafe { COOKIE };
-    if prev.bytes().is_empty() {
-        unsafe {
-            COOKIE = pair;
-        }
-    } else {
-        unsafe {
-            let with_sep = value::jstr_concat(prev, value::arena_str("; "));
-            COOKIE = value::jstr_concat(with_sep, pair);
-        }
-    }
+    crate::web::cookies::js_set(page_url_str(), pair.bytes());
+}
+
+fn page_url_str() -> &'static str {
+    core::str::from_utf8(page_url()).unwrap_or("")
 }
 
 // ---------------------------------------------------------------------------

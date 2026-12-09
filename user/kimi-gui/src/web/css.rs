@@ -3271,7 +3271,7 @@ impl Cascade {
     }
 }
 
-const ALL_PROPS: [Prop; 88] = [
+const ALL_PROPS: [Prop; 89] = [
     Prop::Unknown,
     Prop::Color,
     Prop::BgColor,
@@ -3377,6 +3377,7 @@ const ALL_PROPS: [Prop; 88] = [
     Prop::TransitionDuration,
     Prop::TransitionTimingFunction,
     Prop::TransitionDelay,
+    Prop::TransitionBez,
     // Static transforms: paint-only, parsed by the painter into a matrix.
     Prop::Transform,
     Prop::TransformOrigin,
@@ -3384,7 +3385,7 @@ const ALL_PROPS: [Prop; 88] = [
 
 // Order in which winning declarations are applied. Flex factors and generated
 // content apply last; `content` only ever fires for `::before`/`::after` rules.
-const APPLY_ORDER: [Prop; 84] = [
+const APPLY_ORDER: [Prop; 85] = [
     Prop::Display,
     // `flex-direction` and `justify-content` apply after `display` so a
     // `display: flex; flex-direction: column` pair ends with `flex = 2`.
@@ -3482,6 +3483,7 @@ const APPLY_ORDER: [Prop; 84] = [
     Prop::TransitionDuration,
     Prop::TransitionTimingFunction,
     Prop::TransitionDelay,
+    Prop::TransitionBez,
     // Static transforms are paint-only: the painter reads the raw text.
     Prop::Transform,
     Prop::TransformOrigin,
@@ -4232,7 +4234,7 @@ fn apply_val(dom: Option<&Dom>, s: &mut Style, prop: Prop, val: Val, base_fs: i1
         // the cascade like every other property. The timeline in
         // `web::engine` is the only consumer.
         Prop::TransitionProperty => match val {
-            Val::Px(v) => s.transition_mask = v.clamp(0, 15) as u8,
+            Val::Px(v) => s.transition_mask = v.clamp(0, 31) as u8,
             Val::None => s.transition_mask = 0,
             _ => {}
         },
@@ -4242,8 +4244,16 @@ fn apply_val(dom: Option<&Dom>, s: &mut Style, prop: Prop, val: Val, base_fs: i1
             _ => {}
         },
         Prop::TransitionTimingFunction => match val {
-            Val::Px(v) => s.transition_ease = v.clamp(0, 4) as u8,
+            Val::Px(v) => s.transition_ease = v.clamp(0, 5) as u8,
             Val::None => s.transition_ease = 0,
+            _ => {}
+        },
+        Prop::TransitionBez => match val {
+            Val::Px(i) if i >= 0 && (i as usize) < unsafe { BEZ_N } => {
+                // Stored 1-based so 0 keeps meaning "no curve".
+                s.transition_bez = (i as u8) + 1;
+            }
+            Val::None => s.transition_bez = 0,
             _ => {}
         },
         Prop::TransitionDelay => match val {
@@ -7008,6 +7018,7 @@ fn copy_prop(dst: &mut Style, p: Prop, src: &Style) {
         Prop::TransitionDuration => dst.transition_ms = src.transition_ms,
         Prop::TransitionTimingFunction => dst.transition_ease = src.transition_ease,
         Prop::TransitionDelay => dst.transition_delay = src.transition_delay,
+        Prop::TransitionBez => dst.transition_bez = src.transition_bez,
         Prop::Position => dst.position = src.position,
         Prop::Top | Prop::Right | Prop::Bottom | Prop::Left => {
             let i = match p {
@@ -7619,10 +7630,16 @@ fn parse_declaration(
             }
         }
         Prop::TransitionTimingFunction => {
-            if let Some(e) = trans_ease(value) {
+            if let Some((e, bez)) = trans_ease(value) {
                 c.offer(Prop::TransitionTimingFunction, Val::Px(e as i16), spec, order);
+                if e == 5 {
+                    if let Some(idx) = bez_push(bez) {
+                        c.offer(Prop::TransitionBez, Val::Px(idx as i16), spec, order);
+                    }
+                }
             }
         }
+        Prop::TransitionBez => {}
         Prop::Width | Prop::Height | Prop::MaxWidth | Prop::MinWidth | Prop::MaxHeight => {
             let t = trim_bytes(value);
             if t.eq_ignore_ascii_case(b"inherit") {
@@ -9462,8 +9479,11 @@ pub const TRANS_OPACITY: u8 = 1;
 pub const TRANS_COLOR: u8 = 2;
 pub const TRANS_BG: u8 = 4;
 pub const TRANS_BORDER: u8 = 8;
+/// `transform`: interpolated by the painter itself, which is the only layer
+/// that knows the box geometry a matrix depends on.
+pub const TRANS_TRANSFORM: u8 = 16;
 /// `transition-property: all` -- every property this engine can animate.
-pub const TRANS_ALL: u8 = TRANS_OPACITY | TRANS_COLOR | TRANS_BG | TRANS_BORDER;
+pub const TRANS_ALL: u8 = TRANS_OPACITY | TRANS_COLOR | TRANS_BG | TRANS_BORDER | TRANS_TRANSFORM;
 
 /// One-shot record of transition syntax the parser deliberately approximates.
 /// Bit 0 `steps(...)`/`step-start`/`step-end`, bit 1 `cubic-bezier(...)`.
@@ -9497,6 +9517,8 @@ fn trans_name_mask(name: &[u8]) -> Option<u8> {
         Some(TRANS_BG)
     } else if n.eq_ignore_ascii_case(b"border-color") || n.eq_ignore_ascii_case(b"border") {
         Some(TRANS_BORDER)
+    } else if n.eq_ignore_ascii_case(b"transform") {
+        Some(TRANS_TRANSFORM)
     } else if n.eq_ignore_ascii_case(b"all") {
         Some(TRANS_ALL)
     } else if n.eq_ignore_ascii_case(b"none") {
@@ -9559,36 +9581,147 @@ fn trans_ms(t: &[u8]) -> Option<i32> {
     Some(ms.clamp(0, 30_000))
 }
 
-/// Parse the first timing function of a list into the engine's id. The named
-/// curves are the five CSS keywords; `steps()` and `cubic-bezier()` fall back
-/// to a named curve and are recorded once in [`TRANS_WARN`].
-fn trans_ease(t: &[u8]) -> Option<u8> {
+/// Parse the first timing function of a list into the engine's id plus, for
+/// `cubic-bezier()`, its four control points (thousandths). The named curves
+/// are the five CSS keywords; `steps()` falls back to a named curve and is
+/// recorded once in [`TRANS_WARN`]; an unreadable `cubic-bezier()` is an
+/// invalid declaration and is rejected rather than approximated.
+fn trans_ease(t: &[u8]) -> Option<(u8, [i16; 4])> {
     let n = trim_bytes(t);
     if n.eq_ignore_ascii_case(b"linear") {
-        Some(0)
+        Some((0, [0, 0, 0, 0]))
     } else if n.eq_ignore_ascii_case(b"ease") {
-        Some(1)
+        Some((1, [0, 0, 0, 0]))
     } else if n.eq_ignore_ascii_case(b"ease-in") {
-        Some(2)
+        Some((2, [0, 0, 0, 0]))
     } else if n.eq_ignore_ascii_case(b"ease-out") {
-        Some(3)
+        Some((3, [0, 0, 0, 0]))
     } else if n.eq_ignore_ascii_case(b"ease-in-out") {
-        Some(4)
+        Some((4, [0, 0, 0, 0]))
     } else if n.eq_ignore_ascii_case(b"step-start") {
         trans_warn(1);
-        Some(1)
+        Some((1, [0, 0, 0, 0]))
     } else if n.eq_ignore_ascii_case(b"step-end") {
         trans_warn(1);
-        Some(0)
+        Some((0, [0, 0, 0, 0]))
     } else if contains_fold(n, b"steps(") {
         trans_warn(1);
-        Some(3)
+        Some((3, [0, 0, 0, 0]))
     } else if contains_fold(n, b"cubic-bezier(") {
-        trans_warn(2);
-        Some(1)
+        match trans_bezier(n) {
+            Some(b) => Some((5, b)),
+            None => None,
+        }
     } else {
         None
     }
+}
+
+/// `cubic-bezier(a, b, c, d)` control points, in thousandths. CSS requires the
+/// x coordinates inside 0..1 (clamped, not an error) while the y coordinates
+/// may overshoot; anything else is rejected so the declaration falls back to
+/// the property's previous value instead of an invented curve.
+fn trans_bezier(v: &[u8]) -> Option<[i16; 4]> {
+    let t = trim_bytes(v);
+    let needle = b"cubic-bezier(";
+    let mut at = None;
+    let mut p = 0usize;
+    while p + needle.len() <= t.len() {
+        if t[p..p + needle.len()].eq_ignore_ascii_case(needle) {
+            at = Some(p + needle.len());
+            break;
+        }
+        p += 1;
+    }
+    let mut i = at?;
+    let mut out = [0i16; 4];
+    let mut k = 0usize;
+    while k < 4 {
+        out[k] = bez_num(t, &mut i)?.clamp(-3000, 3000) as i16;
+        while i < t.len() && (t[i] == b',' || t[i] == b' ' || t[i] == b'\t') {
+            i += 1;
+        }
+        k += 1;
+    }
+    out[0] = out[0].clamp(0, 1000);
+    out[2] = out[2].clamp(0, 1000);
+    Some(out)
+}
+
+/// One decimal number in thousandths from `b` at `i` (the bezier argument
+/// reader; accepts a sign, digits and up to three fractional digits).
+fn bez_num(b: &[u8], i: &mut usize) -> Option<i32> {
+    while *i < b.len() && (b[*i] == b' ' || b[*i] == b'\t') {
+        *i += 1;
+    }
+    let mut neg = false;
+    if *i < b.len() && (b[*i] == b'-' || b[*i] == b'+') {
+        neg = b[*i] == b'-';
+        *i += 1;
+    }
+    let mut int_part = 0i32;
+    let mut frac = 0i32;
+    let mut mul = 100i32;
+    let mut digits = 0u32;
+    while *i < b.len() && b[*i].is_ascii_digit() {
+        int_part = int_part.saturating_mul(10).saturating_add((b[*i] - b'0') as i32);
+        *i += 1;
+        digits += 1;
+    }
+    if *i < b.len() && b[*i] == b'.' {
+        *i += 1;
+        while *i < b.len() && b[*i].is_ascii_digit() && mul > 0 {
+            frac = frac.saturating_add(((b[*i] - b'0') as i32) * mul);
+            mul /= 10;
+            *i += 1;
+            digits += 1;
+        }
+    }
+    if digits == 0 {
+        return None;
+    }
+    let v = int_part.saturating_mul(1000).saturating_add(frac.saturating_mul(10));
+    Some(if neg { -v } else { v })
+}
+
+/// Bezier control points ride through the cascade as `Val::Px(index)` into
+/// this small table (a `Val` carries one i16). Identical curves share a slot.
+const MAX_BEZS: usize = 24;
+static mut BEZ_TABLE: [[i16; 4]; MAX_BEZS] = [[0; 4]; MAX_BEZS];
+static mut BEZ_N: usize = 0;
+
+fn bez_push(b: [i16; 4]) -> Option<usize> {
+    let n = unsafe { BEZ_N };
+    let mut i = 0usize;
+    while i < n {
+        let e = unsafe { *core::ptr::addr_of!(BEZ_TABLE[i]) };
+        if e == b {
+            return Some(i);
+        }
+        i += 1;
+    }
+    if n >= MAX_BEZS {
+        return None;
+    }
+    unsafe {
+        *core::ptr::addr_of_mut!(BEZ_TABLE[n]) = b;
+        BEZ_N = n + 1;
+    }
+    Some(n)
+}
+
+/// Control points of a `transition-timing-function: cubic-bezier(...)` value,
+/// looked up by the 1-based index stored in [`Style::transition_bez`] (0 means
+/// no curve). Unknown indices read as a flat curve, never as garbage.
+pub(crate) fn bez_at(sel: u8) -> [i16; 4] {
+    if sel == 0 {
+        return [0, 0, 0, 0];
+    }
+    let i = (sel - 1) as usize;
+    if i >= unsafe { BEZ_N } {
+        return [0, 0, 0, 0];
+    }
+    unsafe { *core::ptr::addr_of!(BEZ_TABLE[i]) }
 }
 
 /// Union of a `transition-property` comma list into a bit mask.
@@ -9633,14 +9766,24 @@ fn parse_transition_shorthand(value: &[u8], spec: u16, order: u16, c: &mut Casca
     let mut dur = 0i32;
     let mut delay = 0i32;
     let mut ease = 1u8; // CSS initial value
+    let mut bez = [0i16; 4];
+    let mut have_bez = false;
     let mut have_timing = false;
     let mut item_start = 0usize;
     let mut items = 0usize;
     while items < 8 {
         let mut item_end = v.len();
         let mut i = item_start;
+        let mut depth = 0i32;
         while i < v.len() {
-            if v[i] == b',' {
+            let ch = v[i];
+            if ch == b'(' {
+                depth += 1;
+            } else if ch == b')' {
+                if depth > 0 {
+                    depth -= 1;
+                }
+            } else if ch == b',' && depth == 0 {
                 item_end = i;
                 break;
             }
@@ -9653,10 +9796,22 @@ fn parse_transition_shorthand(value: &[u8], spec: u16, order: u16, c: &mut Casca
             let mut item_dur = 0i32;
             let mut item_delay = 0i32;
             let mut item_ease = 1u8;
+            let mut item_bez = [0i16; 4];
             let mut have_dur = false;
             let mut have_delay = false;
             let mut have_ease = false;
-            let mut any_timing = false;
+            let mut item_cubic = false;
+            // `cubic-bezier(...)` contains commas, so the item splitter above
+            // cannot treat its arguments as separate transition items: read
+            // the whole item before tokenising, and remember that the easing
+            // was already settled.
+            if let Some(b) = trans_bezier(item) {
+                item_ease = 5;
+                item_bez = b;
+                item_cubic = true;
+                have_ease = true;
+            }
+            let mut any_timing = item_cubic;
             while guard < 12 {
                 guard += 1;
                 let (t0, t1, next) = match next_token(item, at) {
@@ -9680,9 +9835,11 @@ fn parse_transition_shorthand(value: &[u8], spec: u16, order: u16, c: &mut Casca
                         have_delay = true;
                         any_timing = true;
                     }
-                } else if let Some(e) = trans_ease(tok) {
+                } else if let Some((e, bz)) = trans_ease(tok) {
                     if !have_ease {
                         item_ease = e;
+                        item_cubic = e == 5;
+                        item_bez = bz;
                         have_ease = true;
                         any_timing = true;
                     }
@@ -9693,6 +9850,10 @@ fn parse_transition_shorthand(value: &[u8], spec: u16, order: u16, c: &mut Casca
                 dur = item_dur;
                 delay = item_delay;
                 ease = item_ease;
+                if item_cubic {
+                    bez = item_bez;
+                    have_bez = true;
+                }
             }
         }
         items += 1;
@@ -9710,6 +9871,11 @@ fn parse_transition_shorthand(value: &[u8], spec: u16, order: u16, c: &mut Casca
     c.offer(Prop::TransitionProperty, Val::Px(mask as i16), spec, order);
     c.offer(Prop::TransitionDuration, Val::Px(dur as i16), spec, order);
     c.offer(Prop::TransitionTimingFunction, Val::Px(ease as i16), spec, order);
+    if have_bez {
+        if let Some(idx) = bez_push(bez) {
+            c.offer(Prop::TransitionBez, Val::Px(idx as i16), spec, order);
+        }
+    }
     c.offer(Prop::TransitionDelay, Val::Px(delay as i16), spec, order);
 }
 

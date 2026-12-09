@@ -179,8 +179,10 @@ int main(void) {
        storage checks do their setup and read inside one script. */
     expect("store_set", "localStorage.setItem('a', '1'); localStorage.getItem('a')", "1");
     expect("store_miss", "String(localStorage.getItem('nope'))", "null");
-    expect("store_len", "localStorage.setItem('b', '2'); localStorage.setItem('c', '3'); localStorage.length", "2");
-    expect("store_key", "localStorage.setItem('d', '4'); localStorage.key(0)", "d");
+    /* Storage persists across evaluator runs by design (that is what a reload
+     * must see), so each check starts from a clean area. */
+    expect("store_len", "localStorage.clear(); localStorage.setItem('b', '2'); localStorage.setItem('c', '3'); localStorage.length", "2");
+    expect("store_key", "localStorage.clear(); localStorage.setItem('d', '4'); localStorage.key(0)", "d");
     expect("store_remove", "localStorage.setItem('e', '5'); localStorage.removeItem('e'); String(localStorage.getItem('e'))", "null");
     expect("store_clear", "localStorage.setItem('f', '6'); localStorage.clear(); localStorage.length", "0");
     expect("store_session", "sessionStorage.setItem('s', '9'); sessionStorage.getItem('s')", "9");

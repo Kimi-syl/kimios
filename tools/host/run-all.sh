@@ -221,6 +221,16 @@ if [ -f "$HERE/harness_css_xform.c" ]; then
     qemu-aarch64-static "$HOME/harness-out/css_xform" "$HERE/pages" || fail=1
 fi
 
+# CSS transitions: a deterministic clock drives background-colour, opacity,
+# delay, cubic-bezier, retargeting and transform timelines and the painted
+# pixels are sampled at start/mid/end. The harness answers SYS_UPTIME itself.
+if [ -f "$HERE/harness_transition.c" ] && [ -f "$HERE/pages/transition_color.html" ]; then
+    $CC -o "$HOME/harness-out/transition" "$HERE/harness_transition.c" "$STUB" "$LIB" \
+        -lpthread -lm -static || { echo "LINK FAILED: transition"; fail=1; }
+    echo "--- transition"
+    qemu-aarch64-static "$HOME/harness-out/transition" "$HERE/pages" || fail=1
+fi
+
 # JS DOM and events: scripts query, create and mutate elements, and an onclick
 # handler runs through Engine::dispatch_click. Needs the FS bridge because the
 # page is loaded through the real engine.
@@ -330,6 +340,17 @@ if [ -f "$HERE/harness_jsfetch.c" ]; then
         -lpthread -lm -static || { echo "LINK FAILED: jsfetch"; fail=1; }
     echo "--- jsfetch"
     qemu-aarch64-static "$HOME/harness-out/jsfetch" "$HERE" "$ROOT" || fail=1
+fi
+
+# Web storage and cookies: localStorage survives a reload and a restart,
+# sessionStorage only survives a navigation, the quota evicts oldest-first, and
+# cookies persist and ride same-origin fetches only. Needs the FS bridge for
+# /disk/web.
+if [ -f "$HERE/harness_storage.c" ]; then
+    $CC -o "$HOME/harness-out/storage" "$HERE/harness_storage.c" "$FS" "$STUB" "$LIB" \
+        -lpthread -lm -static || { echo "LINK FAILED: storage"; fail=1; }
+    echo "--- storage"
+    qemu-aarch64-static "$HOME/harness-out/storage" "$HERE" "$ROOT" || fail=1
 fi
 
 # Photos: the gallery probe scans /disk/photo_probe, decodes an embedded 8x8

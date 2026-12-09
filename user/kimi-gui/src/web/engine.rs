@@ -1527,7 +1527,10 @@ fn sheet_log_num(line: &mut [u8; 64], at: &mut usize, mut v: u64) {
     pub fn settle(&mut self) -> bool {
         // CSS transitions first: they are a paint-time value change, not a
         // reflow, and they must run even while the picture queue is quiet.
-        let mut animating = self.step_transitions();
+        // Transform timelines live in the painter; they ask for the same
+        // repaint ticks as the style timeline.
+        let mut animating = self.step_transitions()
+            || crate::web::paint::tf_anim_active();
         if !relayout_dirty() || !sheets_done() || queue_pos() < queue_len() || queue_busy() {
             return animating;
         }
@@ -7910,6 +7913,8 @@ struct TransAnim {
     start_ms: u64,
     dur_ms: u32,
     ease: u8,
+    /// `cubic-bezier()` control points for `ease == 5`, thousandths.
+    bez: [i16; 4],
     from: u32,
     to: u32,
 }
@@ -7922,6 +7927,7 @@ impl TransAnim {
         start_ms: 0,
         dur_ms: 0,
         ease: 0,
+        bez: [0, 0, 0, 0],
         from: 0,
         to: 0,
     };
@@ -7961,8 +7967,11 @@ const EASE_LUT: [[u16; 17]; 5] = [
 ];
 
 /// Evaluate a timing function at `t` (0..=1000) and return 0..=1000.
-fn trans_ease_at(ease: u8, t: i32) -> i32 {
+fn trans_ease_at(ease: u8, bez: [i16; 4], t: i32) -> i32 {
     let t = t.clamp(0, 1000);
+    if ease == 5 {
+        return trans_bezier_at(bez, t);
+    }
     let row = &EASE_LUT[(ease as usize).min(4)];
     let pos = t as i64 * 16; // 0..=16000
     let i = (pos / 1000) as usize;
@@ -7973,6 +7982,65 @@ fn trans_ease_at(ease: u8, t: i32) -> i32 {
     let a = row[i] as i64;
     let b = row[i + 1] as i64;
     (a + (b - a) * frac / 1000) as i32
+}
+
+/// Solve a CSS `cubic-bezier(x1, y1, x2, y2)` timing function at progress
+/// `t` (0..=1000) and return the eased progress. Control points arrive in
+/// thousandths. Newton steps on X give the curve parameter for the requested
+/// progress; Y is then evaluated exactly. The 8-bit style values this drives
+/// are coarser than the solver's error, so six steps are plenty.
+fn trans_bezier_at(bez: [i16; 4], t: i32) -> i32 {
+    let x1 = (bez[0] as f32) / 1000.0;
+    let y1 = (bez[1] as f32) / 1000.0;
+    let x2 = (bez[2] as f32) / 1000.0;
+    let y2 = (bez[3] as f32) / 1000.0;
+    let u = t.clamp(0, 1000) as f32 / 1000.0;
+    // Bernstein basis for the four control points (0,0), (x1,y1), (x2,y2),
+    // (1,1).
+    fn bx(t: f32, a: f32, b: f32) -> f32 {
+        3.0 * (1.0 - t) * (1.0 - t) * t * a + 3.0 * (1.0 - t) * t * t * b + t * t * t
+    }
+    fn by(t: f32, a: f32, b: f32) -> f32 {
+        3.0 * (1.0 - t) * (1.0 - t) * t * a + 3.0 * (1.0 - t) * t * t * b + t * t * t
+    }
+    // X'(t) = 3(1-t)^2 x1 + 6(1-t)t (x2-x1) + 3t^2 (1-x2).
+    let mut g = u;
+    let mut i = 0;
+    while i < 6 {
+        let x = bx(g, x1, x2) - u;
+        let d = 3.0 * (1.0 - g) * (1.0 - g) * x1
+            + 6.0 * (1.0 - g) * g * (x2 - x1)
+            + 3.0 * g * g * (1.0 - x2);
+        if d.abs() > 1e-4 {
+            g -= x / d;
+        }
+        if g < -0.001 || g > 1.001 {
+            // Newton ran outside the curve (a near-flat derivative); bisection
+            // recovers instead of diverging.
+            let (mut lo, mut hi) = (0.0f32, 1.0f32);
+            let mut j = 0;
+            while j < 20 {
+                let mid = (lo + hi) * 0.5;
+                if bx(mid, x1, x2) < u {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+                j += 1;
+            }
+            g = (lo + hi) * 0.5;
+            break;
+        }
+        i += 1;
+    }
+    (by(g, y1, y2).clamp(0.0, 1.0) * 1000.0) as i32
+}
+
+/// Shared easing evaluation for the painter's own transform timeline, which
+/// interpolates matrices in `paint.rs` (the only layer that knows the box
+/// geometry a transform depends on).
+pub(crate) fn ease_value(ease: u8, bez: [i16; 4], t: i32) -> i32 {
+    trans_ease_at(ease, bez, t)
 }
 
 /// Interpolate one 8-bit channel or byte value.
@@ -8060,7 +8128,7 @@ fn trans_visible(slot: usize, bit: u8, now: u64) -> u32 {
             } else {
                 ((elapsed as u64 * 1000) / a.dur_ms as u64).min(1000) as i32
             };
-            let eased = trans_ease_at(a.ease, t);
+            let eased = trans_ease_at(a.ease, a.bez, t);
             if bit == 1 {
                 return trans_lerp_byte(a.from, a.to, eased);
             }
@@ -8087,6 +8155,7 @@ fn trans_start(
     dur_ms: u32,
     delay_ms: u32,
     ease: u8,
+    bez: [i16; 4],
 ) {
     let now = k::uptime_ms();
     let mut idx = usize::MAX;
@@ -8120,6 +8189,7 @@ fn trans_start(
         start_ms: now + delay_ms as u64,
         dur_ms,
         ease,
+        bez,
         from,
         to,
     };
@@ -8168,7 +8238,11 @@ impl Engine {
                     // running animation, so a class flip mid-flight does not
                     // jump.
                     let from = trans_visible(i, bit, now);
-                    if s.transition_ms == 0 {
+                    // The shell's "animations" setting collapses every
+                    // transition to an instant value change, exactly as if
+                    // the page declared no duration.
+                    let animating = crate::theme::animations();
+                    if s.transition_ms == 0 || !animating {
                         // No duration: the value snaps, CSS's behaviour.
                         let mut st = s;
                         match bit {
@@ -8187,6 +8261,7 @@ impl Engine {
                             s.transition_ms as u32,
                             s.transition_delay as u32,
                             s.transition_ease,
+                            crate::web::css::bez_at(s.transition_bez),
                         );
                         // Paint the starting value right away (also holds it
                         // during the delay, exactly as CSS does).
@@ -8227,6 +8302,31 @@ impl Engine {
     pub fn step_transitions(&mut self) -> bool {
         let now = k::uptime_ms();
         let mut dirty = false;
+        if !crate::theme::animations() {
+            // Animations were switched off mid-flight: land every running
+            // timeline on its target now (the next frame paints the end
+            // state) instead of freezing at the last interpolated value.
+            let mut j = 0usize;
+            let m = unsafe { TRANS_ANIM_N };
+            while j < m {
+                let a = unsafe { *core::ptr::addr_of!(TRANS_ANIMS[j]) };
+                if a.used {
+                    let mut st = self.styles.get(a.node);
+                    match a.bit {
+                        1 => st.opacity = a.to as u8,
+                        2 => st.color = a.to,
+                        4 => st.bg = a.to,
+                        _ => st.border_color = a.to,
+                    }
+                    self.styles.set(a.node, st);
+                    unsafe {
+                        (*core::ptr::addr_of_mut!(TRANS_ANIMS[j])).used = false;
+                    }
+                    dirty = true;
+                }
+                j += 1;
+            }
+        }
         if unsafe { TRANS_SCAN } {
             unsafe {
                 TRANS_SCAN = false;
@@ -8248,7 +8348,7 @@ impl Engine {
             } else {
                 ((elapsed as u64 * 1000) / a.dur_ms as u64).min(1000) as i32
             };
-            let eased = trans_ease_at(a.ease, t);
+            let eased = trans_ease_at(a.ease, a.bez, t);
             let v = if a.bit == 1 {
                 trans_lerp_byte(a.from, a.to, eased)
             } else {
@@ -8292,16 +8392,32 @@ impl Engine {
 #[no_mangle]
 pub extern "C" fn kimi_test_transition_reset() -> u64 {
     trans_clear();
+    crate::web::paint::tf_reset();
     unsafe {
         TRANS_SCAN = true;
     }
     1
 }
 
-/// Host test hook: how many property animations are running.
+/// Shell hook: turn CSS transitions on or off. When off, every value change is
+/// instant; this mirrors the shell's "animations" setting and is the single
+/// switch the settings page and the host harness both use.
+pub fn set_animations_enabled(on: bool) {
+    crate::theme::set_animations(on);
+}
+
+/// Host test hook for [`set_animations_enabled`].
+#[no_mangle]
+pub extern "C" fn kimi_test_set_animations(on: u64) -> u64 {
+    set_animations_enabled(on != 0);
+    1
+}
+
+/// Host test hook: how many property animations are running. Transform
+/// timelines live in the painter, so they are counted here too.
 #[no_mangle]
 pub extern "C" fn kimi_test_transition_active() -> u64 {
-    engine().transition_active() as u64
+    engine().transition_active() as u64 + crate::web::paint::tf_anim_count()
 }
 
 /// Host test hook: the values paint would use for `node` right now, packed as
@@ -8342,6 +8458,41 @@ pub extern "C" fn kimi_test_transition_frame(out: u64, cap: u64) -> u64 {
     e.draw(&screen, clip);
     let dst = unsafe { core::slice::from_raw_parts_mut(out as *mut u32, (W * H) as usize) };
     dst.copy_from_slice(unsafe { &*core::ptr::addr_of!(TRANS_FB) });
+    ((kimi_test_transition_active() & 0xff) << 8) | (animating as u64)
+}
+
+/// Host test hook: advance the transition timeline one frame and paint the
+/// current document into `out` (480x800 RGBA) with `clip` as the page
+/// viewport, so a harness can sample real pixels at any point of a running
+/// transition instead of guessing coordinates from the old fixed chrome
+/// geometry. Returns `running animations << 8 | repaint needed`.
+#[no_mangle]
+pub extern "C" fn kimi_test_paint_shot(
+    out: u64,
+    cap: u64,
+    cx: i32,
+    cy: i32,
+    cw: i32,
+    ch: i32,
+) -> u64 {
+    static mut SHOT_FB: [u32; (480 * 800) as usize] = [0; (480 * 800) as usize];
+    const W: u64 = 480;
+    const H: u64 = 800;
+    if out == 0 || cap < W * H * 4 || cw <= 0 || ch <= 0 {
+        return 0;
+    }
+    let e = engine();
+    let animating = e.step_transitions();
+    let screen = Screen::new(core::ptr::addr_of_mut!(SHOT_FB) as u64, W, H, W * 4);
+    let clip = Rect {
+        x: cx,
+        y: cy,
+        w: cw,
+        h: ch,
+    };
+    e.draw(&screen, clip);
+    let dst = unsafe { core::slice::from_raw_parts_mut(out as *mut u32, (W * H) as usize) };
+    dst.copy_from_slice(unsafe { &*core::ptr::addr_of!(SHOT_FB) });
     ((kimi_test_transition_active() & 0xff) << 8) | (animating as u64)
 }
 

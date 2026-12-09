@@ -43,6 +43,7 @@ static char g_fetch_url[512];
 static char g_fetch_body[2048];
 static char g_fetch_ctype[128];
 static char g_fetch_reqhdr[2048];
+static char g_fetch_cookie[2048];
 static int g_fetch_body_len;
 static int g_fetch_ctype_len;
 static int g_fetch_count;
@@ -52,6 +53,7 @@ const char *kimi_host_fetch_url(void) { return g_fetch_url; }
 const char *kimi_host_fetch_body(void) { return g_fetch_body; }
 const char *kimi_host_fetch_ctype(void) { return g_fetch_ctype; }
 const char *kimi_host_fetch_reqhdr(void) { return g_fetch_reqhdr; }
+const char *kimi_host_fetch_cookie(void) { return g_fetch_cookie; }
 int kimi_host_fetch_body_len(void) { return g_fetch_body_len; }
 int kimi_host_fetch_count(void) { return g_fetch_count; }
 
@@ -93,17 +95,21 @@ static uint64_t host_fetch(const void *req, int post)
     uint64_t tl = 0;
     const void *rp = NULL;
     uint64_t rl = 0;
+    const void *cp = NULL;
+    uint64_t cl = 0;
     if (post) {
         up = (const void *)r[0]; ul = r[1];
         dp = (const void *)r[2]; dl = r[3];
         bp = (const void *)r[4]; bl = r[5];
         tp = (const void *)r[6]; tl = r[7];
+        cp = (const void *)r[8]; cl = r[9];
         hp = (const void *)r[10]; hl = r[11];
         slot = r[12];
         rp = (const void *)r[13]; rl = r[14];
     } else {
         up = (const void *)r[0]; ul = r[1];
         dp = (const void *)r[2]; dl = r[3];
+        cp = (const void *)r[4]; cl = r[5];
         hp = (const void *)r[6]; hl = r[7];
         slot = r[8];
         rp = (const void *)r[9]; rl = r[10];
@@ -113,6 +119,8 @@ static uint64_t host_fetch(const void *req, int post)
     char url[512];
     copy_field(url, sizeof url, up, ul);
     copy_field(g_fetch_url, sizeof g_fetch_url, up, ul);
+    /* The Cookie header is a harness-visible part of the request too. */
+    copy_field(g_fetch_cookie, sizeof g_fetch_cookie, cp, cl);
     /* The request-header file is part of the request: keep its text so a
      * harness can assert exactly what the engine asked the transport to send. */
     g_fetch_reqhdr[0] = '\0';

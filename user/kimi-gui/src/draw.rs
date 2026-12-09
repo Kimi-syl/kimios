@@ -443,6 +443,67 @@ impl Screen {
         }
     }
 
+    /// Blit a packed RGBA8 buffer (row-major, `sw * sh * 4` bytes) into a
+    /// destination rect, nearest neighbour, clipped to `clip`. Used by the
+    /// guest browser renderer, which hands back the page as raw RGBA bytes
+    /// rather than our packed 0xRRGGBBAA words.
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit_rgba(
+        &self,
+        dx: i64,
+        dy: i64,
+        dw: i64,
+        dh: i64,
+        src: &[u8],
+        sw: i64,
+        sh: i64,
+        clip: [i64; 4],
+    ) {
+        if dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0 || (src.len() as i64) < sw * sh * 4 {
+            return;
+        }
+        let x0 = dx.max(clip[0]);
+        let y0 = dy.max(clip[1]);
+        let x1 = (dx + dw).min(clip[2]);
+        let y1 = (dy + dh).min(clip[3]);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let px0 = self.map_x(x0).clamp(0, self.physical_width);
+        let py0 = self.map_y(y0).clamp(0, self.physical_height);
+        let px1 = self.map_x(x1).clamp(0, self.physical_width);
+        let py1 = self.map_y(y1).clamp(0, self.physical_height);
+        if px1 <= px0 || py1 <= py0 {
+            return;
+        }
+        self.mark_dirty(px0, py0, px1, py1);
+        let dw_px = (px1 - px0).max(1);
+        let dh_px = (py1 - py0).max(1);
+        let mut py = py0;
+        while py < py1 {
+            let sy = ((py - py0) * sh / dh_px).clamp(0, sh - 1);
+            let row = (sy * sw * 4) as usize;
+            let mut px = px0;
+            while px < px1 {
+                let sx = ((px - px0) * sw / dw_px).clamp(0, sw - 1);
+                let o = row + (sx * 4) as usize;
+                let a = src[o + 3] as u32;
+                if a != 0 {
+                    let color = ((src[o] as u32) << 16)
+                        | ((src[o + 1] as u32) << 8)
+                        | src[o + 2] as u32;
+                    if a >= 250 {
+                        self.phys_fill(px, py, 1, 1, color);
+                    } else {
+                        self.phys_blend(px, py, color, a);
+                    }
+                }
+                px += 1;
+            }
+            py += 1;
+        }
+    }
+
     /// Like [`image_scaled`](Self::image_scaled), but masks the corners to a
     /// rounded rectangle of `radius` logical pixels. With a square destination
     /// and a radius of half its side this is a circle, which is what

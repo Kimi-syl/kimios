@@ -1,0 +1,22 @@
+<!doctype html>
+<html><head><title>storage quota</title></head>
+<body>
+<p id="o">none</p>
+<script>
+var pad = 'x';
+while (pad.length < 512) { pad = pad + pad; }
+pad = pad.substring(0, 500);
+var i = 0;
+while (i < 200) {
+    localStorage.setItem('q' + i, pad);
+    i = i + 1;
+}
+var n = localStorage.length;
+var first = localStorage.getItem('q0') === null ? 'gone' : 'present';
+var last = localStorage.getItem('q199');
+document.getElementById('o').textContent = 'qlen=' + n
+    + ' first=' + first
+    + ' last=' + (last === null ? 'gone' : 'present')
+    + ' lastlen=' + (last === null ? 0 : last.length);
+</script>
+</body></html>
