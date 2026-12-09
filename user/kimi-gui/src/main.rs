@@ -2143,6 +2143,54 @@ pub extern "C" fn kimi_test_scroll(app: u64, events: u64, n: u64, out: u64) -> u
     apps::test_scroll(&ui.apps, kind)
 }
 
+/// Host-only test hook: a sideways swipe across a notification card dismisses
+/// that card and keeps the rest in order, while a swipe over empty space does
+/// nothing. Returns a bit field, 0 when every check passed.
+#[no_mangle]
+#[cfg(not(target_os = "none"))]
+pub extern "C" fn kimi_test_notice_swipe() -> u64 {
+    // Nothing is drawn here, so a zero base is enough.
+    let screen = Screen::new(0, 1080, 1920, 1080 * 4);
+    let mut ui = Ui::new(screen.width(), screen.height());
+    let mut fail = 0u64;
+    if ui.notice_count != 0 {
+        fail |= 1;
+    }
+    push_notice(&mut ui, AppKind::Market, "one");
+    push_notice(&mut ui, AppKind::Notes, "two");
+    push_notice(&mut ui, AppKind::Clock, "three");
+    if ui.notice_count != 3 {
+        fail |= 2;
+    }
+    // Cards are newest first, so row 0 is the Clock notice.
+    if ui.notices[0].app != AppKind::Clock || ui.notices[2].app != AppKind::Market {
+        fail |= 4;
+    }
+    let screen_y = |app_y: i64| app_y * screen.logical_height() / 800;
+    // A swipe that starts above the cards must not dismiss anything.
+    if dismiss_notice_swipe(&mut ui, screen_y(300), &screen) {
+        fail |= 8;
+    }
+    if dismiss_notice_swipe(&mut ui, screen_y(390 + 86 + 20), &screen) != true {
+        fail |= 16;
+    }
+    if ui.notice_count != 2 {
+        fail |= 32;
+    }
+    if ui.notices[0].app != AppKind::Clock || ui.notices[1].app != AppKind::Market {
+        fail |= 64;
+    }
+    // Row 2 no longer exists after the removal.
+    if dismiss_notice_swipe(&mut ui, screen_y(390 + 86 * 2 + 20), &screen) {
+        fail |= 128;
+    }
+    // And the empty tail slot really is empty.
+    if ui.notices[2].len != 0 {
+        fail |= 256;
+    }
+    fail
+}
+
 /// Host-only test hook: render one screen to a PPM at `dst` (no display, no
 /// emulator). `app` 0..=18 is an app index, 19 home page 1, 20 home page 2,
 /// 21 the lock screen, 22 the recents switcher. Returns 0 on success, or
@@ -3219,6 +3267,12 @@ fn handle(screen: &Screen, ui: &mut Ui, event: k::InputEvent, clock: [u64; 7]) -
                     } else if ui.shade && dy < -70 && dy.abs() > dx.abs() {
                         toggle_shade(screen, ui, clock, false);
                         handled = true;
+                    } else if ui.shade
+                        && dx.abs() > 80
+                        && dx.abs() > dy.abs() * 2
+                        && dismiss_notice_swipe(ui, gesture.start_y, screen)
+                    {
+                        handled = true;
                     }
                 }
                 render(screen, ui, clock);
@@ -3988,9 +4042,34 @@ fn search_go_hit(screen: &Screen, point: (i64, i64)) -> bool {
         && point.1 <= screen.sy(190)
 }
 
+/// Swipe a notification card sideways to dismiss it, the way a phone does.
+/// `start_y` arrives in screen space while the cards are laid out in app
+/// space (`y_offset + 390 + row * 86`), so the press point is converted
+/// first. Returns true when a card was actually removed.
+fn dismiss_notice_swipe(ui: &mut Ui, start_y: i64, screen: &Screen) -> bool {
+    let app_y = start_y * 800 / screen.logical_height();
+    if app_y < 386 {
+        return false;
+    }
+    let row = ((app_y - 386) / 86) as usize;
+    if row >= ui.notice_count {
+        return false;
+    }
+    let mut index = row;
+    while index + 1 < ui.notice_count {
+        ui.notices[index] = ui.notices[index + 1];
+        index += 1;
+    }
+    ui.notice_count -= 1;
+    ui.notices[ui.notice_count] = Notice::EMPTY;
+    ui.paint_bg = true;
+    true
+}
+
 fn shade_tap(screen: &Screen, ui: &mut Ui, point: (i64, i64), clock: [u64; 7]) {
     let height = 800;
-    if point.1 > 610 {
+    let cards_end = 386 + ui.notice_count as i64 * 86;
+    if point.1 > cards_end + 8 {
         toggle_shade(screen, ui, clock, false);
         return;
     }
@@ -4016,11 +4095,16 @@ fn shade_tap(screen: &Screen, ui: &mut Ui, point: (i64, i64), clock: [u64; 7]) {
         open_app(screen, ui, AppKind::Settings, clock);
         return;
     }
-    if point.1 >= 396 && point.1 <= 520 {
-        // Tapping a notification just dismisses the shade so the launcher
-        // is visible.
-        toggle_shade(screen, ui, clock, false);
-        return;
+    if point.1 >= 386 && point.1 < cards_end {
+        // Tapping a notification opens the app that posted it, the way a
+        // phone does, and closes the shade.
+        let row = ((point.1 - 386) / 86) as usize;
+        if row < ui.notice_count {
+            let app = ui.notices[row].app;
+            toggle_shade(screen, ui, clock, false);
+            open_app(screen, ui, app, clock);
+            return;
+        }
     }
     let _ = (height, clock);
 }
