@@ -2226,7 +2226,13 @@ pub extern "C" fn kimi_test_render(app: u64, dst: u64) -> u64 {
             ui.scene = Scene::Home;
             ui.home_page = 1;
         }
-        21 => ui.scene = Scene::Lock,
+        21 => {
+            ui.scene = Scene::Lock;
+            // Real lock screens list what arrived; seed two so the render shows
+            // the stack instead of an empty gap.
+            push_notice(&mut ui, AppKind::Notes, "Saved to notes");
+            push_notice(&mut ui, AppKind::Market, "VRoid model downloaded and installed");
+        }
         23 => {
             // Shade with a few notifications, so its list layout can be
             // inspected on the host instead of only on a device.
@@ -4137,7 +4143,7 @@ fn unlock(screen: &Screen, ui: &mut Ui, clock: [u64; 7]) {
             let offset = height * (100 - ease(step, ANIM_STEPS)) / 100;
             screen.reset_dirty();
             draw_wallpaper(screen, 0, true);
-            draw_lock(screen, clock, 0);
+            draw_lock(screen, clock, ui, 0);
             draw_home(screen, clock, ui, None, offset, true);
             draw_status_bar(screen, clock, ui);
             screen.fill_alpha(0, 0, screen.width(), screen.height(), 0x0000_0000, anim_scrim(step));
@@ -4377,7 +4383,7 @@ fn draw_scene(screen: &Screen, ui: &mut Ui, clock: [u64; 7], paint_bg: bool) {
     match ui.scene {
         Scene::Lock => {
             draw_wallpaper(screen, 0, true);
-            draw_lock(screen, clock, 0);
+            draw_lock(screen, clock, ui, 0);
         }
         Scene::Home => {
             let pressed = ui
@@ -4669,7 +4675,7 @@ fn draw_status_bar(screen: &Screen, clock: [u64; 7], ui: &Ui) {
     }
 }
 
-fn draw_lock(screen: &Screen, clock: [u64; 7], y_offset: i64) {
+fn draw_lock(screen: &Screen, clock: [u64; 7], ui: &Ui, y_offset: i64) {
     screen.set_app_space(false);
     let width = screen.width();
     let center = width / 2;
@@ -4686,16 +4692,30 @@ fn draw_lock(screen: &Screen, clock: [u64; 7], y_offset: i64) {
     let clock_width = Screen::text_width(str_of(&time), scale);
     screen.text(center - clock_width / 2, screen.sy(112) + y_offset, str_of(&time), scale, TEXT());
 
-    notification_card(
-        screen,
-        28,
-        screen.sy(300) + y_offset,
-        0x00b8_c4ff,
-        crate::icons::Icon::Settings,
-        "System",
-        "KimiOS 0.1 is up to date",
-        "2m",
-    );
+    // Real notifications, newest first. A hardcoded "System" card used to sit
+    // here, which taught nothing and hid the ones that matter.
+    let now = k::uptime_ms();
+    let mut row = 0usize;
+    let mut drawn = 0usize;
+    // Two fit above the padlock; the shade holds the rest.
+    while row < ui.notice_count && drawn < 2 {
+        let notice = ui.notices[row];
+        row += 1;
+        if notice.len == 0 {
+            continue;
+        }
+        notification_card(
+            screen,
+            28,
+            screen.sy(300) + y_offset + drawn as i64 * screen.sy(100),
+            app_accent(notice.app),
+            icon_for(notice.app),
+            notice.app.label(),
+            notice.text(),
+            notice_age(now.saturating_sub(notice.at_ms)),
+        );
+        drawn += 1;
+    }
 
     // A padlock, not stacked arcs: at this size concentric ridges read as a
     // spinner or a Wi-Fi glyph, while a keyhole reads as "locked" instantly.
