@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>defined selector</title>
+<style>
+  /* Reddit and other frameworks reset custom elements with this; every parsed
+     HTML element is :defined, so none of this may hide the page. */
+  *:not(:defined) { display: none; }
+  body { margin: 8px; color: #222222; font-family: sans-serif; }
+  p { font-size: 18px; }
+  .card { background: #eef4ff; padding: 6px; }
+</style>
+</head>
+<body>
+<p>defined content visible</p>
+<div class="card">card stays</div>
+</body>
+</html>

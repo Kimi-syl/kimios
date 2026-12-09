@@ -493,6 +493,30 @@ pub fn char_px(ch: char, size: i32) -> i32 {
     }
 }
 
+/// Advance width of `ch` at a DEVICE-pixel size, without applying the
+/// measurement zoom.
+///
+/// The painter already works in device pixels; routing its measurements
+/// through [`char_px`] would scale them by the zoom a second time whenever the
+/// page zooms away from 1:1 (a 980 px desktop layout paints at 449/1000 on the
+/// handheld). Face choice and rounding are otherwise identical, so layout and
+/// paint agree pixel for pixel.
+pub fn char_px_dev(ch: char, size: i32) -> i32 {
+    let size = size.clamp(1, 512);
+    match crate::draw::resolve_glyph(ch, size as i64, crate::font_store::page_font()) {
+        Some((face, g)) => {
+            let em = if face.em > 0 { face.em as i32 } else { 1 };
+            let adv = if ch == ' ' {
+                (g.advance as i32).max(em / 4)
+            } else {
+                g.advance as i32
+            };
+            scale_advance(adv, size, em)
+        }
+        None => ((size as i64 * 2) / 5) as i32,
+    }
+}
+
 /// Face em and advance units for `ch`, mirroring the painter's per-glyph picker
 /// (`draw::resolve_glyph`): from 20 em px up the 24 px title atlas is preferred
 /// when it covers the character, then the page face, then the CJK fallback.

@@ -4505,6 +4505,37 @@ pub extern "C" fn kimi_test_frag_stats() -> u64 {
     bg.min(255) | (bg_key.min(255) << 8) | (first.min(255) << 16)
 }
 
+/// Probe: layout and paint width of `text` at `px` CSS px, so a harness can
+/// assert the two agree.
+///
+/// Returns `(paint_device_width << 32) | layout_css_width`. Layout measures in
+/// CSS px and applies the page zoom inside `layout::char_px`; paint draws
+/// device-px advances from the same per-glyph face picker through
+/// `layout::char_px_dev`. A heading measured at 22/33/36 px exercises the
+/// 24 px face switch.
+#[no_mangle]
+pub extern "C" fn kimi_test_measure(text: *const u8, len: usize, px: i32) -> u64 {
+    if text.is_null() || len == 0 || px <= 0 {
+        return 0;
+    }
+    let bytes = unsafe { core::slice::from_raw_parts(text, len) };
+    let s = match core::str::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(_) => return 0,
+    };
+    let mut css_w = 0i64;
+    for ch in s.chars() {
+        css_w = css_w.saturating_add(crate::web::layout::char_px(ch, px) as i64);
+    }
+    let e = engine();
+    let dev = ((px as i64 * e.zoom + 500) / 1000).clamp(1, 512) as i32;
+    let mut paint_w = 0i64;
+    for ch in s.chars() {
+        paint_w = paint_w.saturating_add(crate::web::layout::char_px_dev(ch, dev) as i64);
+    }
+    ((paint_w.max(0) as u64).min(0xFFFF_FFFF) << 32) | (css_w.max(0) as u64).min(0xFFFF_FFFF)
+}
+
 /// Probe: text content of the current document's body, space separated. Lets a
 /// host harness assert what a script did without a screenshot. Text inside
 /// `<script>`/`<style>`/`<title>` is skipped, like the painter does.

@@ -1190,8 +1190,8 @@ fn fill_rect(
 
 /// The face for a style's `font-family` class.
 ///
-/// Measurement stays on one face (`layout::char_px`), so a monospace run is
-/// painted in monospace but wrapped at the sans advance; the two differ by a
+/// Measurement stays on one face (`layout::char_px_dev`, device px), so a
+/// monospace run is painted in monospace but wrapped at the sans advance; the two differ by a
 /// fraction of a pixel per glyph at body sizes, which is cheaper than threading
 /// a face through the layout cache.
 fn family_font(kind: u8) -> &'static crate::font_data::Font {
@@ -1204,15 +1204,16 @@ fn family_font(kind: u8) -> &'static crate::font_data::Font {
 /// Trim `text` so it does not start a glyph at or beyond `max_x`.
 ///
 /// `font_text` has no clip argument, so horizontal clipping is done by handing
-/// it a prefix of the run. Advances come from `layout::char_px` so the trim
-/// point matches the width the layout used.
+/// it a prefix of the run. Advances come from `layout::char_px_dev` so the trim
+/// point matches the width the layout used (this is device space; layout's own
+/// CSS-px measurement applies the zoom separately).
 fn clip_text<'t>(text: &'t str, x: i64, size: i64, max_x: i64) -> &'t str {
     if x >= max_x {
         return "";
     }
     let mut pen = x;
     for (idx, ch) in text.char_indices() {
-        let adv = super::layout::char_px(ch, size as i32) as i64;
+        let adv = super::layout::char_px_dev(ch, size as i32) as i64;
         if pen + adv > max_x {
             return &text[..idx];
         }
@@ -1225,7 +1226,7 @@ fn clip_text<'t>(text: &'t str, x: i64, size: i64, max_x: i64) -> &'t str {
 fn run_width(text: &str, size: i64) -> i64 {
     let mut w = 0i64;
     for ch in text.chars() {
-        w = w.saturating_add(super::layout::char_px(ch, size as i32) as i64);
+        w = w.saturating_add(super::layout::char_px_dev(ch, size as i32) as i64);
     }
     w
 }
@@ -1262,7 +1263,7 @@ fn draw_run(
                 }
             }
             if !at_end {
-                x = x.saturating_add(super::layout::char_px(' ', size as i32) as i64);
+                x = x.saturating_add(super::layout::char_px_dev(' ', size as i32) as i64);
             }
             i = i.saturating_add(1);
             start = i;
@@ -1480,7 +1481,7 @@ fn scale_px(v: i64, zoom: i64) -> i64 {
 fn text_px(text: &str, size: i64) -> i64 {
     let mut w = 0i64;
     for ch in text.chars() {
-        w += super::layout::char_px(ch, size as i32) as i64;
+        w += super::layout::char_px_dev(ch, size as i32) as i64;
     }
     w
 }
@@ -1753,7 +1754,7 @@ fn trim_to_width<'t>(text: &'t str, max_w: i64, size: i64) -> &'t str {
     }
     let mut pen = 0i64;
     for (idx, ch) in text.char_indices() {
-        let adv = super::layout::char_px(ch, size as i32) as i64;
+        let adv = super::layout::char_px_dev(ch, size as i32) as i64;
         if pen + adv > max_w {
             return &text[..idx];
         }
@@ -1778,7 +1779,7 @@ fn wrap_next(text: &str, start: usize, max_w: i64, px: i64) -> (usize, usize, bo
             hard = true;
             break;
         }
-        let adv = super::layout::char_px(ch, px as i32) as i64;
+        let adv = super::layout::char_px_dev(ch, px as i32) as i64;
         if pen + adv > max_w {
             end = start + idx;
             break;
@@ -1848,7 +1849,7 @@ fn window_start(text: &str, caret: usize, max_w: i64, px: i64) -> (usize, i64) {
     let mut w = text_px(&text[..at], px);
     while start < at && w + 1 > max_w {
         let ch = text[start..].chars().next().unwrap_or(' ');
-        w -= super::layout::char_px(ch, px as i32) as i64;
+        w -= super::layout::char_px_dev(ch, px as i32) as i64;
         start += ch.len_utf8();
     }
     (start, text_px(&text[start..at], px))
