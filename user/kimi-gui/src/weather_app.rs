@@ -8,7 +8,7 @@
 //! ## Requests
 //!
 //! One request at a time, into `/disk/tmp/weather.json`, on the first free
-//! fetch slot in the order 1, 2, 0 — the browser prefers 0..=2 and Maps
+//! fetch slot in the order 1, 2, 0 ??the browser prefers 0..=2 and Maps
 //! prefers 3, so starting at 1 keeps out of both their way and only borrows
 //! 2 or 0 when those are idle. A slot counts as free unless its transfer is
 //! *running*: the host never resets a slot's state after it finishes, so
@@ -23,7 +23,7 @@
 //!
 //! `crate::apps::map_location_x7()` is the shared one-shot fix (1e-7 degrees,
 //! the unit `maps.rs` works in). Without a fix the request uses the same seed
-//! Maps opens with — central London — and the UI says so instead of printing
+//! Maps opens with ??central London ??and the UI says so instead of printing
 //! coordinates it does not have.
 //!
 //! ## Drawing
@@ -181,6 +181,7 @@ impl Sky {
 /// chips and rules. A black wash over a dark sky (what the day skins use)
 /// leaves the chips and the row rules invisible, which is what made the
 /// night hero read as unanchored text floating on a gradient.
+#[derive(Clone, Copy)]
 struct Skin {
     top: u32,
     bottom: u32,
@@ -235,6 +236,54 @@ const SKINS: [[Skin; 2]; 7] = [
         Skin { top: 0x0006_0610, bottom: 0x0012_1122, ink: 0x00ff_ffff, dim: 0x00c8_c4ea, pale: false, night: true },
     ],
 ];
+
+/// Ink for the pale (day, bright-horizon) case: near-black, so it wins against
+/// the light end of a clear or snow sky where white ink drops under 3:1.
+const PALE_INK: u32 = 0x000d_1a24;
+const PALE_DIM: u32 = 0x0024_333f;
+const PALE_FAINT: u32 = 0x0026_323d;
+/// The light trio, for a pale skin whose top band is still deep enough for white.
+const LIGHT_INK: u32 = 0x00f7_fbff;
+const LIGHT_DIM: u32 = 0x00c8_d8ee;
+const LIGHT_FAINT: u32 = 0x009f_b2c4;
+
+/// Relative luminance of a packed colour, on the gamma values (0..255), which
+/// is close enough to the sRGB curve to pick ink at a single threshold.
+fn luma(c: u32) -> i64 {
+    let r = ((c >> 16) & 0xff) as i64;
+    let g = ((c >> 8) & 0xff) as i64;
+    let b = (c & 0xff) as i64;
+    (299 * r + 587 * g + 114 * b) / 1000
+}
+
+/// The sky under `f` percent of the gradient, top to bottom.
+fn sky_at(skin: &Skin, f: i64) -> u32 {
+    mix(skin.top, skin.bottom, f.clamp(0, 100))
+}
+
+/// Ink trio for text drawn at `f` percent down the sky. Chosen from the sky
+/// itself, never from the shell theme, so a bright horizon gets dark ink and a
+/// deep one gets white regardless of `ui.settings.dark`.
+///
+/// `pale_above` is the luma where white stops working: scale-2 rows stay white
+/// at 4.2:1 (readable at 22 px), while the 11 px footer needs 4.5:1 and so
+/// flips to dark ink earlier.
+fn band_inks(skin: &Skin, f: i64, pale_above: i64) -> (u32, u32, u32) {
+    if luma(sky_at(skin, f)) > pale_above {
+        (PALE_INK, PALE_DIM, PALE_FAINT)
+    } else if luma(skin.ink) > 128 {
+        // A white-ink skin keeps its own tuned dim and faint tones.
+        (
+            skin.ink,
+            skin.dim,
+            mix(skin.bottom, skin.ink, if skin.night { 46 } else { 30 }),
+        )
+    } else {
+        // A pale skin (snow) on a deep band: white, so the top half does not
+        // lose the hero to dark ink on a slate sky.
+        (LIGHT_INK, LIGHT_DIM, LIGHT_FAINT)
+    }
+}
 
 /// What a parsed response turns into.
 struct Parsed {
@@ -436,8 +485,8 @@ impl WeatherApp {
 
     /// Current temperature in whole degrees (rounded half away from zero).
     ///
-    /// `round10` already lands on whole degrees — it takes tenths in and gives
-    /// degrees out — so the old `/ 10` here turned 12.3 C into 1 C. The probe's
+    /// `round10` already lands on whole degrees ??it takes tenths in and gives
+    /// degrees out ??so the old `/ 10` here turned 12.3 C into 1 C. The probe's
     /// shim check caught it; the home widget printed the wrong number.
     pub fn temp_degrees(&self) -> i64 {
         round10(self.temp10 as i64)
@@ -662,6 +711,21 @@ impl WeatherApp {
         screen.gradient(ax, ay, aw, ah, skin.top, skin.bottom);
         let pad = 18;
 
+        // Ink comes from the sky under the text, not from the shell theme: the
+        // hero, strip and chips sit high on the gradient, the five-day list and
+        // the footer lower down where a bright day sky has gone pale enough
+        // that white ink would wash out.
+        let (ink_hh, dim_hh, _) = band_inks(skin, 12, 135);
+        let (ink_hi, dim_hi, _) = band_inks(skin, 33, 130);
+        let (ink_lo, dim_lo, _) = band_inks(skin, 72, 135);
+        // The footer is 11 px, so on a pale horizon it gets the strongest
+        // ink the sky allows rather than a dim tier that would sit at 3:1.
+        let (ink_ft, _, _) = band_inks(skin, 97, 100);
+        let (dim_ft, faint_ft) = (ink_ft, ink_ft);
+        let skin_hh = Skin { ink: ink_hh, dim: dim_hh, ..*skin };
+        let skin_hi = Skin { ink: ink_hi, dim: dim_hi, ..*skin };
+        let skin_ft = Skin { ink: ink_ft, dim: dim_ft, ..*skin };
+
         // Hint line: location state, or that a refresh is running. One line
         // of small text, so a missing fix is explained instead of printed as
         // coordinates the app does not have.
@@ -679,7 +743,7 @@ impl WeatherApp {
             ""
         };
         if !hint.is_empty() {
-            let ink = if !self.valid && self.failed { warn_ink(skin) } else { skin.dim };
+            let ink = if !self.valid && self.failed { warn_ink(&skin_hh) } else { dim_hh };
             screen.text(ax + pad, ay + 8, hint, 1, ink);
         }
 
@@ -691,7 +755,7 @@ impl WeatherApp {
         unsafe {
             REFRESH_RECT = pill;
         }
-        chip(screen, pill.0, pill.1, pill.2, pill.3, skin);
+        chip(screen, pill.0, pill.1, pill.2, pill.3, &skin_hh);
         let label = if self.fetching {
             "WAIT"
         } else if self.failed {
@@ -703,9 +767,9 @@ impl WeatherApp {
         // look different from an idle pill: amber ink is the only warning hue
         // the palette has that stays legible on all seven skies.
         let pill_ink = if self.failed && !self.fetching {
-            warn_ink(skin)
+            warn_ink(&skin_hh)
         } else {
-            skin.ink
+            ink_hh
         };
         screen.text_centered(pill.0 + pill.2 / 2, pill.1 + 7, label, 1, pill_ink);
 
@@ -715,25 +779,25 @@ impl WeatherApp {
         let mut hero_buf = [0u8; 12];
         let drawn = if self.valid {
             let text = format_deg(self.temp10, &mut hero_buf);
-            screen.text(ax + pad, hero_y, text, 6, skin.ink)
+            screen.text(ax + pad, hero_y, text, 6, ink_hh)
         } else {
-            screen.text(ax + pad, hero_y, "--", 6, skin.dim)
+            screen.text(ax + pad, hero_y, "--", 6, dim_hh)
         };
         let mark_x = ax + pad + drawn + 6;
-        screen.ring(mark_x + 5, hero_y + 12, 5, 2, skin.ink);
-        screen.text(mark_x + 16, hero_y + 30, "C", 2, skin.dim);
+        screen.ring(mark_x + 5, hero_y + 12, 5, 2, ink_hh);
+        screen.text(mark_x + 16, hero_y + 30, "C", 2, dim_hh);
 
         // Condition, and the big glyph on the right of the hero.
         let cond = if self.valid { condition_text(self.code) } else { "" };
         if !cond.is_empty() {
-            screen.text(ax + pad, hero_y + 76, cond, 2, skin.ink);
+            screen.text(ax + pad, hero_y + 76, cond, 2, ink_hh);
         }
         let glyph_r = 34;
         let (gx, gy) = (ax + aw - pad - glyph_r, hero_y + 40);
         if self.night && sky == Sky::Clear {
-            moon(screen, gx, gy, glyph_r, skin.ink, skin.top, skin.bottom, ay, ah);
+            moon(screen, gx, gy, glyph_r, ink_hh, skin.top, skin.bottom, ay, ah);
         } else {
-            glyph(screen, sky, gx, gy, glyph_r, skin.ink);
+            glyph(screen, sky, gx, gy, glyph_r, ink_hh);
         }
 
         // Hourly strip, directly under the hero. One column per hour, six to a
@@ -744,7 +808,7 @@ impl WeatherApp {
         unsafe {
             STRIP_RECT = strip;
         }
-        draw_hours(screen, skin, &self.hours, self.hour_count, self.hour_off, strip);
+        draw_hours(screen, &skin_hi, &self.hours, self.hour_count, self.hour_off, strip);
 
         // Three stat chips.
         let chips_y = strip_y + HOUR_STRIP_H + 12;
@@ -763,10 +827,10 @@ impl WeatherApp {
         let mut i = 0;
         while i < 3 {
             let x = ax + pad + (chip_w + gap) * i as i64;
-            chip(screen, x, chips_y, chip_w, chip_h, skin);
-            screen.text(x + 10, chips_y + 8, labels[i], 1, skin.dim);
+            chip(screen, x, chips_y, chip_w, chip_h, &skin_hi);
+            screen.text(x + 10, chips_y + 8, labels[i], 1, dim_hi);
             let value = core::str::from_utf8(&vals[i][..lens[i]]).unwrap_or("--");
-            screen.text(x + 10, chips_y + 24, value, 2, skin.ink);
+            screen.text(x + 10, chips_y + 24, value, 2, ink_hi);
             i += 1;
         }
         if self.valid {
@@ -780,9 +844,13 @@ impl WeatherApp {
             // "km/h" with the slash drawn as geometry: the atlas has no '/'
             // (printing it silently dropped the character and produced "kmh").
             let ux = x + 10 + w + 5;
-            let uw = screen.text(ux, chips_y + 30, "km", 1, skin.dim);
-            screen.line(ux + uw + 1, chips_y + 39, ux + uw + 5, chips_y + 29, 1, skin.dim);
-            screen.text(ux + uw + 7, chips_y + 30, "h", 1, skin.dim);
+            // `Screen::text` returns the pen (x + advance), not the advance, so
+            // adding `ux` to its result again pushed the slash and the "h"
+            // a whole column past the right edge of the screen.
+            let uw = Screen::text_width("km", 1);
+            screen.text(ux, chips_y + 30, "km", 1, dim_hi);
+            screen.line(ux + uw + 1, chips_y + 39, ux + uw + 5, chips_y + 29, 1, dim_hi);
+            screen.text(ux + uw + 7, chips_y + 30, "h", 1, dim_hi);
         }
 
         // Five forecast rows.
@@ -799,7 +867,7 @@ impl WeatherApp {
                 // mix that separates rows in daylight disappears on a dark
                 // sky, where the contrast between the two ends of the
                 // gradient collapses.
-                let rule = mix(skin.bottom, skin.ink, if skin.night { 48 } else { 26 });
+                let rule = mix(skin.bottom, ink_lo, if skin.night { 48 } else { 26 });
                 screen.fill(ax + pad, y - 5, aw - 2 * pad, 1, rule);
             }
             let day = self.days[row];
@@ -812,11 +880,11 @@ impl WeatherApp {
             } else {
                 WDAY[(day.weekday % 7) as usize]
             };
-            screen.text(ax + pad, y + 8, name, 2, skin.ink);
+            screen.text(ax + pad, y + 8, name, 2, ink_lo);
             let small = 15;
             let gx = ax + pad + 104;
             if day.named {
-                glyph(screen, Sky::of(day.code), gx + small, y + row_h / 2 - 4, small, skin.ink);
+                glyph(screen, Sky::of(day.code), gx + small, y + row_h / 2 - 4, small, ink_lo);
             }
             let hi = if day.named {
                 format_deg(day.max10, &mut hi_buf)
@@ -831,8 +899,8 @@ impl WeatherApp {
             let hi_w = Screen::text_width(hi, 2);
             let lo_w = Screen::text_width(lo, 2);
             let right = ax + aw - pad;
-            screen.text(right - lo_w, y + 8, lo, 2, skin.dim);
-            screen.text(right - lo_w - hi_w - 12, y + 8, hi, 2, skin.ink);
+            screen.text(right - lo_w, y + 8, lo, 2, dim_lo);
+            screen.text(right - lo_w - hi_w - 12, y + 8, hi, 2, ink_lo);
             row += 1;
         }
 
@@ -841,11 +909,11 @@ impl WeatherApp {
         // failed fetch says so here, in place, rather than leaving a stale
         // reading looking current.
         if self.valid && self.failed {
-            screen.text(ax + pad, ay + ah - 18, "Update failed - tap RETRY", 1, warn_ink(skin));
+            screen.text(ax + pad, ay + ah - 18, "Update failed - tap RETRY", 1, warn_ink(&skin_ft));
         } else if self.valid {
             let mut line = [0u8; 40];
             let text = updated_line(k::uptime_ms().saturating_sub(self.last_ok), &mut line);
-            screen.text(ax + pad, ay + ah - 18, text, 1, skin.dim);
+            screen.text(ax + pad, ay + ah - 18, text, 1, dim_ft);
         }
         // The attribution stays, on the right of the same row, quieter.
         let credit = "Open-Meteo";
@@ -854,7 +922,7 @@ impl WeatherApp {
             ay + ah - 18,
             credit,
             1,
-            mix(skin.bottom, skin.ink, if skin.night { 46 } else { 30 }),
+            faint_ft,
         );
     }
 }
@@ -1003,7 +1071,7 @@ fn draw_hours(
 ///
 /// Everything is geometry: there is no icon atlas for these and a bitmap set
 /// would cost more flash than the shapes do. The sun-behind-cloud case is the
-/// one exception — it is exactly [`Icon::Weather`], so the launcher tile and
+/// one exception ??it is exactly [`Icon::Weather`], so the launcher tile and
 /// the app agree.
 fn glyph(screen: &Screen, sky: Sky, cx: i64, cy: i64, r: i64, ink: u32) {
     let t = (r / 8).max(2);
@@ -1680,7 +1748,7 @@ fn weekday_of(y: i64, m: i64, d: i64) -> u8 {
 }
 
 /// Parse a response. Returns `None` when the document is not the shape the API
-/// promises — a captive portal's HTML, a 404 page, or an empty file.
+/// promises ??a captive portal's HTML, a 404 page, or an empty file.
 fn parse(buf: &[u8]) -> Option<Parsed> {
     let (cur_start, cur_end) = container(buf, b"current")?;
     let current = &buf[cur_start..cur_end];
@@ -1756,7 +1824,7 @@ fn is_night(current: &[u8]) -> bool {
     if i >= current.len() || current[i] != b'"' {
         return false;
     }
-    // `2026-12-09T07:30` — the hour is at offset 11 of the string.
+    // `2026-12-09T07:30` ??the hour is at offset 11 of the string.
     if i + 13 >= current.len() {
         return false;
     }
@@ -2033,7 +2101,13 @@ mod probe {
         }
         // 5 is the same partly-cloudy day with the strip scrolled to its last
         // page, 6 is a clear night (moons in the strip), 7 is a failed refresh
-        // with stale data on screen.
+        // with stale data on screen. 0x200 flips the shell to the light preset
+        // first, to prove the body ink never follows ui.settings.dark.
+        let flip = variant & 0x200 != 0;
+        if flip {
+            crate::theme::apply_theme(1);
+        }
+        let variant = variant & 0xff;
         let (code, night, temp, feels, hum, wind) = match variant {
             1 => (61u8, false, 42, 38, 91, 184),
             2 => (71, false, -14, -22, 84, 73),
@@ -2041,6 +2115,7 @@ mod probe {
             4 => (95, false, 231, 245, 78, 350),
             6 => (0, true, 87, 84, 62, 21),
             7 => (61, false, 42, 38, 91, 184),
+            8 => (0, false, 240, 232, 40, 90),
             _ => (2, false, 123, 111, 72, 54),
         };
         let mut app = WeatherApp::new();
@@ -2081,12 +2156,16 @@ mod probe {
                 2 => [71, 73, 75, 85, 77][i],
                 3 => [0, 1, 2, 3, 45][i],
                 4 => [95, 96, 99, 82, 61][i],
+                8 => [0, 1, 2, 3, 45][i],
                 _ => [2, 3, 61, 0, 45][i],
             };
             i += 1;
         }
         let screen = Screen::new(out as u64, W as u64, H as u64, (W * 4) as u64);
         app.draw(&screen, (0, 0, W as i64, H as i64));
+        if flip {
+            crate::theme::apply_theme(0);
+        }
         (W * H * 4) as u64
     }
 }
