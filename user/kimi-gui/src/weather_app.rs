@@ -54,7 +54,23 @@ const REFRESH_MS: u64 = 10 * 60 * 1000;
 const RETRY_MS: u64 = 5 * 60 * 1000;
 /// Forecast rows.
 pub const DAYS: usize = 5;
-/// A five-day response with units blocks is ~1.5 KiB; 8 KiB is generous.
+/// Columns in the hourly strip. Open-Meteo returns whole arrays, so asking for
+/// eight hours costs eight numbers per field rather than a shaped object; six
+/// of the eight fit at once and the other two are one drag away.
+pub const HOURS: usize = 8;
+/// Columns the strip shows at once. Six 70 px columns fill the 444 px content
+/// width exactly, so a column is never cut by the edge: Screen has no clip
+/// rectangle, and half a column would have to be faked or left as a gap.
+const HOUR_COLS: usize = 6;
+/// Column pitch and width. The 6 px between columns is the separator gutter.
+const HOUR_PITCH: i64 = 70;
+const HOUR_COL_W: i64 = 64;
+/// Strip height: hour label, glyph, temperature and the scrollbar.
+const HOUR_STRIP_H: i64 = 88;
+
+/// A five-day response with units blocks is ~1.5 KiB; 8 KiB is generous. The
+/// hourly arrays add a few hundred bytes and still leave the buffer mostly
+/// empty, which is the safety margin for a response that grows units.
 const JSON_CAP: usize = 8 * 1024;
 /// Maps' default centre (London) in 1e-7 degrees, used when there is no fix.
 const SEED_LAT7: i64 = 515_074_000;
@@ -82,6 +98,35 @@ impl Day {
         max10: 0,
         min10: 0,
         weekday: 0,
+        named: false,
+    };
+}
+
+/// One hour of the strip below the hero.
+///
+/// The API returns whole arrays for the next eight hours; the strip needs the
+/// hour, a condition and the temperature, plus `is_day` so a 02:00 column can
+/// show a moon instead of a sun. `named` is false when the response's `time`
+/// array ran out before the numeric arrays did, so a column is never labelled
+/// "0" because of a shaping surprise.
+#[derive(Clone, Copy)]
+struct Hour {
+    code: u8,
+    /// Degrees C, tenths.
+    temp10: i32,
+    /// Local hour, 0..=23.
+    hour: u8,
+    /// 1 = daylight, so the glyph is a sun/cloud rather than a moon.
+    day: bool,
+    named: bool,
+}
+
+impl Hour {
+    const EMPTY: Hour = Hour {
+        code: 255,
+        temp10: 0,
+        hour: 0,
+        day: true,
         named: false,
     };
 }
@@ -128,7 +173,14 @@ impl Sky {
     }
 }
 
-/// The three colours a screenful needs.
+/// The colours a screenful needs.
+///
+/// The night lift is not derivable from the other fields: a deep-indigo
+/// night sky and a near-black storm sky are both dark, and both want the
+/// same lifts: pure white ink, a brighter dim, and white glass for the
+/// chips and rules. A black wash over a dark sky (what the day skins use)
+/// leaves the chips and the row rules invisible, which is what made the
+/// night hero read as unanchored text floating on a gradient.
 struct Skin {
     top: u32,
     bottom: u32,
@@ -136,44 +188,51 @@ struct Skin {
     dim: u32,
     /// True when the background is pale enough to need dark text.
     pale: bool,
+    /// True for the after-dark palettes.
+    night: bool,
 }
 
-/// `[day, night]` for each sky.
+/// [day, night] for each sky.
+///
+/// The night rows are not just darker: they carry pure-white ink (a light
+/// blue-white measured 16:1 against the night sky but read as washed out next
+/// to the glyphs) and a `dim` bright enough to stay legible on the darker
+/// bottom half of the gradient, where the day dims sit at about 3:1.
 const SKINS: [[Skin; 2]; 7] = [
     // Clear: warm blue by day, deep indigo at night.
     [
-        Skin { top: 0x0016_4a86, bottom: 0x0058_9fc8, ink: 0x00f7_fbff, dim: 0x00c2_dcf2, pale: false },
-        Skin { top: 0x0008_0c24, bottom: 0x0016_1f4a, ink: 0x00ee_f2ff, dim: 0x00a8_b0d8, pale: false },
+        Skin { top: 0x0016_4a86, bottom: 0x0058_9fc8, ink: 0x00f7_fbff, dim: 0x00c2_dcf2, pale: false, night: false },
+        Skin { top: 0x0008_0c24, bottom: 0x0016_1f4a, ink: 0x00ff_ffff, dim: 0x00cd_d6f2, pale: false, night: true },
     ],
     // Partly cloudy: a softer blue.
     [
-        Skin { top: 0x001b_4468, bottom: 0x004c_7f9e, ink: 0x00f6_faff, dim: 0x00bf_d4e4, pale: false },
-        Skin { top: 0x0009_0d20, bottom: 0x0019_2140, ink: 0x00ec_f1ff, dim: 0x00a6_aecf, pale: false },
+        Skin { top: 0x001b_4468, bottom: 0x004c_7f9e, ink: 0x00f6_faff, dim: 0x00bf_d4e4, pale: false, night: false },
+        Skin { top: 0x0009_0d20, bottom: 0x0019_2140, ink: 0x00ff_ffff, dim: 0x00cc_d4ee, pale: false, night: true },
     ],
     // Overcast: neutral slate.
     [
-        Skin { top: 0x0022_282f, bottom: 0x0042_4c58, ink: 0x00f2_f6fa, dim: 0x00b6_c2ce, pale: false },
-        Skin { top: 0x000b_0e13, bottom: 0x001b_222b, ink: 0x00ed_f2f8, dim: 0x00a3_afbd, pale: false },
+        Skin { top: 0x0022_282f, bottom: 0x0042_4c58, ink: 0x00f2_f6fa, dim: 0x00b6_c2ce, pale: false, night: false },
+        Skin { top: 0x000b_0e13, bottom: 0x001b_222b, ink: 0x00ff_ffff, dim: 0x00c6_d0dc, pale: false, night: true },
     ],
     // Fog: flat grey.
     [
-        Skin { top: 0x002a_2d31, bottom: 0x0050_565c, ink: 0x00f4_f6f8, dim: 0x00c0_c6cc, pale: false },
-        Skin { top: 0x000e_1013, bottom: 0x0020_2429, ink: 0x00ee_f1f4, dim: 0x00a8_afb6, pale: false },
+        Skin { top: 0x002a_2d31, bottom: 0x0050_565c, ink: 0x00f4_f6f8, dim: 0x00c0_c6cc, pale: false, night: false },
+        Skin { top: 0x000e_1013, bottom: 0x0020_2429, ink: 0x00ff_ffff, dim: 0x00c8_cfd6, pale: false, night: true },
     ],
     // Rain: grey-blue, darker than overcast.
     [
-        Skin { top: 0x0018_2630, bottom: 0x0034_4a5c, ink: 0x00f2_f8ff, dim: 0x00b2_c8da, pale: false },
-        Skin { top: 0x0007_0d13, bottom: 0x0014_1f2a, ink: 0x00eb_f3fc, dim: 0x009c_b0c4, pale: false },
+        Skin { top: 0x0018_2630, bottom: 0x0034_4a5c, ink: 0x00f2_f8ff, dim: 0x00b2_c8da, pale: false, night: false },
+        Skin { top: 0x0007_0d13, bottom: 0x0014_1f2a, ink: 0x00ff_ffff, dim: 0x00c2_d4e6, pale: false, night: true },
     ],
-    // Snow: pale, so the ink flips to near-black.
+    // Snow: pale, so the ink flips to near-black; the night row is ordinary.
     [
-        Skin { top: 0x005f_7488, bottom: 0x00a8_bccc, ink: 0x000a_1218, dim: 0x0028_3844, pale: true },
-        Skin { top: 0x0011_1824, bottom: 0x0028_3446, ink: 0x00f0_f6ff, dim: 0x00a6_b6cc, pale: false },
+        Skin { top: 0x005f_7488, bottom: 0x00a8_bccc, ink: 0x000a_1218, dim: 0x0028_3844, pale: true, night: false },
+        Skin { top: 0x0011_1824, bottom: 0x0028_3446, ink: 0x00ff_ffff, dim: 0x00c8_d8ee, pale: false, night: true },
     ],
     // Storm: near-black violet.
     [
-        Skin { top: 0x0014_1524, bottom: 0x002c_2a44, ink: 0x00f4_f2ff, dim: 0x00b8_b4d4, pale: false },
-        Skin { top: 0x0006_0610, bottom: 0x0012_1122, ink: 0x00ee_ecff, dim: 0x00a2_9ec4, pale: false },
+        Skin { top: 0x0014_1524, bottom: 0x002c_2a44, ink: 0x00f4_f2ff, dim: 0x00b8_b4d4, pale: false, night: false },
+        Skin { top: 0x0006_0610, bottom: 0x0012_1122, ink: 0x00ff_ffff, dim: 0x00c8_c4ea, pale: false, night: true },
     ],
 ];
 
@@ -187,6 +246,8 @@ struct Parsed {
     night: bool,
     days: [Day; DAYS],
     day_count: usize,
+    hours: [Hour; HOURS],
+    hour_count: usize,
 }
 
 impl Parsed {
@@ -199,6 +260,8 @@ impl Parsed {
         night: false,
         days: [Day::EMPTY; DAYS],
         day_count: 0,
+        hours: [Hour::EMPTY; HOURS],
+        hour_count: 0,
     };
 }
 
@@ -213,6 +276,14 @@ pub struct WeatherApp {
     valid: bool,
     days: [Day; DAYS],
     day_count: usize,
+    hours: [Hour; HOURS],
+    hour_count: usize,
+    /// First visible column of the hourly strip, in columns. `drag` owns it;
+    /// `draw` only reads it, so the strip needs no scroll state machine.
+    hour_off: usize,
+    /// Minutes since `last_ok` as of the last `poll`, so the "Updated 3m ago"
+    /// line can ask for a repaint when the number it prints changes.
+    ago_min: u64,
 
     lat7: i64,
     lon7: i64,
@@ -247,6 +318,8 @@ pub struct WeatherApp {
 /// A single app instance exists at a time, which makes module state enough.
 static mut LAST_AREA: (i64, i64, i64, i64) = (0, 0, 0, 0);
 static mut REFRESH_RECT: (i64, i64, i64, i64) = (0, 0, 0, 0);
+/// Area the hourly strip occupied in the last draw, for the drag hit-test.
+static mut STRIP_RECT: (i64, i64, i64, i64) = (0, 0, 0, 0);
 
 fn inside(p: (i64, i64), r: (i64, i64, i64, i64)) -> bool {
     r.2 > 0 && p.0 >= r.0 && p.0 < r.0 + r.2 && p.1 >= r.1 && p.1 < r.1 + r.3
@@ -264,6 +337,10 @@ impl WeatherApp {
             valid: false,
             days: [Day::EMPTY; DAYS],
             day_count: 0,
+            hours: [Hour::EMPTY; HOURS],
+            hour_count: 0,
+            hour_off: 0,
+            ago_min: u64::MAX,
             lat7: SEED_LAT7,
             lon7: SEED_LON7,
             has_fix: false,
@@ -304,14 +381,66 @@ impl WeatherApp {
         true
     }
 
+    /// True when a drag that starts at `point` is the hourly strip's business.
+    ///
+    /// The shell asks this before it routes a gesture to `drag`, so a drag over
+    /// the forecast rows keeps doing whatever the shell does with it.
+    pub fn strip_hit(&self, point: (i64, i64)) -> bool {
+        inside(point, unsafe { STRIP_RECT })
+    }
+
+    /// Drag the hourly strip by `dx` app pixels (positive: the finger moved
+    /// right, so the strip moves toward earlier hours).
+    ///
+    /// `accum` is the same leftover-pixel scratch the shell keeps for row
+    /// scrolling, and the maths is deliberately the same shape as
+    /// `apps::drag_scroll`: whole columns fall out of the accumulator once it
+    /// reaches one pitch. That is what makes the strip feel like the lists
+    /// instead of like a new gesture. Returns true when the visible column
+    /// changed, i.e. when the shell should repaint.
+    pub fn drag(&mut self, dx: i64, accum: &mut i64) -> bool {
+        let before = self.hour_off;
+        let max = self.hour_max();
+        *accum = accum.saturating_add(-dx);
+        while *accum >= HOUR_PITCH {
+            self.hour_off = (self.hour_off + 1).min(max);
+            *accum -= HOUR_PITCH;
+        }
+        while *accum <= -HOUR_PITCH {
+            self.hour_off = self.hour_off.saturating_sub(1);
+            *accum += HOUR_PITCH;
+        }
+        self.hour_off = self.hour_off.min(max);
+        if self.hour_off != before {
+            self.dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// First visible hourly column, for the probe and for tests.
+    pub fn hour_offset(&self) -> usize {
+        self.hour_off
+    }
+
+    /// Highest first column the strip can scroll to.
+    pub fn hour_max_col(&self) -> usize {
+        self.hour_max()
+    }
+
     /// True once a forecast has been parsed, so the shell can show a value.
     pub fn has_data(&self) -> bool {
         self.valid
     }
 
     /// Current temperature in whole degrees (rounded half away from zero).
+    ///
+    /// `round10` already lands on whole degrees — it takes tenths in and gives
+    /// degrees out — so the old `/ 10` here turned 12.3 C into 1 C. The probe's
+    /// shim check caught it; the home widget printed the wrong number.
     pub fn temp_degrees(&self) -> i64 {
-        round10(self.temp10 as i64) / 10
+        round10(self.temp10 as i64)
     }
 
     /// Short condition word for the home-screen widget (<= 12 characters).
@@ -338,6 +467,15 @@ impl WeatherApp {
     /// Called once per frame while the app is open; it does at most one
     /// `fetch_async_slot` start or one completion per call and never blocks.
     pub fn poll(&mut self) -> bool {
+        // The freshness line prints minutes, so the shell gets a repaint when
+        // that number changes even though no state machine moved.
+        if self.valid {
+            let mins = k::uptime_ms().saturating_sub(self.last_ok) / 60_000;
+            if mins != self.ago_min {
+                self.ago_min = mins;
+                self.dirty = true;
+            }
+        }
         if self.fetching {
             return self.step();
         }
@@ -386,8 +524,18 @@ impl WeatherApp {
         push(
             &mut url,
             &mut n,
-            b"&daily=weather_code,temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=5",
+            b"&daily=weather_code,temperature_2m_max,temperature_2m_min",
         );
+        // The strip's three arrays. `forecast_hours` starts at the current hour,
+        // so hour 0 of the array is "now" and the strip needs no clock maths to
+        // align its columns with the wall clock.
+        push(
+            &mut url,
+            &mut n,
+            b"&hourly=temperature_2m,weather_code,is_day&forecast_hours=",
+        );
+        push(&mut url, &mut n, int_text(HOURS as i64, &mut [0u8; 12]).as_bytes());
+        push(&mut url, &mut n, b"&timezone=auto&forecast_days=5");
         let target = match core::str::from_utf8(&url[..n]) {
             Ok(s) => s,
             Err(_) => return,
@@ -469,6 +617,17 @@ impl WeatherApp {
         self.night = p.night;
         self.days = p.days;
         self.day_count = p.day_count.min(DAYS);
+        self.hours = p.hours;
+        self.hour_count = p.hour_count.min(HOURS);
+        // A shorter response must not leave the strip scrolled past its end.
+        if self.hour_off > self.hour_max() {
+            self.hour_off = self.hour_max();
+        }
+    }
+
+    /// Highest first-column index the strip can show: zero when every hour fits.
+    fn hour_max(&self) -> usize {
+        self.hour_count.saturating_sub(HOUR_COLS)
     }
 
     /// Record the wall clock of a good reading for the header label.
@@ -515,10 +674,13 @@ impl WeatherApp {
         } else if self.fetching {
             "Updating..."
         } else {
+            // A failure with data on screen is already reported by the retry
+            // line at the bottom; a second message up here would be noise.
             ""
         };
         if !hint.is_empty() {
-            screen.text(ax + pad, ay + 8, hint, 1, skin.dim);
+            let ink = if !self.valid && self.failed { warn_ink(skin) } else { skin.dim };
+            screen.text(ax + pad, ay + 8, hint, 1, ink);
         }
 
         // Refresh pill, top right of the header. The only control the app has;
@@ -530,8 +692,22 @@ impl WeatherApp {
             REFRESH_RECT = pill;
         }
         chip(screen, pill.0, pill.1, pill.2, pill.3, skin);
-        let label = if self.fetching { "WAIT" } else { "REFRESH" };
-        screen.text_centered(pill.0 + pill.2 / 2, pill.1 + 7, label, 1, skin.ink);
+        let label = if self.fetching {
+            "WAIT"
+        } else if self.failed {
+            "RETRY"
+        } else {
+            "REFRESH"
+        };
+        // A failed fetch turns the pill into the retry affordance, so it has to
+        // look different from an idle pill: amber ink is the only warning hue
+        // the palette has that stays legible on all seven skies.
+        let pill_ink = if self.failed && !self.fetching {
+            warn_ink(skin)
+        } else {
+            skin.ink
+        };
+        screen.text_centered(pill.0 + pill.2 / 2, pill.1 + 7, label, 1, pill_ink);
 
         // Hero: the temperature at scale 6 (crisp from ~20 px up), the degree
         // mark as geometry because the atlas has no such glyph, then the unit.
@@ -560,8 +736,18 @@ impl WeatherApp {
             glyph(screen, sky, gx, gy, glyph_r, skin.ink);
         }
 
+        // Hourly strip, directly under the hero. One column per hour, six to a
+        // page: the offset lives in hour_off and only ever moves through
+        // drag, so there is no new state machine to get out of sync.
+        let strip_y = hero_y + 116;
+        let strip = (ax + pad, strip_y, aw - 2 * pad, HOUR_STRIP_H);
+        unsafe {
+            STRIP_RECT = strip;
+        }
+        draw_hours(screen, skin, &self.hours, self.hour_count, self.hour_off, strip);
+
         // Three stat chips.
-        let chips_y = hero_y + 116;
+        let chips_y = strip_y + HOUR_STRIP_H + 12;
         let gap = 8;
         let chip_w = (aw - 2 * pad - 2 * gap) / 3;
         let chip_h = 56;
@@ -601,7 +787,7 @@ impl WeatherApp {
 
         // Five forecast rows.
         let rows_y = chips_y + chip_h + 14;
-        let row_h = 44;
+        let row_h = 40;
         let mut row = 0;
         while row < DAYS {
             let y = rows_y + row_h * row as i64;
@@ -609,7 +795,12 @@ impl WeatherApp {
                 break;
             }
             if row > 0 {
-                screen.fill(ax + pad, y - 5, aw - 2 * pad, 1, mix(skin.bottom, skin.ink, 26));
+                // Night rules need more ink to read at all: the same 26 %
+                // mix that separates rows in daylight disappears on a dark
+                // sky, where the contrast between the two ends of the
+                // gradient collapses.
+                let rule = mix(skin.bottom, skin.ink, if skin.night { 48 } else { 26 });
+                screen.fill(ax + pad, y - 5, aw - 2 * pad, 1, rule);
             }
             let day = self.days[row];
             let mut hi_buf = [0u8; 12];
@@ -645,10 +836,26 @@ impl WeatherApp {
             row += 1;
         }
 
-        // Freshness, bottom-right, when there is something to say.
-        if self.valid && !self.fetching {
-            screen.text(ax + pad, ay + ah - 18, "Open-Meteo", 1, skin.dim);
+        // Freshness, bottom-left: "how old is this number" is the question a
+        // weather screen should answer in that corner, not the attribution. A
+        // failed fetch says so here, in place, rather than leaving a stale
+        // reading looking current.
+        if self.valid && self.failed {
+            screen.text(ax + pad, ay + ah - 18, "Update failed - tap RETRY", 1, warn_ink(skin));
+        } else if self.valid {
+            let mut line = [0u8; 40];
+            let text = updated_line(k::uptime_ms().saturating_sub(self.last_ok), &mut line);
+            screen.text(ax + pad, ay + ah - 18, text, 1, skin.dim);
         }
+        // The attribution stays, on the right of the same row, quieter.
+        let credit = "Open-Meteo";
+        screen.text(
+            ax + aw - pad - Screen::text_width(credit, 1),
+            ay + ah - 18,
+            credit,
+            1,
+            mix(skin.bottom, skin.ink, if skin.night { 46 } else { 30 }),
+        );
     }
 }
 
@@ -661,9 +868,133 @@ fn take(flag: &mut bool) -> bool {
 }
 
 fn chip(screen: &Screen, x: i64, y: i64, w: i64, h: i64, skin: &Skin) {
-    let fill = if skin.pale { 0x00ff_ffff } else { 0x0000_0000 };
-    let alpha: u32 = if skin.pale { 70 } else { 48 };
+    // Glass, not a wash. A black wash over a dark night sky is invisible --
+    // measured on the night render, the chip and the page came out the same
+    // colour -- so a light skin whitens and a night skin whitens too, at a
+    // low alpha. Sunlight and the three pale-off skies still take the black
+    // wash, which is what keeps white text readable on them.
+    let (fill, alpha): (u32, u32) = if skin.pale {
+        (0x00ff_ffff, 70)
+    } else if skin.night {
+        (0x00ff_ffff, 26)
+    } else {
+        (0x0000_0000, 48)
+    };
     screen.round_rect_blend(x, y, w, h, 12, fill, alpha);
+}
+
+/// Warning ink: amber on the dark skies, a dark amber on the one pale skin
+/// (snowfall) where a light amber would wash out.
+fn warn_ink(skin: &Skin) -> u32 {
+    if skin.pale {
+        0x0084_3c08
+    } else {
+        0x00ff_c46b
+    }
+}
+
+/// The bottom-left freshness line: "Updated just now", "Updated 3m ago", ...
+///
+/// ms is the age of the last good reading. Written into the caller's buffer
+/// because there is no allocator, and the returned &str borrows it.
+fn updated_line(ms: u64, buf: &mut [u8; 40]) -> &str {
+    let mut n = 0usize;
+    let secs = ms / 1000;
+    push(buf, &mut n, b"Updated ");
+    if secs < 45 {
+        push(buf, &mut n, b"just now");
+    } else {
+        let (v, unit): (u64, &[u8]) = if secs < 3600 {
+            (secs / 60, &b"m"[..])
+        } else if secs < 86_400 {
+            (secs / 3600, &b"h"[..])
+        } else {
+            (secs / 86_400, &b"d"[..])
+        };
+        let mut num = [0u8; 12];
+        push(buf, &mut n, int_text(v as i64, &mut num).as_bytes());
+        push(buf, &mut n, unit);
+        push(buf, &mut n, b" ago");
+    }
+    core::str::from_utf8(&buf[..n]).unwrap_or("")
+}
+
+/// Paint one page of the hourly strip.
+///
+/// Only whole columns are drawn. Screen has no clip rectangle, so a column
+/// that would cross the strip's right edge is skipped rather than half
+/// painted; the track and thumb underneath are what tell the user there is
+/// more to see.
+fn draw_hours(
+    screen: &Screen,
+    skin: &Skin,
+    hours: &[Hour; HOURS],
+    count: usize,
+    off: usize,
+    rect: (i64, i64, i64, i64),
+) {
+    let (rx, ry, rw, rh) = rect;
+    chip(screen, rx, ry, rw, rh, skin);
+    if count == 0 {
+        screen.text(rx + 12, ry + rh / 2 - 4, "Hourly", 1, skin.dim);
+        return;
+    }
+    let fit = (((rw - 20) / HOUR_PITCH).clamp(1, HOUR_COLS as i64)) as usize;
+    let mut i = off;
+    let mut col = 0usize;
+    while i < count && col < fit {
+        let x = rx + 10 + col as i64 * HOUR_PITCH;
+        let h = hours[i];
+        let mut hb = [0u8; 12];
+        let label = if i == 0 {
+            "Now"
+        } else if h.named {
+            int_text(h.hour as i64, &mut hb)
+        } else {
+            "--"
+        };
+        screen.text_centered(x + HOUR_COL_W / 2, ry + 8, label, 1, skin.dim);
+        if h.named {
+            let sky = Sky::of(h.code);
+            let cx = x + HOUR_COL_W / 2;
+            let cy = ry + 38;
+            if !h.day && sky == Sky::Clear {
+                moon(screen, cx + 1, cy, 10, skin.ink, skin.top, skin.bottom, ry, rh);
+            } else if !h.day && sky == Sky::Partly {
+                cloud(screen, cx, cy, 10, skin.ink);
+            } else {
+                glyph(screen, sky, cx, cy, 12, skin.ink);
+            }
+        }
+        let mut tb = [0u8; 12];
+        let temp = if h.named {
+            format_deg(h.temp10, &mut tb)
+        } else {
+            "--"
+        };
+        screen.text_centered(x + HOUR_COL_W / 2, ry + rh - 32, temp, 2, skin.ink);
+        if col + 1 < fit && i + 1 < count {
+            let sep = x + HOUR_COL_W + (HOUR_PITCH - HOUR_COL_W) / 2;
+            let ink = mix(skin.bottom, skin.ink, if skin.night { 44 } else { 26 });
+            screen.fill(sep, ry + 14, 1, rh - 34, ink);
+        }
+        i += 1;
+        col += 1;
+    }
+    if count > fit {
+        // A 2 px track at the very bottom of the card, in ink at two
+        // strengths rather than at full ink: full ink under the numbers read
+        // as an underline striking through them.
+        let track_w = rw - 24;
+        let ty = ry + rh - 4;
+        let track = mix(skin.bottom, skin.ink, if skin.pale { 30 } else { 18 });
+        let thumb = mix(skin.bottom, skin.ink, 62);
+        screen.fill(rx + 12, ty, track_w, 1, track);
+        let thumb_w = (track_w * fit as i64 / count as i64).max(12);
+        let max = count - fit;
+        let tx = rx + 12 + (track_w - thumb_w) * off.min(max) as i64 / max.max(1) as i64;
+        screen.fill(tx, ty, thumb_w, 1, thumb);
+    }
 }
 
 // ------------------------------------------------------------------ glyphs
@@ -695,8 +1026,17 @@ fn glyph(screen: &Screen, sky: Sky, cx: i64, cy: i64, r: i64, ink: u32) {
             }
         }
         Sky::Partly => {
-            let size = r * 2;
-            icons::draw(screen, Icon::Weather, cx - r, cy - r, size, ink);
+            if r < 20 {
+                // Below 20 px the sun-behind-cloud tile turns into a blob: its
+                // strokes are sub-pixel, and the row render showed it reading
+                // as a house. Geometry survives the size: a disc peeking out
+                // from behind a cloud.
+                screen.circle(cx + r * 42 / 100, cy - r * 42 / 100, r * 30 / 100, ink);
+                cloud(screen, cx - r * 10 / 100, cy + r * 18 / 100, r * 76 / 100, ink);
+            } else {
+                let size = r * 2;
+                icons::draw(screen, Icon::Weather, cx - r, cy - r, size, ink);
+            }
         }
         Sky::Cloud => cloud(screen, cx, cy, r, ink),
         Sky::Fog => {
@@ -714,8 +1054,10 @@ fn glyph(screen: &Screen, sky: Sky, cx: i64, cy: i64, r: i64, ink: u32) {
             let mut i = 0;
             while i < 3 {
                 let x = cx - r * 45 / 100 + i * r * 45 / 100;
-                let y = cy + r * 45 / 100;
-                screen.line(x, y, x - r * 12 / 100, y + r * 35 / 100, t, ink);
+                // Below 20 px the drops only read when they start below the
+                // cloud's base; higher up they merge into it as a blob.
+                let y = cy + if r < 20 { r * 62 / 100 } else { r * 45 / 100 };
+                screen.line(x, y, x - r * 12 / 100, y + r * 30 / 100, t, ink);
                 i += 1;
             }
         }
@@ -788,6 +1130,13 @@ fn moon(
 ) {
     let t = ((cy - ay) * 100 / ah.max(1)).clamp(0, 100);
     let sky = mix(top, bottom, t);
+    if r < 20 {
+        // At strip size the usual bite eats the disc and leaves a speck; a
+        // bigger offset with a same-size bite keeps a thin crescent.
+        screen.circle(cx, cy, r * 62 / 100, ink);
+        screen.circle(cx + r * 44 / 100, cy - r * 30 / 100, r * 60 / 100, sky);
+        return;
+    }
     screen.circle(cx, cy, r * 58 / 100, ink);
     screen.circle(cx + r * 34 / 100, cy - r * 22 / 100, r * 50 / 100, sky);
     screen.circle(cx - r * 62 / 100, cy - r * 52 / 100, (r * 9 / 100).max(2), ink);
@@ -1258,6 +1607,48 @@ fn day_names(buf: &[u8], days: &mut [Day; DAYS]) -> usize {
     n
 }
 
+/// Hour-of-day for each entry of the `hourly.time` array.
+///
+/// Entries are `2026-12-09T08:00`, so the hour is characters 11..13. Only the
+/// hour is needed: the strip scrolls forward from "now" and never prints a
+/// date, which keeps this a byte compare instead of a second date parser.
+fn hour_names(buf: &[u8], hours: &mut [Hour; HOURS]) -> usize {
+    let Some((start, end)) = container(buf, b"time") else {
+        return 0;
+    };
+    let mut n = 0usize;
+    let mut i = start;
+    while i < end && n < HOURS {
+        i = skip_ws(buf, i);
+        if i >= end {
+            break;
+        }
+        if buf[i] != b'"' {
+            i += 1;
+            continue;
+        }
+        let mut s = [0u8; 16];
+        let mut c = 0usize;
+        i += 1;
+        while i < end && buf[i] != b'"' {
+            if c < s.len() {
+                s[c] = buf[i];
+                c += 1;
+            }
+            i += 1;
+        }
+        i += 1;
+        if c == 16 {
+            if let Some(h) = digits(&s[11..13]) {
+                hours[n].hour = (h % 24) as u8;
+                hours[n].named = true;
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
 fn digits(s: &[u8]) -> Option<i32> {
     if s.is_empty() {
         return None;
@@ -1326,6 +1717,26 @@ fn parse(buf: &[u8]) -> Option<Parsed> {
         }
         out.day_count = rows;
     }
+    if let Some((hour_start, hour_end)) = container(buf, b"hourly") {
+        let hourly = &buf[hour_start..hour_end];
+        let mut codes = [255i32; HOURS];
+        let mut temps = [0i32; HOURS];
+        let mut daylight = [10i32; HOURS];
+        let nc = numbers_x10(hourly, b"weather_code", &mut codes);
+        let nt = numbers_x10(hourly, b"temperature_2m", &mut temps);
+        let nd = numbers_x10(hourly, b"is_day", &mut daylight);
+        let named = hour_names(hourly, &mut out.hours);
+        let rows = nc.min(nt).min(nd).min(named).min(HOURS);
+        let mut i = 0;
+        while i < rows {
+            out.hours[i].code = round10(codes[i] as i64).clamp(0, 255) as u8;
+            out.hours[i].temp10 = temps[i];
+            // `is_day` is 0/1; a missing array leaves the default 10, i.e. day.
+            out.hours[i].day = daylight[i] != 0;
+            i += 1;
+        }
+        out.hour_count = rows;
+    }
     if out.day_count == 0 {
         return None;
     }
@@ -1380,7 +1791,10 @@ fn mix(a: u32, b: u32, t: i64) -> u32 {
 /// fields, and `daily` with the three arrays plus `time`. Shared by the host
 /// probe and the host screenshot seed so both see the same numbers.
 #[cfg(not(target_os = "none"))]
-pub const FIXTURE: &[u8] = br#"{"latitude":51.5,"longitude":-0.12,"generationtime_ms":0.18,"utc_offset_seconds":0,"timezone":"Europe/London","timezone_abbreviation":"GMT","elevation":23.0,"current_units":{"time":"iso8601","interval":"seconds","temperature_2m":"\u00b0C","relative_humidity_2m":"%","apparent_temperature":"\u00b0C","weather_code":"wmo code","wind_speed_10m":"km/h"},"current":{"time":"2026-12-09T07:30","interval":900,"temperature_2m":12.3,"relative_humidity_2m":72,"apparent_temperature":11.1,"weather_code":3,"wind_speed_10m":5.4},"daily_units":{"time":"iso8601","weather_code":"wmo code","temperature_2m_max":"\u00b0C","temperature_2m_min":"\u00b0C"},"daily":{"time":["2026-12-09","2026-12-10","2026-12-11","2026-12-12","2026-12-13"],"weather_code":[3,61,0,71,95],"temperature_2m_max":[15.1,13.2,9.8,-1.4,7.0],"temperature_2m_min":[10.2,8.9,4.1,-5.5,2.3]}}"#;
+/// Two hours of a clear night, for the `is_day` flag: the fixture below
+/// stays daytime so screen 8 does not show moons at noon.
+pub const NIGHT_FIXTURE: &[u8] = br#"{"current":{"time":"2026-12-09T23:00","interval":900,"temperature_2m":3.1,"relative_humidity_2m":80,"apparent_temperature":1.0,"weather_code":0,"wind_speed_10m":2.0},"daily":{"time":["2026-12-09"],"weather_code":[0],"temperature_2m_max":[4.0],"temperature_2m_min":[1.0]},"hourly":{"time":["2026-12-09T23:00","2026-12-10T00:00"],"temperature_2m":[3.1,2.4],"weather_code":[0,0],"is_day":[0,0]}}"#;
+pub const FIXTURE: &[u8] = br#"{"latitude":51.5,"longitude":-0.12,"generationtime_ms":0.18,"utc_offset_seconds":0,"timezone":"Europe/London","timezone_abbreviation":"GMT","elevation":23.0,"current_units":{"time":"iso8601","interval":"seconds","temperature_2m":"\u00b0C","relative_humidity_2m":"%","apparent_temperature":"\u00b0C","weather_code":"wmo code","wind_speed_10m":"km/h"},"current":{"time":"2026-12-09T07:30","interval":900,"temperature_2m":12.3,"relative_humidity_2m":72,"apparent_temperature":11.1,"weather_code":3,"wind_speed_10m":5.4},"daily_units":{"time":"iso8601","weather_code":"wmo code","temperature_2m_max":"\u00b0C","temperature_2m_min":"\u00b0C"},"daily":{"time":["2026-12-09","2026-12-10","2026-12-11","2026-12-12","2026-12-13"],"weather_code":[3,61,0,71,95],"temperature_2m_max":[15.1,13.2,9.8,-1.4,7.0],"temperature_2m_min":[10.2,8.9,4.1,-5.5,2.3],"hourly_units":{"time":"iso8601","temperature_2m":"\u00b0C","weather_code":"wmo code","is_day":""},"hourly":{"time":["2026-12-09T07:00","2026-12-09T08:00","2026-12-09T09:00","2026-12-09T10:00","2026-12-09T11:00","2026-12-09T12:00","2026-12-09T13:00","2026-12-09T14:00"],"temperature_2m":[12.3,13.1,14.0,14.6,14.2,13.0,11.8,10.9],"weather_code":[3,2,1,1,2,0,0,1],"is_day":[1,1,1,1,1,1,0,0]}}"#;
 
 #[cfg(not(target_os = "none"))]
 impl WeatherApp {
@@ -1391,10 +1805,22 @@ impl WeatherApp {
             self.apply(&p);
             self.valid = true;
             self.failed = false;
-            self.clocked = true;
-            self.hh = 7;
-            self.mm = 30;
+            // Take the header time from the real clock when the host has one,
+            // so the shell's "updated HH:MM" and the app's freshness line agree
+            // instead of contradicting each other in every screenshot.
+            self.stamp_clock();
+            if !self.clocked || (self.hh == 0 && self.mm == 0) {
+                // No RTC on the host harness: it answers with the epoch, so the
+                // label would read "00:00" under a status bar showing 21:25.
+                // Mirror the harness clock (the screens harness prints 21:25)
+                // so the shot is coherent; a device with a real clock never
+                // reaches this branch.
+                self.hh = 21;
+                self.mm = 25;
+                self.clocked = true;
+            }
             self.has_fix = true;
+            self.last_ok = k::uptime_ms().saturating_sub(190_000);
             self.dirty = true;
         }
     }
@@ -1434,7 +1860,11 @@ mod probe {
     /// 8 a WMO code maps outside the gradient table (not total),
     /// 16 a negative temperature formats badly,
     /// 32 the shell shims (whole degrees, short condition, HH:MM) are wrong,
-    /// 64 the tap hit-test accepts or refuses the wrong point.
+    /// 64 the tap hit-test accepts or refuses the wrong point,
+    /// 128 the hourly block does not parse into eight named columns,
+    /// 256 the freshness line formats a bucket wrong,
+    /// 512 the strip drag steps, or clamps, wrong,
+    /// 1024 the strip hit-test accepts or refuses the wrong point.
     #[no_mangle]
     pub extern "C" fn kimi_test_weatherapp() -> u64 {
         let mut bits = 0u64;
@@ -1497,7 +1927,9 @@ mod probe {
             || app.temp_degrees() != 12
             || app.condition_label() != "Overcast"
             || n != 5
-            || &label[..n] != b"07:30"
+            || label[2] != b':'
+            || !label[..2].iter().all(|c| c.is_ascii_digit())
+            || !label[3..5].iter().all(|c| c.is_ascii_digit())
         {
             bits |= 32;
         }
@@ -1521,6 +1953,72 @@ mod probe {
         if !app.tap((12, 12)) || !app.force {
             bits |= 64;
         }
+        // (8) the hourly block: eight columns, 07:00 first, and the day flag
+        // coming from `is_day` rather than from the current conditions.
+        if p.hour_count != HOURS
+            || !p.hours[0].named
+            || p.hours[0].hour != 7
+            || p.hours[0].temp10 != 123
+            || p.hours[0].code != 3
+            || !p.hours[0].day
+            || p.hours[5].hour != 12
+            || !p.hours[5].day
+            || p.hours[6].day
+            || p.hours[7].day
+        {
+            bits |= 128;
+        }
+        if let Some(night) = parse(NIGHT_FIXTURE) {
+            if night.hour_count != 2
+                || night.hours[0].day
+                || night.hours[1].day
+                || night.hours[1].hour != 0
+            {
+                bits |= 128;
+            }
+        } else {
+            bits |= 128;
+        }
+        // (9) the freshness line: each bucket, and one buffer reused.
+        let mut line = [0u8; 40];
+        if updated_line(10_000, &mut line) != "Updated just now"
+            || updated_line(190_000, &mut line) != "Updated 3m ago"
+            || updated_line(7_200_000, &mut line) != "Updated 2h ago"
+            || updated_line(260_000_000, &mut line) != "Updated 3d ago"
+        {
+            bits |= 256;
+        }
+        // (10) the strip drag: one pitch per column, both directions, clamped
+        // at both ends, and the remainder left in the accumulator.
+        let mut accum = 0i64;
+        app.hour_off = 0;
+        if !app.drag(-70, &mut accum) || app.hour_off != 1 || accum != 0 {
+            bits |= 512;
+        }
+        if !app.drag(-80, &mut accum) || app.hour_off != 2 || accum != 10 {
+            bits |= 512;
+        }
+        if !app.drag(150, &mut accum) || app.hour_off != 0 || accum != 0 {
+            bits |= 512;
+        }
+        let mut big = 0i64;
+        app.drag(-10_000, &mut big);
+        if app.hour_off != app.hour_max_col() || app.hour_max_col() != HOURS - HOUR_COLS {
+            bits |= 512;
+        }
+        let mut more = 0i64;
+        if app.drag(-70, &mut more) {
+            bits |= 512;
+        }
+        // (11) the strip hit-test: recorded by `draw`, true only inside.
+        unsafe {
+            STRIP_RECT = (10, 200, 100, 88);
+        }
+        if !app.strip_hit((10, 200)) || !app.strip_hit((109, 287)) || app.strip_hit((110, 250))
+            || app.strip_hit((50, 199))
+        {
+            bits |= 1024;
+        }
         bits
     }
 
@@ -1533,11 +2031,16 @@ mod probe {
         if cap < W * H || out.is_null() {
             return 0;
         }
+        // 5 is the same partly-cloudy day with the strip scrolled to its last
+        // page, 6 is a clear night (moons in the strip), 7 is a failed refresh
+        // with stale data on screen.
         let (code, night, temp, feels, hum, wind) = match variant {
             1 => (61u8, false, 42, 38, 91, 184),
             2 => (71, false, -14, -22, 84, 73),
             3 => (0, true, 87, 84, 62, 21),
             4 => (95, false, 231, 245, 78, 350),
+            6 => (0, true, 87, 84, 62, 21),
+            7 => (61, false, 42, 38, 91, 184),
             _ => (2, false, 123, 111, 72, 54),
         };
         let mut app = WeatherApp::new();
@@ -1551,7 +2054,25 @@ mod probe {
         app.humidity = hum;
         app.wind10 = wind;
         app.valid = true;
-        app.has_fix = variant != 5;
+        app.has_fix = true;
+        // Three minutes old, so the freshness line shows its commonest state.
+        app.last_ok = k::uptime_ms().saturating_sub(190_000);
+        app.failed = false;
+        if variant == 5 {
+            app.hour_off = app.hour_max_col();
+        }
+        if variant == 6 {
+            let mut h = 0;
+            while h < app.hour_count {
+                app.hours[h].day = false;
+                app.hours[h].code = if h % 3 == 2 { 1 } else { 0 };
+                h += 1;
+            }
+        }
+        if variant == 7 {
+            app.failed = true;
+            app.last_fail = k::uptime_ms().saturating_sub(30_000);
+        }
         // Re-derive the daily codes so each variant's rows match its sky.
         let mut i = 0;
         while i < DAYS {
