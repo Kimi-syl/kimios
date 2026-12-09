@@ -50,7 +50,8 @@ else
   echo "  No .oauth-credentials.json - building without OAuth downloads"
 fi
 
-KS="${KIMIOS_KEYSTORE:-$HOME/.android/debug.keystore}"if [ ! -f "$KS" ]; then
+KS="${KIMIOS_KEYSTORE:-$HOME/.android/debug.keystore}"
+if [ ! -f "$KS" ]; then
   KS="$OUT/debug.keystore"
   "$JAVA_HOME/bin/keytool" -genkeypair -keystore "$KS" -storepass android \
     -keypass android -alias androiddebugkey -dname "CN=KimiOS Debug,O=KimiOS,C=US" \

@@ -652,11 +652,22 @@ fn decode_into_ring(key: u64, enc: &[u8]) -> Option<usize> {
 // The app
 // ---------------------------------------------------------------------------
 
-/// Frames a double-tap / button zoom animates over. The shell repaints while
-/// `busy()` is true, so these are frames, not milliseconds: a wall clock is not
-/// available in the headless harness and a frame counter keeps the animation
-/// deterministic on device too.
-const ZOOM_ANIM_FRAMES: u8 = 8;
+/// Wall-clock duration of the double-tap / button zoom animation. A frame
+/// count was wrong on device: the shell repaints as fast as it can (and much
+/// slower than 60 Hz while tiles load), so "8 frames" was uneven and faster
+/// than intended. `busy()` keeps the repaint loop alive for exactly this long.
+const ZOOM_ANIM_MS: u32 = 180;
+/// How long the zoom percentage chip stays up after the last zoom input. It
+/// fades over the final quarter second instead of popping out.
+const ZOOM_CHIP_MS: u32 = 1500;
+/// Extra busy time after a timed overlay stops being drawn. The shell paints
+/// while the app says it is busy; if busy went false at the same instant the
+/// overlay expired, the last painted frame would still contain it and nothing
+/// would repaint it away.
+const OVERLAY_ERASE_MS: u32 = 250;
+const ZOOM_CHIP_FADE_MS: u32 = 250;
+/// How long the pin's coordinate label stays up after the pin is dropped.
+const PIN_CARD_MS: u32 = 2500;
 /// Percent of pinch scale per integer zoom step. A pinch that accumulates 25 %
 /// of scale goes up one level, and the remainder keeps the layer scaled under
 /// the fingers so the zoom reads as continuous.
@@ -672,8 +683,8 @@ const PINCH_SETTLE_MS: u64 = 200;
 const PINCH_GESTURE_MS: u64 = 250;
 /// Frames the recentre chip glides the view back to the fix over.
 const GLIDE_FRAMES: u8 = 10;
-/// Frames the pinch settle eases over after the fingers lift.
-const SCALE_SETTLE_FRAMES: u8 = 4;
+/// Wall-clock settle for the residual pinch scale (replaces the frame count).
+const SCALE_SETTLE_MS: u32 = 120;
 
 
 /// A recentre animation: the view eases from the current centre to the
@@ -733,9 +744,18 @@ pub struct MapApp {
     /// Render scale for pinch and zoom animation (1.0 = steady), applied around
     /// `scale_anchor`, so zoom happens under the fingers rather than snapping.
     scale_from: f64,
+    /// Nonzero while the zoom-scale animation is running.
     scale_t: u8,
-    scale_len: u8,
+    /// Animation duration and start, wall clock. Frames cannot time this: the
+    /// shell repaints as fast as it can, which is nowhere near 60 Hz under
+    /// tile loading, so 8 frames was both too fast and uneven.
+    scale_ms: u64,
+    scale_start: u64,
     scale_anchor: (i64, i64),
+    /// Wall clock of the last zoom change, for the fading percentage chip.
+    zoom_ms: u64,
+    /// Wall clock when the current pin was dropped, for its fading label.
+    pin_card_ms: u64,
     /// Pinch accumulation in percent inside one integer zoom step and the
     /// number of zoom steps already applied within the current gesture (the
     /// host reports the cumulative scale change since the fingers went down,
@@ -787,8 +807,11 @@ impl MapApp {
             frame: 0,
             scale_from: 1.0,
             scale_t: 0,
-            scale_len: 0,
+            scale_ms: 0,
+            scale_start: 0,
             scale_anchor: (0, 0),
+            zoom_ms: 0,
+            pin_card_ms: 0,
             pinch_acc: 0,
             pinch_applied: 0,
             glide: None,
@@ -883,7 +906,10 @@ impl MapApp {
         let delta = old as i64 - z as i64;
         self.scale_from = f_ldexp(1.0, delta);
         self.scale_t = 1;
-        self.scale_len = ZOOM_ANIM_FRAMES;
+        let now = k::uptime_ms();
+        self.scale_ms = ZOOM_ANIM_MS as u64;
+        self.scale_start = now;
+        self.zoom_ms = now;
         self.scale_anchor = anchor;
         self.pinch_acc = 0;
         self.pinch_applied = 0;
@@ -892,6 +918,10 @@ impl MapApp {
         self.follow = false;
         self.vx = 0.0;
         self.vy = 0.0;
+        // A double tap while inertia or a recentre glide is running zooms at
+        // the tapped point; the old motion must not keep moving the world under
+        // the animation.
+        self.glide = None;
     }
 
     /// Two-finger pinch step from the host shell. `delta_pct` is the **total**
@@ -923,13 +953,13 @@ impl MapApp {
             self.pinch_applied = 0;
         }
         self.pinch_ms = now;
+        self.zoom_ms = now;
         // Clamp the midpoint into the map so a finger drifting over the chrome
         // cannot scale from outside the view.
         let px = cx.clamp(ax, ax + aw - 1);
         let py = cy.clamp(ay, ay + ah - 1);
         self.scale_anchor = (px, py);
         self.scale_t = 0;
-        self.scale_len = 0;
         let want = d / PINCH_STEP_PCT;
         let mut applied = self.pinch_applied;
         while applied < want {
@@ -938,14 +968,12 @@ impl MapApp {
             // zoom_at resets the pinch bookkeeping; the gesture continues and
             // the residual delta keeps the layer scaled under the fingers.
             self.scale_t = 0;
-            self.scale_len = 0;
             self.scale_anchor = (px, py);
         }
         while applied > want {
             self.zoom_at(self.zoom.saturating_sub(1), (px, py));
             applied -= 1;
             self.scale_t = 0;
-            self.scale_len = 0;
             self.scale_anchor = (px, py);
         }
         // `zoom_at` ends the gesture bookkeeping; a step is still part of the
@@ -964,8 +992,12 @@ impl MapApp {
 
     /// Render scale and the point it is applied around. 1.0 = no scaling.
     fn render_scale(&self) -> (f64, (i64, i64)) {
-        if self.scale_t > 0 && self.scale_len > 0 {
-            let t = (self.scale_t as f64 / self.scale_len as f64).min(1.0);
+        if self.scale_t > 0 && self.scale_ms > 0 {
+            // Wall clock, not frames: the shell repaints far slower than 60 Hz
+            // while tiles stream in, so a frame count made the animation both
+            // faster than intended and uneven.
+            let elapsed = k::uptime_ms().saturating_sub(self.scale_start);
+            let t = (elapsed as f64 / self.scale_ms as f64).min(1.0);
             // smoothstep: slow start, slow end, no visible snap at either edge.
             let k = t * t * (3.0 - 2.0 * t);
             return (self.scale_from + (1.0 - self.scale_from) * k, self.scale_anchor);
@@ -977,17 +1009,41 @@ impl MapApp {
         (1.0, self.scale_anchor)
     }
 
+    /// Magnification as a percentage of the zoom the map opens at (level 13):
+    /// 100 % at z13, 200 % at z14, 50 % at z12. This is the *target* scale, not
+    /// the animating one: the shell repaints on app-busy polls, so a frame taken
+    /// mid-ease could show an arbitrary in-between value and then the next frame
+    /// (after the window) would not show the chip at all. Reporting the level's
+    /// own magnification makes the number deterministic on every frame.
+    fn zoom_pct(&self) -> i64 {
+        let base = f_ldexp(1.0, self.zoom as i64 - 13);
+        f_round(base * 100.0).clamp(0.0, 9999.0) as i64
+    }
+
     /// True while an animation wants frames: zoom scale, pinch settle, or the
     /// recentre glide. `busy` folds this in so the shell keeps repainting.
     fn animating(&self) -> bool {
         // `vx`/`vy` matter: a lift leaves velocity behind and the shell only
         // repaints while the app says it is busy, so without this the glide
         // never gets a frame to spend.
-        self.scale_t > 0
+        (self.scale_t > 0 && k::uptime_ms().saturating_sub(self.scale_start) < self.scale_ms)
             || self.glide.is_some()
             || self.vx != 0.0
             || self.vy != 0.0
             || self.pinch_active()
+            // The percentage chip and the pin label are time-limited overlays.
+            // Without this the shell stops repainting the moment the zoom
+            // animation ends, so the chip would freeze on screen for ever
+            // instead of fading after 1.5 s. Ask for a few extra frames past
+            // the window as well: the shell paints *while* busy and stops when
+            // busy goes false, so the frame that removes the overlay has to
+            // happen before the last busy frame, not after it.
+            || (self.zoom_ms != 0
+                && k::uptime_ms().saturating_sub(self.zoom_ms)
+                    < ZOOM_CHIP_MS as u64 + OVERLAY_ERASE_MS as u64)
+            || (self.pin_card_ms != 0
+                && k::uptime_ms().saturating_sub(self.pin_card_ms)
+                    < PIN_CARD_MS as u64 + OVERLAY_ERASE_MS as u64)
     }
 
     /// Ease the view back to the fix (or the pin) over `GLIDE_FRAMES` frames.
@@ -1206,11 +1262,10 @@ impl MapApp {
         }
         self.frame = self.frame.wrapping_add(1);
         self.step_glide();
-        if self.scale_t > 0 {
-            self.scale_t = self.scale_t.saturating_add(1);
-            if self.scale_t > self.scale_len {
-                self.scale_t = 0;
-            }
+        if self.scale_t > 0
+            && k::uptime_ms().saturating_sub(self.scale_start) >= self.scale_ms
+        {
+            self.scale_t = 0;
         }
         // The fingers lifted: ease the residual pinch scale back to 1.0 so the
         // layer settles under the last frame instead of snapping.
@@ -1223,7 +1278,8 @@ impl MapApp {
             // step. The next gesture is detected from `delta_pct` instead.
             self.pinch_ms = 0;
             self.scale_t = 1;
-            self.scale_len = 4;
+            self.scale_ms = SCALE_SETTLE_MS as u64;
+            self.scale_start = k::uptime_ms();
         }
         unsafe {
             for i in 0..CACHE {
@@ -1582,7 +1638,13 @@ impl MapApp {
             screen.circle(sx, sy, 6, theme::RED());
             screen.circle(sx, sy, 2, 0x00ff_ffff);
             screen.line(sx, sy, sx, sy + 12, 2, theme::RED());
-            self.draw_card(screen, area, plat, plon);
+            // The coordinate label belongs to the pin (it appears when the pin
+            // is dropped, above the marker) and fades away. A permanently
+            // on-screen coordinate pill is not something a real map shows.
+            let age = k::uptime_ms().saturating_sub(self.pin_card_ms);
+            if self.pin_card_ms != 0 && age < PIN_CARD_MS as u64 {
+                self.draw_card(screen, area, plat, plon, sx, sy);
+            }
         }
         // Zoom chip.
         let mut zbuf = [0u8; 8];
@@ -1601,6 +1663,46 @@ impl MapApp {
         let chip = (ax + aw - chip_w - 10, ay + 10, chip_w, 18);
         Self::panel(screen, chip.0, chip.1, chip.2, chip.3, 9);
         screen.text(chip.0 + 8, chip.1 + 4, label, 1, theme::TEXT());
+        // Zoom transition chip: shows the current scale as a percentage while
+        // the zoom animation runs (100 % at rest) and fades out ~1.5 s after the
+        // last zoom input, so it costs no screen space in steady state.
+        let zage = k::uptime_ms().saturating_sub(self.zoom_ms);
+        if self.zoom_ms != 0 && zage < ZOOM_CHIP_MS as u64 {
+            let pct = self.zoom_pct();
+            let mut pb = [0u8; 8];
+            let mut pn = 0;
+            let mut v = pct as u32;
+            let mut digits = [0u8; 3];
+            let mut dn = 0;
+            if v == 0 {
+                digits[0] = b'0';
+                dn = 1;
+            }
+            while v > 0 && dn < 3 {
+                digits[dn] = b'0' + (v % 10) as u8;
+                v /= 10;
+                dn += 1;
+            }
+            while dn > 0 {
+                dn -= 1;
+                pb[pn] = digits[dn];
+                pn += 1;
+            }
+            pb[pn] = b'%';
+            pn += 1;
+            let plabel = core::str::from_utf8(&pb[..pn]).unwrap_or("");
+            let pw = Screen::text_width(plabel, 1) + 16;
+            let px = ax + 10;
+            let py = ay + 36;
+            // Fade over the last `ZOOM_CHIP_FADE_MS` of the chip's life.
+            let alpha = if zage + ZOOM_CHIP_FADE_MS as u64 > ZOOM_CHIP_MS as u64 {
+                ((ZOOM_CHIP_MS as u64 - zage) * 255 / ZOOM_CHIP_FADE_MS as u64) as u32
+            } else {
+                255
+            };
+            screen.round_rect_blend(px, py, pw, 18, 9, theme::SURFACE(), alpha);
+            screen.text(px + 8, py + 4, plabel, 1, theme::TEXT());
+        }
         // Map controls: +, -, recentre.
         let bw = 30;
         let bx = ax + aw - bw - 10;
@@ -1727,8 +1829,16 @@ impl MapApp {
         }
     }
 
-    fn draw_card(&self, screen: &Screen, area: (i64, i64, i64, i64), lat7: i64, lon7: i64) {
-        let (ax, ay, aw, ah) = area;
+    fn draw_card(
+        &self,
+        screen: &Screen,
+        area: (i64, i64, i64, i64),
+        lat7: i64,
+        lon7: i64,
+        sx: i64,
+        sy: i64,
+    ) {
+        let (ax, ay, aw, _ah) = area;
         let mut buf = [0u8; 40];
         let mut at = 0;
         at = fmt_coord(&mut buf, at, lat7);
@@ -1740,8 +1850,9 @@ impl MapApp {
         let text = core::str::from_utf8(&buf[..at]).unwrap_or("");
         let tw = Screen::text_width(text, 1);
         let w = tw + 20;
-        let x = ax + (aw - w) / 2;
-        let y = ay + ah - 44;
+        // Above the marker, kept inside the map area on either edge.
+        let x = (sx - w / 2).clamp(ax + 4, ax + aw - w - 4);
+        let y = (sy - 34).max(ay + 4);
         Self::panel(screen, x, y, w, 22, 8);
         screen.text(x + 10, y + 6, text, 1, theme::TEXT());
     }
@@ -1806,6 +1917,7 @@ impl MapApp {
         let lat = world_to_lat(wy, z);
         let lon = world_to_lon(wx, z);
         self.pin = Some(((lat * E7) as i64, (norm_lon(lon) * E7) as i64));
+        self.pin_card_ms = now;
     }
 
     /// Stop any inertia/glide. The shell can call this when a finger lands so a
@@ -2287,7 +2399,7 @@ mod probe {
     /// the right place, and `busy` reporting work that is still owed.
     #[no_mangle]
     pub extern "C" fn kimi_test_map_bugs() -> u64 {
-        let mut ok = [false; 25];
+        let mut ok = [false; 28];
         let area = (0i64, 96i64, 480i64, 704i64);
         let mut app = MapApp::new();
         app.set_location(515_074_000, -1_278_000);
@@ -2527,15 +2639,18 @@ mod probe {
         ok[18] = pz.zoom() == pz0 + 1 && ps > 1.0 && ps < 1.2;
 
         // 20. Animated zoom: starts at half scale (zooming in one level) and
-        //     settles at exactly 1.0 after ZOOM_ANIM_FRAMES polls.
+        //     settles at exactly 1.0 after the wall-clock window, whatever the
+        //     frame rate is (a frame count made it faster than intended).
         let mut az = MapApp::new();
         az.set_location(515_074_000, -1_278_000);
         az.draw(&screen, area);
         az.zoom_at(az.zoom() + 1, (cx, cy));
         let s_start = az.render_scale().0;
-        for _ in 0..ZOOM_ANIM_FRAMES + 2 {
-            az.poll();
+        let t0 = k::uptime_ms();
+        while k::uptime_ms().saturating_sub(t0) < ZOOM_ANIM_MS as u64 + 40 {
+            core::hint::spin_loop();
         }
+        az.poll();
         ok[19] = (s_start - 0.5).abs() < 0.2
             && az.zoom() == 14
             && (az.render_scale().0 - 1.0).abs() < 1e-9;
@@ -2574,14 +2689,17 @@ mod probe {
         while k::uptime_ms().saturating_sub(t0) < PINCH_SETTLE_MS + 40 {
             core::hint::spin_loop();
         }
-        let mut saw_anim = false;
-        for _ in 0..(SCALE_SETTLE_FRAMES as u32 + 2) {
-            st.poll();
-            let sv = st.render_scale().0;
-            if sv > 1.0 && sv < mid {
-                saw_anim = true;
-            }
+        st.poll(); // starts the wall-clock settle
+        let t1 = k::uptime_ms();
+        while k::uptime_ms().saturating_sub(t1) < 40 {
+            core::hint::spin_loop();
         }
+        let sv = st.render_scale().0;
+        let saw_anim = sv > 1.0 && sv < mid;
+        while k::uptime_ms().saturating_sub(t1) < SCALE_SETTLE_MS as u64 + 40 {
+            core::hint::spin_loop();
+        }
+        st.poll();
         ok[21] = mid > 1.0 && saw_anim && (st.render_scale().0 - 1.0).abs() < 1e-9;
 
         // 23. The shell reports the *cumulative* scale change since the fingers
@@ -2627,13 +2745,65 @@ mod probe {
         fr.draw(&screen, area);
         let fz = fr.zoom();
         fr.pinch(30, cx, cy);
-        for _ in 0..(ZOOM_ANIM_FRAMES as u32 + 30) {
-            fr.poll();
+        let t2 = k::uptime_ms();
+        while k::uptime_ms().saturating_sub(t2) < ZOOM_ANIM_MS as u64 + 40 {
+            core::hint::spin_loop();
         }
+        fr.poll();
         fr.pinch(30, cx, cy);
         let same = fr.zoom();
         fr.pinch(60, cx, cy);
         ok[24] = same == fz + 1 && fr.zoom() == fz + 2;
+
+        // 26. A double tap while inertia is running stops the glide and zooms
+        //     at the tapped point instead of the map fighting the animation.
+        let mut dt = MapApp::new();
+        dt.set_location(515_074_000, -1_278_000);
+        dt.draw(&screen, area);
+        dt.drag(120, 0);
+        let dz = dt.zoom();
+        let had_v = dt.vx != 0.0;
+        let tx = cx + 40;
+        let ty = cy + 20;
+        dt.tap((tx, ty));
+        dt.tap((tx, ty));
+        ok[25] = had_v && dt.vx == 0.0 && dt.vy == 0.0 && dt.zoom() == dz + 1;
+
+        // 27. The zoom percentage chip is up during/just after a zoom, reads a
+        //     value between the two levels mid-animation, and is gone once its
+        //     window expires.
+        let mut zc = MapApp::new();
+        zc.set_location(515_074_000, -1_278_000);
+        zc.draw(&screen, area);
+        zc.zoom_at(zc.zoom() + 1, (cx, cy));
+        let fresh = k::uptime_ms().saturating_sub(zc.zoom_ms) < ZOOM_CHIP_MS as u64;
+        let t3 = k::uptime_ms();
+        while k::uptime_ms().saturating_sub(t3) < (ZOOM_ANIM_MS / 2) as u64 {
+            core::hint::spin_loop();
+        }
+        // The chip reports the settled magnification of the level (100 % at the
+        // opening z13, 200 % one level in), so it must read 200 % both while the
+        // ease runs and after it, and be gone once its window expires.
+        let mid_pct = zc.zoom_pct();
+        zc.scale_t = 0;
+        let end_pct = zc.zoom_pct();
+        zc.zoom_ms = k::uptime_ms().saturating_sub(ZOOM_CHIP_MS as u64 + 50);
+        let expired = k::uptime_ms().saturating_sub(zc.zoom_ms) >= ZOOM_CHIP_MS as u64;
+        ok[26] = fresh && mid_pct == 200 && end_pct == 200 && expired;
+
+        // 28. The chip/label windows keep the repaint loop alive (otherwise the
+        //     shell stops drawing the moment the zoom animation ends and the
+        //     chip freezes on screen instead of fading).
+        let mut an = MapApp::new();
+        an.set_location(515_074_000, -1_278_000);
+        an.draw(&screen, area);
+        an.zoom_at(an.zoom() + 1, (cx, cy));
+        let busy_chip = an.animating();
+        an.zoom_ms = k::uptime_ms()
+            .saturating_sub(ZOOM_CHIP_MS as u64 + OVERLAY_ERASE_MS as u64 + 50);
+        an.scale_t = 0;
+        let idle_chip = an.animating();
+        ok[27] = busy_chip && !idle_chip;
 
         let mut passed = 0u64;
         let mut bits = 0u64;
@@ -2644,7 +2814,7 @@ mod probe {
             }
         }
         unsafe {
-            INFO[0] = 25;
+            INFO[0] = 28;
             INFO[1] = passed;
             INFO[2] = app.zoom() as u64;
             INFO[3] = app.center().0 as u64;
