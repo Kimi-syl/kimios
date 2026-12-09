@@ -15,8 +15,9 @@
 //! * **Rows.** A row is glyph + name + a right-aligned `size` (or `Folder`) at
 //!   scale 1. The glyph comes from [`icon_for`]: folder/file, image, archive,
 //!   terminal, music and video. Directories always sort before files.
-//! * **Sort header.** The line under the breadcrumb reads
-//!   "N items \u{b7} sorted by name|size|date"; tapping it cycles the order.
+//! * **Sort chips.** The line under the breadcrumb shows the item count and
+//!   three chips, "Name | Size | Date", the active one filled. Tapping a chip
+//!   picks that order directly; a tap elsewhere on the line still cycles.
 //!   The choice is persisted as `filesort=` in `/disk/files.cfg` \u{2014}
 //!   `theme::save` rewrites `/disk/config.cfg` wholesale, so a key there would
 //!   not survive a theme change.
@@ -28,14 +29,16 @@
 //!   The separator is ASCII on purpose: the UI font has no `\u{203a}` glyph and
 //!   drew it as `?`.
 //! * **Dates.** `libkimi::stat` reports `(kind, size)` only, so the kernel has
-//!   no modification time; the date shown under a name is parsed out of the
-//!   filename exactly as `photos.rs` does, and names without one simply have
-//!   no date line. Sorting by date orders those last.
+//!   no modification time; the date is parsed out of the filename exactly as
+//!   `photos.rs` does and drawn under the size in the right column, and names
+//!   without one simply have no date line. Sorting by date orders those last.
 //! * **Selection and viewing.** Tapping a row selects it; tapping the selected
 //!   row again opens it. A directory opens in place. An image becomes a
 //!   full-area picture ([`crate::web::image`] decode, aspect preserved), a
 //!   text file becomes a wrapped, pageable mono view. The first tap on any
-//!   file draws a small card with its name, byte size and kind.
+//!   file draws a small card with its name, byte size and kind; a directory
+//!   card counts its immediate entries ("Folder \u{b7} 3 items") with one
+//!   `listdir` per selection, never per row.
 //!
 //! ## Decode discipline
 //!
@@ -497,6 +500,61 @@ pub fn header_text(count: usize, sort: u8, out: &mut [u8; 64]) -> usize {
     put_bytes(out, n, order)
 }
 
+/// "N items" / "1 item" — the count alone, so the chips can carry the mode.
+pub fn count_text(count: usize, out: &mut [u8; 24]) -> usize {
+    let mut n = put_u64_into(count as u64, out, 0);
+    let tail: &[u8] = if count == 1 { b" item" } else { b" items" };
+    put_bytes(out, n, tail)
+}
+
+/// Right-aligned "Name / Size / Date" chips in the header band. Rects are
+/// `(x, y, w, h)` in drawing order: name, size, date.
+pub fn sort_chip_rects(ax: i64, ay: i64, aw: i64) -> [(i64, i64, i64, i64); 3] {
+    const H: i64 = 20;
+    const GAP: i64 = 6;
+    const PAD: i64 = 12;
+    let labels = ["Name", "Size", "Date"];
+    let mut w = [0i64; 3];
+    let mut i = 0;
+    while i < 3 {
+        w[i] = Screen::text_width(labels[i], 1) + 2 * PAD;
+        i += 1;
+    }
+    let total = w[0] + w[1] + w[2] + 2 * GAP;
+    let mut x = ax + aw - 12 - total;
+    let y = ay + 3;
+    let mut out = [(0i64, 0i64, 0i64, 0i64); 3];
+    let mut i = 0;
+    while i < 3 {
+        out[i] = (x, y, w[i], H);
+        x += w[i] + GAP;
+        i += 1;
+    }
+    out
+}
+
+/// Which chip contains `p` (0 name, 1 size, 2 date), or `None`.
+pub fn sort_chip_hit(ax: i64, ay: i64, aw: i64, p: (i64, i64)) -> Option<u8> {
+    let rects = sort_chip_rects(ax, ay, aw);
+    let mut i = 0;
+    while i < 3 {
+        let (x, y, w, h) = rects[i];
+        if p.0 >= x && p.0 < x + w && p.1 >= y && p.1 < y + h {
+            return Some(i as u8);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// "Folder \u{b7} 3 items" for the detail card of a directory.
+pub fn folder_line(items: u32, out: &mut [u8; 32]) -> usize {
+    let mut n = put_bytes(out, 0, b"Folder \xc2\xb7 ");
+    n = put_u64_into(items as u64, out, n);
+    let tail: &[u8] = if items == 1 { b" item" } else { b" items" };
+    put_bytes(out, n, tail)
+}
+
 /// Decimal digits of `value` into `out` at `at`; returns the new offset.
 fn put_u64_into(mut value: u64, out: &mut [u8], at: usize) -> usize {
     let mut buf = [0u8; 20];
@@ -604,6 +662,8 @@ pub struct FilesApp {
     sort: u8,
 
     view: View,
+    /// Entries inside the selected directory, or 0 when it was not counted.
+    sel_items: u32,
     /// Image viewer state.
     img_id: u16,
     img_w: i64,
@@ -632,6 +692,7 @@ impl FilesApp {
             top: 0,
             sort: SORT_NAME,
             view: View::Dir,
+            sel_items: 0,
             img_id: 0,
             img_w: 0,
             img_h: 0,
@@ -748,6 +809,7 @@ impl FilesApp {
     fn rescan(&mut self) {
         self.count = 0;
         self.sel = -1;
+        self.sel_items = 0;
         self.top = 0;
         let names = unsafe { &mut *addr_of_mut!(NAMES) };
         let got = match k::listdir(self.path_str(), names) {
@@ -831,6 +893,52 @@ impl FilesApp {
         }
         self.rescan();
         true
+    }
+
+    /// Count the entries in child directory `name`, hiding dotfiles like the
+    /// list does. One `listdir` per selection, never per row.
+    fn count_children(&self, name: &str) -> u32 {
+        let mut buf = [0u8; PATH_MAX];
+        let l = join_path(self.path_str(), name, &mut buf);
+        let Ok(p) = core::str::from_utf8(&buf[..l]) else {
+            return 0;
+        };
+        let names = unsafe { &mut *addr_of_mut!(NAMES) };
+        let Some(got) = k::listdir(p, names) else {
+            return 0;
+        };
+        let mut count = 0u32;
+        let mut i = 0usize;
+        while i < got {
+            let start = i;
+            while i < got && names[i] != 0 {
+                i += 1;
+            }
+            if i > start && names[start] != b'.' {
+                count += 1;
+            }
+            i += 1;
+        }
+        count
+    }
+
+    /// Select row `idx`; a directory also counts its immediate entries so the
+    /// card can say "3 items" without a second pass while drawing.
+    fn select(&mut self, idx: usize) {
+        self.sel = idx as i32;
+        self.sel_items = 0;
+        let Some(e) = self.selected().copied() else {
+            return;
+        };
+        if !e.dir {
+            return;
+        }
+        let mut name = [0u8; NAME_MAX];
+        let n = (e.len as usize).min(NAME_MAX);
+        name[..n].copy_from_slice(&e.name[..n]);
+        if let Ok(s) = core::str::from_utf8(&name[..n]) {
+            self.sel_items = self.count_children(s);
+        }
     }
 
     fn selected(&self) -> Option<&Entry> {
@@ -1005,12 +1113,14 @@ impl FilesApp {
             let avail = (aw - 60 - mw - 8).max(24);
             let name = self.truncated(e.text(), 2, avail);
             screen.text(text_x, y + 14, name, 2, theme::TEXT());
-            // The date parsed out of the name (the kernel exposes no mtime).
+            // The date parsed out of the name (the kernel exposes no mtime);
+            // it sits in the right column, under the size.
             if !e.dir && e.date != 0 {
                 let mut d = [0u8; 10];
                 let dn = crate::photos::entry_date(e.name(), &mut d);
                 if let Ok(ds) = core::str::from_utf8(&d[..dn]) {
-                    screen.text(text_x, y + 42, ds, 1, theme::MUTED());
+                    let dw = Screen::text_width(ds, 1);
+                    screen.text(ax + aw - 16 - dw, y + 42, ds, 1, theme::MUTED());
                 }
             }
             // A hairline between rows keeps the list from floating; it starts
@@ -1042,10 +1152,28 @@ impl FilesApp {
             screen.round_rect(pill_x, pill_y, pill_w, pill_h, 17, theme::SURFACE());
             self.draw_breadcrumb(screen, pill_x + 14, pill_y + 7, pill_w - 28);
         }
-        let mut line = [0u8; 64];
-        let n = header_text(self.count, self.sort, &mut line);
+        let mut line = [0u8; 24];
+        let n = count_text(self.count, &mut line);
         if let Ok(s) = core::str::from_utf8(&line[..n]) {
             screen.text(ax + 16, ay + 8, s, 1, theme::MUTED());
+        }
+        // The mode lives in three chips so it can be seen and picked directly;
+        // the count text stays separate, so the label never has to explain it.
+        let labels = ["Name", "Size", "Date"];
+        let rects = sort_chip_rects(ax, ay, aw);
+        let mut i = 0usize;
+        while i < 3 {
+            let (x, y, w, h) = rects[i];
+            if x >= ax + 12 {
+                let active = self.sort as usize == i;
+                if active {
+                    screen.round_rect(x, y, w, h, 10, theme::SURFACE_HI());
+                }
+                let ink = if active { theme::TEXT() } else { theme::MUTED() };
+                let tw = Screen::text_width(labels[i], 1);
+                screen.text(x + (w - tw) / 2, y + 5, labels[i], 1, ink);
+            }
+            i += 1;
         }
     }
 
@@ -1139,9 +1267,6 @@ impl FilesApp {
 
     fn draw_card(&self, screen: &Screen, area: (i64, i64, i64, i64)) {
         let Some(e) = self.selected() else { return };
-        if e.dir {
-            return;
-        }
         let (ax, ay, aw, ah) = area;
         let cw = (aw - 32).min(360);
         let ch = 92i64;
@@ -1151,6 +1276,15 @@ impl FilesApp {
         screen.round_rect(cx, cy, 4, ch, 2, theme::RED());
         let name = self.truncated(e.text(), 1, cw - 32);
         screen.text(cx + 16, cy + 12, name, 1, theme::TEXT());
+        if e.dir {
+            let mut line = [0u8; 32];
+            let n = folder_line(self.sel_items, &mut line);
+            if let Ok(s) = core::str::from_utf8(&line[..n]) {
+                screen.text(cx + 16, cy + 40, s, 1, theme::MUTED());
+            }
+            screen.text(cx + 16, cy + 62, "tap again to open", 1, theme::MUTED());
+            return;
+        }
         let mut hs = [0u8; 16];
         let hn = human_size(e.size, &mut hs);
         let mut line = [0u8; 48];
@@ -1318,7 +1452,16 @@ impl FilesApp {
             }
             View::Dir => {
                 if ry < HEADER_H {
-                    self.cycle_sort();
+                    match sort_chip_hit(ax, ay, aw, p) {
+                        Some(k) => {
+                            if self.sort != k {
+                                self.sort = k;
+                                self.save_sort();
+                                self.rescan();
+                            }
+                        }
+                        None => self.cycle_sort(),
+                    }
                     return true;
                 }
                 let top = ay + HEADER_H;
@@ -1330,7 +1473,7 @@ impl FilesApp {
                 if self.sel == idx as i32 {
                     self.open_selected();
                 } else {
-                    self.sel = idx as i32;
+                    self.select(idx);
                 }
                 true
             }
@@ -1689,6 +1832,93 @@ pub extern "C" fn kimi_test_files() -> u64 {
         }
         if !saw_dir {
             bad |= 4096;
+        }
+    }
+
+    // bit 13: count line and the three sort chips (layout, hit-test, direct
+    // pick). A pick persists, and a fresh app comes up in that order.
+    {
+        let mut out = [0u8; 24];
+        let n = count_text(1, &mut out);
+        if &out[..n] != b"1 item" {
+            bad |= 8192;
+        }
+        let n = count_text(4, &mut out);
+        if &out[..n] != b"4 items" {
+            bad |= 8192;
+        }
+        let ax = 0i64;
+        let ay = 129i64;
+        let aw = 480i64;
+        let rects = sort_chip_rects(ax, ay, aw);
+        let mut i = 0usize;
+        while i < 3 {
+            let (x, y, w, h) = rects[i];
+            if w <= 0 || h <= 0 || x < ax || x + w > ax + aw || y < ay - STRIP_H || y + h > ay + HEADER_H
+            {
+                bad |= 8192;
+            }
+            if i > 0 && x <= rects[i - 1].0 {
+                bad |= 8192;
+            }
+            if sort_chip_hit(ax, ay, aw, (x + w / 2, y + h / 2)) != Some(i as u8) {
+                bad |= 8192;
+            }
+            i += 1;
+        }
+        if sort_chip_hit(ax, ay, aw, (4, 4)).is_some()
+            || sort_chip_hit(ax, ay, aw, (ax + aw + 40, ay + 10)).is_some()
+        {
+            bad |= 8192;
+        }
+        let mut app = FilesApp::new();
+        app.set_path_bytes(b"/disk");
+        app.rescan();
+        app.area.set((0, 129, 480, 600));
+        app.sort = SORT_NAME;
+        let (sx, sy, sw, sh) = rects[1];
+        if !app.tap((sx + sw / 2, sy + sh / 2)) || app.sort != SORT_SIZE {
+            bad |= 8192;
+        }
+        let mut again = FilesApp::new();
+        if again.sort != SORT_SIZE {
+            bad |= 8192;
+        }
+        // Leave by-name behind so later checks start from the default.
+        again.sort = SORT_NAME;
+        again.save_sort();
+    }
+
+    // bit 14: a directory card counts its entries; selecting one fills it.
+    {
+        let mut out = [0u8; 32];
+        let n = folder_line(1, &mut out);
+        if &out[..n] != b"Folder \xc2\xb7 1 item" {
+            bad |= 16384;
+        }
+        let n = folder_line(12, &mut out);
+        if &out[..n] != b"Folder \xc2\xb7 12 items" {
+            bad |= 16384;
+        }
+        let mut app = FilesApp::new();
+        app.set_path_bytes(b"/disk");
+        app.rescan();
+        app.area.set((0, 129, 480, 600));
+        let mut idx = None;
+        let mut i = 0usize;
+        while i < app.count {
+            if app.entries[i].dir && app.entries[i].name() == b"Beta" {
+                idx = Some(i);
+            }
+            i += 1;
+        }
+        if let Some(idx) = idx {
+            let y = 129 + HEADER_H + idx as i64 * ROW_H + ROW_H / 2;
+            if !app.tap((100, y)) || app.sel_items != 1 {
+                bad |= 16384;
+            }
+        } else {
+            bad |= 16384;
         }
     }
 
