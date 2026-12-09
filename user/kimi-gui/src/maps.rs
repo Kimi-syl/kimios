@@ -690,6 +690,68 @@ struct Glide {
 /// `draw`, plus `tap`/`drag`/`pinch` and `busy` to keep repainting while tiles
 /// load.
 #[allow(dead_code)]
+// --- temporary pinch tracing (remove before handing back) -------------------
+fn dbg_push(b: &mut [u8], p: &mut usize, s: &[u8]) {
+    for &c in s {
+        if *p < b.len() {
+            b[*p] = c;
+            *p += 1;
+        }
+    }
+}
+
+fn dbg_int(b: &mut [u8], p: &mut usize, v: i64) {
+    let mut tmp = [0u8; 20];
+    let mut n = 0usize;
+    let neg = v < 0;
+    let mut u = if neg { -(v as i128) as u128 } else { v as u128 };
+    if u == 0 {
+        dbg_push(b, p, b"0");
+        return;
+    }
+    while u > 0 && n < tmp.len() {
+        tmp[n] = b'0' + (u % 10) as u8;
+        n += 1;
+        u /= 10;
+    }
+    if neg {
+        dbg_push(b, p, b"-");
+    }
+    while n > 0 {
+        n -= 1;
+        dbg_push(b, p, &[tmp[n]]);
+    }
+}
+
+fn dbg_pinch(d: i64, applied: i64, zoom: i64, acc: i64) {
+    let mut b = [0u8; 128];
+    let mut p = 0usize;
+    dbg_push(&mut b, &mut p, b"[pinch] d=");
+    dbg_int(&mut b, &mut p, d);
+    dbg_push(&mut b, &mut p, b" applied=");
+    dbg_int(&mut b, &mut p, applied);
+    dbg_push(&mut b, &mut p, b" z=");
+    dbg_int(&mut b, &mut p, zoom);
+    dbg_push(&mut b, &mut p, b" acc=");
+    dbg_int(&mut b, &mut p, acc);
+    dbg_push(&mut b, &mut p, b"\n");
+    k::print(core::str::from_utf8(&b[..p]).unwrap_or(""));
+}
+
+
+fn dbg_zoom(tag: &[u8], old: u8, new: u8) {
+    let mut b = [0u8; 64];
+    let mut p = 0usize;
+    dbg_push(&mut b, &mut p, b"[");
+    dbg_push(&mut b, &mut p, tag);
+    dbg_push(&mut b, &mut p, b"] ");
+    dbg_int(&mut b, &mut p, old as i64);
+    dbg_push(&mut b, &mut p, b" -> ");
+    dbg_int(&mut b, &mut p, new as i64);
+    dbg_push(&mut b, &mut p, b"\n");
+    k::print(core::str::from_utf8(&b[..p]).unwrap_or(""));
+}
+
 pub struct MapApp {
     /// Latitude in 1e-7 degrees (fixed point keeps the struct `Copy`-cheap).
     lat7: i64,
@@ -815,6 +877,7 @@ impl MapApp {
 
     pub fn set_zoom(&mut self, z: u8) {
         let z = z.clamp(MIN_ZOOM, MAX_ZOOM);
+        dbg_zoom(b"set_zoom", self.zoom, z);
         if z == self.zoom {
             return;
         }
@@ -832,6 +895,7 @@ impl MapApp {
     fn zoom_at(&mut self, z: u8, anchor: (i64, i64)) {
         let z = z.clamp(MIN_ZOOM, MAX_ZOOM);
         let old = self.zoom;
+        dbg_zoom(b"zoom_at", old, z);
         if z == old {
             return;
         }
@@ -887,13 +951,15 @@ impl MapApp {
             return;
         }
         let now = k::uptime_ms();
-        // A real pause in the event stream ends the gesture, so the next one
-        // starts counting from zero. This is wall clock, not frame count: the
-        // zoom animation saturates the repaint loop, and frames must not be
-        // mistaken for gesture progress. Decide this before stamping `now`, or
-        // the gap is always zero and a fresh gesture inherits the old count
-        // (which made a new spread start by zooming *out*).
-        if self.pinch_ms == 0 || now.saturating_sub(self.pinch_ms) > PINCH_GESTURE_MS {
+        // A new gesture is detected from the *input*, not from wall clock: the
+        // shell's `delta_pct` is cumulative since the fingers went down and
+        // restarts at 0, so a zero (or a value that went backwards) means the
+        // previous gesture ended. A timed gap cannot decide this: injected or
+        // busy-loop events arrive 200 ms+ apart inside ONE gesture, and letting
+        // the gap reset the step count made every event re-apply its steps
+        // (one spread still climbed a level every ~600 ms).
+        let d = delta_pct.clamp(-600, 600) as i32;
+        if d == 0 || d < self.pinch_applied.saturating_mul(PINCH_STEP_PCT) {
             self.pinch_applied = 0;
         }
         self.pinch_ms = now;
@@ -904,7 +970,6 @@ impl MapApp {
         self.scale_anchor = (px, py);
         self.scale_t = 0;
         self.scale_len = 0;
-        let d = delta_pct.clamp(-600, 600) as i32;
         let want = d / PINCH_STEP_PCT;
         let mut applied = self.pinch_applied;
         while applied < want {
@@ -928,6 +993,7 @@ impl MapApp {
         self.pinch_ms = now;
         self.pinch_applied = applied;
         self.pinch_acc = (d - applied * PINCH_STEP_PCT).clamp(-24, 24);
+        dbg_pinch(d as i64, applied as i64, self.zoom as i64, self.pinch_acc as i64);
     }
 
     /// True while the pinch layer is still scaled away from 1.0.
@@ -1174,7 +1240,10 @@ impl MapApp {
         if self.pinch_acc != 0 && !self.pinch_active() && self.scale_t == 0 {
             self.scale_from = 1.0 + self.pinch_acc as f64 / 100.0;
             self.pinch_acc = 0;
-            self.pinch_applied = 0;
+            // Do NOT clear `pinch_applied` here: this settle also runs in the
+            // gap *between* events of one slow gesture (injected touches, a
+            // busy UI thread), and clearing it made every event re-apply a
+            // step. The next gesture is detected from `delta_pct` instead.
             self.pinch_ms = 0;
             self.scale_t = 1;
             self.scale_len = 4;
@@ -1714,6 +1783,7 @@ impl MapApp {
         // The shell turns the end of a pinch into a click at the lift point.
         // That is not a tap: a pinch must not drop a pin or arm a double tap.
         if self.pinch_ms != 0 && now.saturating_sub(self.pinch_ms) < DOUBLE_TAP_MS + 100 {
+            k::print("[pinch] tap suppressed\n");
             self.pinch_ms = 0;
             self.tap_ms = 0;
             return;
@@ -1742,6 +1812,16 @@ impl MapApp {
     /// A drag of `(dx, dy)` screen pixels; velocity is kept for inertia.
     pub fn drag(&mut self, dx: i64, dy: i64) {
         if dx == 0 && dy == 0 {
+            return;
+        }
+        // The shell reports BOTH a pan delta (the first finger) and a pinch step
+        // for the same two-finger move (apps::maps_touch_move runs while a press
+        // is down, and the pinch path runs alongside it). A pan must not reset
+        // the pinch bookkeeping: doing so made every move re-apply a zoom step,
+        // so one spread climbed a level per event (z13 -> z19 on the emulator)
+        // instead of one level per 25 % of finger travel.
+        if self.pinch_ms != 0 && k::uptime_ms().saturating_sub(self.pinch_ms) < PINCH_GESTURE_MS {
+            k::print("[pinch] drag ignored (gesture live)\n");
             return;
         }
         self.pan(dx, dy);
