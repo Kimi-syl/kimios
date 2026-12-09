@@ -733,6 +733,10 @@ fn pinch_maps(ui: &mut Ui, delta_pct: i64, cx: i64, cy: i64) {
 /// storage because the shell has no allocator.
 const NOTICE_MAX: usize = 4;
 const NOTICE_TEXT: usize = 64;
+/// How long a heads-up card stays on screen, and how much of the notice it
+/// repeats (the shade keeps the longer copy).
+const TOAST_MS: u64 = 4_000;
+const TOAST_TEXT: usize = 48;
 
 #[derive(Clone, Copy)]
 struct Notice {
@@ -785,6 +789,15 @@ fn push_notice(ui: &mut Ui, app: AppKind, text: &str) {
     if ui.notice_count < NOTICE_MAX {
         ui.notice_count += 1;
     }
+    // Surface the same notice over whatever is open. The shade is the permanent
+    // record; without a card a background app could announce nothing at all
+    // while another app is in front.
+    let take = take.min(TOAST_TEXT - 1);
+    ui.toast_app = app;
+    ui.toast_start = notice.at_ms;
+    ui.toast_until = notice.at_ms + TOAST_MS;
+    ui.toast_text[..take].copy_from_slice(&bytes[..take]);
+    ui.toast_len = take as u8;
 }
 
 struct Ui {    scene: Scene,
@@ -846,6 +859,14 @@ struct Ui {    scene: Scene,
     /// Last VRoid phase seen by the poll loop, so a completion is announced
     /// exactly once instead of on every tick of the Done state.
     dl_seen: u8,
+    /// Heads-up card over an open app: who sent it, when it arrived and when it
+    /// leaves. The frame loop keeps drawing while `toast_until` is ahead, which
+    /// is what makes the slide possible.
+    toast_app: AppKind,
+    toast_start: u64,
+    toast_until: u64,
+    toast_text: [u8; TOAST_TEXT],
+    toast_len: u8,
 }
 
 impl Ui {
@@ -897,6 +918,11 @@ impl Ui {
             notices: [Notice::EMPTY; NOTICE_MAX],
             notice_count: 0,
             dl_seen: 0,
+            toast_app: AppKind::Settings,
+            toast_start: 0,
+            toast_until: 0,
+            toast_text: [0u8; TOAST_TEXT],
+            toast_len: 0,
         }
     }
 
@@ -1184,6 +1210,12 @@ fn gui_run() -> ! {
                     dirty = true;
                 }
             }
+        }
+
+        // A heads-up card slides in and out, so keep frames coming while one is
+        // on screen even when the app underneath is idle.
+        if !dirty && ui.toast_until > now && matches!(ui.scene, Scene::App(_)) {
+            dirty = true;
         }
 
         if let Scene::App(AppKind::Maps) = ui.scene {
@@ -2166,6 +2198,19 @@ pub extern "C" fn kimi_test_render(app: u64, dst: u64) -> u64 {
                 AppKind::Photos, AppKind::Terminal, AppKind::Settings, AppKind::Music];
             ui.recent_count = 3;
         }
+        24 => {
+            // Heads-up card over an open app, parked in its settled position so
+            // the layout can be inspected without racing the slide.
+            ui.scene = Scene::App(AppKind::Notes);
+            apps::test_seed(&mut ui.apps, AppKind::Notes);
+            let now = k::uptime_ms();
+            ui.toast_app = AppKind::Market;
+            ui.toast_start = 0;
+            ui.toast_until = now + 3_000;
+            let text = b"VRoid model downloaded and installed";
+            ui.toast_text[..text.len()].copy_from_slice(text);
+            ui.toast_len = text.len() as u8;
+        }
         _ => return 4,
     }
     // A fixed date keeps the clock, calendar and weather screens stable
@@ -2179,6 +2224,7 @@ pub extern "C" fn kimi_test_render(app: u64, dst: u64) -> u64 {
     // gallery has to ask for it explicitly or every capture is missing the one
     // strip a user sees on every screen.
     draw_status_bar(&screen, clock, &ui);
+    draw_heads_up(&screen, &ui);
 
     let Some(handle) = k::create(path) else { return 1 };
     let header: &[u8] = b"P6\n1080 1920\n255\n";
@@ -3529,6 +3575,20 @@ fn tapped(screen: &Screen, ui: &mut Ui, point: (i64, i64), clock: [u64; 7]) {
         return;
     }
 
+    // A heads-up card owns the band it covers; the header chip above it keeps
+    // its own tap so a notification can never trap you in an app.
+    if ui.toast_until > k::uptime_ms()
+        && matches!(ui.scene, Scene::App(_))
+        && point.1 > 100
+        && point.1 < 180
+        && !(point.0 < 62 && point.1 < 96)
+    {
+        let app = ui.toast_app;
+        ui.toast_until = 0;
+        open_app(screen, ui, app, clock);
+        return;
+    }
+
     match ui.scene {
         Scene::Lock => unlock(screen, ui, clock),
         Scene::Recents => {
@@ -4168,6 +4228,7 @@ fn render(screen: &Screen, ui: &mut Ui, clock: [u64; 7]) {
         draw_shade(screen, ui, clock, 0);
     } else {
         draw_status_bar(screen, clock, ui);
+        draw_heads_up(screen, ui);
     }
     ui.paint_bg = false;
     present_dirty(screen);
@@ -4420,6 +4481,70 @@ fn drag_render(screen: &Screen, ui: &mut Ui, clock: [u64; 7]) {
         screen.mark_full_dirty();
         present_dirty(screen);
     }
+}
+
+/// Heads-up card for the freshest notification while an app is in front. It
+/// slides down under the status bar when it arrives and back up as its four
+/// seconds run out; tapping it opens the app that sent it. The shade keeps the
+/// full list, so the card only repeats the newest line.
+fn draw_heads_up(screen: &Screen, ui: &Ui) {
+    let now = k::uptime_ms();
+    if ui.shade || ui.toast_until <= now || !matches!(ui.scene, Scene::App(_)) {
+        return;
+    }
+    screen.set_app_space(true);
+    let width = screen.width();
+    let started = now.saturating_sub(ui.toast_start);
+    let left = ui.toast_until - now;
+    // Parked position in app space: clear of the app's own header chip, so a card
+    // never hides the way back. The travel distance carries it fully off the top
+    // during both slides. A zero stamp means "no arrival frame to animate from"
+    // (the gallery, or the first millisecond after boot), so the card starts
+    // parked.
+    let settled = 96;
+    let travel = 160;
+    let hidden = settled - travel;
+    let y = if ui.toast_start != 0 && started < 180 {
+        hidden + travel * started as i64 / 180
+    } else if left < 150 {
+        hidden + travel * left as i64 / 150
+    } else {
+        settled
+    };
+    let height = 54;
+    screen.round_rect(16, y, width - 32, height, 20, 0x001c_1c26);
+    let accent = crate::theme::ACCENT();
+    screen.circle(44, y + height / 2, 14, accent);
+    crate::icons::draw(
+        screen,
+        icon_for(ui.toast_app),
+        33,
+        y + height / 2 - 12,
+        23,
+        0x00ff_ffff,
+    );
+    screen.text(66, y + 6, ui.toast_app.label(), 1, accent);
+    let len = (ui.toast_len as usize).min(TOAST_TEXT);
+    let full = str_of(&ui.toast_text[..len]);
+    // A notice may be longer than the card: cut whole characters and mark the
+    // cut with an ellipsis rather than letting the line run under the edge.
+    let room = width - 32 - 66 - 12 - Screen::text_width("\u{2026}", 2);
+    let mut end = full.len();
+    while end > 0 && Screen::text_width(&full[..end], 2) > room {
+        end -= 1;
+        while end > 0 && !full.is_char_boundary(end) {
+            end -= 1;
+        }
+    }
+    let mut line = [0u8; TOAST_TEXT + 4];
+    line[..end].copy_from_slice(&full.as_bytes()[..end]);
+    let mut used = end;
+    if end < full.len() {
+        let ell = "\u{2026}".as_bytes();
+        line[used..used + ell.len()].copy_from_slice(ell);
+        used += ell.len();
+    }
+    screen.text(66, y + 20, str_of(&line[..used]), 2, TEXT());
 }
 
 fn draw_status_bar(screen: &Screen, clock: [u64; 7], ui: &Ui) {
