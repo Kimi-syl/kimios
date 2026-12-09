@@ -4095,6 +4095,14 @@ fn shade_tap(screen: &Screen, ui: &mut Ui, point: (i64, i64), clock: [u64; 7]) {
         open_app(screen, ui, AppKind::Settings, clock);
         return;
     }
+    if ui.notice_count > 0 && point.1 >= 358 && point.1 < 386 && point.0 > 390 {
+        // "Clear all" beside the NOTIFICATIONS heading.
+        ui.notice_count = 0;
+        ui.notices = [Notice::EMPTY; NOTICE_MAX];
+        ui.paint_bg = true;
+        render(screen, ui, clock);
+        return;
+    }
     if point.1 >= 386 && point.1 < cards_end {
         // Tapping a notification opens the app that posted it, the way a
         // phone does, and closes the shade.
@@ -4573,7 +4581,8 @@ fn drag_render(screen: &Screen, ui: &mut Ui, clock: [u64; 7]) {
 /// full list, so the card only repeats the newest line.
 fn draw_heads_up(screen: &Screen, ui: &Ui) {
     let now = k::uptime_ms();
-    if ui.shade || ui.toast_until <= now || !matches!(ui.scene, Scene::App(_)) {
+    // Do Not Disturb silences the card but keeps the notice in the shade.
+    if ui.shade || ui.settings.dnd || ui.toast_until <= now || !matches!(ui.scene, Scene::App(_)) {
         return;
     }
     screen.set_app_space(true);
@@ -4647,6 +4656,10 @@ fn draw_status_bar(screen: &Screen, clock: [u64; 7], ui: &Ui) {
     // notification. Real status items belong in the shade.
 
     icons::draw(screen, icons::Icon::Signal, width - 108, 6, 15, TEXT());
+    if ui.settings.dnd {
+        // Silence icon to the left of the signal bars, like Android's.
+        icons::draw(screen, icons::Icon::Dnd, width - 138, 6, 15, TEXT());
+    }
     icons::draw(screen, icons::Icon::Wifi, width - 74, 6, 15, TEXT());
     icons::draw(screen, icons::Icon::Battery, width - 40, 5, 17, TEXT());
     if ui.settings.torch {
@@ -5884,6 +5897,17 @@ fn draw_shade(screen: &Screen, ui: &Ui, clock: [u64; 7], y_offset: i64) {
     screen.circle(24 + fill, y_offset + 333, 14, 0x00ff_ffff);
 
     screen.text(24, y_offset + 366, "NOTIFICATIONS", 1, MUTED());
+    if ui.notice_count > 0 {
+        // Right-aligned shortcut, the same place phones put it.
+        let clear = "Clear all";
+        screen.text(
+            width - 24 - Screen::text_width(clear, 1),
+            y_offset + 366,
+            clear,
+            1,
+            crate::theme::ACCENT(),
+        );
+    }
     if ui.notice_count == 0 {
         screen.text(24, y_offset + 392, "No notifications", 1, MUTED());
     }

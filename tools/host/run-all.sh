@@ -46,6 +46,16 @@ for name in ui_scroll; do
     qemu-aarch64-static "$HOME/harness-out/$name" || fail=1
 done
 
+# Files: sorting, icons, wrapping, sizes, paths, back(), the sort chips and the
+# folder card count, against a mixed fixture built by the harness itself.
+if [ -f "$HERE/harness_files.c" ]; then
+    $CC -o "$HOME/harness-out/files" "$HERE/harness_files.c" "$FS" "$STUB" "$LIB" \
+        -lpthread -lm -static || { echo "LINK FAILED: files"; fail=1; }
+    echo "--- files"
+    rm -rf "$HOME/files-root"
+    qemu-aarch64-static "$HOME/harness-out/files" "$HOME/files-root" || fail=1
+fi
+
 # Screen gallery: the real draw path, rendered with no display. Only two
 # screens here so the suite stays fast - `render-screens.sh` renders all of
 # them for a visual review.
@@ -323,6 +333,31 @@ if [ -f "$HERE/harness_notes.c" ]; then
     echo "--- notes"
     rm -rf "$HOME/notes-root"
     qemu-aarch64-static "$HOME/harness-out/notes" "$HOME/notes-root" || fail=1
+fi
+
+# Heading measurement: layout's CSS-px advance and the painter's device-px
+# advance must agree (within 1 px) for a heading string at 22/33/36 px, i.e.
+# across the 20 px face switch, at the page's own zoom.
+if [ -f "$HERE/harness_measure.c" ] && [ -f "$HERE/pages/measure_heading.html" ]; then
+    $CC -o "$HOME/harness-out/measure" "$HERE/harness_measure.c" "$FS" "$STUB" "$LIB" \
+        -lpthread -lm -static || { echo "LINK FAILED: measure"; fail=1; }
+    echo "--- measure 1:1"
+    qemu-aarch64-static "$HOME/harness-out/measure" "$HERE/pages/measure_heading.html" || fail=1
+    echo "--- measure zoomed"
+    qemu-aarch64-static "$HOME/harness-out/measure" "$HERE/pages/viewport_device.html" || fail=1
+fi
+
+# Regression pages: `:not(:defined)` must not hide a page, a bare-declaration
+# @supports body must not recurse, and grid cells must sit side by side.
+if [ -f "$HERE/harness_regress.c" ]; then
+    $CC -o "$HOME/harness-out/regress" "$HERE/harness_regress.c" "$FS" "$STUB" "$LIB" \
+        -lpthread -lm -static || { echo "LINK FAILED: regress"; fail=1; }
+    echo "--- regress defined"
+    qemu-aarch64-static "$HOME/harness-out/regress" defined "$HERE/pages/defined_sel.html" || fail=1
+    echo "--- regress supports"
+    qemu-aarch64-static "$HOME/harness-out/regress" supports "$HERE/pages/supports_bare.html" || fail=1
+    echo "--- regress grid"
+    qemu-aarch64-static "$HOME/harness-out/regress" grid "$HERE/pages/grid_reflow.html" || fail=1
 fi
 echo "HARNESS_EXIT=$fail"
 exit $fail
