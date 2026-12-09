@@ -94,6 +94,14 @@ pub const TEXT_MAX: usize = 64 * 1024;
 pub const WRAP_COLS: usize = 72;
 /// Line advance in the text viewer.
 const LINE_H: i64 = 20;
+/// The preview sheet sits this far inside the app area on every side.
+const SHEET_PAD: i64 = 12;
+/// Header height inside the sheet (name, type line, close).
+const SHEET_HEAD: i64 = 72;
+/// Bytes of a text file shown by the preview (the rest is only summarised).
+const PREVIEW_TEXT: usize = 1024;
+/// Longest image edge the preview decodes; bigger files say so instead.
+const PREVIEW_PX: i64 = 512;
 /// Height of the count/sort header line at the top of `area`.
 const HEADER_H: i64 = 26;
 /// Height of the shell's title strip, redrawn with the breadcrumb.
@@ -642,6 +650,116 @@ enum View {
     Dir,
     Image,
     Text,
+    /// The preview sheet for a file the app cannot render.
+    Other,
+}
+
+/// The preview sheet inside `area` = `(x, y, w, h)`.
+fn sheet_rect(area: (i64, i64, i64, i64)) -> (i64, i64, i64, i64) {
+    let (ax, ay, aw, ah) = area;
+    let x = ax + SHEET_PAD;
+    let y = ay + SHEET_PAD / 2;
+    let w = (aw - 2 * SHEET_PAD).max(0);
+    let h = (ah - SHEET_PAD).max(0);
+    (x, y, w, h)
+}
+
+/// The Close chevron in the sheet header, in absolute coordinates.
+fn close_rect(area: (i64, i64, i64, i64)) -> (i64, i64, i64, i64) {
+    let (sx, sy, sw, _) = sheet_rect(area);
+    (sx + sw - 84, sy + 12, 68, 30)
+}
+
+/// The extension of `name` including the dot, or `None`.
+fn ext_of(name: &[u8]) -> Option<&[u8]> {
+    let mut dot = None;
+    let mut i = 0usize;
+    while i < name.len() {
+        if name[i] == b'.' {
+            dot = Some(i);
+        }
+        i += 1;
+    }
+    match dot {
+        Some(d) if d + 1 < name.len() => Some(&name[d..]),
+        _ => None,
+    }
+}
+
+/// True when the name is a PNG, so its header can be checked before decode.
+fn is_png(name: &[u8]) -> bool {
+    ends_with_ci(name, b".png")
+}
+
+/// One-line type description for the sheet header: "PNG image · 240 KB".
+fn type_line(name: &[u8], size: u64, out: &mut [u8; 48]) -> usize {
+    let mut n = 0usize;
+    let label: &[u8] = if is_image(name) {
+        match ext_of(name).map(|e| &e[1..]) {
+            Some(b"png") => b"PNG image",
+            Some(b"jpg") | Some(b"jpeg") => b"JPEG image",
+            Some(b"gif") => b"GIF image",
+            Some(b"webp") => b"WebP image",
+            Some(b"bmp") => b"BMP image",
+            _ => b"Image",
+        }
+    } else if is_text(name) {
+        b"Text file"
+    } else if MUSIC_EXTS.iter().any(|e| ends_with_ci(name, e)) {
+        b"Audio"
+    } else if VIDEO_EXTS.iter().any(|e| ends_with_ci(name, e)) {
+        b"Video"
+    } else if ARCHIVE_EXTS.iter().any(|e| ends_with_ci(name, e)) {
+        b"Archive"
+    } else {
+        b"File"
+    };
+    n = put_bytes(out, n, label);
+    n = put_bytes(out, n, b" \xc2\xb7 ");
+    let mut hs = [0u8; 16];
+    let hn = human_size(size, &mut hs);
+    n = put_bytes(out, n, &hs[..hn]);
+    n
+}
+
+/// "…976 more bytes" for a preview cut at [`PREVIEW_TEXT`].
+fn more_line(more: usize, out: &mut [u8; 32]) -> usize {
+    let mut n = put_bytes(out, 0, b"\xe2\x80\xa6");
+    let mut digits = [0u8; 20];
+    let dn = digits_of(more as u64, &mut digits);
+    n = put_bytes(out, n, &digits[..dn]);
+    n = put_bytes(out, n, if more == 1 { b" more byte" } else { b" more bytes" });
+    n
+}
+
+/// One "Open with" row: the app name, then what it handles.
+fn open_with_line(screen: &Screen, x: i64, y: i64, app: &str, what: &str) {
+    screen.round_rect(x, y - 6, 300, 44, 12, theme::SURFACE_HI());
+    screen.text(x + 14, y + 4, app, 2, theme::TEXT());
+    let aw = Screen::text_width(app, 2);
+    screen.text(x + 14 + aw + 30, y + 8, what, 1, theme::MUTED());
+}
+
+/// Decimal digits of `v`, in order (empty for 0).
+fn digits_of(mut v: u64, out: &mut [u8; 20]) -> usize {
+    let mut tmp = [0u8; 20];
+    let mut n = 0usize;
+    loop {
+        tmp[n] = b'0' + (v % 10) as u8;
+        v /= 10;
+        n += 1;
+        if v == 0 || n == tmp.len() {
+            break;
+        }
+    }
+    let mut at = 0usize;
+    for k in (0..n).rev() {
+        if at < out.len() {
+            out[at] = tmp[k];
+            at += 1;
+        }
+    }
+    at
 }
 
 /// The app. Self-contained: the shell calls `poll`, `draw`, `tap`, `back`.
@@ -670,8 +788,15 @@ pub struct FilesApp {
     img_h: i64,
     img_pending: bool,
     img_failed: bool,
+    img_ready: bool,
+    /// True when the image header exceeded [`PREVIEW_PX`].
+    img_large: bool,
     /// Text viewer state.
     text_len: usize,
+    /// Size of the file on disk when the sheet opened (for "…N more bytes").
+    text_total: i64,
+    /// Bytes of the file beyond the [`PREVIEW_TEXT`] shown.
+    text_more: usize,
     text_top: usize,
     text_pending: bool,
 
@@ -698,7 +823,11 @@ impl FilesApp {
             img_h: 0,
             img_pending: false,
             img_failed: false,
+            img_ready: false,
+            img_large: false,
             text_len: 0,
+            text_total: 0,
+            text_more: 0,
             text_top: 0,
             text_pending: false,
             area: Cell::new((0, 0, 480, 800)),
@@ -963,7 +1092,7 @@ impl FilesApp {
             return 0;
         };
         let Some(h) = k::open(p) else { return 0 };
-        let cap = if which == 't' { TEXT_MAX } else { FILE_MAX };
+        let cap = if which == 't' { PREVIEW_TEXT } else { FILE_MAX };
         let mut n = 0usize;
         loop {
             if n >= cap {
@@ -1001,13 +1130,54 @@ impl FilesApp {
             self.img_w = 0;
             self.img_h = 0;
             self.img_failed = false;
+            self.img_ready = false;
+            self.img_large = false;
             self.img_pending = true;
+            // A PNG header tells the size before any pixel is decoded; a
+            // bigger file is reported, never truncated or half-drawn.
+            if is_png(e.name()) {
+                if let Some((w, h)) = self.png_dims_selected() {
+                    if w > PREVIEW_PX || h > PREVIEW_PX {
+                        self.img_large = true;
+                        self.img_pending = false;
+                    }
+                }
+            }
         } else if is_text(e.name()) {
             self.view = View::Text;
             self.text_len = 0;
+            self.text_total = e.size as i64;
+            self.text_more = 0;
             self.text_top = 0;
             self.text_pending = true;
+        } else {
+            self.view = View::Other;
+            self.img_id = 0;
+            self.img_large = false;
+            self.img_pending = false;
+            self.text_len = 0;
+            self.text_total = e.size as i64;
+            self.text_more = 0;
+            self.text_pending = false;
         }
+    }
+
+    /// Size from the selected PNG's IHDR, without decoding it.
+    fn png_dims_selected(&mut self) -> Option<(i64, i64)> {
+        let e = self.selected().copied()?;
+        let mut buf = [0u8; PATH_MAX];
+        let l = join_path(self.path_str(), e.text(), &mut buf);
+        let p = core::str::from_utf8(&buf[..l]).ok()?;
+        let h = k::open(p)?;
+        let mut hdr = [0u8; 33];
+        let got = k::read_file(h, 0, &mut hdr);
+        k::close(h);
+        if got < 24 || &hdr[..8] != b"\x89PNG\r\n\x1a\n" || &hdr[12..16] != b"IHDR" {
+            return None;
+        }
+        let w = u32::from_be_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]) as i64;
+        let hh = u32::from_be_bytes([hdr[20], hdr[21], hdr[22], hdr[23]]) as i64;
+        Some((w, hh))
     }
 
     /// One unit of decode/read work. Returns true while work remains.
@@ -1025,6 +1195,7 @@ impl FilesApp {
                 match id {
                     Some(id) => {
                         self.img_id = id;
+                        self.img_ready = true;
                         let dims = unsafe {
                             let store = &*addr_of_mut!(STORE);
                             store.get(id).map(|i| (i.src_w.max(1), i.src_h.max(1)))
@@ -1032,17 +1203,27 @@ impl FilesApp {
                         let (w, h) = dims.unwrap_or((1, 1));
                         self.img_w = w as i64;
                         self.img_h = h as i64;
+                        if self.img_w > PREVIEW_PX || self.img_h > PREVIEW_PX {
+                            self.img_large = true;
+                            self.img_id = 0;
+                            self.img_ready = false;
+                        }
                     }
-                    None => self.img_failed = true,
+                    None => {
+                        self.img_ready = false;
+                        self.img_failed = true;
+                    }
                 }
             } else {
                 self.img_failed = true;
+                self.img_ready = false;
             }
             return self.busy();
         }
         if self.text_pending {
             self.text_pending = false;
             self.text_len = self.read_selected('t');
+            self.text_more = (self.text_total - self.text_len as i64).max(0) as usize;
             self.text_top = 0;
             return self.busy();
         }
@@ -1062,15 +1243,72 @@ impl FilesApp {
             return;
         }
         screen.fill(ax, ay, aw, ah, theme::BLACK());
-        match self.view {
-            View::Image => self.draw_image(screen, area),
-            View::Text => self.draw_text(screen, area),
-            View::Dir => {
-                self.draw_chrome(screen, area);
-                self.draw_rows(screen, area);
-                self.draw_card(screen, area);
-            }
+        if self.view == View::Dir {
+            self.draw_chrome(screen, area);
+            self.draw_rows(screen, area);
+            self.draw_card(screen, area);
+            return;
         }
+        // The preview is a sheet over the list: the list stays drawn behind it
+        // so dismissing the sheet lands back where the tap started.
+        self.draw_chrome(screen, area);
+        self.draw_rows(screen, area);
+        let (sx, sy, sw, sh) = sheet_rect(area);
+        screen.round_rect(sx, sy, sw, sh, 18, theme::SURFACE());
+        self.draw_sheet_header(screen, area);
+        let body = (
+            sx + 12,
+            sy + SHEET_HEAD,
+            (sw - 24).max(0),
+            (sh - SHEET_HEAD - 12).max(0),
+        );
+        match self.view {
+            View::Image => self.draw_image(screen, body),
+            View::Text => self.draw_text(screen, body),
+            _ => self.draw_other(screen, body),
+        }
+    }
+
+    /// Name, type line and the Close chevron of the preview sheet.
+    fn draw_sheet_header(&self, screen: &Screen, area: (i64, i64, i64, i64)) {
+        let (sx, sy, sw, _) = sheet_rect(area);
+        let (cx, cy, cw, ch) = close_rect(area);
+        screen.round_rect(cx, cy, cw, ch, 15, theme::SURFACE_HI());
+        let close = "Close";
+        let tw = Screen::text_width(close, 1);
+        screen.text(cx + (cw - tw) / 2, cy + 9, close, 1, theme::TEXT());
+        let (name, size) = match self.selected() {
+            Some(e) => (e.text(), e.size),
+            None => ("", 0),
+        };
+        screen.text(
+            sx + 16,
+            sy + 12,
+            truncate_to(name, 2, (sw - 120).max(40)),
+            2,
+            theme::TEXT(),
+        );
+        let mut tl = [0u8; 48];
+        let n = type_line(name.as_bytes(), size, &mut tl);
+        if let Ok(s) = core::str::from_utf8(&tl[..n]) {
+            screen.text(sx + 16, sy + 40, s, 1, theme::MUTED());
+        }
+        if sw > 30 {
+            screen.fill(sx + 12, sy + SHEET_HEAD - 8, sw - 24, 1, theme::OUTLINE());
+        }
+    }
+
+    /// The body for a file type the app cannot render.
+    fn draw_other(&self, screen: &Screen, area: (i64, i64, i64, i64)) {
+        let (ax, ay, aw, _ah) = area;
+        let cx = ax + aw / 2;
+        icons::draw(screen, Icon::Files, cx - 24, ay + 36, 48, theme::MUTED());
+        let msg = "No preview for this type";
+        let tw = Screen::text_width(msg, 2);
+        screen.text(cx - tw / 2, ay + 104, msg, 2, theme::TEXT());
+        screen.text(ax + 16, ay + 164, "Open with", 1, theme::MUTED());
+        open_with_line(screen, ax + 16, ay + 190, "Browser", "html, txt");
+        open_with_line(screen, ax + 16, ay + 220, "Photos", "images");
     }
 
     fn draw_rows(&self, screen: &Screen, area: (i64, i64, i64, i64)) {
@@ -1309,97 +1547,100 @@ impl FilesApp {
 
     fn draw_image(&self, screen: &Screen, area: (i64, i64, i64, i64)) {
         let (ax, ay, aw, ah) = area;
-        let label = match self.selected() {
-            Some(e) => e.text(),
-            None => "",
-        };
-        screen.fill(ax, ay, aw, ah, theme::BLACK());
-        if self.img_id != 0 && self.img_w > 0 && self.img_h > 0 {
-            let sx = aw * 1000 / self.img_w.max(1);
-            let sy = (ah - 40).max(1) * 1000 / self.img_h.max(1);
-            let s = sx.min(sy);
-            let dw = (self.img_w * s / 1000).max(1);
-            let dh = (self.img_h * s / 1000).max(1);
-            let dx = ax + (aw - dw) / 2;
-            let dy = ay + 40 + ((ah - 40) - dh) / 2;
-            unsafe {
-                let store = &*addr_of_mut!(STORE);
-                if let Some(img) = store.get(self.img_id) {
-                    let n = (img.src_w.max(1) as usize).saturating_mul(img.src_h.max(1) as usize);
-                    let off = img.off as usize;
-                    if off < store.px.len() && n <= store.px.len() - off {
-                        let src = &store.px[off..off + n];
-                        screen.image_scaled(
-                            dx,
-                            dy,
-                            dw,
-                            dh,
-                            src,
-                            img.src_w.max(1) as i64,
-                            img.src_h.max(1) as i64,
-                            [ax, ay, ax + aw, ay + ah],
-                        );
-                    }
+        if self.img_large {
+            let msg = "Image too large to preview";
+            let tw = Screen::text_width(msg, 2);
+            screen.text(ax + (aw - tw) / 2, ay + 24, msg, 2, theme::MUTED());
+            return;
+        }
+        if !self.img_ready || self.img_w <= 0 || self.img_h <= 0 {
+            let msg = if self.img_failed { "Cannot decode this image" } else { "Loading" };
+            let tw = Screen::text_width(msg, 1);
+            screen.text(ax + (aw - tw) / 2, ay + ah / 2, msg, 1, theme::MUTED());
+            return;
+        }
+        let sx = aw * 1000 / self.img_w.max(1);
+        let sy = ah * 1000 / self.img_h.max(1);
+        let s = sx.min(sy);
+        let dw = (self.img_w * s / 1000).max(1);
+        let dh = (self.img_h * s / 1000).max(1);
+        let dx = ax + (aw - dw) / 2;
+        let dy = ay + (ah - dh) / 2;
+        unsafe {
+            let store = &*addr_of_mut!(STORE);
+            if let Some(img) = store.get(self.img_id) {
+                let n = (img.src_w.max(1) as usize).saturating_mul(img.src_h.max(1) as usize);
+                let off = img.off as usize;
+                if off < store.px.len() && n <= store.px.len() - off {
+                    let src = &store.px[off..off + n];
+                    screen.image_scaled(
+                        dx,
+                        dy,
+                        dw,
+                        dh,
+                        src,
+                        img.src_w.max(1) as i64,
+                        img.src_h.max(1) as i64,
+                        [ax, ay, ax + aw, ay + ah],
+                    );
                 }
             }
-        } else if self.img_failed {
-            screen.text(ax + 16, ay + 60, "Cannot decode this image", 1, theme::MUTED());
-        } else {
-            screen.text(ax + 16, ay + 60, "Loading", 1, theme::MUTED());
         }
-        screen.text(ax + 16, ay + 12, label, 1, theme::MUTED());
     }
 
     fn draw_text(&self, screen: &Screen, area: (i64, i64, i64, i64)) {
         let (ax, ay, aw, ah) = area;
-        let label = match self.selected() {
-            Some(e) => e.text(),
-            None => "",
-        };
-        screen.text(ax + 16, ay + 12, label, 1, theme::MUTED());
-        let top = ay + 36;
+        let top = ay + 4;
         let body = unsafe { &*addr_of_mut!(TEXT) };
-        let len = self.text_len.min(TEXT_MAX);
+        let len = self.text_len.min(PREVIEW_TEXT);
         if len == 0 {
             screen.text(ax + 16, top, "Empty file", 1, theme::MUTED());
-            return;
-        }
-        let lines = ((ay + ah - top) / LINE_H).max(1) as usize;
-        let mut at = 0usize;
-        let mut idx = 0usize;
-        while idx < self.text_top && at < len {
-            let (_, next) = next_line(&body[..len], at, WRAP_COLS);
-            if next <= at {
-                break;
-            }
-            at = next;
-            idx += 1;
-        }
-        let mut y = top;
-        let mut drawn = 0usize;
-        while at < len && drawn < lines {
-            let (end, next) = next_line(&body[..len], at, WRAP_COLS);
-            if end > at {
-                if let Ok(s) = core::str::from_utf8(&body[at..end]) {
-                    screen.text_mono(ax + 12, y, s, 1, theme::TEXT());
+        } else {
+            let lines = (((ay + ah - top - 24) / LINE_H).max(1)) as usize;
+            let mut at = 0usize;
+            let mut idx = 0usize;
+            while idx < self.text_top && at < len {
+                let (_, next) = next_line(&body[..len], at, WRAP_COLS);
+                if next <= at {
+                    break;
                 }
+                at = next;
+                idx += 1;
             }
-            if next <= at {
-                break;
+            let mut y = top;
+            let mut drawn = 0usize;
+            while at < len && drawn < lines {
+                let (end, next) = next_line(&body[..len], at, WRAP_COLS);
+                if end > at {
+                    if let Ok(s) = core::str::from_utf8(&body[at..end]) {
+                        screen.text_mono(ax + 4, y, s, 1, theme::TEXT());
+                    }
+                }
+                if next <= at {
+                    break;
+                }
+                at = next;
+                y += LINE_H;
+                drawn += 1;
             }
-            at = next;
-            y += LINE_H;
-            drawn += 1;
+            if self.line_count() > lines {
+                screen.text(ax + aw - 60, top, "page", 1, theme::MUTED());
+            }
         }
-        if self.line_count() > lines {
-            screen.text(ax + aw - 60, ay + 12, "page", 1, theme::MUTED());
+        // The cut is reported, never silent.
+        if self.text_more > 0 && ah > 30 {
+            let mut ml = [0u8; 32];
+            let n = more_line(self.text_more, &mut ml);
+            if let Ok(s) = core::str::from_utf8(&ml[..n]) {
+                screen.text(ax + 4, ay + ah - 22, s, 1, theme::MUTED());
+            }
         }
     }
 
     /// Number of wrapped lines in the open text.
     fn line_count(&self) -> usize {
         let body = unsafe { &*addr_of_mut!(TEXT) };
-        let len = self.text_len.min(TEXT_MAX);
+        let len = self.text_len.min(PREVIEW_TEXT);
         let mut at = 0usize;
         let mut n = 0usize;
         while at < len && n < 100_000 {
@@ -1422,62 +1663,68 @@ impl FilesApp {
         }
         let rx = p.0 - ax;
         let ry = p.1 - ay;
+        // With a sheet open, a tap outside it or on the Close chevron dismisses
+        // it; everything else belongs to the sheet, never the list behind it.
+        if self.view != View::Dir {
+            let (sx, sy, sw, sh) = sheet_rect((ax, ay, aw, ah));
+            let (cx, cy, cw, ch) = close_rect((ax, ay, aw, ah));
+            let inside = p.0 >= sx && p.0 < sx + sw && p.1 >= sy && p.1 < sy + sh;
+            let on_close = p.0 >= cx && p.0 < cx + cw && p.1 >= cy && p.1 < cy + ch;
+            if on_close || !inside {
+                self.back();
+                return true;
+            }
+            if self.view == View::Text {
+                let body_top = sy + SHEET_HEAD;
+                let body_bot = sy + sh - 12;
+                let lines = ((body_bot - body_top - 24) / LINE_H).max(1) as usize;
+                let total = self.line_count();
+                if p.1 > body_bot - 40 {
+                    if self.text_top + lines < total {
+                        self.text_top += lines;
+                    }
+                    return true;
+                }
+                if p.1 < body_top + 24 {
+                    self.text_top = self.text_top.saturating_sub(lines);
+                    return true;
+                }
+            }
+            return true;
+        }
         // The breadcrumb strip sits above `area`; tapping it pops one level.
-        if self.view == View::Dir && p.1 >= ay - STRIP_H && p.1 < ay && p.0 >= ax && p.0 < ax + aw {
+        if p.1 >= ay - STRIP_H && p.1 < ay && p.0 >= ax && p.0 < ax + aw {
             let _ = self.pop();
             return true;
         }
         if rx < 0 || ry < 0 || rx >= aw || ry >= ah {
             return false;
         }
-        match self.view {
-            View::Image => {
-                self.back();
-                true
-            }
-            View::Text => {
-                let lines = ((ah - 36) / LINE_H).max(1) as usize;
-                let total = self.line_count();
-                if ry > ah - 48 {
-                    if self.text_top + lines < total {
-                        self.text_top += lines;
+        if ry < HEADER_H {
+            match sort_chip_hit(ax, ay, aw, p) {
+                Some(k) => {
+                    if self.sort != k {
+                        self.sort = k;
+                        self.save_sort();
+                        self.rescan();
                     }
-                    return true;
                 }
-                if ry < 40 {
-                    self.text_top = self.text_top.saturating_sub(lines);
-                    return true;
-                }
-                false
+                None => self.cycle_sort(),
             }
-            View::Dir => {
-                if ry < HEADER_H {
-                    match sort_chip_hit(ax, ay, aw, p) {
-                        Some(k) => {
-                            if self.sort != k {
-                                self.sort = k;
-                                self.save_sort();
-                                self.rescan();
-                            }
-                        }
-                        None => self.cycle_sort(),
-                    }
-                    return true;
-                }
-                let top = ay + HEADER_H;
-                let row = ((p.1 - top) / ROW_H).max(0) as usize;
-                let idx = self.top + row;
-                if idx >= self.count {
-                    return false;
-                }
-                if self.sel == idx as i32 {
-                    self.open_selected();
-                } else {
-                    self.select(idx);
-                }
-                true
-            }
+            return true;
         }
+        let top = ay + HEADER_H;
+        let row = ((p.1 - top) / ROW_H).max(0) as usize;
+        let idx = self.top + row;
+        if idx >= self.count {
+            return false;
+        }
+        if self.sel == idx as i32 {
+            self.open_selected();
+        } else {
+            self.select(idx);
+        }
+        true
     }
 
     /// Leave the viewer, then the directory. Returns false when the app has
@@ -1493,7 +1740,12 @@ impl FilesApp {
             View::Text => {
                 self.view = View::Dir;
                 self.text_len = 0;
+                self.text_more = 0;
                 self.text_pending = false;
+                true
+            }
+            View::Other => {
+                self.view = View::Dir;
                 true
             }
             View::Dir => self.pop(),
@@ -1542,6 +1794,65 @@ impl FilesApp {
     /// Number of entries in the current directory.
     pub fn item_count(&self) -> usize {
         self.count
+    }
+
+    /// Open the entry named `name` and finish its decode (probe helper).
+    fn open_named(&mut self, name: &[u8]) -> bool {
+        let mut i = 0usize;
+        while i < self.count {
+            if self.entries[i].name() == name {
+                self.select(i);
+                self.open_selected();
+                let mut guard = 0;
+                while self.busy() && guard < 4 {
+                    self.poll();
+                    guard += 1;
+                }
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// True while the preview sheet is up (any type).
+    pub fn preview_open(&self) -> bool {
+        self.view != View::Dir
+    }
+
+    /// 0 = no sheet, 1 = image, 2 = text, 3 = other (no preview).
+    pub fn preview_kind(&self) -> u8 {
+        match self.view {
+            View::Dir => 0,
+            View::Image => 1,
+            View::Text => 2,
+            View::Other => 3,
+        }
+    }
+
+    /// True when the open image was refused for being bigger than the cap.
+    pub fn preview_large(&self) -> bool {
+        self.img_large
+    }
+
+    /// Bytes of the open text file beyond what the sheet shows.
+    pub fn preview_more(&self) -> usize {
+        self.text_more
+    }
+
+    /// Bytes of the open text file actually shown.
+    pub fn preview_text_len(&self) -> usize {
+        self.text_len
+    }
+
+    /// Decoded image id of the open preview (0 when none).
+    /// True when the open sheet has a decoded image to show.
+    pub fn preview_ready(&self) -> bool {
+        self.img_ready
+    }
+
+    pub fn preview_image(&self) -> (u16, i64, i64) {
+        (self.img_id, self.img_w, self.img_h)
     }
 }
 
@@ -1919,6 +2230,203 @@ pub extern "C" fn kimi_test_files() -> u64 {
             }
         } else {
             bad |= 16384;
+        }
+    }
+
+    bad
+}
+
+/// A 16x16 RGB PNG (the same fixture the Photos probe uses), written by the
+/// preview probe so the sheet has a real image to decode.
+const TINY_PNG: [u8; 79] = [
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 16, 0, 0, 0, 16, 8, 2,
+    0, 0, 0, 144, 145, 104, 54, 0, 0, 0, 22, 73, 68, 65, 84, 120, 218, 99, 248, 207, 192, 64, 18,
+    98, 24, 213, 48, 170, 97, 248, 106, 0, 0, 144, 249, 255, 1, 242, 238, 232, 87, 0, 0, 0, 0,
+    73, 69, 78, 68, 174, 66, 96, 130,
+];
+
+/// Write `data` to `path`, replacing whatever is there.
+fn write_fixture(path: &str, data: &[u8]) -> bool {
+    let Some(h) = k::create(path) else { return false };
+    let mut off = 0usize;
+    while off < data.len() {
+        let n = k::write_file(h, off, &data[off..]);
+        if n == 0 {
+            break;
+        }
+        off += n;
+    }
+    k::close(h);
+    off == data.len()
+}
+
+/// A PNG header claiming `w`x`h` (enough for the size check, no pixels).
+fn big_png_header(w: u32, h: u32, out: &mut [u8; 33]) -> usize {
+    let sig = [137u8, 80, 78, 71, 13, 10, 26, 10];
+    out[..8].copy_from_slice(&sig);
+    out[8..12].copy_from_slice(&13u32.to_be_bytes());
+    out[12..16].copy_from_slice(b"IHDR");
+    out[16..20].copy_from_slice(&w.to_be_bytes());
+    out[20..24].copy_from_slice(&h.to_be_bytes());
+    let mut i = 24usize;
+    while i < 33 {
+        out[i] = 8;
+        i += 1;
+    }
+    33
+}
+
+/// Preview-sheet probe for the host harness: 0 means every check passed.
+///
+/// * bit 0 - a text file opens a text sheet with its bytes and no cut line,
+/// * bit 1 - a real 4x4 PNG decodes into the sheet (image kind),
+/// * bit 2 - a 2000-byte file shows 1024 bytes and "\u{2026}976 more bytes",
+/// * bit 3 - an audio file opens the "no preview" sheet with an Audio type,
+/// * bit 4 - a PNG header over 512 px is refused, never decoded,
+/// * bit 5 - Close, a tap outside, and back() all dismiss the sheet,
+/// * bit 6 - the type line spells "PNG image \u{b7} 240 KB" and friends.
+#[no_mangle]
+pub extern "C" fn kimi_test_files_preview() -> u64 {
+    let mut bad = 0u64;
+    // Fixtures the probe needs beyond the harness's own tree.
+    let mut hdr = [0u8; 33];
+    let n = big_png_header(1000, 10, &mut hdr);
+    let mut big = [b'a'; 2000];
+    big[0] = b'h';
+    let mut png = [0u8; 79];
+    png.copy_from_slice(&TINY_PNG);
+    let made = write_fixture("/disk/tiny.png", &png)
+        && write_fixture("/disk/huge.png", &hdr[..n])
+        && write_fixture("/disk/big.txt", &big)
+        && write_fixture("/disk/song.mp3", b"ID3fake-audio");
+    if !made {
+        bad |= 1;
+    }
+
+    // bit 0: text sheet.
+    {
+        let mut app = FilesApp::new();
+        app.set_path_bytes(b"/disk");
+        app.rescan();
+        app.area.set((0, 129, 480, 600));
+        if !app.open_named(b"zeta.txt") {
+            bad |= 1;
+        }
+        if !app.preview_open() || app.preview_kind() != 2 {
+            bad |= 1;
+        }
+        if app.preview_text_len() != 12 || app.preview_more() != 0 {
+            bad |= 1;
+        }
+    }
+
+    // bit 1: PNG decodes.
+    {
+        let mut app = FilesApp::new();
+        app.set_path_bytes(b"/disk");
+        app.rescan();
+        app.area.set((0, 129, 480, 600));
+        if !app.open_named(b"tiny.png") || app.preview_kind() != 1 {
+            bad |= 2;
+        }
+        if !app.preview_ready() || app.preview_image().1 != 16 || app.preview_image().2 != 16 {
+            bad |= 2;
+        }
+    }
+
+    // bit 2: truncation line.
+    {
+        let mut app = FilesApp::new();
+        app.set_path_bytes(b"/disk");
+        app.rescan();
+        app.area.set((0, 129, 480, 600));
+        if !app.open_named(b"big.txt") || app.preview_kind() != 2 {
+            bad |= 4;
+        }
+        if app.preview_text_len() != PREVIEW_TEXT || app.preview_more() != 976 {
+            bad |= 4;
+        }
+        let mut ml = [0u8; 32];
+        let n = more_line(app.preview_more(), &mut ml);
+        if &ml[..n] != b"\xe2\x80\xa6976 more bytes" {
+            bad |= 4;
+        }
+    }
+
+    // bit 3: unsupported type opens the "no preview" sheet.
+    {
+        let mut app = FilesApp::new();
+        app.set_path_bytes(b"/disk");
+        app.rescan();
+        app.area.set((0, 129, 480, 600));
+        if !app.open_named(b"song.mp3") || app.preview_kind() != 3 {
+            bad |= 8;
+        }
+        let mut tl = [0u8; 48];
+        let n = type_line(b"song.mp3", 2048, &mut tl);
+        if &tl[..n] != b"Audio \xc2\xb7 2.0 KB" {
+            bad |= 8;
+        }
+    }
+
+    // bit 4: oversize image refused.
+    {
+        let mut app = FilesApp::new();
+        app.set_path_bytes(b"/disk");
+        app.rescan();
+        app.area.set((0, 129, 480, 600));
+        if !app.open_named(b"huge.png") || app.preview_kind() != 1 {
+            bad |= 16;
+        }
+        if !app.preview_large() || app.preview_ready() {
+            bad |= 16;
+        }
+    }
+
+    // bit 5: dismissal paths.
+    {
+        let mut app = FilesApp::new();
+        app.set_path_bytes(b"/disk");
+        app.rescan();
+        app.area.set((0, 129, 480, 600));
+        let (cx, cy, cw, ch) = close_rect((0, 129, 480, 600));
+        let _ = app.open_named(b"zeta.txt");
+        if !app.preview_open() {
+            bad |= 32;
+        }
+        if !app.tap((cx + cw / 2, cy + ch / 2)) || app.preview_open() {
+            bad |= 32;
+        }
+        let _ = app.open_named(b"zeta.txt");
+        if !app.tap((4, 133)) || app.preview_open() {
+            bad |= 32;
+        }
+        let _ = app.open_named(b"zeta.txt");
+        if !app.back() || app.preview_open() {
+            bad |= 32;
+        }
+        if app.back() {
+            bad |= 32;
+        }
+    }
+
+    // bit 6: type lines.
+    {
+        let cases: [(&[u8], u64, &[u8]); 4] = [
+            (b"pic.png", 245760, b"PNG image \xc2\xb7 240.0 KB"),
+            (b"note.txt", 12, b"Text file \xc2\xb7 12 B"),
+            (b"clip.mp4", 1024, b"Video \xc2\xb7 1.0 KB"),
+            (b"data.bin", 0, b"File \xc2\xb7 0 B"),
+        ];
+        let mut i = 0usize;
+        let mut tl = [0u8; 48];
+        while i < cases.len() {
+            let (name, size, want) = cases[i];
+            let n = type_line(name, size, &mut tl);
+            if &tl[..n] != want {
+                bad |= 64;
+            }
+            i += 1;
         }
     }
 

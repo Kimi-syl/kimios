@@ -689,6 +689,7 @@ struct Glide {
 /// Self-contained slippy map. Host wiring: `new`, then per frame `poll` and
 /// `draw`, plus `tap`/`drag`/`pinch` and `busy` to keep repainting while tiles
 /// load.
+
 pub struct MapApp {
     /// Latitude in 1e-7 degrees (fixed point keeps the struct `Copy`-cheap).
     lat7: i64,
@@ -699,6 +700,14 @@ pub struct MapApp {
     pub has_fix: bool,
     pub lat: i64,
     pub lon: i64,
+    /// The legacy mirror as this app last wrote it. `poll` adopts `lat`/`lon`
+    /// only when they differ from this, so a host write is applied once while
+    /// our own truncated mirror copy never undoes a pan.
+    mirror_lat: i64,
+    mirror_lon: i64,
+    /// True while the view follows the OS fix. A pan turns following off so the
+    /// per-frame `set_location` call cannot drag the map back to the fix.
+    follow: bool,
     pub accuracy: i64,
     /// One-line status, same shape as the old `Maps` struct.
     pub status: [u8; 64],
@@ -758,6 +767,9 @@ impl MapApp {
             has_fix: false,
             lat: 515_074,
             lon: -1_278,
+            mirror_lat: 515_074,
+            mirror_lon: -1_278,
+            follow: true,
             accuracy: 0,
             status: [0u8; 64],
             status_len: 0,
@@ -792,11 +804,22 @@ impl MapApp {
     /// Wire the OS location fix in: recentre target and (if the view was never
     /// moved) the initial centre too.
     pub fn set_location(&mut self, lat7: i64, lon7: i64) {
+        let lat7 = lat7.clamp(-900_000_000, 900_000_000);
+        let lon7 = norm_lon7(lon7);
+        let first = !self.has_fix;
         self.has_fix = true;
         self.lat = lat7 / 1000;
         self.lon = lon7 / 1000;
-        self.home = Some((lat7.clamp(-900_000_000, 900_000_000), norm_lon7(lon7)));
-        self.set_center_latlon(lat7.clamp(-900_000_000, 900_000_000), norm_lon7(lon7));
+        self.mirror_lat = self.lat;
+        self.mirror_lon = self.lon;
+        self.home = Some((lat7, lon7));
+        // The shell re-sends the same fix every frame. Only move the view while
+        // the user is "following" it; a pan turns following off (??turns it
+        // back on), or the fix would snap the map back on every frame and no
+        // pan could ever stick.
+        if first || self.follow {
+            self.set_center_latlon(lat7, lon7);
+        }
     }
 
     pub fn has_home(&self) -> bool {
@@ -865,6 +888,8 @@ impl MapApp {
         self.pinch_acc = 0;
         self.pinch_applied = 0;
         self.pinch_ms = 0;
+        // Zooming at a point is looking around, not following a moving fix.
+        self.follow = false;
         self.vx = 0.0;
         self.vy = 0.0;
     }
@@ -955,7 +980,14 @@ impl MapApp {
     /// True while an animation wants frames: zoom scale, pinch settle, or the
     /// recentre glide. `busy` folds this in so the shell keeps repainting.
     fn animating(&self) -> bool {
-        self.scale_t > 0 || self.glide.is_some() || self.pinch_active()
+        // `vx`/`vy` matter: a lift leaves velocity behind and the shell only
+        // repaints while the app says it is busy, so without this the glide
+        // never gets a frame to spend.
+        self.scale_t > 0
+            || self.glide.is_some()
+            || self.vx != 0.0
+            || self.vy != 0.0
+            || self.pinch_active()
     }
 
     /// Ease the view back to the fix (or the pin) over `GLIDE_FRAMES` frames.
@@ -1037,6 +1069,7 @@ impl MapApp {
             self.set_center_latlon(lat, lon);
             self.vx = 0.0;
             self.vy = 0.0;
+            self.follow = true;
         }
     }
 
@@ -1055,6 +1088,8 @@ impl MapApp {
         // host-written centre would undo every pan/glide on the next frame.
         self.lat = self.lat7 / 1000;
         self.lon = self.lon7 / 1000;
+        self.mirror_lat = self.lat;
+        self.mirror_lon = self.lon;
         self.cx = lon_to_world(lon, z);
         self.cy = lat_to_world(lat, z).clamp(0.0, world_size(z));
     }
@@ -1070,6 +1105,7 @@ impl MapApp {
         let n = world_size(self.zoom);
         self.cx = wrap_x(self.cx - dx as f64, n);
         self.cy = (self.cy - dy as f64).clamp(0.0, n);
+        self.follow = false;
         self.sync_latlon();
     }
 
@@ -1086,12 +1122,14 @@ impl MapApp {
         let n = world_size(self.zoom);
         self.cx = wrap_x(self.cx + self.vx, n);
         self.cy = (self.cy + self.vy).clamp(0.0, n);
-        self.vx *= 0.82;
-        self.vy *= 0.82;
-        if f_abs(self.vx) < 0.5 {
+        // Exponential decay with a stop threshold: without the threshold the
+        // velocity approaches zero asymptotically and the map never settles.
+        self.vx *= 0.90;
+        self.vy *= 0.90;
+        if f_abs(self.vx) < 0.6 {
             self.vx = 0.0;
         }
-        if f_abs(self.vy) < 0.5 {
+        if f_abs(self.vy) < 0.6 {
             self.vy = 0.0;
         }
         self.sync_latlon();
@@ -1155,11 +1193,16 @@ impl MapApp {
     /// Advance downloads and inertia by one frame. Call once per frame.
     pub fn poll(&mut self) {
         // apps.rs's legacy `impl Maps` writes the 1e-4-degree centre fields;
-        // adopt a moved centre so that wiring keeps working.
-        if (self.lat * 1000, self.lon * 1000) != (self.lat7, self.lon7) {
-            self.lat7 = self.lat * 1000;
-            self.lon7 = self.lon * 1000;
-            self.set_center_latlon(self.lat7, self.lon7);
+        // adopt a moved centre so that wiring keeps working. Compare against the
+        // mirror we last wrote, not against `lat7`: `set_center_latlon` stores
+        // `lat` with integer division, so comparing to `lat7` fired every frame
+        // and snapped the centre back, cancelling every pan.
+        if (self.lat, self.lon) != (self.mirror_lat, self.mirror_lon) {
+            self.mirror_lat = self.lat;
+            self.mirror_lon = self.lon;
+            let lat7 = (self.lat * 1000).clamp(-900_000_000, 900_000_000);
+            let lon7 = self.lon * 1000;
+            self.set_center_latlon(lat7, lon7);
         }
         self.frame = self.frame.wrapping_add(1);
         self.step_glide();
@@ -1604,10 +1647,23 @@ impl MapApp {
         let axr = ax + aw - tw - pad * 2 - 44;
         Self::panel(screen, axr, ay + ah - 54, tw + pad * 2, 14, 4);
         screen.text(axr + pad, ay + ah - 52, attr, 1, theme::MUTED());
+        // North indicator: this map is always north-up, and a small compass is
+        // the cue that says so at a glance (below the zoom chip so nothing
+        // overlaps).
+        let nx = ax + aw - 40;
+        let ny = ay + 34;
+        Self::panel(screen, nx, ny, 30, 36, 5);
+        let mut row = 0i64;
+        while row < 9 {
+            let half = row / 2 + 1;
+            screen.fill(nx + 15 - half, ny + 3 + row, half * 2, 1, theme::TEXT());
+            row += 1;
+        }
+        screen.text(nx + 10, ny + 20, "N", 1, theme::TEXT());
     }
 
     /// Distance the scale bar represents (metres) and its pixel width, picking
-    /// the largest round distance (1/2/5 × 10^n) that fits in ~96 px at the
+    /// the largest round distance (1/2/5 ? 10^n) that fits in ~96 px at the
     /// centre latitude.
     fn scale_bar(&self) -> (i64, i64) {
         let mpp = self.metres_per_px();
@@ -1695,6 +1751,16 @@ impl MapApp {
     /// A tap at screen coordinates `p` (`(x, y)` in the same space `draw` was
     /// given). Drops the pin, or hits a control, or zooms on double-tap.
     pub fn tap(&mut self, p: (i64, i64)) {
+        // A new touch stops any glide/inertia where it is.
+        self.stop_motion();
+        // A two-finger gesture ends with a pointer-up that the shell may report
+        // as a tap at the remaining finger; a pinch must not drop a pin at its
+        // midpoint, so a tap that lands right after a pinch event is ignored.
+        if self.pinch_ms != 0
+            && k::uptime_ms().saturating_sub(self.pinch_ms) < PINCH_SETTLE_MS + 100
+        {
+            return;
+        }
         let (x, y) = p;
         let (ax, ay, aw, ah) = self.area;
         let centre = (ax + aw / 2, ay + ah / 2);
@@ -1742,11 +1808,25 @@ impl MapApp {
         self.pin = Some(((lat * E7) as i64, (norm_lon(lon) * E7) as i64));
     }
 
+    /// Stop any inertia/glide. The shell can call this when a finger lands so a
+/// new touch freezes the map immediately instead of at the next move.
+    pub fn stop_motion(&mut self) {
+        self.vx = 0.0;
+        self.vy = 0.0;
+        self.glide = None;
+    }
+
     /// A drag of `(dx, dy)` screen pixels; velocity is kept for inertia.
     pub fn drag(&mut self, dx: i64, dy: i64) {
         if dx == 0 && dy == 0 {
+            // A finger that has stopped moving bleeds off the momentum, so a
+            // slow drag that ends at rest does not fling when it lifts.
+            self.vx *= 0.70;
+            self.vy *= 0.70;
             return;
         }
+        // A real move cancels the recentre glide: the finger takes over.
+        self.glide = None;
         // The shell reports BOTH a pan delta (the first finger) and a pinch step
         // for the same two-finger move (apps::maps_touch_move runs while a press
         // is down, and the pinch path runs alongside it). A pan must not reset
@@ -1757,8 +1837,14 @@ impl MapApp {
             return;
         }
         self.pan(dx, dy);
-        self.vx = -(dx as f64) * 0.40;
-        self.vy = -(dy as f64) * 0.40;
+        // Momentum: blend each event's delta into a smoothed velocity instead
+        // of replacing it, or the last (usually tiny) sample of a gesture would
+        // be the whole fling. Capped so an injected 400 px jump cannot launch
+        // the map off the screen.
+        let tvx = -(dx as f64);
+        let tvy = -(dy as f64);
+        self.vx = (self.vx * 0.70 + tvx * 1.6).clamp(-34.0, 34.0);
+        self.vy = (self.vy * 0.70 + tvy * 1.6).clamp(-34.0, 34.0);
         // A drag is not a tap: drop the armed tap so a quick tap right after a
         // pan cannot turn into a double-tap zoom.
         self.tap_ms = 0;
@@ -2230,12 +2316,16 @@ mod probe {
         app.tap((cx + 60, cy + 90));
         ok[2] = app.zoom() == z1;
 
-        // 4. The OS fix drives the recentre target even after a pan.
+        // 4. A pan stops the view following the fix, so the shell's per-frame
+        //    `set_location` cannot drag the map back; ⌖ (recentre) resumes it.
         app.drag(180, 140);
+        let panned = app.center();
         app.set_location(374_220_000, -1_220_841_000);
+        let after_fix = app.center();
+        let held = (after_fix.0 - panned.0).abs() < 10_000 && (after_fix.1 - panned.1).abs() < 10_000;
         app.recentre();
         let c = app.center();
-        ok[3] = (c.0 - 374_220_000).abs() < 10_000 && (c.1 + 1_220_841_000).abs() < 10_000;
+        ok[3] = held && (c.0 - 374_220_000).abs() < 10_000 && (c.1 + 1_220_841_000).abs() < 10_000;
 
         // 5. A later fix replaces the previous one.
         app.set_location(515_074_000, -1_278_000);
@@ -2496,8 +2586,7 @@ mod probe {
 
         // 23. The shell reports the *cumulative* scale change since the fingers
         //     went down (`(dist/start - 1) * 100` on every event), so a gesture
-        //     that grows 10 %, 20 %, 25 %, 60 % owes two zoom steps in total —
-        //     not one per event. Re-accumulating it turned a single spread into
+        //     that grows 10 %, 20 %, 25 %, 60 % owes two zoom steps in total ??        //     not one per event. Re-accumulating it turned a single spread into
         //     six levels on the device.
         let mut cum = MapApp::new();
         cum.set_location(515_074_000, -1_278_000);
@@ -2532,7 +2621,7 @@ mod probe {
         // 25. Zoom animation frames do not start a new gesture. The old code
         //     counted frames since the last pinch event, so with the animation
         //     loop running the step count reset between events and every event
-        //     applied its steps again — one spread went five levels on device.
+        //     applied its steps again ??one spread went five levels on device.
         let mut fr = MapApp::new();
         fr.set_location(515_074_000, -1_278_000);
         fr.draw(&screen, area);

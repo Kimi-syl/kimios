@@ -34,6 +34,8 @@ mod files_app;
 mod weather_app;
 mod notes_app;
 mod recents_thumb;
+mod settings;
+mod settings_pages;
 
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -641,44 +643,10 @@ impl Calculator {
     }
 }
 
-struct Settings {
-    wifi: bool,
-    bluetooth: bool,
-    dark: bool,
-    dnd: bool,
-    torch: bool,
-    brightness: i64,
-    animations: bool,
-    pet: bool,
-    /// Render the pet as real-time 3D instead of the sprite pack.
-    pet3d: bool,
-    /// Home/lock wallpaper style, 0..=3 (see `wallpaper.rs`).
-    wallpaper: u8,
-}
-
-impl Settings {
-    const fn new() -> Self {
-        Self {
-            wifi: true,
-            bluetooth: false,
-            dark: true,
-            dnd: false,
-            torch: false,
-            brightness: 70,
-            // The shell is built around motion: opening an app, closing it and
-            // entering the switcher all animate. Shipping with this off meant
-            // every navigation was an instant cut, which reads as broken rather
-            // than as "fast", and the switch lives in Settings for anyone who
-            // genuinely wants it.
-            animations: true,
-            pet: true,
-            pet3d: true,
-            // Aurora is the style that makes the shell read as a designed OS;
-            // the flat default looked like a debug backdrop.
-            wallpaper: 1,
-        }
-    }
-}
+// The shell's preferences live in `settings.rs` so the Settings app's own pages
+// can share the same store. `Settings::new` is still a `const fn`, so the
+// `Ui::new` initialiser keeps working unchanged.
+use crate::settings::Settings;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GMode {
@@ -721,11 +689,13 @@ struct PinchState {
     start_dist: f64,
 }
 
-/// Hand a pinch to the app under the fingers. Today only Maps zooms, and it
-/// exposes `pinch()` for exactly this; every other scene ignores the gesture.
-fn pinch_maps(ui: &mut Ui, delta_pct: i64, cx: i64, cy: i64) {
-    if let Scene::App(AppKind::Maps) = ui.scene {
-        ui.apps.maps.pinch(delta_pct, cx, cy);
+/// Hand a pinch to the app under the fingers. Maps zooms its tiles, Photos
+/// zooms the open picture; every other scene ignores the gesture.
+fn pinch_app(ui: &mut Ui, delta_pct: i64, cx: i64, cy: i64) {
+    match ui.scene {
+        Scene::App(AppKind::Maps) => ui.apps.maps.pinch(delta_pct, cx, cy),
+        Scene::App(AppKind::Photos) => ui.apps.photos.pinch(delta_pct, cx, cy),
+        _ => {}
     }
 }
 
@@ -811,6 +781,8 @@ struct Ui {    scene: Scene,
     press: Option<(i64, i64)>,
     calc: Calculator,
     settings: Settings,
+    /// Wi-Fi / Bluetooth / Display / About sheets, drawn over the flat list.
+    settings_pages: crate::settings_pages::SettingsPages,
     apps: apps::Apps,
     shift: bool,
     symbols: bool,
@@ -879,6 +851,7 @@ impl Ui {
             press: None,
             calc: Calculator::new(),
             settings: Settings::new(),
+            settings_pages: crate::settings_pages::SettingsPages::new(),
             apps: apps::Apps::new(),
             shift: false,
             symbols: false,
@@ -3337,7 +3310,7 @@ fn handle(screen: &Screen, ui: &mut Ui, event: k::InputEvent, clock: [u64; 7]) -
                         }
                     };
                     let pct = ((dist / start - 1.0) * 100.0) as i64;
-                    pinch_maps(ui, pct, cx, cy);
+                    pinch_app(ui, pct, cx, cy);
                     render(screen, ui, clock);
                 }
             } else {
@@ -3363,6 +3336,7 @@ fn handle(screen: &Screen, ui: &mut Ui, event: k::InputEvent, clock: [u64; 7]) -
             // A purely horizontal pan only ever reports ABS_X, so the maps
             // handlers have to see this axis too or sideways drags go nowhere.
             maps_drag_move(screen, ui);
+            photos_drag_move(screen, ui);
             false
         }
         (k::EV_ABS, k::ABS_Y) => {
@@ -3398,6 +3372,7 @@ fn handle(screen: &Screen, ui: &mut Ui, event: k::InputEvent, clock: [u64; 7]) -
             }
             browser_drag_move(screen, ui);
             maps_drag_move(screen, ui);
+            photos_drag_move(screen, ui);
             scrolled
         }
         (k::EV_KEY, k::KEY_ESC) if event.value != 0 => {
@@ -3458,6 +3433,9 @@ fn handle(screen: &Screen, ui: &mut Ui, event: k::InputEvent, clock: [u64; 7]) -
                 if ui.scene == Scene::App(AppKind::Browser) && !ui.shade {
                     let point = app_point(screen, ui.touch);
                     apps::browser_touch_up(&mut ui.apps, point);
+                }
+                if ui.scene == Scene::App(AppKind::Photos) && !ui.shade {
+                    apps::photos_touch_end(&mut ui.apps);
                 }
                 let released = ui.press.take();
                 let gesture = ui.gesture;
@@ -3575,7 +3553,10 @@ fn handle(screen: &Screen, ui: &mut Ui, event: k::InputEvent, clock: [u64; 7]) -
                     ui.press = None;
                 }
                 ui.press = Some(ui.touch);
-                apps::maps_touch_begin(app_point(screen, ui.touch));
+                apps::maps_touch_begin(&mut ui.apps, app_point(screen, ui.touch));
+                if ui.scene == Scene::App(AppKind::Photos) {
+                    apps::photos_touch_begin(&mut ui.apps, app_point(screen, ui.touch));
+                }
                 ui.scroll_accum = 0;
                 ui.gesture = Gesture {
                     start_x: ui.touch.0,
@@ -3868,6 +3849,14 @@ fn browser_drag_move(screen: &Screen, ui: &mut Ui) {
     apps::browser_touch_move(&mut ui.apps, point);
 }
 
+fn photos_drag_move(screen: &Screen, ui: &mut Ui) {
+    if ui.scene != Scene::App(AppKind::Photos) || ui.shade || ui.press.is_none() {
+        return;
+    }
+    let point = app_point(screen, ui.touch);
+    apps::photos_touch_move(&mut ui.apps, point);
+}
+
 fn tapped(screen: &Screen, ui: &mut Ui, point: (i64, i64), clock: [u64; 7]) {
     let logical_height = screen.height();
     let app_point = (point.0, point.1 * 800 / logical_height);
@@ -4099,8 +4088,24 @@ fn tapped(screen: &Screen, ui: &mut Ui, point: (i64, i64), clock: [u64; 7]) {
                     }
                 }
                 AppKind::Settings => {
-                    if let Some(row) = settings_hit(screen, app_point) {
-                        toggle_settings(&mut ui.settings, row);
+                    // An open sheet consumes the tap first (its back chip and
+                    // rows); otherwise a row either opens a page or flips a
+                    // switch.
+                    if !crate::settings_pages::tap(
+                        &mut ui.settings_pages,
+                        &mut ui.settings,
+                        app_point,
+                    ) {
+                        if let Some(row) = settings_hit(screen, app_point) {
+                            match row {
+                                0 | 1 | 3 => {
+                                    ui.settings_pages
+                                        .open_row(if row == 3 { 2 } else { row });
+                                }
+                                10 => ui.settings_pages.open_row(3),
+                                row => toggle_settings(&mut ui.settings, row),
+                            }
+                        }
                     }
                 }
                 AppKind::Pet => pet_app_hit(ui, app_point),
@@ -4449,6 +4454,8 @@ fn go_back(screen: &Screen, ui: &mut Ui, clock: [u64; 7], app: AppKind) {
         ui.osk = false;
         ui.shift = false;
         ui.symbols = false;
+        render(screen, ui, clock);
+    } else if app == AppKind::Settings && ui.settings_pages.back() {
         render(screen, ui, clock);
     } else if app == AppKind::Browser && apps::browser_can_back(&ui.apps) {
         apps::browser_web_back(&mut ui.apps);
@@ -5044,9 +5051,17 @@ fn draw_home(
     // a dash and "NO DATA", which looks like a broken app.
     if let Some((temp, cond)) = apps::home_weather(&ui.apps.weather) {
         let temp_text = format_i64(temp, &mut temp_buf);
-        let cond_len = cond.len().min(12);
-        screen.text(width - 48 - Screen::text_width(temp_text, 3), screen.sy(60) + y_offset, temp_text, 3, RED());
-        screen.text(width - 76, screen.sy(96) + y_offset, &cond[..cond_len], 1, MUTED());
+        screen.text(width - 48 - Screen::text_width(temp_text, 3), screen.sy(60) + y_offset, temp_text, 3, TEXT());
+        // The condition sits under the temperature, right-aligned with it, and
+        // is cut down until it fits the 132 px the card leaves free.
+        let mut cond_len = cond.len();
+        while cond_len > 0
+            && (!cond.is_char_boundary(cond_len) || Screen::text_width(&cond[..cond_len], 1) > 132)
+        {
+            cond_len -= 1;
+        }
+        let cond_width = Screen::text_width(&cond[..cond_len], 1);
+        screen.text(width - 48 - cond_width, screen.sy(96) + y_offset, &cond[..cond_len], 1, MUTED());
     }
 
     if !compact && ui.edit_mode && !ui.searching {
@@ -5564,7 +5579,7 @@ fn draw_app(
     match app {
         AppKind::Calculator => draw_calculator(screen, ui, x),
         AppKind::Clock => draw_clock_app(screen, clock, x),
-        AppKind::Settings => draw_settings(screen, &ui.settings, x),
+        AppKind::Settings => draw_settings(screen, ui, x),
         AppKind::Pet => draw_pet_app(screen, ui, x),
         _ => apps::draw(screen, &mut ui.apps, app, clock, osk),
     }
@@ -5727,15 +5742,22 @@ fn draw_clock_app(screen: &Screen, clock: [u64; 7], x_offset: i64) {
     screen.text_centered(cx, 650, cstr_of(&date), 2, MUTED());
 }
 
-fn draw_settings(screen: &Screen, settings: &Settings, x_offset: i64) {
+fn draw_settings(screen: &Screen, ui: &mut Ui, x_offset: i64) {
     let x = x_offset;
     let width = screen.width();
+    // The sheets own the screen while they are open: they draw their own header
+    // and back chip, so the flat list must not paint underneath them.
+    let _ = ui.settings_pages.poll(&mut ui.settings);
+    if crate::settings_pages::draw(screen, &mut ui.settings_pages, &mut ui.settings) {
+        return;
+    }
+    let settings = &ui.settings;
     screen.fill(x, 93, width, screen.height() - 93, BLACK());
 
     use crate::icons::Icon;
     screen.text(x + 24, 112, "CONNECTIVITY", 1, MUTED());
     let rows = [
-        ("Wi-Fi", "KimiOS-5G", settings.wifi, 0x0030_a46c, Icon::Wifi, false),
+        ("Wi-Fi", if settings.wifi { "On" } else { "Off" }, settings.wifi, 0x0030_a46c, Icon::Wifi, false),
         (
             "Bluetooth",
             "Not connected",
@@ -5765,8 +5787,8 @@ fn draw_settings(screen: &Screen, settings: &Settings, x_offset: i64) {
     screen.text(x + 24, 404, "APPEARANCE", 1, MUTED());
     screen.round_rect(x + 20, 422, width - 40, 228, 28, SURFACE());
     settings_disc(screen, x + 58, 456, 0x009c_74e8, Icon::Moon, crate::theme::TEXT());
-    screen.text(x + 88, 438, "Dark mode", 2, TEXT());
-    screen.text(x + 88, 466, "Nothing palette", 1, MUTED());
+    screen.text(x + 88, 438, "Display", 2, TEXT());
+    screen.text(x + 88, 466, "Dark mode, brightness, font", 1, MUTED());
     draw_switch(screen, x + width - 92, 440, settings.dark);
     screen.fill(x + 40, 490, width - 80, 1, OUTLINE());
     settings_disc(screen, x + 58, 526, 0x00d8_9040, Icon::More, 0x0000_0000);
@@ -5790,6 +5812,12 @@ fn draw_settings(screen: &Screen, settings: &Settings, x_offset: i64) {
             screen.ring(sx + 14, 686, 16, 2, crate::theme::ACCENT());
         }
     }
+
+    // About device: the one row of the list that opens a page instead of
+    // flipping a switch.
+    screen.round_rect(x + 20, 722, width - 40, 52, 26, SURFACE());
+    screen.text(x + 44, 728, "About device", 2, TEXT());
+    screen.text(x + 44, 750, "Model, build, storage", 1, MUTED());
 }
 
 /// Tinted disc with a glyph inside, the leading badge every Settings row uses.
@@ -6079,6 +6107,9 @@ fn settings_hit(screen: &Screen, point: (i64, i64)) -> Option<usize> {
             }
         }
     }
+    if point.0 >= 20 && point.0 < screen.width() - 20 && point.1 >= 718 && point.1 < 778 {
+        return Some(10);
+    }
     None
 }
 
@@ -6151,7 +6182,7 @@ fn draw_shade(screen: &Screen, ui: &Ui, clock: [u64; 7], y_offset: i64) {
             _ => ui.settings.torch,
         };
         let (title, subtitle) = match index {
-            0 => ("Wi-Fi", if enabled { "KimiOS-5G" } else { "Off" }),
+            0 => ("Wi-Fi", if enabled { "On" } else { "Off" }),
             1 => ("Bluetooth", if enabled { "On" } else { "Off" }),
             2 => ("Do Not Disturb", if enabled { "On" } else { "Off" }),
             _ => ("Torch", if enabled { "On" } else { "Off" }),

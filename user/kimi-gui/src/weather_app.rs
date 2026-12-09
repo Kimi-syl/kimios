@@ -78,6 +78,36 @@ const SEED_LON7: i64 = -1_278_000;
 
 const WDAY: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
+/// Persisted one-byte preferences. The shell `Settings` struct is not this
+/// module's to change, so the same `.new`-then-rename dance Notes uses keeps
+/// these two bytes crash-safe.
+const UNITS_FILE: &str = "/disk/pet/weather_units.txt";
+const UNITS_TMP: &str = "/disk/pet/weather_units.new";
+const CITY_FILE: &str = "/disk/pet/weather_city.txt";
+const CITY_TMP: &str = "/disk/pet/weather_city.new";
+
+/// The five cities the picker offers, with the coordinates the fetch uses.
+/// London is index 0 so a fresh install and the old single-city app behave the
+/// same; the names are ASCII because the atlas has no accented glyphs.
+struct City {
+    name: &'static str,
+    lat7: i64,
+    lon7: i64,
+}
+
+const CITIES: [City; 5] = [
+    City { name: "London", lat7: SEED_LAT7, lon7: SEED_LON7 },
+    City { name: "Tokyo", lat7: 356_762_000, lon7: 1_396_503_000 },
+    City { name: "New York", lat7: 407_128_000, lon7: -740_060_000 },
+    City { name: "Sao Paulo", lat7: -235_505_000, lon7: -466_333_000 },
+    City { name: "Reykjavik", lat7: 641_466_000, lon7: -219_426_000 },
+];
+
+/// Last reading per city, so the picker can preview a city it has already
+/// fetched. RAM only: a preview is a convenience, not state worth a write.
+static mut CITY_TEMP10: [i32; 5] = [0; 5];
+static mut CITY_KNOWN: [bool; 5] = [false; 5];
+
 /// One forecast day, already reduced to display units.
 #[derive(Clone, Copy)]
 struct Day {
@@ -354,10 +384,18 @@ pub struct WeatherApp {
 
     /// A tap asked for a refresh, so the 10-minute timer must not swallow it.
     force: bool,
-    /// Wall-clock hour/minute of the last good parse, for the header label.
-    hh: u8,
-    mm: u8,
-    clocked: bool,
+
+    /// Show Fahrenheit. Persisted in `UNITS_FILE`; every printed temperature
+    /// goes through `to_unit`, so one flag switches the whole surface.
+    units_f: bool,
+    /// Index into `CITIES`.
+    city: u8,
+    /// A city was picked explicitly, so the fetch must not fall back to the
+    /// location provider (picking London on a device with a fix must still
+    /// show London).
+    manual: bool,
+    /// The city sheet is open.
+    picking: bool,
 }
 
 /// Area of the last `draw` call, and the refresh pill inside it.
@@ -369,6 +407,11 @@ static mut LAST_AREA: (i64, i64, i64, i64) = (0, 0, 0, 0);
 static mut REFRESH_RECT: (i64, i64, i64, i64) = (0, 0, 0, 0);
 /// Area the hourly strip occupied in the last draw, for the drag hit-test.
 static mut STRIP_RECT: (i64, i64, i64, i64) = (0, 0, 0, 0);
+/// The two halves of the C/F control, and the location line, as drawn.
+static mut UNITS_RECT: [(i64, i64, i64, i64); 2] = [(0, 0, 0, 0); 2];
+static mut CITY_RECT: (i64, i64, i64, i64) = (0, 0, 0, 0);
+/// One row per city while the sheet is open.
+static mut SHEET_RECTS: [(i64, i64, i64, i64); 5] = [(0, 0, 0, 0); 5];
 
 fn inside(p: (i64, i64), r: (i64, i64, i64, i64)) -> bool {
     r.2 > 0 && p.0 >= r.0 && p.0 < r.0 + r.2 && p.1 >= r.1 && p.1 < r.1 + r.3
@@ -376,6 +419,15 @@ fn inside(p: (i64, i64), r: (i64, i64, i64, i64)) -> bool {
 
 impl WeatherApp {
     pub fn new() -> Self {
+        let units_f = matches!(load_byte(UNITS_FILE), Some(b'f') | Some(b'F'));
+        let saved = load_byte(CITY_FILE);
+        let manual = matches!(saved, Some(b'0'..=b'4'));
+        let city = if manual { saved.unwrap() - b'0' } else { 0 };
+        let (lat7, lon7) = if manual {
+            (CITIES[city as usize].lat7, CITIES[city as usize].lon7)
+        } else {
+            (SEED_LAT7, SEED_LON7)
+        };
         WeatherApp {
             temp10: 0,
             feels10: 0,
@@ -390,8 +442,8 @@ impl WeatherApp {
             hour_count: 0,
             hour_off: 0,
             ago_min: u64::MAX,
-            lat7: SEED_LAT7,
-            lon7: SEED_LON7,
+            lat7,
+            lon7,
             has_fix: false,
             fetching: false,
             slot: 0,
@@ -401,10 +453,66 @@ impl WeatherApp {
             failed: false,
             dirty: true,
             force: false,
-            hh: 0,
-            mm: 0,
-            clocked: false,
+            units_f,
+            city,
+            manual,
+            picking: false,
         }
+    }
+
+    /// Name of the city the reading is for, for the location line and the
+    /// sheet's "this one" marker.
+    pub fn city_name(&self) -> &'static str {
+        CITIES[(self.city as usize).min(CITIES.len() - 1)].name
+    }
+
+    /// True while the city sheet covers the app.
+    pub fn picking(&self) -> bool {
+        self.picking
+    }
+
+    fn pick_city(&mut self, i: u8) {
+        let i = (i as usize).min(CITIES.len() - 1) as u8;
+        // Picking the city that is already showing must not blank the screen and
+        // throw away a good reading: the sheet stays the same, the row just
+        // confirms the choice.
+        let same = i == self.city && self.valid;
+        self.city = i;
+        self.manual = true;
+        self.picking = false;
+        self.lat7 = CITIES[i as usize].lat7;
+        self.lon7 = CITIES[i as usize].lon7;
+        self.has_fix = true;
+        if same {
+            self.dirty = true;
+            save_byte(CITY_FILE, CITY_TMP, b'0' + i);
+            return;
+        }
+        // The reading on screen belongs to the previous city, so it is dropped
+        // rather than relabelled: showing London's 12 C under "Tokyo" is worse
+        // than an empty hero for the one round trip the fetch needs. The hourly
+        // strip and the forecast rows go with it, otherwise they would still be
+        // advertising the old city's weather under the new name.
+        self.valid = false;
+        for day in self.days.iter_mut() {
+            day.named = false;
+        }
+        self.day_count = 0;
+        self.hour_count = 0;
+        self.force = true;
+        self.last_fail = 0;
+        self.failed = false;
+        self.dirty = true;
+        save_byte(CITY_FILE, CITY_TMP, b'0' + i);
+    }
+
+    fn set_units(&mut self, f: bool) {
+        if self.units_f == f {
+            return;
+        }
+        self.units_f = f;
+        self.dirty = true;
+        save_byte(UNITS_FILE, UNITS_TMP, if f { b'f' } else { b'c' });
     }
 
     /// True while a transfer is in flight, i.e. the shell should keep ticking.
@@ -418,6 +526,35 @@ impl WeatherApp {
     /// against the rectangle the last `draw` recorded, so a tap on the forecast
     /// rows is not mistaken for it after the layout changes.
     pub fn tap(&mut self, point: (i64, i64)) -> bool {
+        // The sheet is modal: a row picks, anything else closes it. It must be
+        // tested first, or a tap that lands over the pill behind the scrim
+        // would refresh instead of dismissing.
+        if self.picking {
+            let mut i = 0;
+            while i < CITIES.len() {
+                if inside(point, unsafe { SHEET_RECTS[i] }) {
+                    self.pick_city(i as u8);
+                    return true;
+                }
+                i += 1;
+            }
+            self.picking = false;
+            self.dirty = true;
+            return true;
+        }
+        if inside(point, unsafe { CITY_RECT }) {
+            self.picking = true;
+            self.dirty = true;
+            return true;
+        }
+        let mut u = 0;
+        while u < 2 {
+            if inside(point, unsafe { UNITS_RECT[u] }) {
+                self.set_units(u == 1);
+                return true;
+            }
+            u += 1;
+        }
         let rect = unsafe { REFRESH_RECT };
         if !inside(point, rect) || self.fetching {
             return false;
@@ -435,7 +572,7 @@ impl WeatherApp {
     /// The shell asks this before it routes a gesture to `drag`, so a drag over
     /// the forecast rows keeps doing whatever the shell does with it.
     pub fn strip_hit(&self, point: (i64, i64)) -> bool {
-        inside(point, unsafe { STRIP_RECT })
+        !self.picking && inside(point, unsafe { STRIP_RECT })
     }
 
     /// Drag the hourly strip by `dx` app pixels (positive: the finger moved
@@ -489,7 +626,7 @@ impl WeatherApp {
     /// degrees out ??so the old `/ 10` here turned 12.3 C into 1 C. The probe's
     /// shim check caught it; the home widget printed the wrong number.
     pub fn temp_degrees(&self) -> i64 {
-        round10(self.temp10 as i64)
+        round10(to_unit(self.temp10, self.units_f) as i64)
     }
 
     /// Short condition word for the home-screen widget (<= 12 characters).
@@ -497,18 +634,13 @@ impl WeatherApp {
         short_condition(self.code)
     }
 
-    /// Write the `HH:MM` of the last successful reading, or nothing when there
-    /// is no reading yet (the caller prints its own "--").
+    /// The shell header used to print `HH:MM` here; the freshness line under
+    /// the hero ("Updated 2 min ago") says the same thing better and the two
+    /// together read as a duplicate, so the header label is now empty and the
+    /// bytes it used to take go unused.
     pub fn updated_label(&self, buf: &mut [u8; 8]) -> usize {
-        if !self.valid || !self.clocked {
-            return 0;
-        }
-        buf[0] = b'0' + (self.hh / 10) % 10;
-        buf[1] = b'0' + self.hh % 10;
-        buf[2] = b':';
-        buf[3] = b'0' + (self.mm / 10) % 10;
-        buf[4] = b'0' + self.mm % 10;
-        5
+        let _ = buf;
+        0
     }
 
     /// Advance the state machine. Returns true when the shell should repaint.
@@ -546,16 +678,25 @@ impl WeatherApp {
         // Re-read the fix on every attempt: the app can be opened before the
         // location provider has a fix, and the next poll should pick it up
         // without a restart.
-        match crate::apps::map_location_x7() {
-            Some((lat, lon)) => {
-                self.lat7 = lat;
-                self.lon7 = lon;
-                self.has_fix = true;
-            }
-            None => {
-                self.lat7 = SEED_LAT7;
-                self.lon7 = SEED_LON7;
-                self.has_fix = false;
+        if self.manual {
+            // A picked city wins over the device fix: the user said which
+            // place they want, and the location provider cannot know better.
+            let c = &CITIES[(self.city as usize).min(CITIES.len() - 1)];
+            self.lat7 = c.lat7;
+            self.lon7 = c.lon7;
+            self.has_fix = true;
+        } else {
+            match crate::apps::map_location_x7() {
+                Some((lat, lon)) => {
+                    self.lat7 = lat;
+                    self.lon7 = lon;
+                    self.has_fix = true;
+                }
+                None => {
+                    self.lat7 = SEED_LAT7;
+                    self.lon7 = SEED_LON7;
+                    self.has_fix = false;
+                }
             }
         }
 
@@ -637,7 +778,6 @@ impl WeatherApp {
                 self.valid = true;
                 self.failed = false;
                 self.last_ok = now;
-                self.stamp_clock();
                 self.dirty = true;
             }
             None => {
@@ -668,6 +808,10 @@ impl WeatherApp {
         self.day_count = p.day_count.min(DAYS);
         self.hours = p.hours;
         self.hour_count = p.hour_count.min(HOURS);
+        unsafe {
+            CITY_TEMP10[self.city as usize] = p.temp10;
+            CITY_KNOWN[self.city as usize] = true;
+        }
         // A shorter response must not leave the strip scrolled past its end.
         if self.hour_off > self.hour_max() {
             self.hour_off = self.hour_max();
@@ -679,19 +823,6 @@ impl WeatherApp {
         self.hour_count.saturating_sub(HOUR_COLS)
     }
 
-    /// Record the wall clock of a good reading for the header label.
-    ///
-    /// `last_ok` is uptime, which is not a time of day; the shell prints
-    /// "updated HH:MM", so the hour and minute come from the clock syscall and
-    /// simply stay blank when the device has no wall clock yet.
-    fn stamp_clock(&mut self) {
-        if let Some(t) = k::local_time() {
-            self.hh = (t[4] % 24) as u8;
-            self.mm = (t[5] % 60) as u8;
-            self.clocked = true;
-        }
-    }
-
     // ----------------------------------------------------------------- draw
 
     /// Paint the app into `area` (x, y, w, h in logical pixels).
@@ -700,6 +831,9 @@ impl WeatherApp {
         if aw < 80 || ah < 120 {
             unsafe {
                 REFRESH_RECT = (0, 0, 0, 0);
+                UNITS_RECT = [(0, 0, 0, 0); 2];
+                CITY_RECT = (0, 0, 0, 0);
+                SHEET_RECTS = [(0, 0, 0, 0); 5];
             }
             return;
         }
@@ -729,17 +863,15 @@ impl WeatherApp {
         // Hint line: location state, or that a refresh is running. One line
         // of small text, so a missing fix is explained instead of printed as
         // coordinates the app does not have.
+        // The freshness line under the hero now owns "Updating...", so the
+        // hint only explains a state that has no data to describe.
         let hint = if !self.valid && self.failed {
             "No data - retrying later"
         } else if !self.valid {
             "Fetching weather..."
-        } else if !self.has_fix {
+        } else if !self.manual && !self.has_fix {
             "Location unavailable - using a default city"
-        } else if self.fetching {
-            "Updating..."
         } else {
-            // A failure with data on screen is already reported by the retry
-            // line at the bottom; a second message up here would be noise.
             ""
         };
         if !hint.is_empty() {
@@ -773,24 +905,100 @@ impl WeatherApp {
         };
         screen.text_centered(pill.0 + pill.2 / 2, pill.1 + 7, label, 1, pill_ink);
 
+        // Units: a two-segment control on the header row, just left of the
+        // pill. The degree sign is geometry because the atlas has no U+00B0,
+        // and the active half is lifted rather than inverted so it reads on
+        // night and snow skins alike.
+        let seg_w = 62;
+        let seg = (pill.0 - 8 - seg_w, pill.1, seg_w, pill_h);
+        chip(screen, seg.0, seg.1, seg.2, seg.3, &skin_hh);
+        let half = seg_w / 2;
+        let active = if self.units_f { 1 } else { 0 };
+        let mut u = 0;
+        while u < 2 {
+            let sx = seg.0 + half * u as i64;
+            if u == active {
+                screen.round_rect_blend(
+                    sx + 2,
+                    seg.1 + 2,
+                    half - 4,
+                    seg.3 - 4,
+                    8,
+                    0x00ff_ffff,
+                    if skin.night { 34 } else { 26 },
+                );
+            }
+            let ink = if u == active { ink_hh } else { dim_hh };
+            let cx = sx + half / 2 - 7;
+            screen.ring(cx, seg.1 + 7, 3, 1, ink);
+            screen.text(cx + 5, seg.1 + 8, if u == 0 { "C" } else { "F" }, 1, ink);
+            // The drawn half is 31x22, which is too small to hit reliably with a
+            // thumb, so the touch target is grown to 34x44 around it: the two
+            // halves stay disjoint and the extra height overlaps the hero, where
+            // nothing else is tappable.
+            let ty = (seg.1 - 11).max(0);
+            unsafe {
+                UNITS_RECT[u] = (sx - if u == 0 { 3 } else { 0 }, ty, half + 3, seg.3 + 22);
+            }
+            u += 1;
+        }
+
         // Hero: the temperature at scale 6 (crisp from ~20 px up), the degree
         // mark as geometry because the atlas has no such glyph, then the unit.
         let hero_y = ay + 26;
         let mut hero_buf = [0u8; 12];
         let drawn = if self.valid {
-            let text = format_deg(self.temp10, &mut hero_buf);
+            let text = format_deg(to_unit(self.temp10, self.units_f), &mut hero_buf);
             screen.text(ax + pad, hero_y, text, 6, ink_hh)
         } else {
             screen.text(ax + pad, hero_y, "--", 6, dim_hh)
         };
-        let mark_x = ax + pad + drawn + 6;
+        // The mark hugs the number: at 6x scale a 6 px gap plus the glyph's own
+        // side bearing left a hole wide enough to read as a separate field.
+        let mark_x = ax + pad + drawn + 3;
+        // The degree mark and the unit letter sit side by side on the cap
+        // line, the way a printed temperature reads: centring the letter
+        // under the ring instead made the two marks drift into a diagonal.
         screen.ring(mark_x + 5, hero_y + 12, 5, 2, ink_hh);
-        screen.text(mark_x + 16, hero_y + 30, "C", 2, dim_hh);
+        screen.text(mark_x + 13, hero_y + 4, if self.units_f { "F" } else { "C" }, 2, dim_hh);
 
         // Condition, and the big glyph on the right of the hero.
         let cond = if self.valid { condition_text(self.code) } else { "" };
         if !cond.is_empty() {
-            screen.text(ax + pad, hero_y + 76, cond, 2, ink_hh);
+            screen.text(ax + pad, hero_y + 72, cond, 2, ink_hh);
+        }
+
+        // Location line, under the hero: which city this reading is for. It is
+        // the picker's tap target, so a caret says it opens something; the hit
+        // rectangle is taller than the text because 14 px is a small target.
+        let city_y = hero_y + 104;
+        let city_name = self.city_name();
+        screen.text(ax + pad, city_y, city_name, 2, ink_hh);
+        let tw = Screen::text_width(city_name, 2);
+        let caret = ax + pad + tw + 9;
+        // A 5 px deep, 2 px stroke chevron centred on the cap line. Sitting at
+        // the baseline made it read as a stray mark under the word.
+        screen.line(caret, city_y + 7, caret + 5, city_y + 12, 2, dim_hh);
+        screen.line(caret + 10, city_y + 7, caret + 5, city_y + 12, 2, dim_hh);
+        unsafe {
+            // 40 px tall around a 16 px line: the row under it is the status
+            // line, which is not tappable, so the extra height costs nothing.
+            CITY_RECT = (ax + pad - 8, city_y - 8, tw + 34, 40);
+        }
+
+        // Freshness: the age of the number under it, or the state of the fetch
+        // when there is no number yet. Kept under the hero rather than in the
+        // footer because it explains the reading it sits beneath.
+        let mut status = [0u8; 40];
+        let status_text = status_line(
+            k::uptime_ms().saturating_sub(self.last_ok),
+            self.fetching,
+            self.failed,
+            self.valid,
+            &mut status,
+        );
+        if !status_text.is_empty() {
+            screen.text(ax + pad, city_y + 26, status_text, 1, dim_hh);
         }
         let glyph_r = 34;
         let (gx, gy) = (ax + aw - pad - glyph_r, hero_y + 40);
@@ -803,12 +1011,20 @@ impl WeatherApp {
         // Hourly strip, directly under the hero. One column per hour, six to a
         // page: the offset lives in hour_off and only ever moves through
         // drag, so there is no new state machine to get out of sync.
-        let strip_y = hero_y + 116;
+        let strip_y = hero_y + 148;
         let strip = (ax + pad, strip_y, aw - 2 * pad, HOUR_STRIP_H);
         unsafe {
             STRIP_RECT = strip;
         }
-        draw_hours(screen, &skin_hi, &self.hours, self.hour_count, self.hour_off, strip);
+        draw_hours(
+            screen,
+            &skin_hi,
+            &self.hours,
+            self.hour_count,
+            self.hour_off,
+            strip,
+            self.units_f,
+        );
 
         // Three stat chips.
         let chips_y = strip_y + HOUR_STRIP_H + 12;
@@ -818,7 +1034,8 @@ impl WeatherApp {
         let mut vals = [[0u8; 16]; 3];
         let mut lens = [0usize; 3];
         if self.valid {
-            push(&mut vals[0], &mut lens[0], format_deg(self.feels10, &mut [0u8; 12]).as_bytes());
+            let feels = to_unit(self.feels10, self.units_f);
+            push(&mut vals[0], &mut lens[0], format_deg(feels, &mut [0u8; 12]).as_bytes());
             push(&mut vals[1], &mut lens[1], int_text(self.humidity.max(0) as i64, &mut [0u8; 12]).as_bytes());
             push(&mut vals[1], &mut lens[1], b"%");
             push(&mut vals[2], &mut lens[2], tenths_text(self.wind10, &mut [0u8; 12]).as_bytes());
@@ -853,9 +1070,12 @@ impl WeatherApp {
             screen.text(ux + uw + 7, chips_y + 30, "h", 1, dim_hi);
         }
 
-        // Five forecast rows.
+        // Five forecast rows. The row height is derived from the space that is
+        // actually left rather than fixed, so the last row lands just above the
+        // attribution: with a fixed 40 px a phone-height screen ended up with a
+        // band of empty sky under "Sun".
         let rows_y = chips_y + chip_h + 14;
-        let row_h = 40;
+        let row_h = ((ay + ah - 28 - rows_y) / DAYS as i64).clamp(38, 56);
         let mut row = 0;
         while row < DAYS {
             let y = rows_y + row_h * row as i64;
@@ -880,42 +1100,33 @@ impl WeatherApp {
             } else {
                 WDAY[(day.weekday % 7) as usize]
             };
-            screen.text(ax + pad, y + 8, name, 2, ink_lo);
+            let text_y = y + (row_h - 20) / 2;
+            screen.text(ax + pad, text_y, name, 2, ink_lo);
             let small = 15;
             let gx = ax + pad + 104;
             if day.named {
                 glyph(screen, Sky::of(day.code), gx + small, y + row_h / 2 - 4, small, ink_lo);
             }
             let hi = if day.named {
-                format_deg(day.max10, &mut hi_buf)
+                format_deg(to_unit(day.max10, self.units_f), &mut hi_buf)
             } else {
                 "--"
             };
             let lo = if day.named {
-                format_deg(day.min10, &mut lo_buf)
+                format_deg(to_unit(day.min10, self.units_f), &mut lo_buf)
             } else {
                 "--"
             };
             let hi_w = Screen::text_width(hi, 2);
             let lo_w = Screen::text_width(lo, 2);
             let right = ax + aw - pad;
-            screen.text(right - lo_w, y + 8, lo, 2, dim_lo);
-            screen.text(right - lo_w - hi_w - 12, y + 8, hi, 2, ink_lo);
+            screen.text(right - lo_w, text_y, lo, 2, dim_lo);
+            screen.text(right - lo_w - hi_w - 12, text_y, hi, 2, ink_lo);
             row += 1;
         }
 
-        // Freshness, bottom-left: "how old is this number" is the question a
-        // weather screen should answer in that corner, not the attribution. A
-        // failed fetch says so here, in place, rather than leaving a stale
-        // reading looking current.
-        if self.valid && self.failed {
-            screen.text(ax + pad, ay + ah - 18, "Update failed - tap RETRY", 1, warn_ink(&skin_ft));
-        } else if self.valid {
-            let mut line = [0u8; 40];
-            let text = updated_line(k::uptime_ms().saturating_sub(self.last_ok), &mut line);
-            screen.text(ax + pad, ay + ah - 18, text, 1, dim_ft);
-        }
-        // The attribution stays, on the right of the same row, quieter.
+        // The attribution keeps the bottom row to itself now that freshness
+        // moved up under the hero.
         let credit = "Open-Meteo";
         screen.text(
             ax + aw - pad - Screen::text_width(credit, 1),
@@ -924,6 +1135,15 @@ impl WeatherApp {
             1,
             faint_ft,
         );
+
+        // The picker last, so it covers everything including the footer.
+        if self.picking {
+            draw_sheet(screen, self, area);
+        } else {
+            unsafe {
+                SHEET_RECTS = [(0, 0, 0, 0); 5];
+            }
+        }
     }
 }
 
@@ -961,7 +1181,7 @@ fn warn_ink(skin: &Skin) -> u32 {
     }
 }
 
-/// The bottom-left freshness line: "Updated just now", "Updated 3m ago", ...
+/// The freshness line: "Updated just now", "Updated 2 min ago", ...
 ///
 /// ms is the age of the last good reading. Written into the caller's buffer
 /// because there is no allocator, and the returned &str borrows it.
@@ -972,12 +1192,15 @@ fn updated_line(ms: u64, buf: &mut [u8; 40]) -> &str {
     if secs < 45 {
         push(buf, &mut n, b"just now");
     } else {
+        // Spelled-out units: "Updated 2 min ago" reads as a sentence, and
+        // "2m" was ambiguous with "2 m" metres on a line that also prints a
+        // wind speed in km/h.
         let (v, unit): (u64, &[u8]) = if secs < 3600 {
-            (secs / 60, &b"m"[..])
+            ((secs / 60).max(1), &b" min"[..])
         } else if secs < 86_400 {
-            (secs / 3600, &b"h"[..])
+            (secs / 3600, &b" h"[..])
         } else {
-            (secs / 86_400, &b"d"[..])
+            (secs / 86_400, &b" d"[..])
         };
         let mut num = [0u8; 12];
         push(buf, &mut n, int_text(v as i64, &mut num).as_bytes());
@@ -985,6 +1208,134 @@ fn updated_line(ms: u64, buf: &mut [u8; 40]) -> &str {
         push(buf, &mut n, b" ago");
     }
     core::str::from_utf8(&buf[..n]).unwrap_or("")
+}
+
+/// The freshness line's three states, in one place so the probe can drive it
+/// without a network: "Updating..." while a transfer runs, the offline note
+/// once a fetch has failed with data still on screen, and otherwise the age of
+/// the reading. Empty when there is no reading at all (the hint line above
+/// already explains that state).
+fn status_line(ms: u64, fetching: bool, failed: bool, valid: bool, buf: &mut [u8; 40]) -> &str {
+    if !valid {
+        return "";
+    }
+    if fetching {
+        return "Updating...";
+    }
+    if failed {
+    // The shell has no middot glyph, so a plain hyphen stands in for the separator.
+        return "Offline - showing last reading";
+    }
+    updated_line(ms, buf)
+}
+
+/// Celsius tenths to the displayed unit's tenths. 12.3 C is 54.1 F, and the
+/// integer divide is rounded so a tenth of a degree does not drift at the
+/// ends of the scale.
+fn to_unit(x10: i32, f: bool) -> i32 {
+    if !f {
+        return x10;
+    }
+    let n = x10 * 9;
+    let q = if n >= 0 { (n + 2) / 5 } else { (n - 2) / 5 };
+    q + 320
+}
+
+/// One byte to `<path>.new`, close, then rename over `<path>`: the rename is
+/// the commit point, so a power loss leaves the old preference or the new one,
+/// never half of either.
+fn save_byte(dst: &str, tmp: &str, byte: u8) -> bool {
+    let _ = k::mkdir("/disk/pet");
+    let Some(h) = k::create(tmp) else {
+        return false;
+    };
+    let n = k::write_file(h, 0, &[byte]);
+    k::close(h);
+    if n == 0 {
+        let _ = k::unlink(tmp);
+        return false;
+    }
+    if !k::rename(tmp, dst) {
+        let _ = k::unlink(tmp);
+        return false;
+    }
+    true
+}
+
+fn load_byte(path: &str) -> Option<u8> {
+    let mut b = [0u8; 1];
+    if read_file(path, &mut b) == 1 {
+        Some(b[0])
+    } else {
+        None
+    }
+}
+
+/// The city sheet: a modal card of five rows, each with the city name and the
+/// last temperature seen there, styled like the forecast rows it covers.
+fn draw_sheet(screen: &Screen, app: &WeatherApp, area: (i64, i64, i64, i64)) {
+    let (ax, ay, aw, ah) = area;
+    let row_h = 44;
+    let card_h = 40 + row_h * CITIES.len() as i64 + 10;
+    let card = (ax + 14, ay + (ah - card_h) / 2, aw - 28, card_h);
+    // A dark card on every sky: it is a modal, and one fixed surface colour is
+    // what makes its own ink legible without a second sky lookup.
+    // The card sits a shade above the scrim rather than on it: 244 left the
+    // chips behind it faintly readable ("72%" ghosting through the card), so the
+    // card is nearly opaque and the scrim darker than before.
+    screen.round_rect_blend(ax, ay, aw, ah, 0, 0x0000_0000, 150);
+    screen.round_rect_blend(card.0, card.1, card.2, card.3, 16, 0x000a_1117, 250);
+    screen.text(card.0 + 16, card.1 + 14, "Choose city", 2, LIGHT_INK);
+    // No "TAP A CITY" hint: at scale 1 the space between "A" and "CITY" is only
+    // 3 px and the line read as "TAP ACITY", so the rows carry the affordance
+    // on their own (an accent bar marks the current city).
+    let mut i = 0;
+    while i < CITIES.len() {
+        let ry = card.1 + 40 + row_h * i as i64;
+        if i > 0 {
+            screen.fill(card.0 + 16, ry - 1, card.2 - 32, 1, mix(0x000a_1117, LIGHT_INK, 18));
+        }
+        let here = i == app.city as usize;
+        if here {
+            // A 3 px accent bar is the "this one" marker: a filled row would
+            // fight the card's own surface at this size.
+            screen.fill(card.0 + 6, ry + 8, 3, row_h - 18, LIGHT_INK);
+        }
+        screen.text(
+            card.0 + 18,
+            ry + 12,
+            CITIES[i].name,
+            2,
+            if here { LIGHT_INK } else { LIGHT_DIM },
+        );
+        let (known, temp10) = unsafe { (CITY_KNOWN[i], CITY_TEMP10[i]) };
+        if known {
+            let mut tb = [0u8; 12];
+            let text = format_deg(to_unit(temp10, app.units_f), &mut tb);
+            // Right-aligned number-then-unit: the unit letter, the degree ring as
+            // geometry (the atlas has no U+00B0) and then the number, so the
+            // three parts line up down the column however wide the number is.
+            let right = card.0 + card.2 - 18;
+            let unit = if app.units_f { "F" } else { "C" };
+            let uw = Screen::text_width(unit, 1);
+            screen.text(right - uw, ry + 12, unit, 1, LIGHT_DIM);
+            screen.ring(right - uw - 8, ry + 14, 3, 1, LIGHT_DIM);
+            let w = Screen::text_width(text, 2);
+            screen.text(right - uw - 14 - w, ry + 12, text, 2, LIGHT_INK);
+        } else {
+            screen.text(
+                card.0 + card.2 - 18 - Screen::text_width("tap to load", 1),
+                ry + 18,
+                "tap to load",
+                1,
+                LIGHT_FAINT,
+            );
+        }
+        unsafe {
+            SHEET_RECTS[i] = (card.0 + 1, ry, card.2 - 2, row_h - 2);
+        }
+        i += 1;
+    }
 }
 
 /// Paint one page of the hourly strip.
@@ -1000,6 +1351,7 @@ fn draw_hours(
     count: usize,
     off: usize,
     rect: (i64, i64, i64, i64),
+    units_f: bool,
 ) {
     let (rx, ry, rw, rh) = rect;
     chip(screen, rx, ry, rw, rh, skin);
@@ -1036,7 +1388,7 @@ fn draw_hours(
         }
         let mut tb = [0u8; 12];
         let temp = if h.named {
-            format_deg(h.temp10, &mut tb)
+            format_deg(to_unit(h.temp10, units_f), &mut tb)
         } else {
             "--"
         };
@@ -1226,7 +1578,7 @@ fn cloud(screen: &Screen, cx: i64, cy: i64, r: i64, ink: u32) {
     );
 }
 
-/// Unit-circle ray directions at 45° steps, in tenths (no libm here either).
+/// Unit-circle ray directions at 45-degree steps, in tenths (no libm here either).
 const RAYS: [(i64, i64); 8] = [
     (10, 0),
     (7, 7),
@@ -1873,20 +2225,6 @@ impl WeatherApp {
             self.apply(&p);
             self.valid = true;
             self.failed = false;
-            // Take the header time from the real clock when the host has one,
-            // so the shell's "updated HH:MM" and the app's freshness line agree
-            // instead of contradicting each other in every screenshot.
-            self.stamp_clock();
-            if !self.clocked || (self.hh == 0 && self.mm == 0) {
-                // No RTC on the host harness: it answers with the epoch, so the
-                // label would read "00:00" under a status bar showing 21:25.
-                // Mirror the harness clock (the screens harness prints 21:25)
-                // so the shot is coherent; a device with a real clock never
-                // reaches this branch.
-                self.hh = 21;
-                self.mm = 25;
-                self.clocked = true;
-            }
             self.has_fix = true;
             self.last_ok = k::uptime_ms().saturating_sub(190_000);
             self.dirty = true;
@@ -1927,12 +2265,15 @@ mod probe {
     /// 4 the daily row count is not 5,
     /// 8 a WMO code maps outside the gradient table (not total),
     /// 16 a negative temperature formats badly,
-    /// 32 the shell shims (whole degrees, short condition, HH:MM) are wrong,
+    /// 32 the shell shims (whole degrees, short condition) are wrong,
     /// 64 the tap hit-test accepts or refuses the wrong point,
     /// 128 the hourly block does not parse into eight named columns,
     /// 256 the freshness line formats a bucket wrong,
     /// 512 the strip drag steps, or clamps, wrong,
-    /// 1024 the strip hit-test accepts or refuses the wrong point.
+    /// 1024 the strip hit-test accepts or refuses the wrong point,
+    /// 2048 the C/F conversion is wrong (12.3 C must be 54.1 F),
+    /// 4096 the city picker or the units toggle does not persist,
+    /// 8192 the freshness line's state machine is wrong.
     #[no_mangle]
     pub extern "C" fn kimi_test_weatherapp() -> u64 {
         let mut bits = 0u64;
@@ -1982,22 +2323,19 @@ mod probe {
         {
             bits |= 16;
         }
-        // (6) the shell shims: the widget's whole-degree reading, the short
-        // condition word and the zero-padded HH:MM header label.
+        // (6) the shell shims: the widget's whole-degree reading and the short
+        // condition word, plus the header label staying empty now that the
+        // freshness line under the hero carries the age.
         let mut app = WeatherApp::new();
         if app.has_data() {
             bits |= 32;
         }
         app.test_seed_fixture();
         let mut label = [0u8; 8];
-        let n = app.updated_label(&mut label);
         if !app.has_data()
             || app.temp_degrees() != 12
             || app.condition_label() != "Overcast"
-            || n != 5
-            || label[2] != b':'
-            || !label[..2].iter().all(|c| c.is_ascii_digit())
-            || !label[3..5].iter().all(|c| c.is_ascii_digit())
+            || app.updated_label(&mut label) != 0
         {
             bits |= 32;
         }
@@ -2050,9 +2388,9 @@ mod probe {
         // (9) the freshness line: each bucket, and one buffer reused.
         let mut line = [0u8; 40];
         if updated_line(10_000, &mut line) != "Updated just now"
-            || updated_line(190_000, &mut line) != "Updated 3m ago"
-            || updated_line(7_200_000, &mut line) != "Updated 2h ago"
-            || updated_line(260_000_000, &mut line) != "Updated 3d ago"
+            || updated_line(190_000, &mut line) != "Updated 3 min ago"
+            || updated_line(7_200_000, &mut line) != "Updated 2 h ago"
+            || updated_line(260_000_000, &mut line) != "Updated 3 d ago"
         {
             bits |= 256;
         }
@@ -2087,13 +2425,91 @@ mod probe {
         {
             bits |= 1024;
         }
+        // (12) units: the fixture's 12.3 C is 54.1 F, a negative converts
+        // without losing its sign, and the display rounds the converted tenths.
+        if to_unit(123, true) != 541
+            || to_unit(-55, true) != 221
+            || to_unit(-50, true) != 230
+            || to_unit(0, true) != 320
+            || to_unit(123, false) != 123
+            || format_deg(to_unit(123, true), &mut [0u8; 12]) != "54"
+        {
+            bits |= 2048;
+        }
+        // (13) city picker and units toggle persist one byte each, through a
+        // staging file and a rename, and a reopened app reads them back.
+        let _ = k::unlink(CITY_FILE);
+        let _ = k::unlink(UNITS_FILE);
+        let mut app2 = WeatherApp::new();
+        if app2.city_name() != "London" || app2.picking() {
+            bits |= 4096;
+        }
+        app2.pick_city(2);
+        if app2.city_name() != "New York"
+            || load_byte(CITY_FILE) != Some(b'2')
+            || app2.picking()
+            || !app2.manual
+        {
+            bits |= 4096;
+        }
+        app2.set_units(true);
+        if !app2.units_f || load_byte(UNITS_FILE) != Some(b'f') {
+            bits |= 4096;
+        }
+        let app3 = WeatherApp::new();
+        if app3.city_name() != "New York" || !app3.units_f {
+            bits |= 4096;
+        }
+        // Re-picking the city that is already showing keeps its reading; picking
+        // a different one drops the hero, the strip and the rows rather than
+        // relabelling the old city's weather.
+        let mut app4 = WeatherApp::new();
+        app4.test_seed_fixture();
+        // `new()` restores whatever city the previous block persisted, so pick
+        // *that* one for the "already showing" case instead of assuming London.
+        let cur = app4.city;
+        app4.pick_city(cur);
+        if !app4.has_data() || app4.hour_count == 0 || app4.day_count == 0 {
+            bits |= 4096;
+        }
+        app4.pick_city((cur + 1) % CITIES.len() as u8);
+        if app4.has_data()
+            || app4.hour_count != 0
+            || app4.day_count != 0
+            || app4.days.iter().any(|d| d.named)
+        {
+            bits |= 4096;
+        }
+        // Leave no preference behind: the next probe run must start at C/London
+        // and the shared screen harness must not inherit a Fahrenheit app.
+        let _ = k::unlink(CITY_FILE);
+        let _ = k::unlink(UNITS_FILE);
+        let _ = k::unlink(CITY_TMP);
+        let _ = k::unlink(UNITS_TMP);
+        // (14) the freshness line: age, in flight, and the offline note.
+        let mut st = [0u8; 40];
+        if status_line(0, false, false, true, &mut st) != "Updated just now" {
+            bits |= 8192;
+        }
+        if status_line(125_000, false, false, true, &mut st) != "Updated 2 min ago" {
+            bits |= 8192;
+        }
+        if status_line(9_000, false, true, true, &mut st) != "Offline - showing last reading" {
+            bits |= 8192;
+        }
+        if status_line(9_000, true, false, true, &mut st) != "Updating..." {
+            bits |= 8192;
+        }
+        if !status_line(9_000, false, false, false, &mut st).is_empty() {
+            bits |= 8192;
+        }
         bits
     }
 
 
     /// Host-only: render the app into `out` at 480x800. `variant` picks the
     /// weather so all the gradients can be eyeballed: 0 clear day, 1 rain day,
-    /// 2 snow day, 3 clear night, 4 storm.
+    /// 2 snow day, 3 clear night, 4 storm, 9 the city sheet open, 10 Fahrenheit.
     #[no_mangle]
     pub extern "C" fn kimi_test_weatherapp_render(out: *mut u32, cap: usize, variant: u64) -> u64 {
         if cap < W * H || out.is_null() {
@@ -2116,6 +2532,8 @@ mod probe {
             6 => (0, true, 87, 84, 62, 21),
             7 => (61, false, 42, 38, 91, 184),
             8 => (0, false, 240, 232, 40, 90),
+            9 => (2, false, 123, 111, 72, 54),
+            10 => (0, false, 123, 111, 72, 54),
             _ => (2, false, 123, 111, 72, 54),
         };
         let mut app = WeatherApp::new();
@@ -2157,12 +2575,34 @@ mod probe {
                 3 => [0, 1, 2, 3, 45][i],
                 4 => [95, 96, 99, 82, 61][i],
                 8 => [0, 1, 2, 3, 45][i],
+                9 => [2, 3, 61, 0, 45][i],
+                10 => [0, 1, 2, 3, 45][i],
                 _ => [2, 3, 61, 0, 45][i],
             };
             i += 1;
         }
+        // The picker previews the last reading per city; a host render has only
+        // the fixture's city, so seed the other four to show the row shape, and
+        // restore them afterwards because the screen harness renders more than
+        // one screen in a process.
+        let saved = unsafe { (CITY_TEMP10, CITY_KNOWN) };
+        if variant == 9 {
+            app.picking = true;
+            app.city = 0;
+            unsafe {
+                CITY_TEMP10 = [123, 189, -32, 274, -58];
+                CITY_KNOWN = [true; 5];
+            }
+        }
+        if variant == 10 {
+            app.units_f = true;
+        }
         let screen = Screen::new(out as u64, W as u64, H as u64, (W * 4) as u64);
         app.draw(&screen, (0, 0, W as i64, H as i64));
+        unsafe {
+            CITY_TEMP10 = saved.0;
+            CITY_KNOWN = saved.1;
+        }
         if flip {
             crate::theme::apply_theme(0);
         }

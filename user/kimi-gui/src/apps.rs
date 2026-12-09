@@ -1121,7 +1121,10 @@ static MAP_DRAG_LAST: core::sync::atomic::AtomicU64 =
 /// the device delivers as a single move (Android batches historical samples
 /// into one MotionEvent) still pans by the full travel instead of spending its
 /// only move on establishing the origin.
-pub fn maps_touch_begin(point: (i64, i64)) {
+pub fn maps_touch_begin(apps: &mut Apps, point: (i64, i64)) {
+    // A finger landing on the map stops any inertia glide immediately, so
+    // "catch the map" behaves like a real one.
+    apps.maps.stop_motion();
     let packed = ((point.0 as u64 & 0xffff) << 16) | (point.1 as u64 & 0xffff);
     MAP_DRAG_LAST.store(packed, Ordering::Relaxed);
 }
@@ -1137,6 +1140,40 @@ pub fn maps_touch_move(apps: &mut Apps, point: (i64, i64)) {
     let py = (previous & 0xffff) as i64;
     apps.maps.drag(point.0 - px, point.1 - py);
 }
+
+/// Forward a touch move inside the Photos app so a swipe steps through the
+/// gallery. The shell only sees absolute points, so the delta is measured here
+/// exactly like the Maps pan does.
+pub fn photos_touch_begin(apps: &mut Apps, point: (i64, i64)) {
+    PHOTO_DRAG_LAST.store(pack_point(point), Ordering::Relaxed);
+    apps.photos.touch_begin(point);
+}
+
+pub fn photos_touch_move(apps: &mut Apps, point: (i64, i64)) {
+    let previous = PHOTO_DRAG_LAST.swap(pack_point(point), Ordering::Relaxed);
+    if previous == u64::MAX {
+        return;
+    }
+    let px = ((previous >> 16) & 0xffff) as i64;
+    let py = (previous & 0xffff) as i64;
+    apps.photos.drag(point.0 - px, point.1 - py);
+}
+
+/// A finger lift: the viewer decides whether the accumulated drag closed it or
+/// stepped to the next photo.
+pub fn photos_touch_end(apps: &mut Apps) {
+    if PHOTO_DRAG_LAST.swap(u64::MAX, Ordering::Relaxed) != u64::MAX {
+        apps.photos.touch_end();
+    }
+}
+
+fn pack_point(point: (i64, i64)) -> u64 {
+    ((point.0 as u64 & 0xffff) << 16) | (point.1 as u64 & 0xffff)
+}
+
+/// Previous touch point forwarded to the photo viewer.
+static PHOTO_DRAG_LAST: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(u64::MAX);
 
 /// True while the app still has background work that needs frames even with no
 /// input. Without this a map only fetched a tile per touch, and the photo grid
@@ -2240,20 +2277,18 @@ fn draw_weather(screen: &Screen, weather: &Weather, _clock: [u64; 7]) {
     let width = screen.width();
     let height = screen.height();
     screen.fill(0, 93, width, height - 93, BLACK());
-    screen.fill(0, 93, width, 36, SURFACE());
-    screen.text(16, 101, "Weather", 2, TEXT());
+    // No second title row: the shell already draws the large "Weather" header
+    // above the app surface, and the app itself carries the freshness line.
     let mut stamp = [0u8; 8];
     let n = weather.updated_label(&mut stamp);
-    let mut line = [0u8; 16];
-    let mut used = 0;
     if n > 0 {
+        let mut line = [0u8; 16];
+        let mut used = 0;
         push_str(&mut line, &mut used, b"updated ");
         push_str(&mut line, &mut used, &stamp[..n]);
-    } else {
-        push_str(&mut line, &mut used, b"--");
+        let label = slice_str(&line[..used]);
+        screen.text(width - 16 - Screen::text_width(label, 1), 100, label, 1, MUTED());
     }
-    let label = slice_str(&line[..used]);
-    screen.text(width - 16 - Screen::text_width(label, 1), 106, label, 1, MUTED());
     weather.draw(screen, (0, 129, width, height - 129 - 16));
 }
 

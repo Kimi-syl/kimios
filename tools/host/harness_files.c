@@ -19,6 +19,7 @@ long kimi_host_syscall(long number, long a0, long a1, long a2);
 void kimi_fs_root(const char *path);
 
 unsigned long kimi_test_files(void);
+unsigned long kimi_test_files_preview(void);
 
 static void touch_file(const char *path, const char *body) {
     FILE *f = fopen(path, "wb");
@@ -125,8 +126,36 @@ int main(int argc, char **argv) {
         printf("[files] FAIL folder card item count is wrong\n");
         failed = 1;
     }
+
+    // Preview sheet: text, image, truncation, unsupported, oversize, dismiss,
+    // and the type lines.
+    {
+        static const char *why[7] = {
+            "a text file did not open a text sheet",
+            "a 4x4 PNG did not decode into the sheet",
+            "the >1 KiB cut line is wrong",
+            "an audio file did not open the no-preview sheet",
+            "an oversize PNG was decoded instead of refused",
+            "Close / outside tap / back did not dismiss the sheet",
+            "a type line is misspelled",
+        };
+        unsigned long badp = kimi_test_files_preview();
+        int i;
+        for (i = 0; i < 7; i++) {
+            if (badp & (1ul << i)) {
+                printf("[files] FAIL preview bit %d: %s\n", i, why[i]);
+                failed = 1;
+            }
+        }
+        if (!badp) {
+            printf("[files] preview-bits 0\n");
+        } else {
+            printf("[files] preview-bits 0x%lx\n", badp);
+        }
+    }
+
     if (!failed) {
-        printf("[files] 15 check(s), 0 failure(s)\n");
+        printf("[files] 22 check(s), 0 failure(s)\n");
         printf("[files] PASS\n");
     } else {
         printf("[files] FAIL\n");

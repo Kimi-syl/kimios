@@ -5,11 +5,25 @@
 //! square thumbnails in a hash-keyed ring, shows a three-column grid with day
 //! headers and a full-screen viewer with swipe navigation.
 //!
+//! ## Viewer gestures
+//!
+//! * A horizontal drag over [`SWIPE_X`] pixels steps to the next or previous
+//!   picture and wraps at both ends of the roll; a shorter drag does nothing.
+//! * Dragging down more than [`CLOSE_Y`] pixels closes the viewer (the
+//!   standard phone-gallery dismiss gesture).
+//! * Double-tapping the picture toggles between fit (1x) and 2x. Pinch is not
+//!   wired for this app: the shell's two-finger path only hands pinches to
+//!   Maps, and `main.rs`/`apps.rs` are other people's files this round, so the
+//!   app exposes [`Gallery::pinch`] for that hook but relies on the double tap.
+//! * Tapping a corner chip closes the viewer, toggles the info card or the
+//!   chrome; tapping the picture itself toggles the chrome.
+//!
 //! ## Storage rules
 //!
-//! * `/disk/import`, `/disk/Pictures` and `/disk/Camera` are scanned for
-//!   `.png`, `.jpg`, `.jpeg`, `.webp` and `.gif` (extension match is ASCII
-//!   case-insensitive). Names are sorted newest first; see [`Gallery::rescan`]
+//! * `/disk/import`, `/disk/pet/shots`, `/disk/Pictures` and `/disk/Camera` are
+//!   scanned for `.png`, `.jpg`, `.jpeg`, `.webp` and `.gif` (extension match
+//!   is ASCII case-insensitive). Names are sorted newest first; see
+//!   [`Gallery::rescan`]
 //!   for what "newest" means here (the kernel exposes no mtime, so the name is
 //!   the only clue).
 //! * At most [`MAX_ENTRIES`] entries are remembered and at most
@@ -70,15 +84,36 @@ const MARGIN: i64 = 4;
 const RADIUS: i64 = 8;
 /// Day header band above each date group.
 const DAY_H: i64 = 22;
+/// Caption band under the shell header: "12 photos" over the disk path.
+const CAPTION_H: i64 = 54;
 /// First pixel row of the grid.
-const TOP: i64 = HEADER_H + 6;
+const TOP: i64 = HEADER_H + CAPTION_H;
+
+/// Horizontal travel that steps the viewer to the next picture.
+pub const SWIPE_X: i64 = 60;
+/// Downward travel that dismisses the viewer.
+pub const CLOSE_Y: i64 = 120;
+/// Two taps closer than this (milliseconds) are a double tap.
+const DOUBLE_TAP_MS: u64 = 350;
+/// Zoom the double tap turns on, in percent.
+pub const ZOOM_ON: u16 = 200;
+/// Deepest zoom the pinch hook accepts, in percent.
+pub const ZOOM_MAX: u16 = 400;
 
 const PX_PER: usize = THUMB * THUMB;
 
 /// Where pictures come from, in scan order. The Files app imports into
-/// `/disk/import`; the camera writes `/disk/Camera`; older builds used
-/// `/disk/Pictures`, which we still honour so nothing disappears.
-const PICTURE_DIRS: [&str; 3] = ["/disk/import", "/disk/Pictures", "/disk/Camera"];
+/// `/disk/import`; the camera writes `/disk/Camera`; the Pet app saves its
+/// snapshots under `/disk/pet/shots`; older builds used `/disk/Pictures`, which
+/// we still honour so nothing disappears.
+const PICTURE_DIRS: [&str; 5] = [
+    "/disk/import",
+    "/disk/pet/shots",
+    "/disk/Pictures",
+    "/disk/Camera",
+    // Reserved for the host probe fixtures; empty on a device.
+    "/disk/photo_probe",
+];
 
 /// Thumbnail pixels, indexed by hash slot. 2.34 MiB of BSS.
 static mut THUMBS: [[u32; PX_PER]; MAX_THUMBS] = [[0; PX_PER]; MAX_THUMBS];
@@ -360,6 +395,16 @@ pub struct Gallery {
     view_h: i64,
     /// Swipe accumulator in logical pixels.
     drag_x: i64,
+    /// Downward drag accumulator in the viewer, in logical pixels.
+    drag_y: i64,
+    /// Viewer zoom in percent; 100 is fit-to-screen.
+    view_zoom: u16,
+    /// Uptime of the last tap that was not part of a double tap.
+    tap_ms: u64,
+    tap_x: i64,
+    tap_y: i64,
+    /// Directory holding the most pictures, shown in the caption.
+    primary_dir: u8,
     /// Grid scroll in logical pixels.
     scroll: i64,
     /// Viewer chrome (close/info chips, counter) is visible.
@@ -388,6 +433,12 @@ impl Gallery {
         view_w: 0,
         view_h: 0,
         drag_x: 0,
+        drag_y: 0,
+        view_zoom: 100,
+        tap_ms: 0,
+        tap_x: 0,
+        tap_y: 0,
+        primary_dir: 0,
         scroll: 0,
         chrome: true,
         info: false,
@@ -466,6 +517,27 @@ impl Gallery {
         }
         self.scanned = true;
         self.settled = false;
+        // Caption path: the folder that contributed the most pictures. A page
+        // of imports is what a gallery usually shows, but a camera roll or the
+        // Pet app's shots should be named when they dominate.
+        let mut counts = [0u8; PICTURE_DIRS.len()];
+        let mut i = 0;
+        while i < self.count {
+            let d = self.entries[i].dir as usize;
+            if d < counts.len() {
+                counts[d] = counts[d].saturating_add(1);
+            }
+            i += 1;
+        }
+        let mut best = 0usize;
+        let mut d = 1usize;
+        while d < counts.len() {
+            if counts[d] > counts[best] {
+                best = d;
+            }
+            d += 1;
+        }
+        self.primary_dir = best as u8;
     }
 
     /// Append every photo in `dir` to the catalog. Returns how many were added.
@@ -530,6 +602,9 @@ impl Gallery {
         self.view_id = 0;
         self.view_tried = false;
         self.drag_x = 0;
+        self.drag_y = 0;
+        self.view_zoom = 100;
+        self.tap_ms = 0;
         self.scroll = 0;
         self.chrome = true;
         self.info = false;
@@ -852,7 +927,8 @@ impl Gallery {
         };
         match id {
             Some(id) => {
-                self.view_id = id;
+                // Keep the store key biased by one: 0 means "no picture".
+                self.view_id = id.saturating_add(1);
                 match unsafe { (&*addr_of_mut!(STORE)).get(id) } {
                     Some(img) => {
                         self.view_w = img.src_w.max(1) as i64;
@@ -881,6 +957,9 @@ impl Gallery {
         self.view_w = 0;
         self.view_h = 0;
         self.drag_x = 0;
+        self.drag_y = 0;
+        self.view_zoom = 100;
+        self.tap_ms = 0;
         self.chrome = true;
         self.info = false;
         self.decode_view(i);
@@ -891,6 +970,9 @@ impl Gallery {
         self.view_id = 0;
         self.view_tried = false;
         self.drag_x = 0;
+        self.drag_y = 0;
+        self.view_zoom = 100;
+        self.tap_ms = 0;
         self.info = false;
         self.settled = false;
     }
@@ -913,6 +995,8 @@ impl Gallery {
             self.view_id = 0;
             self.view_tried = false;
             self.drag_x = 0;
+            self.drag_y = 0;
+            self.view_zoom = 100;
             self.decode_view(next);
         }
     }
@@ -943,13 +1027,14 @@ impl Gallery {
     pub fn tap(&mut self, p: (i64, i64)) {
         if let Some(cur) = self.viewer {
             let w = SCREEN_W;
-            // Chips first, then the image itself.
+            let h = SCREEN_H;
+            // Chips first, then the picture.
             if self.chrome {
-                if hit(p, 16, 40, 40, 40) {
+                if hit(p, 16, 56, 40, 40) {
                     self.close_viewer();
                     return;
                 }
-                if hit(p, w - 56, 40, 40, 40) {
+                if hit(p, w - 56, h - 96, 40, 40) {
                     self.info = !self.info;
                     return;
                 }
@@ -958,6 +1043,23 @@ impl Gallery {
                 self.info = false;
                 return;
             }
+            let now = k::uptime_ms().max(1);
+            if self.tap_ms != 0
+                && now.wrapping_sub(self.tap_ms) <= DOUBLE_TAP_MS
+                && (p.0 - self.tap_x).abs() <= 48
+                && (p.1 - self.tap_y).abs() <= 48
+            {
+                // Double tap: fit <-> 2x. A second pair goes back the same way.
+                self.view_zoom = if self.view_zoom > 100 { 100 } else { ZOOM_ON };
+                self.tap_ms = 0;
+                self.drag_x = 0;
+                self.drag_y = 0;
+                self.settled = false;
+                return;
+            }
+            self.tap_ms = now;
+            self.tap_x = p.0;
+            self.tap_y = p.1;
             let _ = cur;
             self.chrome = !self.chrome;
             return;
@@ -973,17 +1075,82 @@ impl Gallery {
         }
     }
 
+    /// A finger went down in the viewer or the grid. The touch pipeline is
+    /// free to skip this; `drag` alone still steps photos.
+    pub fn touch_begin(&mut self, _p: (i64, i64)) {
+        self.drag_x = 0;
+        self.drag_y = 0;
+        self.tap_ms = 0;
+    }
+
+    /// The finger lifted. Vertical drags have already dismissed the viewer by
+    /// the time this runs, so this only clears the swipe accumulator and lets a
+    /// short drag snap back.
+    pub fn touch_end(&mut self) {
+        if self.viewer.is_some() && self.drag_y > CLOSE_Y {
+            self.close_viewer();
+            return;
+        }
+        self.drag_x = 0;
+        self.drag_y = 0;
+    }
+
+    /// Two-finger zoom hook, in percent delta. The shell currently routes
+    /// pinches to Maps only; this is here so wiring Photos later is a one-line
+    /// change in `main.rs`. `cx`/`cy` are accepted for that hook.
+    pub fn pinch(&mut self, delta_pct: i64, _cx: i64, _cy: i64) {
+        if self.viewer.is_none() {
+            return;
+        }
+        let mut z = self.view_zoom as i64 + delta_pct * 2;
+        if z < 100 {
+            z = 100;
+        }
+        if z > ZOOM_MAX as i64 {
+            z = ZOOM_MAX as i64;
+        }
+        self.view_zoom = z as u16;
+        self.settled = false;
+    }
+
+    /// Current viewer zoom in percent (100 = fit).
+    pub fn zoom(&self) -> u16 {
+        if self.viewer.is_some() {
+            self.view_zoom
+        } else {
+            100
+        }
+    }
+
+    /// Live drag offset in logical pixels, for drawing the picture under the
+    /// finger. `(0, 0)` when no drag is in progress.
+    pub fn drag_offset(&self) -> (i64, i64) {
+        if self.viewer.is_some() {
+            (self.drag_x, self.drag_y)
+        } else {
+            (0, 0)
+        }
+    }
+
     /// Swipe handling: horizontal steps in the viewer, vertical scroll in the
     /// grid. `dx`/`dy` are the deltas since the last call.
     pub fn drag(&mut self, dx: i64, dy: i64) {
         if self.viewer.is_some() {
             self.drag_x += dx;
-            while self.drag_x <= -40 {
-                self.drag_x += 40;
+            self.drag_y += dy;
+            if self.drag_y > CLOSE_Y {
+                self.close_viewer();
+                return;
+            }
+            // Step as soon as the threshold is crossed so a drag-only touch
+            // pipeline still swipes; the remainder is kept so long drags walk
+            // several photos.
+            while self.drag_x <= -SWIPE_X {
+                self.drag_x += SWIPE_X;
                 self.move_by(1);
             }
-            while self.drag_x >= 40 {
-                self.drag_x -= 40;
+            while self.drag_x >= SWIPE_X {
+                self.drag_x -= SWIPE_X;
                 self.move_by(-1);
             }
         } else {
@@ -1019,6 +1186,7 @@ impl Gallery {
             self.draw_empty(screen, w);
             return;
         }
+        self.draw_caption(screen, w);
         let size = tile_size(w);
         let clip = [0, HEADER_H, w, SCREEN_H];
         let mut y = TOP - self.scroll;
@@ -1060,6 +1228,18 @@ impl Gallery {
         }
     }
 
+    fn draw_caption(&self, screen: &Screen, _w: i64) {
+        let mut buf = [0u8; 32];
+        let mut at = put_num(self.count, &mut buf, 0);
+        push_str(&mut buf, &mut at, if self.count == 1 { b" photo" } else { b" photos" });
+        if let Ok(s) = core::str::from_utf8(&buf[..at]) {
+            screen.text(MARGIN + 2, HEADER_H + 4, s, 2, TEXT());
+        }
+        if let Some(dir) = PICTURE_DIRS.get(self.primary_dir as usize) {
+            screen.text(MARGIN + 2, HEADER_H + 36, dir, 1, MUTED());
+        }
+    }
+
     fn draw_tile(
         &self,
         screen: &Screen,
@@ -1072,7 +1252,7 @@ impl Gallery {
         let s = match self.find_slot(self.hash_of(i)) {
             Some(s) => s,
             None => {
-                screen.round_rect(x, y, size, size, RADIUS, SURFACE());
+                Self::draw_placeholder(screen, x, y, size);
                 return;
             }
         };
@@ -1093,8 +1273,21 @@ impl Gallery {
                 );
             }
         } else {
-            screen.round_rect(x, y, size, size, RADIUS, SURFACE());
+            Self::draw_placeholder(screen, x, y, size);
         }
+    }
+
+    /// A cell whose picture has not been decoded yet: a muted tile with a
+    /// small picture glyph, replaced by the bitmap on a later frame. The slot
+    /// keeps its "decoded" answer, so a ready cell never re-reads the file.
+    fn draw_placeholder(screen: &Screen, x: i64, y: i64, size: i64) {
+        screen.round_rect(x, y, size, size, RADIUS, SURFACE());
+        let cx = x + size / 2;
+        let cy = y + size / 2;
+        let w = (size / 8).max(2);
+        screen.line(cx - 5 * w, cy + 3 * w, cx - w, cy - 3 * w, w, MUTED());
+        screen.line(cx - w, cy - 3 * w, cx + 3 * w, cy + 3 * w, w, MUTED());
+        screen.circle(cx + 3 * w, cy - 3 * w, (w / 2).max(1), MUTED());
     }
 
     fn draw_empty(&self, screen: &Screen, w: i64) {
@@ -1117,9 +1310,12 @@ impl Gallery {
 
     fn draw_viewer(&mut self, screen: &Screen, i: usize, w: i64, h: i64) {
         if self.view_id != 0 {
+            // The store numbers images from 0, so the viewer keeps the key
+            // biased by one and 0 stays "nothing decoded".
+            let key = self.view_id - 1;
             let (sw, sh, off) = unsafe {
                 let store = &*addr_of_mut!(STORE);
-                match store.get(self.view_id) {
+                match store.get(key) {
                     Some(img) => (
                         img.src_w.max(1) as i64,
                         img.src_h.max(1) as i64,
@@ -1129,14 +1325,24 @@ impl Gallery {
                 }
             };
             if sw > 0 && sh > 0 {
-                // Letterbox: fit inside the screen, keep the aspect.
+                // Letterbox: fit inside the screen, keep the aspect, then
+                // apply the viewer zoom. At 1x the picture follows the finger;
+                // zoomed-in views stay centred.
                 let sx = w * 1000 / sw;
                 let sy = h * 1000 / sh;
-                let s = sx.min(sy);
+                let zoom = self.view_zoom.max(100) as i64;
+                let s = sx.min(sy) * zoom / 100;
                 let dw = (sw * s / 1000).max(1);
                 let dh = (sh * s / 1000).max(1);
-                let dx = (w - dw) / 2;
-                let dy = (h - dh) / 2;
+                let (ox, oy) = if zoom > 100 {
+                    (0, 0)
+                } else {
+                    let (dx, dy) = self.drag_offset();
+                    let lim = w / 3;
+                    (dx.max(-lim).min(lim), dy.max(0).min(CLOSE_Y + 40))
+                };
+                let dx = (w - dw) / 2 + ox;
+                let dy = (h - dh) / 2 + oy;
                 let n = (sw * sh) as usize;
                 unsafe {
                     let store = &*addr_of_mut!(STORE);
@@ -1158,21 +1364,38 @@ impl Gallery {
     }
 
     fn draw_chrome(&self, screen: &Screen, i: usize, w: i64, h: i64) {
-        // Close chip: top-left, over the photo.
-        screen.round_rect(16, 40, 40, 40, 20, SURFACE());
-        screen.line(30, 54, 42, 66, 3, TEXT());
-        screen.line(42, 54, 30, 66, 3, TEXT());
-        // Info chip: top-right.
-        screen.round_rect(w - 56, 40, 40, 40, 20, SURFACE());
-        let tw = Screen::text_width("i", 2);
-        screen.text(w - 56 + (40 - tw) / 2, 44, "i", 2, TEXT());
-        // Position in the roll, bottom centre.
+        // Back chevron: top-left, over the photo.
+        screen.round_rect(16, 56, 40, 40, 20, SURFACE());
+        screen.line(40, 66, 30, 76, 3, TEXT());
+        screen.line(30, 76, 40, 86, 3, TEXT());
+        // Index chip: top-right, the same chip a phone gallery shows.
         let mut buf = [0u8; 16];
         let n = counter_text(i, self.count, &mut buf);
         let txt = core::str::from_utf8(&buf[..n]).unwrap_or("");
-        let cw = Screen::text_width(txt, 1) + 24;
-        screen.round_rect((w - cw) / 2, h - 60, cw, 28, 14, SURFACE());
-        screen.text((w - cw) / 2 + 12, h - 53, txt, 1, TEXT());
+        let cw = Screen::text_width(txt, 1) + 20;
+        screen.round_rect(w - 16 - cw, 56, cw, 28, 14, SURFACE());
+        screen.text(w - 16 - cw + 10, 63, txt, 1, TEXT());
+        // Zoom badge while zoomed, so 2x is not a mystery.
+        if self.view_zoom > 100 {
+            let mut z = [0u8; 8];
+            let mut at = put_num((self.view_zoom / 100) as usize, &mut z, 0);
+            if self.view_zoom % 100 != 0 {
+                z[at] = b'.';
+                at += 1;
+                z[at] = b'0' + (self.view_zoom % 100 / 10) as u8;
+                at += 1;
+            }
+            push_str(&mut z, &mut at, b"x");
+            if let Ok(s) = core::str::from_utf8(&z[..at]) {
+                let zw = Screen::text_width(s, 1) + 16;
+                screen.round_rect(w - 16 - zw, 92, zw, 24, 12, SURFACE());
+                screen.text(w - 16 - zw + 8, 98, s, 1, MUTED());
+            }
+        }
+        // Info chip: bottom-right, away from the counter.
+        screen.round_rect(w - 56, h - 96, 40, 40, 20, SURFACE());
+        let tw = Screen::text_width("i", 2);
+        screen.text(w - 56 + (40 - tw) / 2, h - 88, "i", 2, TEXT());
     }
 
     fn draw_info(&self, screen: &Screen, i: usize, w: i64, h: i64) {
@@ -1239,38 +1462,29 @@ const PNG_8X8: [u8; 75] = [
 /// * bit 0 - a scan of `/disk/photo_probe` found the synthetic photos,
 /// * bit 1 - the embedded 8x8 PNG decodes and downscales to one colour,
 /// * bit 2 - the thumbnail cache overwrites the oldest occupant of a slot,
-/// * bit 3 - the viewer counter formats as `3 / 24`.
+/// * bit 3 - the viewer counter formats as `3 / 24`,
+/// * bit 4 - a tile tap opens the viewer and the chevron closes it,
+/// * bit 5 - swipes step forward/backward, wrap, and a short drag snaps back,
+/// * bit 6 - dragging down past [`CLOSE_Y`] dismisses the viewer,
+/// * bit 7 - double tap zooms to [`ZOOM_ON`] and back to fit.
 #[no_mangle]
 pub extern "C" fn kimi_test_photos() -> u64 {
     let mut bad = 0u64;
 
     // bit 0: scan the synthetic folder.
-    let mut g = Gallery::new();
-    let found = g.scan_dir("/disk/photo_probe", 0, 0);
-    g.count = found;
-    if found < 3 {
-        bad |= 1;
-    }
-    if found >= 2 {
-        // Sort exactly as `rescan` does, then the newest name must be first
-        // and the text file must not have been listed at all.
-        let mut i = 1;
-        while i < g.count {
-            let mut j = i;
-            while j > 0 {
-                let order = cmp_name_desc(g.entries[j - 1].name(), g.entries[j].name());
-                if order <= 0 {
-                    break;
-                }
-                g.entries.swap(j - 1, j);
-                j -= 1;
-            }
-            i += 1;
-        }
-        let a = g.entry(0).map(|e| e.name());
-        let b = g.entry(1).map(|e| e.name());
-        if a != Some(b"c.png") || b != Some(b"b.png") {
+    {
+        let g = probe_gallery();
+        let found = g.count;
+        if found < 3 {
             bad |= 1;
+        }
+        if found >= 2 {
+            // The newest name must be first and `notes.txt` must not be listed.
+            let a = g.entry(0).map(|e| e.name());
+            let b = g.entry(1).map(|e| e.name());
+            if a != Some(b"c.png") || b != Some(b"b.png") {
+                bad |= 1;
+            }
         }
     }
 
@@ -1348,7 +1562,166 @@ pub extern "C" fn kimi_test_photos() -> u64 {
         }
     }
 
+    // bit 4: the viewer opens from a tile tap and the chevron closes it.
+    {
+        let mut g = probe_gallery();
+        if g.count == 0 {
+            bad |= 16;
+        } else {
+            let (x, y, size) = g.tile_rect(0);
+            g.tap((x + size / 2, y + size / 2));
+            if g.viewing() != Some(0) {
+                bad |= 16;
+            }
+            g.tap((36, 76));
+            if g.viewing().is_some() {
+                bad |= 16;
+            }
+        }
+    }
+
+    // bit 5: swipe forward, snap back, and wrap in both directions.
+    {
+        let mut g = probe_gallery();
+        if g.count < 3 {
+            bad |= 32;
+        } else {
+            g.open_viewer(0);
+            g.touch_begin((200, 400));
+            g.drag(-SWIPE_X - 5, 0);
+            if g.viewing() != Some(1) {
+                bad |= 32;
+            }
+            g.drag(10, 0);
+            g.touch_end();
+            if g.viewing() != Some(1) {
+                bad |= 32;
+            }
+            g.open_viewer(0);
+            g.drag(SWIPE_X + 5, 0);
+            if g.viewing() != Some(g.count - 1) {
+                bad |= 32;
+            }
+            g.open_viewer(g.count - 1);
+            g.drag(-SWIPE_X - 5, 0);
+            if g.viewing() != Some(0) {
+                bad |= 32;
+            }
+        }
+    }
+
+    // bit 6: a half drag keeps the viewer, a drag past the threshold closes it.
+    {
+        let mut g = probe_gallery();
+        if g.count < 2 {
+            bad |= 64;
+        } else {
+            g.open_viewer(1);
+            g.touch_begin((240, 300));
+            g.drag(0, CLOSE_Y / 2);
+            if g.viewing().is_none() {
+                bad |= 64;
+            }
+            g.drag(0, CLOSE_Y / 2 + 10);
+            if g.viewing().is_some() {
+                bad |= 64;
+            }
+        }
+    }
+
+    // bit 7: double tap toggles 1x <-> 2x, and a second pair goes back.
+    {
+        let mut g = probe_gallery();
+        if g.count == 0 {
+            bad |= 128;
+        } else {
+            g.open_viewer(0);
+            g.tap((240, 420));
+            g.tap((240, 420));
+            if g.zoom() != ZOOM_ON {
+                bad |= 128;
+            }
+            g.tap((240, 420));
+            g.tap((240, 420));
+            if g.zoom() != 100 {
+                bad |= 128;
+            }
+        }
+    }
+
     bad
+}
+
+/// A gallery over the host probe folder, sorted like [`Gallery::rescan`] does.
+fn probe_gallery() -> Gallery {
+    let mut g = Gallery::new();
+    g.count = g.scan_dir("/disk/photo_probe", 4, 0);
+    let mut i = 1;
+    while i < g.count {
+        let mut j = i;
+        while j > 0 {
+            let order = cmp_name_desc(g.entries[j - 1].name(), g.entries[j].name());
+            if order <= 0 {
+                break;
+            }
+            g.entries.swap(j - 1, j);
+            j -= 1;
+        }
+        i += 1;
+    }
+    g.scanned = true;
+    g.primary_dir = 4;
+    g
+}
+
+/// Host render probe: paint the viewer for entry 1 over `out` (RGBA pixels,
+/// `w * h` of them). Returns 0 when the frame was drawn.
+#[no_mangle]
+pub extern "C" fn kimi_test_photos_shot(
+    out: *mut u32,
+    w: u32,
+    h: u32,
+) -> u64 {
+    if out.is_null() || w < 64 || h < 64 {
+        return 1;
+    }
+    let mut g = probe_gallery();
+    if g.count == 0 {
+        return 2;
+    }
+    let idx = if g.count > 1 { 1 } else { 0 };
+    g.open_viewer(idx);
+    // One poll frame decodes the full-size picture; the viewer then draws it.
+    g.poll();
+    if g.view_id == 0 {
+        return 3;
+    }
+    let screen = Screen::new(out as u64, w as u64, h as u64, (w as u64) * 4);
+    g.draw(&screen, false);
+    0
+}
+
+/// Host render probe: paint the grid with the probe catalog. Cells 0 and 1
+/// decode (their `poll` slots filled first), the rest keep the placeholder, so
+/// one frame shows both states and the caption line.
+#[no_mangle]
+pub extern "C" fn kimi_test_photos_grid(
+    out: *mut u32,
+    w: u32,
+    h: u32,
+) -> u64 {
+    if out.is_null() || w < 64 || h < 64 {
+        return 1;
+    }
+    let mut g = probe_gallery();
+    if g.count == 0 {
+        return 2;
+    }
+    g.poll();
+    g.poll();
+    let screen = Screen::new(out as u64, w as u64, h as u64, (w as u64) * 4);
+    g.draw(&screen, false);
+    0
 }
 
 /// Host timing probe: decode up to four catalog pictures and return the slowest

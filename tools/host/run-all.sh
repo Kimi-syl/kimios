@@ -66,6 +66,15 @@ if [ -f "$HERE/harness_screens.c" ]; then
     qemu-aarch64-static "$HOME/harness-out/screens" "$HOME/screens-root" 21 19 || fail=1
 fi
 
+# Shell navigation: real evdev sequences through the real handler. Needs the
+# filesystem bridge and a populated disk root (the pet and the saved layout).
+if [ -f "$HERE/harness_shell.c" ]; then
+    $CC -o "$HOME/harness-out/shell" "$HERE/harness_shell.c" "$FS" "$STUB" "$LIB" \
+        -lpthread -lm -static || { echo "LINK FAILED: shell"; fail=1; }
+    echo "--- shell"
+    qemu-aarch64-static "$HOME/harness-out/shell" "$HOME/screens-root" || fail=1
+fi
+
 # Image decoder checks (needs the generated fixtures).
 if [ -f "$HERE/harness_image.c" ]; then
     $CC -o "$HOME/harness-out/image" "$HERE/harness_image.c" "$FS" "$STUB" "$LIB" \
@@ -270,6 +279,16 @@ if [ -f "$HERE/harness_paint_extra.c" ] && [ -f "$HERE/pages/paint_extras.html" 
     qemu-aarch64-static "$HOME/harness-out/paint_extra" "$HERE/pages/paint_extras.html" || fail=1
 fi
 
+# CSS gradients: linear (angle / side / corner / multi-stop) and radial
+# (circle / ellipse, at-position) boxes are sampled through the real renderer;
+# unsupported syntax must fall back to the background colour.
+if [ -f "$HERE/harness_grad.c" ] && [ -f "$HERE/pages/grad_linear.html" ]; then
+    $CC -o "$HOME/harness-out/grad" "$HERE/harness_grad.c" "$STUB" "$LIB" \
+        -lpthread -lm -static || { echo "LINK FAILED: grad"; fail=1; }
+    echo "--- grad"
+    qemu-aarch64-static "$HOME/harness-out/grad" "$HERE/pages" || fail=1
+fi
+
 # Zoom model: 980 for desktop designs, 340 CSS px mobile viewport for
 # width=device-width pages, tap toggling between fit and 100%. Reads pages with
 # stdio and pulls in the whole engine, so it links the FS bridge for the syscall
@@ -312,6 +331,17 @@ if [ -f "$HERE/harness_photos.c" ]; then
         -lpthread -lm -static || { echo "LINK FAILED: photos"; fail=1; }
     echo "--- photos"
     qemu-aarch64-static "$HOME/harness-out/photos" "$HERE" "$ROOT" || fail=1
+fi
+
+# Settings pages: the store round trip plus the Wi-Fi / Bluetooth / Display /
+# About sheets, drawn into PPMs under the harness root.
+if [ -f "$HERE/harness_settings.c" ]; then
+    $CC -o "$HOME/harness-out/settings" "$HERE/harness_settings.c" "$FS" "$STUB" "$LIB" \
+        -lpthread -lm -static || { echo "LINK FAILED: settings"; fail=1; }
+    echo "--- settings"
+    rm -rf "$HOME/settings-root"
+    mkdir -p "$HOME/settings-root"
+    qemu-aarch64-static "$HOME/harness-out/settings" "$HOME/settings-root" || fail=1
 fi
 
 # Maps interaction regressions: double tap zooms, a drag cancels an armed tap,
