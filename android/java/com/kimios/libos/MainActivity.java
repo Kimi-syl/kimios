@@ -347,14 +347,31 @@ public class MainActivity extends Activity
                 }
                 KimiBridge.nativeTouch(x, y, 1); break;
             case MotionEvent.ACTION_MOVE:
+                // Android batches several samples into one MotionEvent when the
+                // app is slow to drain input; replaying only the newest sample
+                // starves a drag into a single (or no) delta on the guest side.
                 if (ev.getPointerCount() >= 2) {
                     // Two fingers are a pinch: send both positions plus the
                     // finger count so the shell measures the pair, and skip the
                     // single-pointer move so the gesture does not also scroll.
                     int x1 = clamp((int) (ev.getX(1) / w * 1080), 0, 1079);
                     int y1 = clamp((int) (ev.getY(1) / h * 1920), 0, 1919);
+                    int hist = ev.getHistorySize();
+                    for (int i = 0; i < hist; i++) {
+                        int hx = clamp((int) (ev.getHistoricalX(0, i) / w * 1080), 0, 1079);
+                        int hy = clamp((int) (ev.getHistoricalY(0, i) / h * 1920), 0, 1919);
+                        int hx1 = clamp((int) (ev.getHistoricalX(1, i) / w * 1080), 0, 1079);
+                        int hy1 = clamp((int) (ev.getHistoricalY(1, i) / h * 1920), 0, 1919);
+                        KimiBridge.nativePointers(2, hx, hy, hx1, hy1);
+                    }
                     KimiBridge.nativePointers(2, x, y, x1, y1);
                 } else {
+                    int hist = ev.getHistorySize();
+                    for (int i = 0; i < hist; i++) {
+                        int hx = clamp((int) (ev.getHistoricalX(0, i) / w * 1080), 0, 1079);
+                        int hy = clamp((int) (ev.getHistoricalY(0, i) / h * 1920), 0, 1919);
+                        KimiBridge.nativeMove(hx, hy);
+                    }
                     KimiBridge.nativeMove(x, y);
                 }
                 break;

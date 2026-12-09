@@ -2191,6 +2191,220 @@ pub extern "C" fn kimi_test_notice_swipe() -> u64 {
     fail
 }
 
+/// The firmware reports absolute axes plus one touch button. Only the press and
+/// the release carry the button: repeating it on every move looks like a fresh
+/// finger landing, which restarts the gesture and drops the drag.
+#[cfg(not(target_os = "none"))]
+fn shell_pos(x: i64, y: i64) -> [k::InputEvent; 2] {
+    [
+        k::InputEvent { kind: k::EV_ABS, code: k::ABS_X, value: (x * 32767 / 479) as u32 },
+        k::InputEvent { kind: k::EV_ABS, code: k::ABS_Y, value: (y * 32767 / 799) as u32 },
+    ]
+}
+
+#[cfg(not(target_os = "none"))]
+fn shell_btn(down: bool) -> k::InputEvent {
+    k::InputEvent {
+        kind: k::EV_KEY,
+        code: k::BTN_TOUCH,
+        value: if down { 1 } else { 0 },
+    }
+}
+
+#[cfg(not(target_os = "none"))]
+fn shell_drag(
+    ui: &mut Ui,
+    screen: &Screen,
+    clock: [u64; 7],
+    from: (i64, i64),
+    to: (i64, i64),
+    hold_ms: u64,
+) {
+    for event in shell_pos(from.0, from.1) {
+        handle(screen, ui, event, clock);
+    }
+    handle(screen, ui, shell_btn(true), clock);
+    if hold_ms != 0 {
+        k::sleep_ms(hold_ms);
+    }
+    let steps = 6i64;
+    for step in 1..=steps {
+        let x = from.0 + (to.0 - from.0) * step / steps;
+        let y = from.1 + (to.1 - from.1) * step / steps;
+        for event in shell_pos(x, y) {
+            handle(screen, ui, event, clock);
+        }
+    }
+    for event in shell_pos(to.0, to.1) {
+        handle(screen, ui, event, clock);
+    }
+    handle(screen, ui, shell_btn(false), clock);
+}
+
+#[cfg(not(target_os = "none"))]
+fn shell_tap(ui: &mut Ui, screen: &Screen, clock: [u64; 7], at: (i64, i64)) {
+    for event in shell_pos(at.0, at.1) {
+        handle(screen, ui, event, clock);
+    }
+    handle(screen, ui, shell_btn(true), clock);
+    handle(screen, ui, shell_btn(false), clock);
+}
+
+#[cfg(not(target_os = "none"))]
+fn shell_screen() -> Screen {
+    static mut SHELL_FB: [u32; 480 * 800] = [0; 480 * 800];
+    Screen::new(core::ptr::addr_of_mut!(SHELL_FB) as u64, 480, 800, 480 * 4)
+}
+
+/// Host-only test hook: drive the shell's own gestures and report what each one
+/// did, so navigation can be checked without a device. Two entry points: all the
+/// checks at once (a bit field, 0 = everything passed) and one check at a time,
+/// so a hang or a crash names the step instead of the hook.
+#[no_mangle]
+#[cfg(not(target_os = "none"))]
+pub extern "C" fn kimi_test_shell() -> u64 {
+    shell_run(0)
+}
+
+#[no_mangle]
+#[cfg(not(target_os = "none"))]
+pub extern "C" fn kimi_test_shell_one(step: u64) -> u64 {
+    if shell_run(step) == 0 {
+        0
+    } else {
+        1
+    }
+}
+
+#[cfg(not(target_os = "none"))]
+fn shell_run(only: u64) -> u64 {
+    let screen = shell_screen();
+    let clock = [0, 2026, 11, 30, 21, 25, 0];
+    let mut fail = 0u64;
+    let mut ui = Ui::new(screen.width(), screen.height());
+    macro_rules! step {
+        ($n:expr) => {
+            only == 0 || only == $n
+        };
+    }
+
+    if step!(1) {
+        // A fling up from the bottom of the home screen opens the switcher.
+        ui.scene = Scene::Home;
+        shell_drag(&mut ui, &screen, clock, (240, 780), (240, 640), 0);
+        if ui.scene != Scene::Recents {
+            fail |= 1;
+        }
+    }
+    if step!(2) {
+        // The same fling from the switcher returns home.
+        ui.scene = Scene::Recents;
+        shell_drag(&mut ui, &screen, clock, (240, 780), (240, 640), 0);
+        if ui.scene != Scene::Home {
+            fail |= 2;
+        }
+    }
+    if step!(3) {
+        // Pulling down from the status bar opens the shade.
+        ui.scene = Scene::Home;
+        shell_drag(&mut ui, &screen, clock, (240, 10), (240, 250), 0);
+        if !ui.shade {
+            fail |= 4;
+        }
+    }
+    if step!(4) {
+        // Pushing up from inside the shade closes it.
+        ui.scene = Scene::Home;
+        ui.shade = true;
+        shell_drag(&mut ui, &screen, clock, (240, 700), (240, 560), 0);
+        if ui.shade {
+            fail |= 8;
+        }
+    }
+    if step!(5) {
+        // A tap anywhere on the lock screen unlocks.
+        ui.scene = Scene::Lock;
+        shell_tap(&mut ui, &screen, clock, (240, 400));
+        if ui.scene != Scene::Home {
+            fail |= 16;
+        }
+    }
+    if step!(6) {
+        // A quick fling up from an app goes home.
+        ui.scene = Scene::App(AppKind::Notes);
+        shell_drag(&mut ui, &screen, clock, (240, 780), (240, 640), 0);
+        if ui.scene != Scene::Home {
+            fail |= 32;
+        }
+    }
+    if step!(7) {
+        // Holding before the fling opens the switcher instead.
+        ui.scene = Scene::App(AppKind::Notes);
+        shell_drag(&mut ui, &screen, clock, (240, 780), (240, 640), 320);
+        if ui.scene != Scene::Recents {
+            fail |= 64;
+        }
+    }
+    if step!(8) {
+        // Swiping in from the left edge goes back, not home.
+        ui.scene = Scene::App(AppKind::Notes);
+        shell_drag(&mut ui, &screen, clock, (8, 400), (160, 400), 0);
+        if ui.scene != Scene::Home {
+            fail |= 128;
+        }
+    }
+    if step!(9) {
+        // Clear all in the shade empties the list and closes nothing else.
+        ui.scene = Scene::Home;
+        ui.notice_count = 0;
+        ui.shade = true;
+        push_notice(&mut ui, AppKind::Market, "one");
+        push_notice(&mut ui, AppKind::Notes, "two");
+        shell_tap(&mut ui, &screen, clock, (430, 372));
+        if ui.notice_count != 0 || !ui.shade {
+            fail |= 256;
+        }
+    }
+    if step!(10) {
+        // Do-not-disturb keeps the card off the screen but keeps the record.
+        ui.scene = Scene::App(AppKind::Notes);
+        ui.shade = false;
+        ui.settings.dnd = true;
+        ui.notice_count = 0;
+        ui.toast_until = 0;
+        push_notice(&mut ui, AppKind::Clock, "three");
+        if ui.notice_count != 1 || heads_up_visible(&ui) {
+            fail |= 512;
+        }
+    }
+    if step!(11) {
+        // Without it the same notice does raise a card over the app.
+        ui.scene = Scene::App(AppKind::Notes);
+        ui.shade = false;
+        ui.settings.dnd = false;
+        ui.notice_count = 0;
+        ui.toast_until = 0;
+        push_notice(&mut ui, AppKind::Clock, "four");
+        if !heads_up_visible(&ui) {
+            fail |= 1024;
+        }
+    }
+    if step!(12) {
+        // A single-finger pan on the Maps app has to move the map: this is the
+        // path a device swipe takes (ABS_X/ABS_Y, no pinch involved).
+        ui.scene = Scene::App(AppKind::Maps);
+        ui.shade = false;
+        ui.settings.dnd = false;
+        ui.toast_until = 0;
+        let before = ui.apps.maps.center();
+        shell_drag(&mut ui, &screen, clock, (340, 400), (140, 400), 0);
+        if ui.apps.maps.center() == before {
+            fail |= 2048;
+        }
+    }
+    fail
+}
+
 /// Host-only test hook: render one screen to a PPM at `dst` (no display, no
 /// emulator). `app` 0..=18 is an app index, 19 home page 1, 20 home page 2,
 /// 21 the lock screen, 22 the recents switcher. Returns 0 on success, or
@@ -3118,6 +3332,9 @@ fn handle(screen: &Screen, ui: &mut Ui, event: k::InputEvent, clock: [u64; 7]) -
                 return true;
             }
             browser_drag_move(screen, ui);
+            // A purely horizontal pan only ever reports ABS_X, so the maps
+            // handlers have to see this axis too or sideways drags go nowhere.
+            maps_drag_move(screen, ui);
             false
         }
         (k::EV_ABS, k::ABS_Y) => {
@@ -3330,7 +3547,7 @@ fn handle(screen: &Screen, ui: &mut Ui, event: k::InputEvent, clock: [u64; 7]) -
                     ui.press = None;
                 }
                 ui.press = Some(ui.touch);
-                apps::maps_touch_begin();
+                apps::maps_touch_begin(app_point(screen, ui.touch));
                 ui.scroll_accum = 0;
                 ui.gesture = Gesture {
                     start_x: ui.touch.0,
@@ -4585,12 +4802,22 @@ fn drag_render(screen: &Screen, ui: &mut Ui, clock: [u64; 7]) {
 /// slides down under the status bar when it arrives and back up as its four
 /// seconds run out; tapping it opens the app that sent it. The shade keeps the
 /// full list, so the card only repeats the newest line.
+/// Whether a heads-up card would be painted right now. The shade keeps the
+/// whole record, so the card only ever repeats the newest line over an app, and
+/// Do Not Disturb silences it without dropping the notice.
+fn heads_up_visible(ui: &Ui) -> bool {
+    ui.toast_until > k::uptime_ms()
+        && !ui.shade
+        && !ui.settings.dnd
+        && matches!(ui.scene, Scene::App(_))
+}
+
 fn draw_heads_up(screen: &Screen, ui: &Ui) {
-    let now = k::uptime_ms();
-    // Do Not Disturb silences the card but keeps the notice in the shade.
-    if ui.shade || ui.settings.dnd || ui.toast_until <= now || !matches!(ui.scene, Scene::App(_)) {
+    if !heads_up_visible(ui) {
         return;
     }
+    let now = k::uptime_ms();
+    // Do Not Disturb silences the card but keeps the notice in the shade.
     screen.set_app_space(true);
     let width = screen.width();
     let started = now.saturating_sub(ui.toast_start);

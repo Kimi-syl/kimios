@@ -1117,9 +1117,13 @@ pub fn browser_touch_down(apps: &mut Apps, point: (i64, i64)) -> bool {
 static MAP_DRAG_LAST: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(u64::MAX);
 
-/// Start a map pan; the next move becomes the first delta.
-pub fn maps_touch_begin() {
-    MAP_DRAG_LAST.store(u64::MAX, Ordering::Relaxed);
+/// Start a map pan. The press point is the first reference, so a gesture that
+/// the device delivers as a single move (Android batches historical samples
+/// into one MotionEvent) still pans by the full travel instead of spending its
+/// only move on establishing the origin.
+pub fn maps_touch_begin(point: (i64, i64)) {
+    let packed = ((point.0 as u64 & 0xffff) << 16) | (point.1 as u64 & 0xffff);
+    MAP_DRAG_LAST.store(packed, Ordering::Relaxed);
 }
 
 /// Forward a touch move inside the Maps app so the map pans with the finger.
