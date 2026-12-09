@@ -37,18 +37,14 @@ static mut LSN_N: usize = 0;
 /// Scratch used to rebuild inline style / class attribute text.
 static mut SCRATCH: [u8; 4096] = [0; 4096];
 
-/// Attributes written from JavaScript that have no dedicated `Node` field
-/// (`data-*`, `aria-*`, `role`, `disabled`, ...). The fixed fields cover what
-/// the cascade and the painter read; everything else lives in this small
-/// ring so `setAttribute`/`getAttribute`/`removeAttribute` round-trip like a
-/// real DOM and `[data-*]` selectors can find them.
-pub const MAX_EXTRA_ATTRS: usize = 64;
-static mut EXTRA_NODE: [u16; MAX_EXTRA_ATTRS] = [0; MAX_EXTRA_ATTRS];
-static mut EXTRA_NAME: [Str; MAX_EXTRA_ATTRS] = [Str::EMPTY; MAX_EXTRA_ATTRS];
-static mut EXTRA_VAL: [Str; MAX_EXTRA_ATTRS] = [Str::EMPTY; MAX_EXTRA_ATTRS];
-static mut EXTRA_N: usize = 0;
+/// Attributes that have no dedicated `Node` field (`data-*`, `aria-*`,
+/// `role`, `title`, ...). The parser and `setAttribute` share the bounded
+/// table that lives with the parser (see `web/html.rs`), so attributes that
+/// came from markup and attributes written from JavaScript answer the same
+/// `getAttribute`/attribute-selector queries.
+pub const MAX_EXTRA_ATTRS: usize = super::super::html::MAX_MARKUP_ATTRS;
 
-/// Static bytes held by the wrapper cache, listeners and scratch buffers.
+/// Static bytes held by the wrapper cache and listeners.
 pub fn static_bytes() -> u64 {
     (core::mem::size_of::<u16>() * MAX_WRAPPED
         + core::mem::size_of::<u8>() * MAX_WRAPPED
@@ -56,86 +52,30 @@ pub fn static_bytes() -> u64 {
         + core::mem::size_of::<u16>() * MAX_LISTENERS
         + core::mem::size_of::<u8>() * MAX_LISTENERS
         + core::mem::size_of::<u16>() * MAX_LISTENERS
-        + core::mem::size_of::<u16>() * MAX_EXTRA_ATTRS
-        + core::mem::size_of::<Str>() * MAX_EXTRA_ATTRS * 2
         + 4096) as u64
 }
 
 /// Forget every wrapper and listener; called before a page's scripts run.
+/// Retained attributes are owned by the parser and survive (the DOM they
+/// describe survives too).
 pub fn reset() {
     // SAFETY: plain single-threaded counters.
     unsafe {
         WRAP_N = 0;
         LSN_N = 0;
-        EXTRA_N = 0;
     }
 }
 
-/// `data-extra` attribute read; fixed `Node` fields take priority.
 fn extra_attr_get(dom: &Dom, node: u16, name: &[u8]) -> Option<Str> {
-    let n = unsafe { EXTRA_N.min(MAX_EXTRA_ATTRS) };
-    let mut i = 0usize;
-    while i < n {
-        // SAFETY: `i < EXTRA_N <= MAX_EXTRA_ATTRS`.
-        let (sn, sname, sval) =
-            unsafe { (EXTRA_NODE[i], EXTRA_NAME[i], EXTRA_VAL[i]) };
-        if sn == node && dom.bytes(sname).eq_ignore_ascii_case(name) {
-            return Some(sval);
-        }
-        i += 1;
-    }
-    None
+    super::super::html::markup_attr_get(dom, node, name)
 }
 
-/// Store an arbitrary attribute; replaces an existing value or evicts the
-/// oldest entry when the table is full.
 fn extra_attr_set(dom: &mut Dom, node: u16, name: &[u8], val: &[u8]) {
-    let sname = dom.intern(name);
-    let sval = dom.intern(val);
-    let n = unsafe { EXTRA_N };
-    let mut i = 0usize;
-    while i < n && i < MAX_EXTRA_ATTRS {
-        // SAFETY: `i < n <= MAX_EXTRA_ATTRS`.
-        let (sn, existing) = unsafe { (EXTRA_NODE[i], EXTRA_NAME[i]) };
-        if sn == node && dom.bytes(existing).eq_ignore_ascii_case(name) {
-            unsafe {
-                EXTRA_VAL[i] = sval;
-            }
-            return;
-        }
-        i += 1;
-    }
-    let slot = if n < MAX_EXTRA_ATTRS { n } else { 0 };
-    // SAFETY: `slot < MAX_EXTRA_ATTRS`, plain single-threaded writes.
-    unsafe {
-        EXTRA_NODE[slot] = node;
-        EXTRA_NAME[slot] = sname;
-        EXTRA_VAL[slot] = sval;
-        if n < MAX_EXTRA_ATTRS {
-            EXTRA_N = n + 1;
-        }
-    }
+    super::super::html::markup_attr_set(dom, node, name, val);
 }
 
 fn extra_attr_remove(dom: &Dom, node: u16, name: &[u8]) {
-    let n = unsafe { EXTRA_N.min(MAX_EXTRA_ATTRS) };
-    let mut i = 0usize;
-    while i < n {
-        // SAFETY: `i < n <= MAX_EXTRA_ATTRS`.
-        let (sn, sname) = unsafe { (EXTRA_NODE[i], EXTRA_NAME[i]) };
-        if sn == node && dom.bytes(sname).eq_ignore_ascii_case(name) {
-            let last = n - 1;
-            // SAFETY: swap-remove inside the table bounds.
-            unsafe {
-                EXTRA_NODE[i] = EXTRA_NODE[last];
-                EXTRA_NAME[i] = EXTRA_NAME[last];
-                EXTRA_VAL[i] = EXTRA_VAL[last];
-                EXTRA_N = last;
-            }
-            return;
-        }
-        i += 1;
-    }
+    super::super::html::markup_attr_remove(dom, node, name);
 }
 
 fn wrap_cached(node: u16, kind: u8) -> Value {
@@ -684,6 +624,145 @@ pub fn attr_remove(dom: &mut Dom, node: u16, name: &[u8]) {
     }
 }
 
+/// `element.hasAttribute(name)`: present-and-empty is still present, so this
+/// checks the fields directly instead of testing the value for emptiness of
+/// the attribute *name*.
+pub fn has_attr(dom: &Dom, node: u16, name: &[u8]) -> bool {
+    if !valid(dom, node) {
+        return false;
+    }
+    let nd = dom.node(node);
+    if name.eq_ignore_ascii_case(b"id") {
+        !nd.id.is_empty()
+    } else if name.eq_ignore_ascii_case(b"class") {
+        !nd.class.is_empty()
+    } else if name.eq_ignore_ascii_case(b"style") {
+        !nd.style.is_empty()
+    } else if name.eq_ignore_ascii_case(b"href") {
+        !nd.href.is_empty()
+    } else if name.eq_ignore_ascii_case(b"src") {
+        !nd.src.is_empty()
+    } else if name.eq_ignore_ascii_case(b"alt") {
+        !nd.alt.is_empty()
+    } else if name.eq_ignore_ascii_case(b"name") {
+        !nd.name.is_empty()
+    } else if name.eq_ignore_ascii_case(b"value") {
+        !nd.value.is_empty()
+    } else if name.eq_ignore_ascii_case(b"type") {
+        !nd.kind.is_empty()
+    } else if name.eq_ignore_ascii_case(b"width") {
+        nd.width > 0
+    } else if name.eq_ignore_ascii_case(b"height") {
+        nd.height > 0
+    } else if name.eq_ignore_ascii_case(b"checked") {
+        nd.checked
+    } else {
+        extra_attr_get(dom, node, name).is_some()
+    }
+}
+
+/// `element.getAttributeNames()`: fixed fields that are present, then the
+/// retained markup/JS attributes. Returns the full count; `out` may be short.
+pub fn attr_names(dom: &mut Dom, node: u16, out: &mut [Str]) -> usize {
+    if !valid(dom, node) {
+        return 0;
+    }
+    let mut n = 0usize;
+    // Snapshot the values first so the borrow of `dom` can end before the
+    // names are interned below.
+    let fixed: [(&[u8], Str); 9] = [
+        (b"id", dom.node(node).id),
+        (b"class", dom.node(node).class),
+        (b"style", dom.node(node).style),
+        (b"href", dom.node(node).href),
+        (b"src", dom.node(node).src),
+        (b"alt", dom.node(node).alt),
+        (b"name", dom.node(node).name),
+        (b"value", dom.node(node).value),
+        (b"type", dom.node(node).kind),
+    ];
+    let mut i = 0usize;
+    while i < fixed.len() {
+        let (name, val) = fixed[i];
+        if !dom.bytes(val).is_empty() {
+            if n < out.len() {
+                out[n] = dom.intern(name);
+            }
+            n += 1;
+        }
+        i += 1;
+    }
+    // Retained attributes: their names are already interned.
+    n += html::markup_attr_names(dom, node, if n < out.len() { &mut out[n..] } else { &mut [] });
+    n
+}
+
+/// Object kind for `element.dataset` wrappers. Values above the kinds the
+/// interpreter knows are safe here: every consumer matches on specific ids.
+pub const OBJ_DATASET: u8 = 16;
+
+/// `element.dataset` wrapper object for `node`.
+pub fn wrap_dataset(node: u16) -> Value {
+    wrap_cached(node, OBJ_DATASET)
+}
+
+/// Map a `dataset` property name to its `data-*` attribute name:
+/// `tallValue` -> `data-tall-value`. Written into the module scratch buffer
+/// (48 bytes is enough for the attribute names real pages use).
+fn dataset_name(prop: &[u8]) -> Option<&'static [u8]> {
+    if prop.is_empty() || prop.len() > 40 {
+        return None;
+    }
+    // SAFETY: single-threaded interpreter; the buffer is scratch, not shared.
+    let buf = unsafe { &mut *core::ptr::addr_of_mut!(SCRATCH) };
+    let mut n = 0usize;
+    for b in b"data-" {
+        buf[n] = *b;
+        n += 1;
+    }
+    let mut i = 0usize;
+    while i < prop.len() {
+        let c = prop[i];
+        if c.is_ascii_uppercase() {
+            if n + 2 <= buf.len() {
+                buf[n] = b'-';
+                buf[n + 1] = c.to_ascii_lowercase();
+                n += 2;
+            }
+        } else if (c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'_')
+            && n < buf.len()
+        {
+            buf[n] = c;
+            n += 1;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    Some(&buf[..n])
+}
+
+/// `element.dataset.x` read.
+pub fn dataset_get(dom: &Dom, node: u16, prop: &[u8]) -> Option<Str> {
+    if !valid(dom, node) {
+        return None;
+    }
+    match dataset_name(prop) {
+        Some(name) => extra_attr_get(dom, node, name),
+        None => None,
+    }
+}
+
+/// `element.dataset.x = v` write.
+pub fn dataset_set(dom: &mut Dom, node: u16, prop: &[u8], val: &[u8]) {
+    if !valid(dom, node) {
+        return;
+    }
+    if let Some(name) = dataset_name(prop) {
+        extra_attr_set(dom, node, name, val);
+    }
+}
+
 /// Number of class tokens in `class="..."`.
 pub fn class_count(dom: &Dom, node: u16) -> usize {
     if !valid(dom, node) {
@@ -951,7 +1030,19 @@ struct Compound<'a> {
     avlen: usize,
     /// Attribute operator: 0 = presence, `=`/`^`/`$`/`*`/`~` otherwise.
     aop: u8,
+    /// Pseudo-class flags: bit 0 `:first-child`, bit 1 `:last-child`.
+    pflags: u8,
+    /// `:nth-child(An+B)` coefficients; `has_nth` marks the pseudo present.
+    nth_a: i32,
+    nth_b: i32,
+    has_nth: bool,
+    /// `:not(...)`: inner selector list text, matched at evaluation time.
+    not_text: [u8; 48],
+    not_len: usize,
 }
+
+const PF_FIRST: u8 = 1;
+const PF_LAST: u8 = 2;
 
 fn parse_compound(text: &[u8]) -> Compound<'_> {
     let mut c = Compound {
@@ -964,6 +1055,12 @@ fn parse_compound(text: &[u8]) -> Compound<'_> {
         aval: [0; 48],
         avlen: 0,
         aop: 0,
+        pflags: 0,
+        nth_a: 0,
+        nth_b: 0,
+        has_nth: false,
+        not_text: [0; 48],
+        not_len: 0,
     };
     let mut i = 0usize;
     let ts = i;
@@ -971,6 +1068,7 @@ fn parse_compound(text: &[u8]) -> Compound<'_> {
         && text[i] != b'#'
         && text[i] != b'.'
         && text[i] != b'['
+        && text[i] != b':'
         && !is_space(text[i])
     {
         i += 1;
@@ -989,6 +1087,7 @@ fn parse_compound(text: &[u8]) -> Compound<'_> {
                 && text[i] != b'#'
                 && text[i] != b'.'
                 && text[i] != b'['
+                && text[i] != b':'
                 && !is_space(text[i])
             {
                 i += 1;
@@ -1064,8 +1163,40 @@ fn parse_compound(text: &[u8]) -> Compound<'_> {
             if i < text.len() {
                 i += 1;
             }
+        } else if ch == b':' {
+            // Pseudo-classes the JS selector engine supports:
+            // `:first-child`, `:last-child`, `:nth-child(An+B|odd|even)` and
+            // `:not(<simple selector list>)`. Unknown pseudos are ignored.
+            i += 1;
+            let ns = i;
+            while i < text.len()
+                && (text[i].is_ascii_alphanumeric() || text[i] == b'-' || text[i] == b'_')
+            {
+                i += 1;
+            }
+            let pname = &text[ns..i];
+            let mut parg: &[u8] = b"";
+            if i < text.len() && text[i] == b'(' {
+                let (inner, next) = scan_parens(text, i);
+                parg = inner;
+                i = next;
+            }
+            if pname.eq_ignore_ascii_case(b"first-child") {
+                c.pflags |= PF_FIRST;
+            } else if pname.eq_ignore_ascii_case(b"last-child") {
+                c.pflags |= PF_LAST;
+            } else if pname.eq_ignore_ascii_case(b"nth-child") {
+                if let Some((a, b)) = parse_nth(parg) {
+                    c.nth_a = a;
+                    c.nth_b = b;
+                    c.has_nth = true;
+                }
+            } else if pname.eq_ignore_ascii_case(b"not") {
+                let n = parg.len().min(c.not_text.len());
+                c.not_text[..n].copy_from_slice(&parg[..n]);
+                c.not_len = n;
+            }
         } else {
-            // Unsupported pseudo syntax: skip the character.
             i += 1;
         }
     }
@@ -1073,6 +1204,13 @@ fn parse_compound(text: &[u8]) -> Compound<'_> {
 }
 
 fn compound_matches(dom: &Dom, node: u16, c: &Compound<'_>) -> bool {
+    compound_matches_d(dom, node, c, 0)
+}
+
+/// Depth-aware matcher: `:not(...)` re-enters through `not_any`, and nested
+/// negations past three levels are treated as non-matching rather than
+/// recursing forever on hostile input.
+fn compound_matches_d(dom: &Dom, node: u16, c: &Compound<'_>, depth: u8) -> bool {
     if !valid(dom, node) || !dom.node(node).is_element() {
         return false;
     }
@@ -1122,7 +1260,188 @@ fn compound_matches(dom: &Dom, node: u16, c: &Compound<'_>) -> bool {
             }
         }
     }
+    if c.pflags != 0 || c.has_nth {
+        let (idx, total) = element_siblings(dom, node);
+        if c.pflags & PF_FIRST != 0 && idx != 1 {
+            return false;
+        }
+        if c.pflags & PF_LAST != 0 && idx != total {
+            return false;
+        }
+        if c.has_nth && !nth_matches(c.nth_a, c.nth_b, idx) {
+            return false;
+        }
+    }
+    if c.not_len > 0 {
+        if depth >= 3 || not_any(dom, node, &c.not_text[..c.not_len], depth + 1) {
+            return false;
+        }
+    }
     true
+}
+
+/// 1-based element index among the siblings plus the total element count.
+fn element_siblings(dom: &Dom, node: u16) -> (i32, i32) {
+    let parent = dom.node(node).parent;
+    if !valid(dom, parent) {
+        return (1, 1);
+    }
+    let mut idx = 0i32;
+    let mut total = 0i32;
+    let mut cur = dom.node(parent).first;
+    let mut guard = 0usize;
+    while valid(dom, cur) && guard < 8192 {
+        guard += 1;
+        if dom.node(cur).is_element() {
+            total += 1;
+            if cur == node {
+                idx = total;
+            }
+        }
+        cur = dom.node(cur).next;
+    }
+    if idx == 0 {
+        (1, total.max(1))
+    } else {
+        (idx, total)
+    }
+}
+
+/// `:nth-child(An+B)`: true when `idx = A*k + B` for some integer `k >= 0`.
+fn nth_matches(a: i32, b: i32, idx: i32) -> bool {
+    if idx <= 0 {
+        return false;
+    }
+    if a == 0 {
+        return idx == b;
+    }
+    let d = idx - b;
+    if a > 0 {
+        d >= 0 && d % a == 0
+    } else {
+        d <= 0 && d % a == 0
+    }
+}
+
+/// Parse the `An+B` argument of `:nth-child`, including `odd` and `even`.
+fn parse_nth(text: &[u8]) -> Option<(i32, i32)> {
+    let t = trim_ascii(text);
+    if t.is_empty() {
+        return None;
+    }
+    if t.eq_ignore_ascii_case(b"odd") {
+        return Some((2, 1));
+    }
+    if t.eq_ignore_ascii_case(b"even") {
+        return Some((2, 0));
+    }
+    let mut i = 0usize;
+    let mut sign = 1i32;
+    if t[i] == b'+' {
+        i += 1;
+    } else if t[i] == b'-' {
+        sign = -1;
+        i += 1;
+    }
+    let ds = i;
+    let mut n = 0i32;
+    while i < t.len() && t[i].is_ascii_digit() {
+        n = n.saturating_mul(10).saturating_add((t[i] - b'0') as i32);
+        i += 1;
+    }
+    let has_n = i < t.len() && (t[i] == b'n' || t[i] == b'N');
+    if !has_n {
+        if i == ds {
+            return None;
+        }
+        return Some((0, sign.saturating_mul(n)));
+    }
+    let a = if i == ds { sign } else { sign.saturating_mul(n) };
+    i += 1;
+    let mut b = 0i32;
+    if i < t.len() {
+        let mut bsign = 1i32;
+        if t[i] == b'+' {
+            i += 1;
+        } else if t[i] == b'-' {
+            bsign = -1;
+            i += 1;
+        }
+        let bds = i;
+        let mut v = 0i32;
+        while i < t.len() && t[i].is_ascii_digit() {
+            v = v.saturating_mul(10).saturating_add((t[i] - b'0') as i32);
+            i += 1;
+        }
+        if i == bds && t.get(bds) != Some(&b'n') {
+            return None;
+        }
+        b = bsign.saturating_mul(v);
+    }
+    while i < t.len() && is_space(t[i]) {
+        i += 1;
+    }
+    if i != t.len() {
+        return None;
+    }
+    Some((a, b))
+}
+
+/// True when any selector in a `:not(...)` list matches `node`.
+fn not_any(dom: &Dom, node: u16, text: &[u8], depth: u8) -> bool {
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut d = 0i32;
+    while i <= text.len() {
+        let at_end = i == text.len();
+        let ch = if at_end { 0u8 } else { text[i] };
+        if !at_end {
+            if ch == b'(' || ch == b'[' {
+                d += 1;
+            } else if ch == b')' || ch == b']' {
+                d = if d > 0 { d - 1 } else { 0 };
+            }
+        }
+        if at_end || (d == 0 && ch == b',') {
+            let seg = trim_ascii(&text[start..i]);
+            if !seg.is_empty() {
+                let c = parse_compound(seg);
+                if compound_matches_d(dom, node, &c, depth) {
+                    return true;
+                }
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Split a parenthesised argument starting at `open == b'('`; returns the
+/// inner text and the index just past the matching `)`.
+fn scan_parens(text: &[u8], open: usize) -> (&[u8], usize) {
+    let mut i = open + 1;
+    let mut depth = 1i32;
+    let mut quote = 0u8;
+    while i < text.len() {
+        let ch = text[i];
+        if quote != 0 {
+            if ch == quote {
+                quote = 0;
+            }
+        } else if ch == b'"' || ch == b'\'' {
+            quote = ch;
+        } else if ch == b'(' {
+            depth += 1;
+        } else if ch == b')' {
+            depth -= 1;
+            if depth == 0 {
+                return (&text[open + 1..i], i + 1);
+            }
+        }
+        i += 1;
+    }
+    (&text[open + 1..], text.len())
 }
 
 fn contains_ci(hay: &[u8], needle: &[u8]) -> bool {
@@ -1215,9 +1534,9 @@ fn split_chain<'a>(
         let ch = if at_end { 0u8 } else { s[i] };
         let mut boundary = at_end;
         if !at_end {
-            if ch == b'[' {
+            if ch == b'[' || ch == b'(' {
                 depth += 1;
-            } else if ch == b']' {
+            } else if ch == b']' || ch == b')' {
                 depth = if depth > 0 { depth - 1 } else { 0 };
             } else if depth == 0 && (ch == b'>' || ch == b' ') {
                 boundary = true;
@@ -1561,4 +1880,58 @@ fn parse_px(v: &[u8]) -> i16 {
         return 0;
     }
     n.min(4096) as i16
+}
+
+// ---------------------------------------------------------------------------
+// matches() / closest()
+// ---------------------------------------------------------------------------
+
+/// `element.matches(selector)`: does `node` itself match one selector of a
+/// comma-separated list (including `:not`, `:nth-child`, ...)?
+pub fn matches_sel(dom: &Dom, node: u16, sel: &[u8]) -> bool {
+    if !valid(dom, node) || !dom.node(node).is_element() {
+        return false;
+    }
+    let mut seg_start = 0usize;
+    let mut depth = 0i32;
+    let mut i = 0usize;
+    while i <= sel.len() {
+        let at_end = i == sel.len();
+        let ch = if at_end { 0u8 } else { sel[i] };
+        if !at_end {
+            if ch == b'[' || ch == b'(' {
+                depth += 1;
+            } else if ch == b']' || ch == b')' {
+                depth = if depth > 0 { depth - 1 } else { 0 };
+            }
+        }
+        if at_end || (depth == 0 && ch == b',') {
+            let sub = trim_ascii(&sel[seg_start..i]);
+            seg_start = i + 1;
+            if !sub.is_empty() {
+                let mut parts: [&[u8]; MAX_CHAIN] = [b"", b"", b""];
+                let mut comb = [0u8; MAX_CHAIN];
+                let n = split_chain(sub, &mut parts, &mut comb);
+                if n > 0 && chain_matches(dom, node, &parts, &comb, n - 1) {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// `element.closest(selector)`: nearest ancestor-or-self that matches.
+pub fn closest(dom: &Dom, node: u16, sel: &[u8]) -> u16 {
+    let mut cur = node;
+    let mut guard = 0usize;
+    while valid(dom, cur) && guard < 8192 {
+        guard += 1;
+        if dom.node(cur).is_element() && matches_sel(dom, cur, sel) {
+            return cur;
+        }
+        cur = dom.node(cur).parent;
+    }
+    NIL
 }

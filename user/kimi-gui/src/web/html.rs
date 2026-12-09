@@ -29,6 +29,119 @@ use super::{
 const MAX_STACK: usize = 192;
 /// Attributes inspected per start tag; the rest are skipped.
 const MAX_ATTRS: usize = 32;
+/// Attributes retained per document for markup the fixed-size [`Node`] has no
+/// field for (`data-*`, `aria-*`, `role`, `title`, ...). First occurrence of a
+/// name on a node wins; once the table is full the remaining attributes are
+/// dropped rather than failing the parse, so very attribute-heavy pages keep
+/// the attributes seen earliest in document order.
+pub const MAX_MARKUP_ATTRS: usize = 256;
+static mut MARKUP_NODE: [u16; MAX_MARKUP_ATTRS] = [0; MAX_MARKUP_ATTRS];
+static mut MARKUP_NAME: [Str; MAX_MARKUP_ATTRS] = [Str::EMPTY; MAX_MARKUP_ATTRS];
+static mut MARKUP_VAL: [Str; MAX_MARKUP_ATTRS] = [Str::EMPTY; MAX_MARKUP_ATTRS];
+static mut MARKUP_N: usize = 0;
+
+/// Forget every retained attribute; called once per document parse.
+pub fn reset_markup_attrs() {
+    // SAFETY: parser state is single-threaded.
+    unsafe { MARKUP_N = 0; }
+}
+
+fn markup_slot(dom: &Dom, node: u16, name: &[u8]) -> Option<usize> {
+    // SAFETY: bound below the array length.
+    let n = unsafe { MARKUP_N.min(MAX_MARKUP_ATTRS) };
+    let mut i = 0usize;
+    while i < n {
+        // SAFETY: `i < n <= MAX_MARKUP_ATTRS`.
+        let (slot_node, slot_name) = unsafe { (MARKUP_NODE[i], MARKUP_NAME[i]) };
+        if slot_node == node && dom.bytes(slot_name).eq_ignore_ascii_case(name) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Record a parsed attribute for the DOM. Duplicate names keep the first
+/// value (HTML's rule); a full table drops new names.
+pub fn note_markup_attr(dom: &mut Dom, node: u16, name: &[u8], val: &[u8]) {
+    if node == NIL || name.is_empty() || markup_slot(dom, node, name).is_some() {
+        return;
+    }
+    // SAFETY: bound below the array length.
+    let n = unsafe { MARKUP_N.min(MAX_MARKUP_ATTRS) };
+    if n >= MAX_MARKUP_ATTRS {
+        return;
+    }
+    let sn = dom.intern(name);
+    let sv = dom.intern(val);
+    // SAFETY: `n < MAX_MARKUP_ATTRS`, single-threaded writes.
+    unsafe {
+        MARKUP_NODE[n] = node;
+        MARKUP_NAME[n] = sn;
+        MARKUP_VAL[n] = sv;
+        MARKUP_N = n + 1;
+    }
+}
+
+/// Create or overwrite an attribute entry (the `setAttribute` path).
+pub fn markup_attr_set(dom: &mut Dom, node: u16, name: &[u8], val: &[u8]) {
+    if node == NIL || name.is_empty() {
+        return;
+    }
+    if let Some(i) = markup_slot(dom, node, name) {
+        let sv = dom.intern(val);
+        // SAFETY: `i` came from `markup_slot`, so it is inside the table.
+        unsafe { MARKUP_VAL[i] = sv; }
+        return;
+    }
+    note_markup_attr(dom, node, name, val);
+}
+
+/// Value of a retained attribute, if present.
+pub fn markup_attr_get(dom: &Dom, node: u16, name: &[u8]) -> Option<Str> {
+    match markup_slot(dom, node, name) {
+        // SAFETY: `i` came from `markup_slot`, so it is inside the table.
+        Some(i) => Some(unsafe { MARKUP_VAL[i] }),
+        None => None,
+    }
+}
+
+/// Drop one retained attribute (swap-remove; order is not observable).
+pub fn markup_attr_remove(dom: &Dom, node: u16, name: &[u8]) {
+    if let Some(i) = markup_slot(dom, node, name) {
+        // SAFETY: bounds below the array length.
+        let n = unsafe { MARKUP_N.min(MAX_MARKUP_ATTRS) };
+        let last = n.saturating_sub(1);
+        // SAFETY: `i <= last < MAX_MARKUP_ATTRS`.
+        unsafe {
+            MARKUP_NODE[i] = MARKUP_NODE[last];
+            MARKUP_NAME[i] = MARKUP_NAME[last];
+            MARKUP_VAL[i] = MARKUP_VAL[last];
+            MARKUP_N = last;
+        }
+    }
+}
+
+/// Copy the retained attribute names of `node` into `out`; returns the full
+/// count (which can exceed `out.len()`).
+pub fn markup_attr_names(dom: &Dom, node: u16, out: &mut [Str]) -> usize {
+    // SAFETY: bound below the array length.
+    let n = unsafe { MARKUP_N.min(MAX_MARKUP_ATTRS) };
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i < n {
+        // SAFETY: `i < n <= MAX_MARKUP_ATTRS`.
+        let (slot_node, slot_name) = unsafe { (MARKUP_NODE[i], MARKUP_NAME[i]) };
+        if slot_node == node && !dom.bytes(slot_name).is_empty() {
+            if count < out.len() {
+                out[count] = slot_name;
+            }
+            count += 1;
+        }
+        i += 1;
+    }
+    count
+}
 
 #[derive(Clone, Copy)]
 struct Attr {
@@ -125,6 +238,7 @@ fn add_handler(node: u16, src: Str) {
 /// Parse `src` as an HTML document into `dom`.
 pub fn parse(dom: &mut Dom, src: &[u8]) -> bool {
     reset_handlers();
+    reset_markup_attrs();
     dom.clear();
     let root = dom.alloc(Tag::Document, false);
     if root == NIL {
@@ -957,7 +1071,15 @@ impl<'a> Parser<'a> {
                 continue;
             }
             let bit = attr_bit(&src[ns..ne]);
-            if bit == 0 || seen & bit != 0 {
+            if bit == 0 {
+                // No dedicated `Node` field: keep it in the markup attribute
+                // table so `getAttribute`/attribute selectors can see it.
+                let vs0 = (at.val.0 as usize).min(src.len());
+                let ve0 = (at.val.1 as usize).min(src.len()).max(vs0);
+                note_markup_attr(self.dom, id, &src[ns..ne], &src[vs0..ve0]);
+                continue;
+            }
+            if seen & bit != 0 {
                 continue;
             }
             seen |= bit;
@@ -1095,8 +1217,9 @@ impl<'a> Parser<'a> {
                     self.dom.nodes[id as usize].flags |= FLAG_ATTR_HIDDEN;
                 }
                 A_ARIA_HIDDEN => {
-                    // Only the literal `true` hides; `aria-hidden="false"` is
-                    // the normal case on visible containers.
+                    // Keep the literal value for `getAttribute`/`[aria-hidden]`
+                    // selectors; only the literal `true` hides.
+                    note_markup_attr(self.dom, id, &src[ns..ne], &src[vs..ve]);
                     let (ta, tb) = trim_range(src, vs, ve);
                     if src[ta..tb].eq_ignore_ascii_case(b"true") {
                         self.dom.nodes[id as usize].flags |= FLAG_ATTR_HIDDEN;

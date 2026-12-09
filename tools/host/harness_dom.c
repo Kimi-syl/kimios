@@ -163,6 +163,36 @@ int main(int argc, char **argv) {
         check("classList.length counts tokens", has("|clen=3"));
     }
 
+    /* Round 16: parser-retained attributes, dataset, matches/closest and the
+     * structural pseudo-classes, exercised by js_dom3.html. */
+    char p3[640];
+    if (slash != NULL) {
+        int d3 = (int)(slash - path) + 1;
+        snprintf(p3, sizeof p3, "%.*sjs_dom3.html", d3, path);
+    } else {
+        snprintf(p3, sizeof p3, "%s", "js_dom3.html");
+    }
+    if (load(p3)) {
+        check("parsed [data-*] attribute selector", has("|attrs=3"));
+        check("parsed attribute equals selector", has("|state=2"));
+        check("parsed attribute prefix selector", has("|pfx=1"));
+        check("parsed [aria-expanded] selector", has("|aria=1"));
+        check(":nth-child(even) query", has("|nth=b"));
+        check(":nth-child(odd) collection", has("|odd=2"));
+        check(":first-child", has("|first=a"));
+        check(":last-child", has("|last=c"));
+        check(":not(.class)", has("|not=2"));
+        check("dataset read", has("|dx=1"));
+        check("dataset camelCase read", has("|camel=z"));
+        check("dataset write -> data-*", has("|dy=2"));
+        check("hasAttribute true", has("|has1=true"));
+        check("hasAttribute false", has("|has2=false"));
+        check("getAttributeNames includes parsed", has("|names=6"));
+        check("matches() with descendant chain", has("|match=true"));
+        check("closest() by attribute", has("|close=wrap"));
+        check("closest() by class", has("|close2=mid"));
+    }
+
     printf("[dom] %d check(s), %d failure(s)\n", checks, failed);
     printf("[dom] %s\n", failed == 0 ? "PASS" : "FAIL");
     /* Explicit exit: some engines leave the interpreter shim's state alive and

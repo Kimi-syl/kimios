@@ -1693,9 +1693,8 @@ impl<'a> Interp<'a> {
                 | b"removeEventListener" => native_value(N_MEDIA_NOP),
                 _ => value::prop_get(o, name),
             },
-            value::OBJ_ELEMENT | value::OBJ_STYLE | value::OBJ_CLASSLIST => {
-                self.dom_member(o, name)
-            }
+            value::OBJ_ELEMENT | value::OBJ_STYLE | value::OBJ_CLASSLIST
+            | super::dom::OBJ_DATASET => self.dom_member(o, name),
             _ => value::prop_get(o, name),
         }
     }
@@ -1710,6 +1709,13 @@ impl<'a> Interp<'a> {
         };
         if node == crate::web::NIL || (node as usize) >= dom.count {
             return Value::Null;
+        }
+        if kind == super::dom::OBJ_DATASET {
+            let nb = name.bytes();
+            return match super::dom::dataset_get(dom, node, nb) {
+                Some(s) => Value::Str(value::arena_alloc(dom.bytes(s))),
+                None => Value::Undefined,
+            };
         }
         if kind == value::OBJ_STYLE {
             return super::dom::style_get(dom, node, name.bytes());
@@ -1743,6 +1749,9 @@ impl<'a> Interp<'a> {
         }
         if name.eq_ascii(b"classList") {
             return super::dom::wrap_class_list(node);
+        }
+        if name.eq_ascii(b"dataset") {
+            return super::dom::wrap_dataset(node);
         }
         if name.eq_ascii(b"children") || name.eq_ascii(b"childNodes") {
             return super::dom::children_array(dom, node);
@@ -1794,6 +1803,16 @@ impl<'a> Interp<'a> {
         let kind = value::obj_kind(o);
         let node = value::obj_aux(o);
         let nb = name.bytes();
+        if kind == super::dom::OBJ_DATASET {
+            let s = self.to_str(v);
+            let val = s.bytes();
+            if let Some(dom) = self.io.dom() {
+                if node != crate::web::NIL && (node as usize) < dom.count {
+                    super::dom::dataset_set(dom, node, nb, val);
+                }
+            }
+            return;
+        }
         if kind == value::OBJ_STYLE {
             let s = self.to_str(v);
             let val = s.bytes();
@@ -2009,6 +2028,55 @@ impl<'a> Interp<'a> {
             }
             return Some(Ok(Value::Undefined));
         }
+        if nb.eq_ignore_ascii_case(b"hasAttribute") {
+            let t = self.to_str(a0);
+            let an = t.bytes();
+            let r = match self.io.dom() {
+                Some(dom) => super::dom::has_attr(dom, node, an),
+                None => false,
+            };
+            return Some(Ok(Value::Bool(r)));
+        }
+        if nb.eq_ignore_ascii_case(b"getAttributeNames") {
+            let mut names = [crate::web::Str::EMPTY; 32];
+            let mut n = 0usize;
+            if let Some(dom) = self.io.dom() {
+                n = super::dom::attr_names(dom, node, &mut names);
+            }
+            let a = value::arr_new();
+            let mut i = 0usize;
+            while i < n && i < names.len() {
+                let bytes = match self.io.dom() {
+                    Some(dom) => dom.bytes(names[i]),
+                    None => continue,
+                };
+                value::arr_push(a, Value::Str(value::arena_alloc(bytes)));
+                i += 1;
+            }
+            return Some(Ok(Value::Obj(a)));
+        }
+        if nb.eq_ignore_ascii_case(b"matches") {
+            let t = self.to_str(a0);
+            let sel = t.bytes();
+            let r = match self.io.dom() {
+                Some(dom) => super::dom::matches_sel(dom, node, sel),
+                None => false,
+            };
+            return Some(Ok(Value::Bool(r)));
+        }
+        if nb.eq_ignore_ascii_case(b"closest") {
+            let t = self.to_str(a0);
+            let sel = t.bytes();
+            let hit = match self.io.dom() {
+                Some(dom) => super::dom::closest(dom, node, sel),
+                None => crate::web::NIL,
+            };
+            return Some(Ok(if hit == crate::web::NIL {
+                Value::Null
+            } else {
+                super::dom::wrap(hit)
+            }));
+        }
         if nb.eq_ignore_ascii_case(b"querySelector")
             || nb.eq_ignore_ascii_case(b"querySelectorAll")
         {
@@ -2103,7 +2171,8 @@ impl<'a> Interp<'a> {
                 return;
             }
             match value::obj_kind(o) {
-                value::OBJ_ELEMENT | value::OBJ_STYLE | value::OBJ_CLASSLIST => {
+                value::OBJ_ELEMENT | value::OBJ_STYLE | value::OBJ_CLASSLIST
+                | super::dom::OBJ_DATASET => {
                     self.dom_set(o, name, v);
                     return;
                 }
@@ -2755,6 +2824,7 @@ impl<'a> Interp<'a> {
                 if matches!(
                     value::obj_kind(o),
                     value::OBJ_ELEMENT | value::OBJ_STYLE | value::OBJ_CLASSLIST
+                        | super::dom::OBJ_DATASET
                 ) {
                     if let Some(r) = self.dom_method(o, name, args) {
                         return r;
