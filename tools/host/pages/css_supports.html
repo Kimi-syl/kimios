@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html><head><style>
+/* @supports regression fixture.
+   The evaluator must understand parenthesized negation, comments inside a
+   condition, and nested @supports blocks, and must skip unsupported bodies
+   instead of parsing them as style rules. */
+#supA { color: #112233; }
+@supports (display: grid) and (not (display: inline-grid)) {
+  #supA { color: #445566; }
+}
+#supB { color: #000000; }
+@supports (display: grid) and (not (display: not-a-real-value)) {
+  #supB { color: #778899; }
+}
+#supC { color: #000000; }
+@supports ((not (display: not-a-real-value))) {
+  #supC { color: #aabbcc; }
+}
+#supD { color: #000000; }
+@supports (display: nonsense-value) {
+  #supD { color: #ddeeff; }
+}
+#supE { color: #000000; }
+@supports (display: grid) {
+  @supports (display: flex) {
+    #supE { color: #123123; }
+  }
+}
+#supF { color: #000000; }
+@supports (display: grid) {
+  @supports (display: nonsense-value) {
+    #supF { color: #ff0000; }
+  }
+}
+#supG { color: #000000; }
+@supports (display: grid) /* comment in the prelude */ and (display: flex) {
+  #supG { color: #006600; }
+}
+#supH { color: #000000; }
+@supports (display: grid) and (not ((display: inline-grid) or (display: flex))) {
+  #supH { color: #660066; }
+}
+#supI { color: #000000; }
+@supports not ((display: grid) and (display: nonsense-value)) {
+  #supI { color: #665500; }
+}
+#supJ { color: #000000; }
+@supports (display: nonsense-value) {
+  #supJ { color: #ff8800; }
+}
+</style></head>
+<body>
+<p id=supA>A</p><p id=supB>B</p><p id=supC>C</p><p id=supD>D</p>
+<p id=supE>E</p><p id=supF>F</p><p id=supG>G</p><p id=supH>H</p>
+<p id=supI>I</p><p id=supJ>J</p>
+</body></html>

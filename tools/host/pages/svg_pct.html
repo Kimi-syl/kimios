@@ -1,0 +1,15 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>SVG percentage check</title>
+<style>
+body { background:#fff; color:#000; font:14px sans-serif; margin:8px; }
+img { width:200px; height:100px; border:1px solid #ccc; }
+.cap { font-size:12px; color:#555; margin:2px 0 8px 0; }
+</style></head>
+<body>
+<h3>percentage lengths on inner elements</h3>
+<img src="Pics/pct.svg" width="200" height="100" alt="">
+<p class="cap">viewBox is 0 0 200 100. Red rect 0,0 50%x50% (100x50 px),
+blue rect 50%,50% 50%x50%, green circle r="10%" (normalized diagonal:
+sqrt((200^2+100^2)/2)=158.1 -&gt; r=15.8), brown ellipse rx="10%" ry="20%",
+purple line from 0%,100% to 100%,100%, and centred text x="50%" y="90%".</p>
+</body></html>

@@ -1,0 +1,34 @@
+<!doctype html>
+<html><head><title>border</title><style>
+  body { margin: 8px; font-size: 14px; }
+  table.grid { border: 1px solid #333333; }
+  table.grid th, table.grid td { border: 1px solid #aa3333; padding: 3px 6px; }
+  table.rows { width: 300px; }
+  table.rows td { border-bottom: 1px solid #cccccc; padding: 3px 4px; }
+  .card-b { border-bottom: 2px solid #777777; padding: 4px; margin: 6px 0; }
+  .card-l { border-left: 4px solid #ff8800; padding: 4px 8px; margin: 6px 0; }
+  .card-t { border-top: 2px solid #3388cc; border-radius: 8px; padding: 6px; margin: 6px 0; background: #eef4fb; }
+  .override { border: 1px solid #333333; border-bottom: none; border-right: 3px solid #cc3333; padding: 4px; margin: 6px 0; }
+</style></head><body>
+<p>grid with full cell frames</p>
+<table class="grid">
+<tr><th>Name</th><th>Value</th><th>Note</th></tr>
+<tr><td>alpha</td><td>1</td><td>first</td></tr>
+<tr><td>beta</td><td>22</td><td>second</td></tr>
+<tr><td>gamma</td><td>333</td><td>third</td></tr>
+</table>
+<p>row separators only</p>
+<table class="rows">
+<tr><td>one</td><td>two</td></tr>
+<tr><td>three</td><td>four</td></tr>
+<tr><td>five</td><td>six</td></tr>
+</table>
+<p>only a bottom rule</p>
+<div class="card-b">A card separated by a single border-bottom line, the most common separator on the web.</div>
+<p>only a left accent</p>
+<div class="card-l">A card with a thick left border and no other edges.</div>
+<p>top rule plus rounded corners</p>
+<div class="card-t">A card whose top edge is bordered and whose corners are rounded.</div>
+<p>shorthand overridden per side</p>
+<div class="override">All four edges from the border shorthand, then bottom cleared and right widened.</div>
+</body></html>

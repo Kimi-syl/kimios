@@ -1,0 +1,16 @@
+<!DOCTYPE html>
+<html><head><title>locator columns</title><style>
+body { margin: 8px; font: 12px sans-serif; color: #111; background: #fff; }
+.three { display: grid; grid-template-columns: 120px 120px 120px; gap: 6px; }
+.three div { height: 30px; }
+.a { background: #3366cc; color: #fff; }
+.b { background: #cc6633; color: #fff; }
+.c { background: #33aa66; color: #fff; }
+</style></head><body>
+<div class="three">
+  <div class="a" locator="ss" style="background:#000">wide</div>
+  <div class="b" locator="s">narrow</div>
+  <div class="c" locator="iss">wide-ish</div>
+  <div class="a" locator="s">last</div>
+</div>
+</body></html>

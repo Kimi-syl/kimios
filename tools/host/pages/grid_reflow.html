@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>grid reflow</title>
+<style>
+  /* Two grid cells must flow side by side. Before grid support they were
+     stacked as blocks, which roughly tripled a content page's fragment count
+     (the mdn_display count drop). */
+  body { margin: 8px; font-family: sans-serif; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .cell { background: #eeeeee; padding: 4px; font-size: 16px; }
+</style>
+</head>
+<body>
+<div class="grid">
+  <div class="cell">Left cell</div>
+  <div class="cell">Right cell</div>
+</div>
+</body>
+</html>

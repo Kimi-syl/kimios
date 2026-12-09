@@ -10,8 +10,13 @@ import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
 import android.view.Window;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
+
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Thin host for the native KimiOS library-OS. The whole GUI runs in Rust on a
@@ -23,6 +28,15 @@ public class MainActivity extends Activity
 
     private KimiView view;
 
+    /**
+     * Counted down once the native library is initialised AND the GUI thread has
+     * been started.  Intent-driven work (win32/linux/guest runs) is dispatched from
+     * its own thread and must not talk to the guest layer before that point: a cold
+     * start (first launch after install) otherwise fails inside the guest process
+     * with CURLE_FAILED_INIT because the host-syscall bridge is not up yet.
+     */
+    private static final CountDownLatch KIMI_READY = new CountDownLatch(1);
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -30,7 +44,11 @@ public class MainActivity extends Activity
         getWindow().setFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN,
                 WindowManager.LayoutParams.FLAG_FULLSCREEN);
         setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
-
+        // The shell is the OS: it must own the whole panel, including the
+        // strips Android reserves for its own status and navigation bars. With
+        // FLAG_FULLSCREEN alone the window was inset at the sides and the guest
+        // painted inside a letterbox, which is what made every app look like a
+        // window rather than a full-screen app.
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
         view = new KimiView(this);
@@ -38,6 +56,8 @@ public class MainActivity extends Activity
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT, Gravity.CENTER));
         setContentView(root);
+        // Only now is the decor attached, so the insets controller exists.
+        hideSystemBars();
 
         view.getHolder().addCallback(this);
         view.setOnTouchListener(this);
@@ -49,6 +69,29 @@ public class MainActivity extends Activity
         new Thread(new Runnable() {
             @Override public void run() { Toolbox.ensure(MainActivity.this); }
         }, "kimi-toolbox").start();
+        new Thread(new Runnable() {
+            @Override public void run() { Models.ensure(MainActivity.this); }
+        }, "kimi-models").start();
+        // Hub token refresh talks to the network, and the guest only checks
+        // whether one is due, so the blocking half runs here instead of in the
+        // draw loop (where it froze the splash for tens of seconds on a slow
+        // link). Fifteen seconds is well inside the one-minute refresh window.
+        new Thread(new Runnable() {
+            @Override public void run() {
+                for (;;) {
+                    try {
+                        if (KimiBridge.nativeRefreshPending() != 0) {
+                            KimiBridge.nativeRefreshToken();
+                        }
+                        Thread.sleep(15000);
+                    } catch (InterruptedException e) {
+                        return;
+                    } catch (Throwable t) {
+                        return;
+                    }
+                }
+            }
+        }, "kimi-token").start();
         maybeRunGuest(getIntent());
     }
 
@@ -59,6 +102,15 @@ public class MainActivity extends Activity
                     android.Manifest.permission.ACCESS_FINE_LOCATION,
                     android.Manifest.permission.ACCESS_COARSE_LOCATION}, 1);
         }
+    }
+
+    @Override
+    public void onBackPressed() {
+        // The guest owns "back": it closes the on-screen keyboard, walks the
+        // browser or app history, and only then returns to the home screen.
+        // Finishing the activity here (the platform default) drops the reader
+        // out of KimiOS to the stock launcher, which is never what they want.
+        KimiBridge.nativeRequestBack();
     }
 
     @Override
@@ -81,8 +133,20 @@ public class MainActivity extends Activity
         maybeRunGuest(intent);
     }
 
-    private void maybeRunGuest(android.content.Intent intent) {
+    private void maybeRunGuest(final android.content.Intent intent) {
         if (intent == null) return;
+        // This is called from onCreate() on the UI thread, and the latch is
+        // counted down from surfaceCreated() - waiting here would block the UI
+        // thread that has to create the surface, so the wait could never end.
+        new Thread(new Runnable() {
+            @Override public void run() {
+                awaitNativeReady();
+                dispatchGuest(intent);
+            }
+        }, "kimi-intent").start();
+    }
+
+    private void dispatchGuest(android.content.Intent intent) {
         if (intent.getStringExtra("openapp") != null) {
             final int kind = Integer.parseInt(intent.getStringExtra("openapp"));
             new Thread(new Runnable() {
@@ -90,8 +154,35 @@ public class MainActivity extends Activity
             }, "kimi-open").start();
             return;
         }
-        if (intent.getStringExtra("sys") != null) {
+        if (intent.getStringExtra("url") != null) {
+            final String url = intent.getStringExtra("url");
             new Thread(new Runnable() {
+                @Override public void run() {
+                    int r = KimiBridge.nativeOpenInBrowser(url);
+                    android.util.Log.i("KimiOS-guest", "open url start=" + r + " " + url);
+                }
+            }, "kimi-url").start();
+            return;
+        }
+        if (intent.getStringExtra("oauthcap") != null) {
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    int r = KimiBridge.nativeOAuthCapture();
+                    android.util.Log.i("KimiOS-guest", "oauth capture start=" + r);
+                }
+            }, "kimi-oauth").start();
+            return;
+        }
+        if (intent.getStringExtra("vroiddl") != null) {
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    int r = KimiBridge.nativeVroidDownload();
+                    android.util.Log.i("KimiOS-guest", "vroid download start=" + r);
+                }
+            }, "kimi-vroiddl").start();
+            return;
+        }
+        if (intent.getStringExtra("sys") != null) {            new Thread(new Runnable() {
                 @Override public void run() { KimiBridge.nativeSysTest(); }
             }, "kimi-sys").start();
             return;
@@ -103,6 +194,31 @@ public class MainActivity extends Activity
                     android.util.Log.i("KimiOS-guest", "kpkg update result=" + r);
                 }
             }, "kimi-kpkg").start();
+            return;
+        }
+        final String w32exe = intent.getStringExtra("w32");
+        if (w32exe != null) {
+            String w32args = intent.getStringExtra("arg");
+            final String w32multi = intent.getStringExtra("wargs");
+            if (w32multi != null) {
+                // "wargs" carries several arguments in one extra so that a
+                // single adb command can exercise multi-argument tools
+                // (`--es wargs "--version -v"`).
+                w32args = w32args == null ? w32multi : w32args + " " + w32multi;
+            }
+            final String w32argsF = w32args;
+            final String w32out = intent.getStringExtra("dest");
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    String exe = w32exe.startsWith("/") ? w32exe
+                            : new java.io.File(getFilesDir(), "disk/" + w32exe).getAbsolutePath();
+                    String out = w32out == null ? "tmp/win32_out.txt" : w32out;
+                    String outPath = out.startsWith("/") ? out
+                            : new java.io.File(getFilesDir(), "disk/" + out).getAbsolutePath();
+                    int code = KimiWin32.run(exe, w32argsF == null ? "" : w32argsF, outPath);
+                    android.util.Log.i("KimiOS-guest", "win32_run " + exe + " exit=" + code);
+                }
+            }, "kimi-win32").start();
             return;
         }
         final String inst = intent.getStringExtra("install");
@@ -211,6 +327,7 @@ public class MainActivity extends Activity
     @Override public void surfaceCreated(SurfaceHolder holder) {
         KimiBridge.nativeSetSurface(holder.getSurface());
         KimiBridge.nativeStart();
+        KIMI_READY.countDown();
     }
     @Override public void surfaceChanged(SurfaceHolder holder, int format, int w, int h) {}
     @Override public void surfaceDestroyed(SurfaceHolder holder) {
@@ -225,18 +342,73 @@ public class MainActivity extends Activity
         switch (ev.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
             case MotionEvent.ACTION_POINTER_DOWN:
+                if (ev.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                    dragStartY = y;
+                }
                 KimiBridge.nativeTouch(x, y, 1); break;
             case MotionEvent.ACTION_MOVE:
-                KimiBridge.nativeMove(x, y); break;
+                // Android batches several samples into one MotionEvent when the
+                // app is slow to drain input; replaying only the newest sample
+                // starves a drag into a single (or no) delta on the guest side.
+                if (ev.getPointerCount() >= 2) {
+                    // Two fingers are a pinch: send both positions plus the
+                    // finger count so the shell measures the pair, and skip the
+                    // single-pointer move so the gesture does not also scroll.
+                    int x1 = clamp((int) (ev.getX(1) / w * 1080), 0, 1079);
+                    int y1 = clamp((int) (ev.getY(1) / h * 1920), 0, 1919);
+                    int hist = ev.getHistorySize();
+                    for (int i = 0; i < hist; i++) {
+                        int hx = clamp((int) (ev.getHistoricalX(0, i) / w * 1080), 0, 1079);
+                        int hy = clamp((int) (ev.getHistoricalY(0, i) / h * 1920), 0, 1919);
+                        int hx1 = clamp((int) (ev.getHistoricalX(1, i) / w * 1080), 0, 1079);
+                        int hy1 = clamp((int) (ev.getHistoricalY(1, i) / h * 1920), 0, 1919);
+                        KimiBridge.nativePointers(2, hx, hy, hx1, hy1);
+                    }
+                    KimiBridge.nativePointers(2, x, y, x1, y1);
+                } else {
+                    int hist = ev.getHistorySize();
+                    for (int i = 0; i < hist; i++) {
+                        int hx = clamp((int) (ev.getHistoricalX(0, i) / w * 1080), 0, 1079);
+                        int hy = clamp((int) (ev.getHistoricalY(0, i) / h * 1920), 0, 1919);
+                        KimiBridge.nativeMove(hx, hy);
+                    }
+                    KimiBridge.nativeMove(x, y);
+                }
+                break;
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_POINTER_UP:
             case MotionEvent.ACTION_CANCEL:
-                KimiBridge.nativeTouch(x, y, 0); break;
+                if (ev.getPointerCount() >= 2) {
+                    KimiBridge.nativePointers(1, x, y, x, y);
+                }
+                KimiBridge.nativeTouch(x, y, 0);
+                // A swipe from the very top (or up from the bottom) makes
+                // Android reveal its transient status/navigation bars over the
+                // shell. KimiOS draws its own chrome, so put them away again as
+                // soon as the finger leaves the glass.
+                if (dragStartY >= 0 && (dragStartY <= 60 || dragStartY >= 1860)) {
+                    hideSystemBars();
+                }
+                dragStartY = -1;
+                break;
         }
         return true;
     }
 
+    /** Wait for the native side to be ready before any guest process is started. */
+    private static void awaitNativeReady() {
+        try {
+            if (!KIMI_READY.await(15, TimeUnit.SECONDS))
+                android.util.Log.w("KimiOS-guest", "native ready wait timed out");
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
     private static int clamp(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+    /** Where the current touch began, in the 1080x1920 guest space; -1 = none. */
+    private int dragStartY = -1;
 
     /** SurfaceView that measures itself to a 9:16 aspect fit inside its parent. */
     private static class KimiView extends SurfaceView {
@@ -249,4 +421,97 @@ public class MainActivity extends Activity
             setMeasuredDimension(w, h);
         }
     }
+
+    /**
+     * Immersive full screen: no status bar, no navigation bar, and the guest may
+     * draw into the display cutout. With FLAG_FULLSCREEN alone the window was
+     * inset at the sides and every screen was painted inside a letterbox, which
+     * is what made the shell look like a window manager rather than an OS.
+     */
+    private void hideSystemBars() {
+        try {
+            hideSystemBarsInner();
+        } catch (RuntimeException e) {
+            // Immersive mode is cosmetic; never let it abort startup.
+        }
+    }
+
+    private void hideSystemBarsInner() {
+        // The legacy immersive flags still work on every API level we run on and
+        // are the reliable path; the insets controller is the modern equivalent
+        // and is layered on top when the platform offers it. Using only the
+        // controller left the system bars visible on API 30+, which put a clock,
+        // a signal meter and a battery pill back on top of the shell.
+        getWindow().getDecorView().setSystemUiVisibility(
+                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                        | View.SYSTEM_UI_FLAG_FULLSCREEN
+                        | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                        | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                        | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                        | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
+        if (android.os.Build.VERSION.SDK_INT >= 28) {
+            getWindow().getAttributes().layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+        }
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            WindowInsetsController c =
+                    getWindow().getDecorView().getWindowInsetsController();
+            if (c != null) {
+                c.setSystemBarsBehavior(
+                        WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                c.hide(WindowInsets.Type.systemBars());
+            }
+        }
+        getWindow().setStatusBarColor(0x00000000);
+        getWindow().setNavigationBarColor(0x00000000);
+    }
+
+    /**
+     * Hardware keyboards: a USB or Bluetooth keyboard, and everything that
+     * `adb shell input text` injects, lands here. Text characters are handed to
+     * the guest, which feeds them to the focused app the way on-screen keys
+     * are fed. Keys the guest has no use for (home, volume, back) fall through
+     * to the platform.
+     */
+    @Override
+    public boolean dispatchKeyEvent(android.view.KeyEvent event) {
+        int action = event.getAction();
+        if (action == android.view.KeyEvent.ACTION_DOWN) {
+            int unicode = event.getUnicodeChar(event.getMetaState());
+            if (unicode == 0) {
+                int code = event.getKeyCode();
+                if (code == android.view.KeyEvent.KEYCODE_DEL) {
+                    unicode = 0x08;
+                } else if (code == android.view.KeyEvent.KEYCODE_ENTER) {
+                    unicode = 0x0a;
+                } else if (code == android.view.KeyEvent.KEYCODE_TAB) {
+                    unicode = 0x09;
+                }
+            }
+            if (unicode != 0) {
+                KimiBridge.nativeKey(unicode, event.getKeyCode());
+                return true;
+            }
+        } else if (action == android.view.KeyEvent.ACTION_UP) {
+            if (event.getUnicodeChar(event.getMetaState()) != 0) {
+                return true;
+            }
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        hideSystemBars();
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) {
+            hideSystemBars();
+        }
+    }
+
 }

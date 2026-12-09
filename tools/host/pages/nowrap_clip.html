@@ -1,0 +1,10 @@
+<!DOCTYPE html>
+<html><head><style>
+*{margin:0;padding:0;font-size:16px;line-height:1.5}
+.box{width:200px;height:48px;background:#efe;overflow:hidden;border:1px solid #888}
+.inner{white-space:nowrap}
+.plain{width:200px;background:#fee;border:1px solid #888}
+</style></head><body>
+<div class="box"><span class="inner">this nowrap text is much longer than two hundred pixels and must be clipped</span></div>
+<div class="plain"><span class="inner">this nowrap text is much longer and will overflow visibly</span></div>
+</body></html>

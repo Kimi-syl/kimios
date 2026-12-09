@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html>
+<head>
+<title>Implicit tags</title>
+<style>
+  body { background: #ffffff; color: #111111; font-size: 13px; margin: 8px; }
+  table { border: 1px solid #333333; margin: 0 0 10px 0; }
+  td, th { border: 1px solid #a04040; padding: 2px 6px; }
+  th { font-weight: bold; background: #eeeeee; }
+  tbody { background: #ffe8e8; }
+  tbody td { color: #cc0000; }
+  p { margin: 6px 0; }
+  ul { margin: 6px 0; padding-left: 24px; }
+  select { border: 1px solid #666666; }
+</style>
+</head>
+<body>
+<h3>table without tbody or closers</h3>
+<table>
+<tr><th>Name<th>Value
+<tr><td>alpha<td>1
+<tr><td>beta<td>22
+</table>
+
+<h3>list without closing li</h3>
+<ul>
+<li>first
+<li>second
+<li>third
+</ul>
+
+<h3>paragraphs without closing p</h3>
+<p>first paragraph
+<p>second paragraph
+<p>third paragraph
+
+<h3>select without closing option</h3>
+<select>
+<option>one
+<option selected>two
+<option>three
+</select>
+
+<h3>real page excerpt (Wikipedia infobox, verbatim)</h3>
+<table class="infobox" style="width: 300px; clear: right; float:right;margin:0 0 4px 1.5em" about="#mwt672" id="mwDiQ"><tbody><tr><th colspan="2" class="infobox-above" style="font-size:115%">External videos</th></tr><tr><td colspan="2" class="infobox-full-data" style="text-align: left"><span class="noviewer" typeof="mw:File"><a href="https://en.wikipedia.org/wiki/File:Nuvola_apps_kaboodle.svg" class="mw-file-description"><img alt="video icon" height="16" width="16" class="mw-file-element" src="img1.png"/></a></span> <a rel="mw:ExtLink nofollow" href="https://archive.org/details/virtualreali" class="external text">Virtual Reality</a>, <i><a rel="mw:WikiLink" href="https://en.wikipedia.org/wiki/Computer_Chronicles" title="Computer Chronicles">Computer Chronicles</a></i> (1992)</td></tr></tbody></table>
+
+<h3>stray end tags stay ignored</h3>
+</div></span></p>
+<p>after strays</p>
+</body>
+</html>

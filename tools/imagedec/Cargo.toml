@@ -1,0 +1,15 @@
+[package]
+name = "imagedec"
+version = "0.1.0"
+edition = "2021"
+description = "Stand-alone validation harness for user/kimi-gui/src/web/image.rs"
+
+[dependencies]
+
+[features]
+# `cargo run --release --features wtrace` prints the WebP decoder's bitstream
+# traces; the default build keeps the suite output clean.
+wtrace = []
+
+[profile.release]
+opt-level = 2

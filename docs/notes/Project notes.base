@@ -1,0 +1,40 @@
+filters:
+  and:
+    - file.hasTag("kimios")
+    - file.ext == "md"
+formulas:
+  status_icon: if(status == "active", "🟢 Active", if(status == "stable", "✅ Stable", if(status == "shipped-with-gaps", "🟡 Shipped (gaps)", "⚪ " + status)))
+  updated: file.mtime.format("YYYY-MM-DD")
+properties:
+  note.status:
+    displayName: Status
+  note.up:
+    displayName: Parent
+  formula.status_icon:
+    displayName: State
+  formula.updated:
+    displayName: Updated
+views:
+  - type: table
+    name: All notes
+    order:
+      - file.name
+      - formula.status_icon
+      - up
+      - formula.updated
+    sort:
+      - property: file.name
+        direction: ASC
+  - type: cards
+    name: By state
+    groupBy:
+      property: status
+      direction: ASC
+    groupOrder:
+      - active
+      - stable
+      - shipped-with-gaps
+    order:
+      - file.name
+      - formula.status_icon
+      - up

@@ -10,15 +10,35 @@ mod draw;
 mod font_data;
 mod keyboard;
 mod theme;
+mod ui_splash;
 mod font_store;
 mod vt;
 mod ai;
 mod chat;
 mod opencode;
 mod pet;
+mod k3d;
+mod hub;
+mod oauth;
+mod oauthflow;
+mod pet3d;
+mod sha256;
+mod vroid_dl;
+mod web;
+mod xform;
+mod icons;
+mod wallpaper;
+mod maps;
+mod photos;
+mod files_app;
+mod weather_app;
+mod notes_app;
+mod recents_thumb;
+mod settings;
+mod settings_pages;
 
 use core::panic::PanicInfo;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use draw::Screen;
 use libkimi as k;
@@ -28,6 +48,15 @@ use crate::theme::{BLACK, SURFACE, SURFACE_HI, SURFACE_MAX, OUTLINE, TEXT, MUTED
 /// the Android frontend can read them out of shared guest RAM.
 static INSTR: AtomicU64 = AtomicU64::new(0);
 static REQUEST_APP: AtomicU64 = AtomicU64::new(0);
+/// A URL handed to the GUI by the frontend (`am start --es url ...`). Held as a
+/// fixed buffer instead of a heap string because the setter runs on the JNI
+/// thread while the GUI loop is drawing.
+static mut REQUEST_URL: [u8; 512] = [0; 512];
+static REQUEST_URL_LEN: AtomicU64 = AtomicU64::new(0);
+/// The Android back key, forwarded by the activity. The guest owns what "back"
+/// means (keyboard, page history, app history, home), so the key must not
+/// finish the activity the way it would in a normal app.
+static REQUEST_BACK: AtomicU64 = AtomicU64::new(0);
 
 fn appkind_from_u64(v: u64) -> Option<AppKind> {
     Some(match v {
@@ -614,31 +643,10 @@ impl Calculator {
     }
 }
 
-struct Settings {
-    wifi: bool,
-    bluetooth: bool,
-    dark: bool,
-    dnd: bool,
-    torch: bool,
-    brightness: i64,
-    animations: bool,
-    pet: bool,
-}
-
-impl Settings {
-    const fn new() -> Self {
-        Self {
-            wifi: true,
-            bluetooth: false,
-            dark: true,
-            dnd: false,
-            torch: false,
-            brightness: 70,
-            animations: false,
-            pet: true,
-        }
-    }
-}
+// The shell's preferences live in `settings.rs` so the Settings app's own pages
+// can share the same store. `Settings::new` is still a `const fn`, so the
+// `Ui::new` initialiser keeps working unchanged.
+use crate::settings::Settings;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GMode {
@@ -674,12 +682,107 @@ struct Drag {
     hover_ms: u64,
 }
 
-struct Ui {
-    scene: Scene,
+/// Two-finger gesture state for the app that consumes it (Maps).
+#[derive(Clone, Copy)]
+struct PinchState {
+    /// Finger separation, in logical pixels, when the gesture began.
+    start_dist: f64,
+}
+
+/// Hand a pinch to the app under the fingers. Maps zooms its tiles, Photos
+/// zooms the open picture; every other scene ignores the gesture.
+fn pinch_app(ui: &mut Ui, delta_pct: i64, cx: i64, cy: i64) {
+    match ui.scene {
+        Scene::App(AppKind::Maps) => ui.apps.maps.pinch(delta_pct, cx, cy),
+        Scene::App(AppKind::Photos) => ui.apps.photos.pinch(delta_pct, cx, cy),
+        _ => {}
+    }
+}
+
+/// One shade notification: an app, a short line, and when it happened. Fixed
+/// storage because the shell has no allocator.
+const NOTICE_MAX: usize = 4;
+const NOTICE_TEXT: usize = 64;
+/// How long a heads-up card stays on screen, and how much of the notice it
+/// repeats (the shade keeps the longer copy).
+const TOAST_MS: u64 = 4_000;
+const TOAST_TEXT: usize = 48;
+
+#[derive(Clone, Copy)]
+struct Notice {
+    app: AppKind,
+    text: [u8; NOTICE_TEXT],
+    len: u8,
+    at_ms: u64,
+}
+
+impl Notice {
+    const EMPTY: Notice = Notice {
+        app: AppKind::Settings,
+        text: [0; NOTICE_TEXT],
+        len: 0,
+        at_ms: 0,
+    };
+
+    fn text(&self) -> &str {
+        core::str::from_utf8(&self.text[..self.len as usize]).unwrap_or("")
+    }
+}
+
+/// Coarse relative age for a notification card: no allocation, and false
+/// precision ("47m") would be worse than "10m+".
+fn notice_age(ms: u64) -> &'static str {
+    const AGES: [&str; 11] = [
+        "now", "1m", "2m", "3m", "4m", "5m", "6m", "7m", "8m", "9m", "10m",
+    ];
+    if ms >= 3_600_000 {
+        return "1h";
+    }
+    AGES[((ms / 60_000) as usize).min(AGES.len() - 1)]
+}
+
+/// Push onto the shade, newest first. Old entries fall off the end.
+fn push_notice(ui: &mut Ui, app: AppKind, text: &str) {
+    let mut index = NOTICE_MAX - 1;
+    while index > 0 {
+        ui.notices[index] = ui.notices[index - 1];
+        index -= 1;
+    }
+    let mut notice = Notice::EMPTY;
+    notice.app = app;
+    notice.at_ms = k::uptime_ms();
+    let bytes = text.as_bytes();
+    let take = bytes.len().min(NOTICE_TEXT - 1);
+    notice.text[..take].copy_from_slice(&bytes[..take]);
+    notice.len = take as u8;
+    ui.notices[0] = notice;
+    if ui.notice_count < NOTICE_MAX {
+        ui.notice_count += 1;
+    }
+    // Surface the same notice over whatever is open. The shade is the permanent
+    // record; without a card a background app could announce nothing at all
+    // while another app is in front.
+    let take = take.min(TOAST_TEXT - 1);
+    ui.toast_app = app;
+    ui.toast_start = notice.at_ms;
+    ui.toast_until = notice.at_ms + TOAST_MS;
+    ui.toast_text[..take].copy_from_slice(&bytes[..take]);
+    ui.toast_len = take as u8;
+}
+
+struct Ui {    scene: Scene,
     touch: (i64, i64),
+    /// Second finger, when two are down (Maps pinch). None while one is.
+    touch2: Option<(i64, i64)>,
+    /// Start of the current two-finger gesture: separation and what the app
+    /// looked like at that moment, so the pinch is measured from the start
+    /// rather than from the previous frame.
+    pinch: Option<PinchState>,
     press: Option<(i64, i64)>,
     calc: Calculator,
     settings: Settings,
+    /// Wi-Fi / Bluetooth / Display / About sheets, drawn over the flat list.
+    settings_pages: crate::settings_pages::SettingsPages,
     apps: apps::Apps,
     shift: bool,
     symbols: bool,
@@ -713,6 +816,29 @@ struct Ui {
     /// True while waiting for the file picker to copy a pack in.
     pet_pending: bool,
     pet_poll_ms: u64,
+    /// True while waiting for the picker to deliver a 3D model.
+    pet3d_busy: bool,
+    pet3d_poll_ms: u64,
+    /// Last tap on the 3D pet, for double-tap detection.
+    pet_last_tap: u64,
+    /// Active pet drag: (touch x at press, yaw at press).
+    pet_drag: Option<(i64, f32)>,
+    /// Last tick at which the VRoid download state machine was stepped.
+    last_hub_poll_ms: u64,
+    /// Shade notifications, newest first.
+    notices: [Notice; NOTICE_MAX],
+    notice_count: usize,
+    /// Last VRoid phase seen by the poll loop, so a completion is announced
+    /// exactly once instead of on every tick of the Done state.
+    dl_seen: u8,
+    /// Heads-up card over an open app: who sent it, when it arrived and when it
+    /// leaves. The frame loop keeps drawing while `toast_until` is ahead, which
+    /// is what makes the slide possible.
+    toast_app: AppKind,
+    toast_start: u64,
+    toast_until: u64,
+    toast_text: [u8; TOAST_TEXT],
+    toast_len: u8,
 }
 
 impl Ui {
@@ -720,9 +846,12 @@ impl Ui {
         Self {
             scene: Scene::Lock,
             touch: (width / 2, height / 2),
+            touch2: None,
+            pinch: None,
             press: None,
             calc: Calculator::new(),
             settings: Settings::new(),
+            settings_pages: crate::settings_pages::SettingsPages::new(),
             apps: apps::Apps::new(),
             shift: false,
             symbols: false,
@@ -754,7 +883,28 @@ impl Ui {
             pet_msg: 0,
             pet_pending: false,
             pet_poll_ms: 0,
+            pet3d_busy: false,
+            pet3d_poll_ms: 0,
+            pet_last_tap: 0,
+            pet_drag: None,
+            last_hub_poll_ms: 0,
+            notices: [Notice::EMPTY; NOTICE_MAX],
+            notice_count: 0,
+            dl_seen: 0,
+            toast_app: AppKind::Settings,
+            toast_start: 0,
+            toast_until: 0,
+            toast_text: [0u8; TOAST_TEXT],
+            toast_len: 0,
         }
+    }
+
+    /// Pull the persisted shell preferences (wallpaper style, motion) into the
+    /// in-memory settings. `Settings::new` is a `const fn`, so it cannot read
+    /// the atomics that `theme::load` fills in.
+    fn sync_persisted_settings(&mut self) {
+        self.settings.wallpaper = theme::wallpaper();
+        self.settings.animations = theme::animations();
     }
 
     fn push_recent(&mut self, app: AppKind) {
@@ -804,10 +954,26 @@ fn gui_run() -> ! {
     INSTR.store(k::instr_map().unwrap_or(0), Ordering::Relaxed);
     while k::input_poll().is_some() {}
     let mut ui = Ui::new(screen.width(), screen.height());
+    ui.sync_persisted_settings();
     k::kplugin::start_services();
+    // Pick up a VRoid Hub token from an earlier run, if one was stored.
+    oauthflow::init();
+    // Japanese Hub names need the bundled CJK fallback atlas.
+    let _ = font_store::init_cjk();
+    let _ = font_store::init_families();
+    let _ = font_store::init_ui24();
+    // The lock-screen and header clocks draw at 44-55 px from the 48 px atlas.
+    let _ = font_store::init_ui48();
+    // One-shot atlas report: tells a bad bundled atlas (missing/box glyphs) apart
+    // from a bad draw path on a device, where there is no debugger.
+    font_store::diag(
+        "/disk/tmp/font_diag.txt",
+        &[0x62DF, 0x7EDF, 0x865A, 0x3042, 0x6A21, 0xB6],
+    );
     let mut last_minute = u64::MAX;
     let mut last_second = u64::MAX;
     let mut dirty = true;
+    ui_splash::begin(k::uptime_ms());
 
     loop {
         istamp(k::IBOX_HB, k::cntpct());
@@ -823,11 +989,93 @@ fn gui_run() -> ! {
                 dirty = true;
             }
         }
+        let want = REQUEST_URL_LEN.swap(0, Ordering::Relaxed) as usize;
+        if want > 0 {
+            let mut text = [0u8; 512];
+            let n = want.min(text.len());
+            unsafe {
+                let src = core::slice::from_raw_parts(
+                    core::ptr::addr_of!(REQUEST_URL).cast::<u8>(),
+                    n,
+                );
+                text[..n].copy_from_slice(src);
+            }
+            if let Ok(url) = core::str::from_utf8(&text[..n]) {
+                if ui.scene != Scene::App(AppKind::Browser) {
+                    open_app(&screen, &mut ui, AppKind::Browser, clock);
+                }
+                ui.apps.browser.open_url(url);
+                dirty = true;
+            }
+        }
+        if REQUEST_BACK.swap(0, Ordering::Relaxed) > 0 {
+            match ui.scene {
+                Scene::App(app) => go_back(&screen, &mut ui, clock, app),
+                Scene::Home => {}
+                Scene::Recents => {
+                    ui.scene = Scene::Home;
+                    dirty = true;
+                }
+                Scene::Lock => {}
+            }
+        }
+        // Keys from a hardware keyboard, delivered like on-screen presses.
+        while let Some(ch) = pop_hardware_key() {
+            if let Scene::App(app) = ui.scene {
+                // The ring carries printable bytes: map them back to the
+                // keyboard's (keycode, shift) so hardware and OSK share a path.
+                if let Some((code, shift)) = apps::keycode_for_char(ch) {
+                    if apps::key(&mut ui.apps, app, code, shift) {
+                        dirty = true;
+                    }
+                }
+            }
+        }
         if now.saturating_sub(ui.fps_window_ms) >= 1000 {
             ui.fps_x10 = (ui.loop_count * 10).min(9990);
             ui.loop_count = 0;
             ui.fps_window_ms = now;
         }
+
+        // A VRoid Hub sign-in may have finished while the WebView was on top:
+        // the redirect lands in /disk/oauth_callback.txt and this exchanges it.
+        if oauthflow::poll().is_some() {
+            dirty = true;
+        }
+        if now.saturating_sub(ui.last_hub_poll_ms) >= 1000 {
+            ui.last_hub_poll_ms = now;
+            // Token refresh is network I/O: the Java side runs it on its own
+            // thread (see MainActivity's kimi-token thread), so the draw loop
+            // only notices that it is due and keeps painting.
+            if oauthflow::refresh_due() {
+                dirty = true;
+            }
+            dirty |= vroid_dl::poll();
+            // Announce a finished or failed model download once, from the
+            // phase transition, so the shade keeps a record the toast cannot.
+            let phase = match vroid_dl::phase() {
+                vroid_dl::Phase::Idle => 0,
+                vroid_dl::Phase::Licensing => 1,
+                vroid_dl::Phase::Locating => 2,
+                vroid_dl::Phase::Downloading => 3,
+                vroid_dl::Phase::Inflating => 4,
+                vroid_dl::Phase::Done => 5,
+                vroid_dl::Phase::Failed => 6,
+            };
+            if phase != ui.dl_seen {
+                if phase == 5 {
+                    push_notice(&mut ui, AppKind::Market, "VRoid model downloaded and installed");
+                    dirty = true;
+                } else if phase == 6 {
+                    push_notice(&mut ui, AppKind::Market, "VRoid download failed");
+                    dirty = true;
+                }
+                ui.dl_seen = phase;
+            }
+        }
+        // The Browser polls every frame: a page load or a picture landing has
+        // to show up immediately, not on the next one-second tick.
+        dirty |= ui.apps.browser.poll();
 
         if ui.scene == Scene::App(AppKind::Clock) {
             if second != last_second {
@@ -928,6 +1176,27 @@ fn gui_run() -> ! {
             unsafe { DRAG_BG_VALID = false; }
         }
 
+        // Keep repainting while the visible app still has background work.
+        if !dirty {
+            if let Scene::App(kind) = ui.scene {
+                if apps::app_busy(&ui.apps, kind) {
+                    dirty = true;
+                }
+            }
+        }
+
+        // A heads-up card slides in and out, so keep frames coming while one is
+        // on screen even when the app underneath is idle.
+        if !dirty && ui.toast_until > now && matches!(ui.scene, Scene::App(_)) {
+            dirty = true;
+        }
+
+        if let Scene::App(AppKind::Maps) = ui.scene {
+            if let Some((lat_x7, lon_x7)) = apps::map_location_x7() {
+                ui.apps.maps.set_location(lat_x7, lon_x7);
+            }
+        }
+
         if dirty {
             if ui.scene == Scene::Home && ui.drag.is_some() {
                 drag_render(&screen, &mut ui, clock);
@@ -994,6 +1263,48 @@ fn long_press(screen: &Screen, ui: &mut Ui, clock: [u64; 7]) -> bool {
     }
 }
 
+// Hardware keyboards. A USB or Bluetooth keyboard (and the Android host's
+// `dispatchKeyEvent`, which is what `adb shell input text` ends up in) reaches
+// the guest through `kimi_push_key` and is delivered to the focused app on the
+// next frame, exactly like an on-screen key press. The producer is the Java UI
+// thread and the consumer is the GUI thread, so the ring uses two atomics and
+// no lock; a lost key under contention is fine, a stalled UI is not.
+const KEY_RING: usize = 64;
+static mut KEY_BUF: [u8; KEY_RING] = [0; KEY_RING];
+static KEY_HEAD: AtomicUsize = AtomicUsize::new(0);
+static KEY_TAIL: AtomicUsize = AtomicUsize::new(0);
+
+/// Push one character from the host into the guest's key ring.
+#[no_mangle]
+pub extern "C" fn kimi_push_key(ch: u32) -> u64 {
+    let byte = match ch {
+        0x08 | 0x0a | 0x09 => ch as u8,
+        0x20..=0x7e => ch as u8,
+        _ => return 0,
+    };
+    let head = KEY_HEAD.load(Ordering::Relaxed);
+    let tail = KEY_TAIL.load(Ordering::Acquire);
+    if head.wrapping_sub(tail) >= KEY_RING {
+        return 0;
+    }
+    unsafe {
+        KEY_BUF[head % KEY_RING] = byte;
+    }
+    KEY_HEAD.store(head.wrapping_add(1), Ordering::Release);
+    1
+}
+
+fn pop_hardware_key() -> Option<u8> {
+    let tail = KEY_TAIL.load(Ordering::Relaxed);
+    let head = KEY_HEAD.load(Ordering::Acquire);
+    if tail == head {
+        return None;
+    }
+    let byte = unsafe { KEY_BUF[tail % KEY_RING] };
+    KEY_TAIL.store(tail.wrapping_add(1), Ordering::Release);
+    Some(byte)
+}
+
 /// Bare-metal entry point (EL0 process image loaded by the KimiOS kernel).
 #[no_mangle]
 #[cfg(target_os = "none")]
@@ -1018,6 +1329,171 @@ pub extern "C" fn kimi_request_app(kind: u64) -> u64 {
     1
 }
 
+/// Frontend hook: open the browser on `url`. The bytes are copied into a static
+/// buffer; the GUI loop picks them up on its next tick.
+#[no_mangle]
+#[cfg(not(target_os = "none"))]
+pub extern "C" fn kimi_request_url(ptr: u64, len: u64) -> u64 {
+    if ptr == 0 || len == 0 {
+        return 0;
+    }
+    let n = (len as usize).min(512);
+    unsafe {
+        let src = core::slice::from_raw_parts(ptr as *const u8, n);
+        let dst = core::ptr::addr_of_mut!(REQUEST_URL).cast::<u8>();
+        core::ptr::copy_nonoverlapping(src.as_ptr(), dst, n);
+    }
+    REQUEST_URL_LEN.store(n as u64, Ordering::Relaxed);
+    1
+}
+
+/// Frontend hook: is a Hub token refresh due? Pure state, no network, so the
+/// Java watchdog can ask while the GUI thread keeps painting.
+#[no_mangle]
+pub extern "C" fn kimi_refresh_pending() -> u64 {
+    if oauthflow::refresh_due() { 1 } else { 0 }
+}
+
+/// Frontend hook: run the due refresh. Blocks for the duration of the POST,
+/// so it must be called from a worker thread (MainActivity's "kimi-token").
+#[no_mangle]
+pub extern "C" fn kimi_refresh_token() -> u64 {
+    if oauthflow::refresh_blocking() { 1 } else { 0 }
+}
+
+/// Frontend hook: the Android back key. The guest decides what it means, so
+/// the activity can stop finish()ing itself on every press.
+#[no_mangle]
+#[cfg(not(target_os = "none"))]
+pub extern "C" fn kimi_request_back() -> u64 {
+    REQUEST_BACK.store(1, Ordering::Relaxed);
+    1
+}
+
+/// Host/bridge test hook: exercise the VRoid Hub callback capture by driving a
+/// synthetic `kimios://` redirect through the WebView. 1 = the page was opened.
+#[no_mangle]
+#[cfg(not(target_os = "none"))]
+pub extern "C" fn kimi_test_oauth_capture() -> u64 {
+    oauthflow::test_capture() as u64
+}
+
+/// Host test hook: verify the bundled CJK fallback atlas.
+/// bit0 = atlas failed to load, bit1 = hiragana missing, bit2 = kanji missing,
+/// bit3 = ASCII missing, bit4 = a codepoint resolved to an empty glyph.
+#[no_mangle]
+#[cfg(not(target_os = "none"))]
+pub extern "C" fn kimi_test_font() -> u64 {
+    let mut fail = 0u64;
+    if !font_store::init_cjk() {
+        return 1;
+    }
+    let Some(fb) = font_store::cjk() else { return 1 };
+    if fb.glyph_for(0x3042).is_none() { fail |= 2; }   // ??
+    if fb.glyph_for(0x53EF).is_none() { fail |= 4; }   // ??
+    if fb.glyph_for(b'A' as u32).is_none() { fail |= 8; }
+    for cp in [0x3042u32, 0x30A2, 0x53EF, 0x672C, 0xFF21] {
+        match fb.glyph_for(cp) {
+            Some(g) if g.w > 0 && g.h > 0 => {}
+            _ => fail |= 16,
+        }
+    }
+    // The records are reinterpreted straight from the blob, so their layout must
+    // match the on-disk format exactly.
+    if core::mem::size_of::<crate::font_data::Glyph>() != 16 { fail |= 32; }
+    if core::mem::size_of::<crate::font_data::CmapEntry>() != 8 { fail |= 4096; }
+    // `offset` is a u32, so `repr(C)` pads it to byte 12; the on-disk record
+    // must use the same layout for the blob to be reinterpreted in place.
+    if core::mem::offset_of!(crate::font_data::Glyph, offset) != 12 { fail |= 8192; }
+    // Geometry checks stay size-agnostic: the atlas em is a generator constant
+    // (`tools/make_cjk_font.py --size`) that changes with font-quality work, so
+    // hard-coding 12x12 here only produced false failures on every regeneration.
+    match fb.glyph_for(0x53EF) {
+        None => fail |= 2048,
+        Some(g) => {
+            let (w, h) = (g.w as usize, g.h as usize);
+            if w == 0 || h == 0 || w > 32 || h > 32 { fail |= 256; }
+            let start = g.offset as usize;
+            let end = start + w * h;
+            if end > fb.alpha.len() {
+                fail |= 512;
+            } else {
+                // The bitmap must carry real ink, and the top row of ??is a
+                // horizontal bar, so it should be mostly covered.
+                let mut ink = 0usize;
+                for i in start..end {
+                    if fb.alpha[i] > 128 { ink += 1; }
+                }
+                if ink * 8 < w * h { fail |= 1024; }
+                // ??starts with a full-width horizontal stroke: no row at all
+                // reaching ~80% of the glyph width means the mask is misaligned
+                // (wrong atlas offset) or its polarity is inverted.
+                let mut wide = false;
+                for r in 0..h {
+                    let mut row = 0usize;
+                    for i in start + r * w..start + (r + 1) * w {
+                        if fb.alpha[i] > 128 { row += 1; }
+                    }
+                    if row * 5 >= w * 4 { wide = true; }
+                }
+                if !wide { fail |= 128; }
+            }
+        }
+    }
+    // A space has no ink, so the generator has to emit it as an empty glyph on
+    // purpose. If it is absent every word gap paints the `?` placeholder, which
+    // is exactly what a missing glyph looks like in every web page on screen.
+    for font in [crate::font_store::page_font(), crate::theme::ui_font()] {
+        match font.glyph_for(0x20) {
+            None => fail |= 16384,
+            Some(g) => {
+                if g.w != 0 || g.h != 0 { fail |= 32768; }
+                // The advance must still be positive, or words would collide.
+                if g.advance == 0 { fail |= 65536; }
+            }
+        }
+    }
+    match crate::font_store::mono() {
+        None => fail |= 131072,
+        Some(m) => match m.glyph_for(0x20) {
+            None => fail |= 262144,
+            Some(g) if g.w != 0 || g.h != 0 => fail |= 524288,
+            Some(_) => {}
+        },
+    }
+    fail
+}
+
+/// Host/bridge test hook: verify the VRoid download parser pieces.
+/// bit0 = Location header parsing, bit1 = JSON licence-id parsing.
+#[no_mangle]
+#[cfg(not(target_os = "none"))]
+/// Returns a bitmask; 0 means every check passed. Bit 0 = Location parsing,
+/// bit 1 = licence JSON parsing.
+pub extern "C" fn kimi_test_vroid_dl() -> u64 {
+    let mut fail = 0u64;
+    if !vroid_dl::test_location() { fail |= 1; }
+    if !vroid_dl::test_json() { fail |= 2; }
+    fail
+}
+
+/// Bridge/intent hook (extras `vroiddl=1`) to drive one Hub download for
+/// verification. The cached Hub page is reused if present. Returns 0 on success:
+/// 1 = no cached model, 2 = download could not start, 3 = stuck/failed.
+#[no_mangle]
+#[cfg(not(target_os = "none"))]
+pub extern "C" fn kimi_test_vroid_download() -> u64 {
+    if hub::count() == 0 && !hub::load_first_page() { return 1; }
+    for i in 0..hub::count() {
+        if let Some((name, true, _)) = hub::entry(i) {
+            if let Some(id) = hub::entry_id(i) {
+                return if vroid_dl::begin(id, name) { 0 } else { 2 };
+            }
+        }
+    }
+    1
+}
+
 /// Host-only test hook: load a `.theme` and `.kfont` asset (NUL-terminated path
 /// pointers), apply them, and return a success bitmask (bit0 theme, bit1 font).
 /// Used by the native harness to verify the downloadable-asset parsers.
@@ -1035,6 +1511,20 @@ pub extern "C" fn kimi_test_load(theme_path: u64, font_path: u64) -> u64 {
     let of = font_store::load(f, "pixel-bold");
     if of { theme::apply_font(4); }
     (ot as u64) | ((of as u64) << 1)
+}
+
+/// Host-only test hook: load a `.glb`/`.vrm` named by a NUL-terminated path and
+/// return `(error << 56) | (primitives << 32) | vertices`.
+#[no_mangle]
+#[cfg(not(target_os = "none"))]
+pub extern "C" fn kimi_test_load_model(path: u64) -> u64 {
+    let mut n = 0;
+    unsafe {
+        while *(path as *const u8).add(n) != 0 { n += 1; }
+        let s = core::str::from_utf8(core::slice::from_raw_parts(path as *const u8, n))
+            .unwrap_or("");
+        pet3d::test_load(s)
+    }
 }
 
 /// Host-only test hook: verify the OSK symbol layer (63 = all checks pass).
@@ -1058,7 +1548,262 @@ pub extern "C" fn kimi_test_pet_pack(jp: u64, jl: u64, pp: u64, pl: u64) -> u64 
     pet::test_pack(json, png)
 }
 
-/// Host-only test hook: fetch+cache the kpkg repo (1 = success).
+#[no_mangle]
+    #[cfg(not(target_os = "none"))]
+    pub extern "C" fn kimi_test_pet3d(gp: u64, gl: u64) -> u64 {
+        let bytes = unsafe { core::slice::from_raw_parts(gp as *const u8, gl as usize) };
+        pet3d::test_render(bytes)
+    }
+
+
+    /// Host-only test hook: GET with a custom header, returns bytes fetched.
+    #[no_mangle]
+    #[cfg(not(target_os = "none"))]
+    pub extern "C" fn kimi_test_fetch_hdr(up: u64, ul: u64, np: u64, nl: u64, vp: u64, vl: u64) -> u64 {
+        let url = unsafe { core::slice::from_raw_parts(up as *const u8, ul as usize) };
+        let name = unsafe { core::slice::from_raw_parts(np as *const u8, nl as usize) };
+        let value = unsafe { core::slice::from_raw_parts(vp as *const u8, vl as usize) };
+        let (Ok(u), Ok(n), Ok(v)) = (
+            core::str::from_utf8(url),
+            core::str::from_utf8(name),
+            core::str::from_utf8(value),
+        ) else {
+            return u64::MAX;
+        };
+        k::fetch_hdr(u, "/disk/pet/hub.json", n, v).unwrap_or(u64::MAX)
+    }
+
+    /// Host-only test hook: drive the parallel async fetch slots. Returns a
+    /// bitmask of failed checks (0 = good). The C harness also inspects its own
+    /// mock slot records, so this only has to exercise the real wrappers.
+    #[no_mangle]
+    #[cfg(not(target_os = "none"))]
+    pub extern "C" fn kimi_test_fetch_slots() -> u64 {
+        let mut err = 0u64;
+        // Legacy entry points must still drive slot 0.
+        if !k::fetch_async_ex("https://t/legacy.png", "/disk/tmp/a.bin", "c=1",
+                              "/disk/tmp/a.hdr") {
+            err |= 1;
+        }
+        let mut p0 = [0u64; 3];
+        if !k::fetch_progress(&mut p0) || p0 != [100, 1000, 1] {
+            err |= 2;
+        }
+        // Two downloads in flight on different slots.
+        if !k::fetch_async_slot("https://t/one.png", "/disk/tmp/one.bin", "", "", 1) {
+            err |= 4;
+        }
+        if !k::fetch_async_slot("https://t/three.png", "/disk/tmp/three.bin", "", "", 3) {
+            err |= 8;
+        }
+        let (mut p1, mut p3) = ([0u64; 3], [0u64; 3]);
+        if !k::fetch_progress_slot(1, &mut p1) || p1 != [200, 1500, 1] {
+            err |= 16;
+        }
+        if !k::fetch_progress_slot(3, &mut p3) || p3 != [400, 2500, 1] {
+            err |= 32;
+        }
+        // A second poll must keep every slot's numbers its own, including the
+        // legacy slot 0 that nobody has polled since.
+        if !k::fetch_progress_slot(1, &mut p1) || p1[0] != 400 {
+            err |= 64;
+        }
+        if !k::fetch_progress_slot(3, &mut p3) || p3[0] != 800 {
+            err |= 128;
+        }
+        if !k::fetch_progress(&mut p0) || p0 != [200, 1000, 1] {
+            err |= 256;
+        }
+        // Slot 2 was never started; polling it must be a harmless zero triple.
+        let mut p2 = [0u64; 3];
+        if !k::fetch_progress_slot(2, &mut p2) || p2 != [0, 0, 0] {
+            err |= 512;
+        }
+        err
+    }
+
+    /// Host-only test hook: drive the async POST slot wrapper. The C harness
+    /// inspects its mock record, so this only has to prove the request left
+    /// libkimi with the body, content type and slot we passed.
+    #[no_mangle]
+    #[cfg(not(target_os = "none"))]
+    pub extern "C" fn kimi_test_fetch_post() -> u64 {
+        if !k::fetch_async_post_slot(
+            "https://t/search",
+            "/disk/tmp/p.bin",
+            "q=cat%20pics&p=2",
+            "application/x-www-form-urlencoded",
+            "c=2",
+            "/disk/tmp/p.hdr",
+            2,
+        ) {
+            return 1;
+        }
+        let mut p = [0u64; 3];
+        if !k::fetch_progress_slot(2, &mut p) {
+            return 2;
+        }
+        // The mock starts a download in the running state.
+        if p[2] != 1 {
+            return 3;
+        }
+        0
+    }
+
+    /// Host-only test hook: gunzip one file to another and byte-compare it to a
+    /// reference. Returns 0 only when the output has the expected length and
+    /// every byte matches.
+    #[no_mangle]
+    #[cfg(not(target_os = "none"))]
+    pub extern "C" fn kimi_gunzip_file_test(
+        src: u64, srcl: u64,
+        dst: u64, dstl: u64,
+        want: u64, wantl: u64,
+    ) -> u64 {
+        let (Ok(s), Ok(d), Ok(w)) = (
+            unsafe { core::str::from_utf8(core::slice::from_raw_parts(src as *const u8, srcl as usize)) },
+            unsafe { core::str::from_utf8(core::slice::from_raw_parts(dst as *const u8, dstl as usize)) },
+            unsafe { core::str::from_utf8(core::slice::from_raw_parts(want as *const u8, wantl as usize)) },
+        ) else { return 1; };
+        let Some(n) = k::alpine::gunzip_file_len(s, d) else { return 2; };
+        let mut got = [0u8; 8192];
+        let mut refb = [0u8; 8192];
+        let Some(hg) = k::open(d) else { return 3; };
+        let Some(hw) = k::open(w) else { k::close(hg); return 4; };
+        let mut off = 0usize;
+        let mut total = 0usize;
+        while off < n {
+            let a = k::read_file(hg, off, &mut got);
+            let b = k::read_file(hw, off, &mut refb);
+            if a == 0 || a != b || &got[..a] != &refb[..b] {
+                k::close(hg); k::close(hw);
+                return 5;
+            }
+            off += a; total += a;
+        }
+        let mut extra = [0u8; 1];
+        if k::read_file(hw, n, &mut extra) != 0 { k::close(hg); k::close(hw); return 6; }
+        k::close(hg); k::close(hw);
+        if total == n && n > 0 { 0 } else { 7 }
+    }
+
+    /// Host-only test hook: self-check the PKCE primitives used by the VRoid Hub
+    /// OAuth flow. Returns a bitmask; 0 means every check passed.
+    ///
+    /// Bit 0: SHA-256 of "" is wrong. Bit 1: SHA-256 of "abc" is wrong.
+    /// Bit 2: the RFC 7636 Appendix B challenge is wrong. Bit 3: base64url
+    /// encoding is wrong.
+    #[no_mangle]
+    #[cfg(not(target_os = "none"))]
+    pub extern "C" fn kimi_test_pkce() -> u64 {
+        let mut fail = 0u64;
+
+        let empty = sha256::sha256(b"");
+        if empty[0] != 0xe3 || empty[31] != 0x55 {
+            fail |= 1;
+        }
+        let abc = sha256::sha256(b"abc");
+        if abc[0] != 0xba || abc[31] != 0xad {
+            fail |= 2;
+        }
+
+        // RFC 7636 Appendix B: the exact pair the authorization server checks.
+        let challenge = sha256::pkce_challenge(b"dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk");
+        if &challenge != b"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM" {
+            fail |= 4;
+        }
+
+        let mut buf = [0u8; 8];
+        let n = sha256::base64url(&[0xfb, 0xff, 0xbf], &mut buf);
+        if &buf[..n] != b"-_-_" {
+            fail |= 8;
+        }
+
+        fail
+    }
+
+    /// Host-only test hook: exercise the VRoid Hub OAuth request builders and
+    /// confirm this build carries usable credentials.
+    ///
+    /// Returns a bitmask; 0 means everything checked out.
+    /// Bit 0: no credentials in this build (informational, not a defect).
+    /// Bit 1: authorize URL malformed. Bit 2: token body malformed.
+    /// Bit 3: redirect parsing failed. Bit 4: token response parsing failed.
+    #[no_mangle]
+    #[cfg(not(target_os = "none"))]
+    pub extern "C" fn kimi_test_oauth() -> u64 {
+        let mut fail = 0u64;
+        // Credentials are injected only in release APK builds; host harnesses
+        // intentionally compile without them, so `configured()` is not asserted.
+
+        let mut buf = [0u8; oauth::AUTHORIZE_MAX];
+        let n = oauth::build_authorize_url(
+            "0123456789abcdef",
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+            &mut buf,
+        );
+        let url = core::str::from_utf8(&buf[..n]).unwrap_or("");
+        if n == 0
+            || !url.starts_with(oauth::AUTHORIZE_URL)
+            || !url.contains("code_challenge_method=S256")
+            || !url.contains("redirect_uri=kimios%3A%2F%2Foauth")
+            || !url.contains("scope=default")
+        {
+            fail |= 2;
+        }
+
+        let mut body = [0u8; oauth::TOKEN_BODY_MAX];
+        let m = oauth::build_token_body("THE_CODE", "0123456789abcdef", &mut body);
+        let b = core::str::from_utf8(&body[..m]).unwrap_or("");
+        if m == 0
+            || !b.contains("grant_type=authorization_code")
+            || !b.contains("client_secret=")
+            || !b.contains("code=THE_CODE")
+        {
+            fail |= 4;
+        }
+
+        if oauth::query_param("kimios://oauth?code=abc123&state=ff", "code") != Some("abc123") {
+            fail |= 8;
+        }
+
+        let mut store = oauth::TokenStore::new();
+        let canned = r#"{"access_token":"AT","expires_in":3599,"refresh_token":"RT"}"#;
+        if !store.parse(canned) || store.access() != "AT" || store.refresh() != "RT" {
+            fail |= 16;
+        }
+
+        let mut refresh_buf = [0u8; oauth::TOKEN_BODY_MAX];
+        let rn = oauth::build_refresh_body("REFRESH_TOKEN", &mut refresh_buf);
+        let r = core::str::from_utf8(&refresh_buf[..rn]).unwrap_or("");
+        if rn == 0
+            || !r.contains("grant_type=refresh_token")
+            || !r.contains("redirect_uri=kimios%3A%2F%2Foauth")
+            || !r.contains("refresh_token=REFRESH_TOKEN")
+        {
+            fail |= 32;
+        }
+
+        let mut stamped = oauth::TokenStore::new();
+        let timed = r#"{"access_token":"AT","expires_in":3600,"created_at":1000}"#;
+        if !stamped.parse(timed) {
+            fail |= 64;
+        } else {
+            stamped.stamp(2000);
+            let mut out = [0u8; 512];
+            let n = stamped.to_json(&mut out);
+            let json = core::str::from_utf8(&out[..n]).unwrap_or("");
+            if stamped.expires_at() != Some(5600) { fail |= 128; }
+            if stamped.expiring(5539, 60) { fail |= 256; }
+            if !stamped.expiring(5540, 60) { fail |= 512; }
+            if oauth::json_u64(json, "created_at") != Some(2000) { fail |= 1024; }
+            if oauth::json_u64(json, "expires_in") != Some(3600) { fail |= 2048; }
+        }
+
+        fail
+    }
+
+    /// Host-only test hook: fetch+cache the kpkg repo (1 = success).
 #[no_mangle]
 #[cfg(not(target_os = "none"))]
 pub extern "C" fn kimi_test_kpkg() -> u64 {
@@ -1348,7 +2093,7 @@ pub extern "C" fn kimi_test_weather(json: u64, len: u64, mode: u64, out: u64) ->
     apps::weather_parse_test(data, mode, out) as u64
 }
 
-/// Host-only test hook: bounds-checked RGBA→XRGB blit; returns rows written.
+/// Host-only test hook: bounds-checked RGBA????????B blit; returns rows written.
 #[no_mangle]
 #[cfg(not(target_os = "none"))]
 pub extern "C" fn kimi_test_blit(
@@ -1399,16 +2144,1199 @@ pub extern "C" fn kimi_test_scroll(app: u64, events: u64, n: u64, out: u64) -> u
     apps::test_scroll(&ui.apps, kind)
 }
 
+/// Host-only test hook: a sideways swipe across a notification card dismisses
+/// that card and keeps the rest in order, while a swipe over empty space does
+/// nothing. Returns a bit field, 0 when every check passed.
+#[no_mangle]
+#[cfg(not(target_os = "none"))]
+pub extern "C" fn kimi_test_notice_swipe() -> u64 {
+    // Nothing is drawn here, so a zero base is enough.
+    let screen = Screen::new(0, 1080, 1920, 1080 * 4);
+    let mut ui = Ui::new(screen.width(), screen.height());
+    let mut fail = 0u64;
+    if ui.notice_count != 0 {
+        fail |= 1;
+    }
+    push_notice(&mut ui, AppKind::Market, "one");
+    push_notice(&mut ui, AppKind::Notes, "two");
+    push_notice(&mut ui, AppKind::Clock, "three");
+    if ui.notice_count != 3 {
+        fail |= 2;
+    }
+    // Cards are newest first, so row 0 is the Clock notice.
+    if ui.notices[0].app != AppKind::Clock || ui.notices[2].app != AppKind::Market {
+        fail |= 4;
+    }
+    let screen_y = |app_y: i64| app_y * screen.logical_height() / 800;
+    // A swipe that starts above the cards must not dismiss anything.
+    if dismiss_notice_swipe(&mut ui, screen_y(300), &screen) {
+        fail |= 8;
+    }
+    if dismiss_notice_swipe(&mut ui, screen_y(390 + 86 + 20), &screen) != true {
+        fail |= 16;
+    }
+    if ui.notice_count != 2 {
+        fail |= 32;
+    }
+    if ui.notices[0].app != AppKind::Clock || ui.notices[1].app != AppKind::Market {
+        fail |= 64;
+    }
+    // Row 2 no longer exists after the removal.
+    if dismiss_notice_swipe(&mut ui, screen_y(390 + 86 * 2 + 20), &screen) {
+        fail |= 128;
+    }
+    // And the empty tail slot really is empty.
+    if ui.notices[2].len != 0 {
+        fail |= 256;
+    }
+    fail
+}
+
+/// The firmware reports absolute axes plus one touch button. Only the press and
+/// the release carry the button: repeating it on every move looks like a fresh
+/// finger landing, which restarts the gesture and drops the drag.
+#[cfg(not(target_os = "none"))]
+fn shell_pos(x: i64, y: i64) -> [k::InputEvent; 2] {
+    [
+        k::InputEvent { kind: k::EV_ABS, code: k::ABS_X, value: (x * 32767 / 479) as u32 },
+        k::InputEvent { kind: k::EV_ABS, code: k::ABS_Y, value: (y * 32767 / 799) as u32 },
+    ]
+}
+
+#[cfg(not(target_os = "none"))]
+fn shell_btn(down: bool) -> k::InputEvent {
+    k::InputEvent {
+        kind: k::EV_KEY,
+        code: k::BTN_TOUCH,
+        value: if down { 1 } else { 0 },
+    }
+}
+
+#[cfg(not(target_os = "none"))]
+fn shell_drag(
+    ui: &mut Ui,
+    screen: &Screen,
+    clock: [u64; 7],
+    from: (i64, i64),
+    to: (i64, i64),
+    hold_ms: u64,
+) {
+    for event in shell_pos(from.0, from.1) {
+        handle(screen, ui, event, clock);
+    }
+    handle(screen, ui, shell_btn(true), clock);
+    if hold_ms != 0 {
+        k::sleep_ms(hold_ms);
+    }
+    let steps = 6i64;
+    for step in 1..=steps {
+        let x = from.0 + (to.0 - from.0) * step / steps;
+        let y = from.1 + (to.1 - from.1) * step / steps;
+        for event in shell_pos(x, y) {
+            handle(screen, ui, event, clock);
+        }
+    }
+    for event in shell_pos(to.0, to.1) {
+        handle(screen, ui, event, clock);
+    }
+    handle(screen, ui, shell_btn(false), clock);
+}
+
+#[cfg(not(target_os = "none"))]
+fn shell_tap(ui: &mut Ui, screen: &Screen, clock: [u64; 7], at: (i64, i64)) {
+    for event in shell_pos(at.0, at.1) {
+        handle(screen, ui, event, clock);
+    }
+    handle(screen, ui, shell_btn(true), clock);
+    handle(screen, ui, shell_btn(false), clock);
+}
+
+#[cfg(not(target_os = "none"))]
+fn shell_screen() -> Screen {
+    static mut SHELL_FB: [u32; 480 * 800] = [0; 480 * 800];
+    Screen::new(core::ptr::addr_of_mut!(SHELL_FB) as u64, 480, 800, 480 * 4)
+}
+
+/// Host-only test hook: drive the shell's own gestures and report what each one
+/// did, so navigation can be checked without a device. Two entry points: all the
+/// checks at once (a bit field, 0 = everything passed) and one check at a time,
+/// so a hang or a crash names the step instead of the hook.
+#[no_mangle]
+#[cfg(not(target_os = "none"))]
+pub extern "C" fn kimi_test_shell() -> u64 {
+    shell_run(0)
+}
+
+#[no_mangle]
+#[cfg(not(target_os = "none"))]
+pub extern "C" fn kimi_test_shell_one(step: u64) -> u64 {
+    if shell_run(step) == 0 {
+        0
+    } else {
+        1
+    }
+}
+
+#[cfg(not(target_os = "none"))]
+fn shell_run(only: u64) -> u64 {
+    let screen = shell_screen();
+    let clock = [0, 2026, 11, 30, 21, 25, 0];
+    let mut fail = 0u64;
+    let mut ui = Ui::new(screen.width(), screen.height());
+    macro_rules! step {
+        ($n:expr) => {
+            only == 0 || only == $n
+        };
+    }
+
+    if step!(1) {
+        // A fling up from the bottom of the home screen opens the switcher.
+        ui.scene = Scene::Home;
+        shell_drag(&mut ui, &screen, clock, (240, 780), (240, 640), 0);
+        if ui.scene != Scene::Recents {
+            fail |= 1;
+        }
+    }
+    if step!(2) {
+        // The same fling from the switcher returns home.
+        ui.scene = Scene::Recents;
+        shell_drag(&mut ui, &screen, clock, (240, 780), (240, 640), 0);
+        if ui.scene != Scene::Home {
+            fail |= 2;
+        }
+    }
+    if step!(3) {
+        // Pulling down from the status bar opens the shade.
+        ui.scene = Scene::Home;
+        shell_drag(&mut ui, &screen, clock, (240, 10), (240, 250), 0);
+        if !ui.shade {
+            fail |= 4;
+        }
+    }
+    if step!(4) {
+        // Pushing up from inside the shade closes it.
+        ui.scene = Scene::Home;
+        ui.shade = true;
+        shell_drag(&mut ui, &screen, clock, (240, 700), (240, 560), 0);
+        if ui.shade {
+            fail |= 8;
+        }
+    }
+    if step!(5) {
+        // A tap anywhere on the lock screen unlocks.
+        ui.scene = Scene::Lock;
+        shell_tap(&mut ui, &screen, clock, (240, 400));
+        if ui.scene != Scene::Home {
+            fail |= 16;
+        }
+    }
+    if step!(6) {
+        // A quick fling up from an app goes home.
+        ui.scene = Scene::App(AppKind::Notes);
+        shell_drag(&mut ui, &screen, clock, (240, 780), (240, 640), 0);
+        if ui.scene != Scene::Home {
+            fail |= 32;
+        }
+    }
+    if step!(7) {
+        // Holding before the fling opens the switcher instead.
+        ui.scene = Scene::App(AppKind::Notes);
+        shell_drag(&mut ui, &screen, clock, (240, 780), (240, 640), 320);
+        if ui.scene != Scene::Recents {
+            fail |= 64;
+        }
+    }
+    if step!(8) {
+        // Swiping in from the left edge goes back, not home.
+        ui.scene = Scene::App(AppKind::Notes);
+        shell_drag(&mut ui, &screen, clock, (8, 400), (160, 400), 0);
+        if ui.scene != Scene::Home {
+            fail |= 128;
+        }
+    }
+    if step!(9) {
+        // Clear all in the shade empties the list and closes nothing else.
+        ui.scene = Scene::Home;
+        ui.notice_count = 0;
+        ui.shade = true;
+        push_notice(&mut ui, AppKind::Market, "one");
+        push_notice(&mut ui, AppKind::Notes, "two");
+        shell_tap(&mut ui, &screen, clock, (430, 372));
+        if ui.notice_count != 0 || !ui.shade {
+            fail |= 256;
+        }
+    }
+    if step!(10) {
+        // Do-not-disturb keeps the card off the screen but keeps the record.
+        ui.scene = Scene::App(AppKind::Notes);
+        ui.shade = false;
+        ui.settings.dnd = true;
+        ui.notice_count = 0;
+        ui.toast_until = 0;
+        push_notice(&mut ui, AppKind::Clock, "three");
+        if ui.notice_count != 1 || heads_up_visible(&ui) {
+            fail |= 512;
+        }
+    }
+    if step!(11) {
+        // Without it the same notice does raise a card over the app.
+        ui.scene = Scene::App(AppKind::Notes);
+        ui.shade = false;
+        ui.settings.dnd = false;
+        ui.notice_count = 0;
+        ui.toast_until = 0;
+        push_notice(&mut ui, AppKind::Clock, "four");
+        if !heads_up_visible(&ui) {
+            fail |= 1024;
+        }
+    }
+    if step!(12) {
+        // A single-finger pan on the Maps app has to move the map: this is the
+        // path a device swipe takes (ABS_X/ABS_Y, no pinch involved).
+        ui.scene = Scene::App(AppKind::Maps);
+        ui.shade = false;
+        ui.settings.dnd = false;
+        ui.toast_until = 0;
+        let before = ui.apps.maps.center();
+        shell_drag(&mut ui, &screen, clock, (340, 400), (140, 400), 0);
+        if ui.apps.maps.center() == before {
+            fail |= 2048;
+        }
+    }
+    fail
+}
+
+/// Host-only test hook: render one screen to a PPM at `dst` (no display, no
+/// emulator). `app` 0..=18 is an app index, 19 home page 1, 20 home page 2,
+/// 21 the lock screen, 22 the recents switcher. Returns 0 on success, or
+/// 1 create, 2 short write, 3 bad path, 4 bad screen number.
+#[no_mangle]
+#[cfg(not(target_os = "none"))]
+pub extern "C" fn kimi_test_render(app: u64, dst: u64) -> u64 {
+    static mut GAL_FB: [u32; 1080 * 1920] = [0; 1080 * 1920];
+    let mut n = 0usize;
+    unsafe {
+        while *(dst as *const u8).add(n) != 0 {
+            n += 1;
+        }
+    }
+    let Ok(path) = (unsafe {
+        core::str::from_utf8(core::slice::from_raw_parts(dst as *const u8, n))
+    }) else {
+        return 3;
+    };
+    let screen = Screen::new(core::ptr::addr_of_mut!(GAL_FB) as u64, 1080, 1920, 1080 * 4);
+    let mut ui = Ui::new(screen.width(), screen.height());
+    match app {
+        0..=18 => {
+            let Some(kind) = AppKind::from_index(app as usize) else { return 4 };
+            ui.scene = Scene::App(kind);
+            apps::test_seed(&mut ui.apps, kind);
+        }
+        19 => {
+            ui.scene = Scene::Home;
+            ui.home_page = 0;
+        }
+        20 => {
+            ui.scene = Scene::Home;
+            ui.home_page = 1;
+        }
+        21 => {
+            ui.scene = Scene::Lock;
+            // Real lock screens list what arrived; seed two so the render shows
+            // the stack instead of an empty gap.
+            push_notice(&mut ui, AppKind::Notes, "Saved to notes");
+            push_notice(&mut ui, AppKind::Market, "VRoid model downloaded and installed");
+        }
+        23 => {
+            // Shade with a few notifications, so its list layout can be
+            // inspected on the host instead of only on a device.
+            ui.scene = Scene::Home;
+            ui.shade = true;
+            ui.settings.wifi = true;
+            ui.settings.bluetooth = false;
+            ui.settings.brightness = 62;
+            push_notice(&mut ui, AppKind::Notes, "Saved to notes");
+            push_notice(&mut ui, AppKind::Market, "VRoid model downloaded and installed");
+        }
+        22 => {
+            ui.scene = Scene::Recents;
+            // Seed a few entries so the gallery exercises the card layout, not
+            // only the empty state.
+            ui.recents = [AppKind::Notes, AppKind::Maps, AppKind::Weather, AppKind::Clock,
+                AppKind::Photos, AppKind::Terminal, AppKind::Settings, AppKind::Music];
+            ui.recent_count = 3;
+        }
+        24 => {
+            // Heads-up card over an open app, parked in its settled position so
+            // the layout can be inspected without racing the slide.
+            ui.scene = Scene::App(AppKind::Notes);
+            apps::test_seed(&mut ui.apps, AppKind::Notes);
+            let now = k::uptime_ms();
+            ui.toast_app = AppKind::Market;
+            ui.toast_start = 0;
+            ui.toast_until = now + 3_000;
+            let text = b"VRoid model downloaded and installed";
+            ui.toast_text[..text.len()].copy_from_slice(text);
+            ui.toast_len = text.len() as u8;
+        }
+        _ => return 4,
+    }
+    // A fixed date keeps the clock, calendar and weather screens stable
+    // between runs so two captures can be diffed.
+    let clock = [0, 2026, 11, 29, 21, 25, 0];
+    draw_scene(&screen, &mut ui, clock, true);
+    if ui.shade {
+        draw_shade(&screen, &ui, clock, 0);
+    }
+    // The shell paints the status bar over the scene, not inside it, so the
+    // gallery has to ask for it explicitly or every capture is missing the one
+    // strip a user sees on every screen.
+    draw_status_bar(&screen, clock, &ui);
+    draw_heads_up(&screen, &ui);
+
+    let Some(handle) = k::create(path) else { return 1 };
+    let header: &[u8] = b"P6\n1080 1920\n255\n";
+    let mut off = k::write_file(handle, 0, header);
+    if off != header.len() {
+        k::close(handle);
+        return 2;
+    }
+    let mut row = [0u8; 1080 * 3];
+    for y in 0..1920usize {
+        let base = unsafe { (core::ptr::addr_of!(GAL_FB) as *const u32).add(y * 1080) };
+        for x in 0..1080usize {
+            let p = unsafe { base.add(x).read() };
+            row[x * 3] = ((p >> 16) & 0xff) as u8;
+            row[x * 3 + 1] = ((p >> 8) & 0xff) as u8;
+            row[x * 3 + 2] = (p & 0xff) as u8;
+        }
+        let wrote = k::write_file(handle, off, &row);
+        if wrote != row.len() {
+            k::close(handle);
+            return 2;
+        }
+        off += wrote;
+    }
+    k::close(handle);
+    0
+}
+
+/// Decode one image file with the browser engine's decoders.
+/// Returns `(w << 32) | (h << 16) | decoded_pixels_nonzero`, or 0 on failure.
+#[no_mangle]
+pub extern "C" fn kimi_test_image(path: u64) -> u64 {
+    let mut n = 0usize;
+    unsafe {
+        while *(path as *const u8).add(n) != 0 {
+            n += 1;
+        }
+    }
+    let Ok(p) = (unsafe {
+        core::str::from_utf8(core::slice::from_raw_parts(path as *const u8, n))
+    }) else {
+        return 0;
+    };
+    // `k::stat` yields (kind, size): kind 1 = file, 2 = directory.
+    let Some((kind, size)) = k::stat(p) else { return 0 };
+    if kind != 1 {
+        return 0;
+    }
+    let buf = crate::web::engine::image_buf();
+    let cap = buf.len().min(size as usize);
+    if cap == 0 {
+        return 0;
+    }
+    let Some(h) = k::open(p) else { return 0 };
+    let got = k::read_file(h, 0, &mut buf[..cap]);
+    k::close(h);
+    if got == 0 {
+        return 0;
+    }
+    let eng = crate::web::engine::engine();
+    eng.images.clear();
+    let Some(id) = crate::web::image::decode(&buf[..got], &mut eng.images) else {
+        return 0;
+    };
+    let Some(img) = eng.images.get(id) else { return 0 };
+    let (w, hh, off, npx) = (img.w, img.h, img.off, img.px);
+    let mut lit = 0u64;
+    let mut i = 0usize;
+    while i < npx as usize {
+        if eng.images.px[off as usize + i] != 0 {
+            lit += 1;
+        }
+        i += 1;
+    }
+    ((w as u64) << 32) | ((hh as u64) << 16) | (lit.min(0xffff))
+}
+
+/// Diagnostic for the CSS cascade: render `html` as if it lived at `base`
+/// (which also makes relative `<link rel=stylesheet>` hrefs resolve on disk),
+/// then report the resolved bits of the first `<a>` element as
+/// `underline | bold << 1 | italic << 2 | (rules << 8) | (found << 24)`.
+#[no_mangle]
+pub extern "C" fn kimi_test_decoration(html: u64, len: u64, base: u64, baselen: u64) -> u64 {
+    let n = len as usize;
+    let bytes = unsafe { core::slice::from_raw_parts(html as *const u8, n) };
+    let Ok(base) = (unsafe {
+        core::str::from_utf8(core::slice::from_raw_parts(base as *const u8, baselen as usize))
+    }) else {
+        return 0x1_0000_0000;
+    };
+    let eng = crate::web::engine::engine();
+    eng.load_bytes(bytes, base, 440, 504);
+    let mut i = 0usize;
+    let mut found = 0u64;
+    let mut bits = 0u64;
+    while i < eng.dom.count {
+        let node = *eng.dom.node(i as u16);
+        if node.tag == crate::web::Tag::A {
+            let st = eng.styles.get(i as u16);
+            bits |= st.underline as u64;
+            bits |= (st.bold as u64) << 1;
+            bits |= (st.italic as u64) << 2;
+            found = 1;
+            break;
+        }
+        i += 1;
+    }
+    bits | ((eng.sheet.count as u64) << 8) | (found << 24)
+}
+
+/// Inspect the first `<a>` of whatever the engine currently holds (used after
+/// `kimi_test_render_page` to compare the render path against a fresh load).
+#[no_mangle]
+pub extern "C" fn kimi_test_anchor_bits() -> u64 {
+    let eng = crate::web::engine::engine();
+    let mut i = 0usize;
+    let mut found = 0u64;
+    let mut bits = 0u64;
+    while i < eng.dom.count {
+        let node = *eng.dom.node(i as u16);
+        if node.tag == crate::web::Tag::A {
+            let st = eng.styles.get(i as u16);
+            bits |= st.underline as u64;
+            bits |= (st.bold as u64) << 1;
+            bits |= (st.italic as u64) << 2;
+            bits |= (st.link as u64 & 0xffff) << 4;
+            found = 1;
+            break;
+        }
+        i += 1;
+    }
+    bits | ((eng.sheet.count as u64) << 8) | (found << 24)
+}
+
+/// Host harness for form submission: load `html` as if it lived at `base`,
+/// focus its first text field, type `text`, then activate submit. Returns 0
+/// when the engine ends up at `want`; otherwise a bitfield (1 = load or focus
+/// failed, 2 = typing rejected, 4 = submit failed, 8 = URL mismatch, with the
+/// actual URL length in bits 32+).
+#[no_mangle]
+pub extern "C" fn kimi_test_form_submit(
+    html: u64,
+    len: u64,
+    base: u64,
+    baselen: u64,
+    text: u64,
+    textlen: u64,
+    want: u64,
+    wantlen: u64,
+    out: u64,
+    cap: u64,
+) -> u64 {
+    let bytes = unsafe { core::slice::from_raw_parts(html as *const u8, len as usize) };
+    let base = unsafe { core::slice::from_raw_parts(base as *const u8, baselen as usize) };
+    let text = unsafe { core::slice::from_raw_parts(text as *const u8, textlen as usize) };
+    let want = unsafe { core::slice::from_raw_parts(want as *const u8, wantlen as usize) };
+    let (Ok(base), Ok(text), Ok(want)) = (
+        core::str::from_utf8(base),
+        core::str::from_utf8(text),
+        core::str::from_utf8(want),
+    ) else {
+        return 1;
+    };
+    let eng = crate::web::engine::engine();
+    if !eng.load_bytes(bytes, base, 440, 504) {
+        return 1;
+    }
+    let mut node = crate::web::NIL;
+    let mut i = 0usize;
+    while i < eng.frags.count {
+        let frag = &eng.frags.items[i];
+        if frag.kind == crate::web::FragKind::Field {
+            let kind = eng.control_kind(frag.node) & 0xff;
+            if kind == crate::web::CTL_TEXT || kind == crate::web::CTL_PASSWORD {
+                node = frag.node;
+                break;
+            }
+        }
+        i += 1;
+    }
+    if node == crate::web::NIL || eng.activate_field(node, 440, 504) != 1 {
+        return 1;
+    }
+    if !eng.type_text(text) {
+        return 2;
+    }
+    if !eng.submit_form(node, 440, 504) {
+        let msg = eng.status_str();
+        let m = msg.as_bytes();
+        let n = m.len().min(cap as usize);
+        unsafe {
+            core::ptr::copy_nonoverlapping(m.as_ptr(), out as *mut u8, n);
+        }
+        return 4;
+    }
+    let got = eng.url_str();
+    if got.as_bytes() != want.as_bytes() {
+        let m = got.as_bytes();
+        let n = m.len().min(cap as usize);
+        unsafe {
+            core::ptr::copy_nonoverlapping(m.as_ptr(), out as *mut u8, n);
+        }
+        return 8 | ((got.len().min(0xffff) as u64) << 32);
+    }
+    0
+}
+
+/// Tap the first text control of a page through the real input path and
+/// report what the shell made of it:
+/// `field_focus | editing<<1 | osk<<2 | (focus != NIL)<<3 | typed<<4`.
+///
+/// This covers the part that only the shell can get wrong: whether a tap
+/// inside the page reaches `browser_touch_up`, whether the keyboard gate at
+/// the end of `tap_event` raises the keyboard for a page field (it keys off
+/// `field_hit`, not off the address bar), and whether a following key event
+/// lands in the page field rather than the address bar.
+#[no_mangle]
+pub extern "C" fn kimi_test_browser_field(
+    html: u64,
+    len: u64,
+    base: u64,
+    baselen: u64,
+) -> u64 {
+    static mut FIELD_FB: [u32; 1080 * 1920] = [0; 1080 * 1920];
+    let bytes = unsafe { core::slice::from_raw_parts(html as *const u8, len as usize) };
+    let base = unsafe { core::slice::from_raw_parts(base as *const u8, baselen as usize) };
+    let Ok(base) = core::str::from_utf8(base) else {
+        return 1;
+    };
+    let screen = Screen::new(core::ptr::addr_of_mut!(FIELD_FB) as u64, 1080, 1920, 1080 * 4);
+    let mut ui = Ui::new(screen.width(), screen.height());
+    ui.scene = Scene::App(AppKind::Browser);
+    apps::test_seed(&mut ui.apps, AppKind::Browser);
+    ui.apps.browser.preview(bytes, base);
+    let eng = crate::web::engine::engine();
+    let (x0, y0, _x1, _y1) = crate::apps::test_content_rect();
+    let mut px = 0i64;
+    let mut py = 0i64;
+    let mut found = false;
+    let mut i = 0usize;
+    while i < eng.frags.count {
+        let f = &eng.frags.items[i];
+        if f.kind == crate::web::FragKind::Field {
+            let kind = eng.control_kind(f.node) & 0xff;
+            if kind == crate::web::CTL_TEXT || kind == crate::web::CTL_PASSWORD {
+                px = x0 + (f.rect.x + f.rect.w / 2) as i64;
+                py = y0 + (f.rect.y + f.rect.h / 2) as i64;
+                found = true;
+                break;
+            }
+        }
+        i += 1;
+    }
+    if !found {
+        return 5;
+    }
+    // The shell maps an absolute axis value onto app space, so undo that.
+    let raw_x = (px * 32767 / 479) as u32;
+    let raw_y = ((py * 853 / 800) * 32767 / 852) as u32;
+    let clock = [0, 2026, 1, 1, 0, 0, 0];
+    let events = [
+        k::InputEvent { kind: k::EV_ABS, code: k::ABS_X, value: raw_x },
+        k::InputEvent { kind: k::EV_ABS, code: k::ABS_Y, value: raw_y },
+        k::InputEvent { kind: k::EV_KEY, code: k::BTN_TOUCH, value: 1 },
+        k::InputEvent { kind: k::EV_KEY, code: k::BTN_TOUCH, value: 0 },
+    ];
+    for event in events {
+        handle(&screen, &mut ui, event, clock);
+    }
+    // A key event must reach the page field, not the address bar.
+    handle(
+        &screen,
+        &mut ui,
+        k::InputEvent { kind: k::EV_KEY, code: 16, value: 1 },
+        clock,
+    );
+    let eng = crate::web::engine::engine();
+    let mut flags = 0u64;
+    if ui.apps.browser.field_active() {
+        flags |= 1;
+    }
+    if apps::text_focused(&ui.apps, AppKind::Browser) {
+        flags |= 2;
+    }
+    if ui.osk {
+        flags |= 4;
+    }
+    if eng.focus != crate::web::NIL {
+        flags |= 8;
+    }
+    if eng.url_str() == ui.apps.browser.url_str() {
+        flags |= 16;
+    }
+    flags
+}
+
+/// Address-bar focus: after a page control has the keyboard, tapping the
+/// address pill must take the keyboard back so typing edits the URL.
+/// Returns a bitfield: 1 = address is editing, 2 = a page control still holds
+/// focus, 4 = the URL ends with the typed characters, 8 = the engine dropped
+/// its focus, 16 = a page control was focused before the address tap (setup
+/// check), 32 = the keyboard is up.
+#[no_mangle]
+pub extern "C" fn kimi_test_browser_addr(
+    html: u64,
+    len: u64,
+    base: u64,
+    baselen: u64,
+) -> u64 {
+    static mut ADDR_FB: [u32; 1080 * 1920] = [0; 1080 * 1920];
+    let bytes = unsafe { core::slice::from_raw_parts(html as *const u8, len as usize) };
+    let base = unsafe { core::slice::from_raw_parts(base as *const u8, baselen as usize) };
+    let Ok(base) = core::str::from_utf8(base) else {
+        return u64::MAX;
+    };
+    let screen = Screen::new(core::ptr::addr_of_mut!(ADDR_FB) as u64, 1080, 1920, 1080 * 4);
+    let mut ui = Ui::new(screen.width(), screen.height());
+    ui.scene = Scene::App(AppKind::Browser);
+    apps::test_seed(&mut ui.apps, AppKind::Browser);
+    ui.apps.browser.preview(bytes, base);
+    let clock = [0, 2026, 1, 1, 0, 0, 0];
+    let mut flags = 0u64;
+    // Tap the first text control so the page, not the address bar, owns the
+    // keyboard; this is the state the reader is in when they go back up.
+    {
+        let eng = crate::web::engine::engine();
+        let (x0, y0, _x1, _y1) = crate::apps::test_content_rect();
+        let mut hit = None;
+        let mut i = 0usize;
+        while i < eng.frags.count {
+            let f = &eng.frags.items[i];
+            if f.kind == crate::web::FragKind::Field {
+                let kind = eng.control_kind(f.node) & 0xff;
+                if kind == crate::web::CTL_TEXT || kind == crate::web::CTL_PASSWORD {
+                    hit = Some((
+                        x0 + (f.rect.x + f.rect.w / 2) as i64,
+                        y0 + (f.rect.y + f.rect.h / 2) as i64,
+                    ));
+                    break;
+                }
+            }
+            i += 1;
+        }
+        let Some((px, py)) = hit else { return u64::MAX - 1 };
+        tap_at(&screen, &mut ui, px, py, clock);
+    }
+    if ui.apps.browser.field_active() {
+        flags |= 16;
+    }
+    // Now tap the address pill.
+    tap_at(&screen, &mut ui, 120, 126, clock);
+    // Type "hi": keycodes 35 and 23 are the ASCII 'h' and 'i' scan codes the
+    // shell translates for the on-screen keyboard.
+    for code in [35u16, 23u16] {
+        handle(
+            &screen,
+            &mut ui,
+            k::InputEvent {
+                kind: k::EV_KEY,
+                code,
+                value: 1,
+            },
+            clock,
+        );
+    }
+    if ui.apps.browser.editing_active() {
+        flags |= 1;
+    }
+    if ui.apps.browser.field_active() {
+        flags |= 2;
+    }
+    if ui.apps.browser.url_str().ends_with("hi") {
+        flags |= 4;
+    }
+    let eng = crate::web::engine::engine();
+    if eng.focus == crate::web::NIL {
+        flags |= 8;
+    }
+    if ui.osk {
+        flags |= 32;
+    }
+    flags
+}
+
+fn tap_at(screen: &Screen, ui: &mut Ui, x: i64, y: i64, clock: [u64; 7]) {
+    // The shell maps an absolute axis value onto app space, so undo that.
+    let raw_x = (x * 32767 / 479) as u32;
+    let raw_y = ((y * 853 / 800) * 32767 / 852) as u32;
+    let events = [
+        k::InputEvent { kind: k::EV_ABS, code: k::ABS_X, value: raw_x },
+        k::InputEvent { kind: k::EV_ABS, code: k::ABS_Y, value: raw_y },
+        k::InputEvent { kind: k::EV_KEY, code: k::BTN_TOUCH, value: 1 },
+        k::InputEvent { kind: k::EV_KEY, code: k::BTN_TOUCH, value: 0 },
+    ];
+    for event in events {
+        handle(screen, ui, event, clock);
+    }
+}
+
+/// Scroll offset of the element named by an in-page fragment, after rendering
+/// `html`. Returns `(scroll_y + 1)` so 0 can mean "no such anchor", with the
+/// fragment-check bitfield in the high half of the low 32 bits: bit 32 = the
+/// anchor existed, bit 33 = the offset was accepted by the scroll clamp.
+#[no_mangle]
+pub extern "C" fn kimi_test_anchor_scroll(html: u64, len: u64, name: u64, namelen: u64) -> u64 {
+    if html == 0 || namelen == 0 {
+        return 0;
+    }
+    let bytes = unsafe { core::slice::from_raw_parts(html as *const u8, len as usize) };
+    let name = unsafe { core::slice::from_raw_parts(name as *const u8, namelen as usize) };
+    {
+        let eng = crate::web::engine::engine();
+        eng.render_document(bytes, "file:///disk/preview.html", 440, 504);
+    }
+    let eng = crate::web::engine::engine();
+    match eng.anchor_y(name) {
+        None => 0,
+        Some(y) => {
+            let mut bits = (y.max(0) as u64) + 1;
+            bits |= 1u64 << 32;
+            if eng.scroll_to_anchor(name) {
+                bits |= 1u64 << 33;
+            }
+            bits | ((eng.vp.scroll_y.max(0) as u64) << 40)
+        }
+    }
+}
+
+/// Does a fragment-only href resolve back to the document it lives in?
+/// Returns 1 when `#target` resolves to `base` unchanged (the fragment belongs
+/// to the current document, so it must not become a second fetch), 2 when it
+/// resolves to something else, and 0 when the resolution failed.
+#[no_mangle]
+pub extern "C" fn kimi_test_anchor_href() -> u64 {
+    let base = "https://en.wikipedia.org/wiki/Virtual_reality";
+    let href = "#History";
+    let mut out = [0u8; 512];
+    let n = crate::web::engine::resolve_url(base.as_bytes(), href.as_bytes(), &mut out);
+    if n == 0 {
+        return 0;
+    }
+    if &out[..n] == base.as_bytes() {
+        1
+    } else {
+        2
+    }
+}
+
+/// Numbers describing the last page rendered by `kimi_test_render_page`:
+/// `(decoded_images << 32) | (frags << 16) | image_frags_with_pixels`.
+#[no_mangle]
+pub extern "C" fn kimi_test_page_info() -> u64 {
+    let e = crate::web::engine::engine();
+    let mut with_px = 0u64;
+    let mut i = 0usize;
+    while i < e.frags.count {
+        let f = &e.frags.items[i];
+        if f.kind == crate::web::FragKind::Image && f.img != 0 {
+            with_px += 1;
+        }
+        i += 1;
+    }
+    ((e.images.count as u64) << 32) | ((e.frags.count as u64) << 16) | with_px
+}
+
+/// Image-pipeline counters of the last rendered page, one byte each:
+/// nodes visited / img tags / non-empty src / resolved / local path / decoded.
+#[no_mangle]
+pub extern "C" fn kimi_test_page_dbg() -> u64 {
+    let e = crate::web::engine::engine();
+    let mut v = 0u64;
+    let mut i = 0usize;
+    while i < 8 {
+        let c = e.dbg[i].min(255) as u64;
+        v |= c << (i * 8);
+        i += 1;
+    }
+    v
+}
+
+/// The Browser page viewport in logical coordinates as four u64 words
+/// `(left, top, right, bottom)`. Host harnesses call this instead of
+/// hardcoding the chrome geometry that `apps.rs` owns.
+#[no_mangle]
+pub extern "C" fn kimi_test_content_rect(out: u64, cap: u64) -> u64 {
+    if out == 0 || cap < 32 {
+        return 0;
+    }
+    let (x0, y0, x1, y1) = crate::apps::test_content_rect();
+    // SAFETY: `out` has at least 32 writable bytes (checked above).
+    unsafe {
+        let w = out as *mut u64;
+        *w = x0 as u64;
+        *w.add(1) = y0 as u64;
+        *w.add(2) = x1 as u64;
+        *w.add(3) = y1 as u64;
+    }
+    32
+}
+
+/// Address-bar classification: 0 = open as an address, 1 = a search whose URL
+/// was written to `out`, 2 = the encoded query did not fit.
+///
+/// Host hook: join a relative href onto a base URL, the way the page loader
+/// does. Returns the number of bytes written to `out` (0 = nothing to join).
+#[no_mangle]
+pub extern "C" fn kimi_test_resolve_url(
+    base: u64,
+    base_len: u64,
+    href: u64,
+    href_len: u64,
+    out: u64,
+    cap: u64,
+) -> u64 {
+    if base == 0 || href == 0 || out == 0 || cap == 0 {
+        return 0;
+    }
+    let b = unsafe { core::slice::from_raw_parts(base as *const u8, base_len as usize) };
+    let h = unsafe { core::slice::from_raw_parts(href as *const u8, href_len as usize) };
+    let mut buf = [0u8; 512];
+    let n = crate::web::engine::resolve_url(b, h, &mut buf);
+    let n = n.min(cap as usize).min(buf.len());
+    unsafe {
+        core::ptr::copy_nonoverlapping(buf.as_ptr(), out as *mut u8, n);
+    }
+    n as u64
+}
+
+/// Host hook: address-bar classification. `kind` 1 means the text is a search
+/// and a URL was written; 0 means it is an address and nothing was written.
+///
+/// Returns `(written_len << 8) | kind` so a harness can check both the decision
+/// and the exact query URL in one call.
+#[no_mangle]
+pub extern "C" fn kimi_test_browser_target(text: u64, len: u64, out: u64, cap: u64) -> u64 {
+    if text == 0 || out == 0 {
+        return 2;
+    }
+    let bytes = unsafe { core::slice::from_raw_parts(text as *const u8, len as usize) };
+    let Ok(s) = core::str::from_utf8(bytes) else {
+        return 2;
+    };
+    let mut buf = [0u8; 320];
+    let kind = crate::apps::test_browser_target(s, &mut buf) as u64;
+    if kind != 1 {
+        return kind;
+    }
+    let mut n = 0usize;
+    while n < buf.len() && buf[n] != 0 {
+        n += 1;
+    }
+    if n as u64 > cap {
+        return 2;
+    }
+    unsafe {
+        core::ptr::copy_nonoverlapping(buf.as_ptr(), out as *mut u8, n);
+    }
+    (n as u64) << 8 | 1
+}
+
+/// Render one HTML document through the real Browser app and copy the
+/// 480x800 logical framebuffer out as `u32` XRGB pixels. Host render tests
+/// only; returns the number of bytes written (0 when `cap` is too small).
+#[no_mangle]
+pub extern "C" fn kimi_test_render_page(html: u64, len: u64, base: u64, out: u64, cap: u64) -> u64 {
+    static mut PAGE_FB: [u32; (480 * 800) as usize] = [0; (480 * 800) as usize];
+    const W: u64 = 480;
+    const H: u64 = 800;
+    if cap < W * H * 4 || html == 0 {
+        return 0;
+    }
+    let mut blen = 0usize;
+    unsafe {
+        while *(base as *const u8).add(blen) != 0 {
+            blen += 1;
+        }
+    }
+    let base_s = unsafe { core::str::from_utf8(core::slice::from_raw_parts(base as *const u8, blen)) }
+        .unwrap_or("file:///disk/preview.html");
+    let bytes = unsafe { core::slice::from_raw_parts(html as *const u8, len as usize) };
+    let screen = Screen::new(core::ptr::addr_of_mut!(PAGE_FB) as u64, W, H, W * 4);
+    let mut ui = Ui::new(screen.width(), screen.height());
+    ui.scene = Scene::App(AppKind::Browser);
+    apps::test_seed(&mut ui.apps, AppKind::Browser);
+    ui.apps.browser.preview(bytes, base_s);
+    let clock = [0, 2026, 1, 1, 0, 0, 0];
+    render(&screen, &mut ui, clock);
+    let dst = unsafe { core::slice::from_raw_parts_mut(out as *mut u32, (W * H) as usize) };
+    dst.copy_from_slice(unsafe { &*core::ptr::addr_of!(PAGE_FB) });
+    W * H * 4
+}
+
+/// Renders `html` with the page scrolled by `scroll` pixels and copies the
+/// 480x800 framebuffer into `out` (1,536,000 bytes). Used to check that
+/// `position: fixed` / `sticky` boxes do not move with the page.
+#[no_mangle]
+pub extern "C" fn kimi_test_render_scrolled(
+    html: u64,
+    len: u64,
+    base: u64,
+    out: u64,
+    cap: u64,
+    scroll: u64,
+) -> u64 {
+    static mut SCROLL_FB: [u32; (480 * 800) as usize] = [0; (480 * 800) as usize];
+    const W: u64 = 480;
+    const H: u64 = 800;
+    if cap < W * H * 4 || html == 0 {
+        return 0;
+    }
+    let mut blen = 0usize;
+    unsafe {
+        while *(base as *const u8).add(blen) != 0 {
+            blen += 1;
+        }
+    }
+    let base_s = unsafe { core::str::from_utf8(core::slice::from_raw_parts(base as *const u8, blen)) }
+        .unwrap_or("file:///disk/preview.html");
+    let bytes = unsafe { core::slice::from_raw_parts(html as *const u8, len as usize) };
+    let screen = Screen::new(core::ptr::addr_of_mut!(SCROLL_FB) as u64, W, H, W * 4);
+    let mut ui = Ui::new(screen.width(), screen.height());
+    ui.scene = Scene::App(AppKind::Browser);
+    apps::test_seed(&mut ui.apps, AppKind::Browser);
+    ui.apps.browser.preview(bytes, base_s);
+    let clip = crate::web::Rect {
+        x: 20,
+        y: 196,
+        w: 440,
+        h: 504,
+    };
+    let eng = crate::web::engine::engine();
+    let max = eng.max_scroll().max(0) as u64;
+    eng.vp.scroll_y = scroll.min(max) as i32;
+    eng.draw(&screen, clip);
+    let dst = unsafe { core::slice::from_raw_parts_mut(out as *mut u32, (W * H) as usize) };
+    dst.copy_from_slice(unsafe { &*core::ptr::addr_of!(SCROLL_FB) });
+    W * H * 4
+}
+
+/// Load `html`, optionally dispatch a click on the element with id "btn", and
+/// copy the document's visible text (text nodes outside script/style/title,
+/// space separated) into `out`. Returns the number of bytes written.
+///
+/// Host DOM tests only: this drives the real engine so the JS DOM APIs and
+/// event dispatch are exercised against the actual document tree.
+#[no_mangle]
+pub extern "C" fn kimi_test_dom_text(html: u64, len: u64, click: u64, out: u64, cap: u64) -> u64 {
+    if html == 0 || out == 0 || cap == 0 {
+        return 0;
+    }
+    let bytes = unsafe { core::slice::from_raw_parts(html as *const u8, len as usize) };
+    let eng = crate::web::engine::engine();
+    eng.load_html(bytes, "about:blank", 440, 800);
+    if click != 0 {
+        let mut i = 0usize;
+        while i < eng.dom.count {
+            let n = eng.dom.node(i as u16);
+            if !n.is_text && eng.dom.bytes(n.id) == b"btn" {
+                eng.dispatch_click(i as u16);
+                break;
+            }
+            i += 1;
+        }
+    }
+    let dst = unsafe { core::slice::from_raw_parts_mut(out as *mut u8, cap as usize) };
+    let mut w = 0usize;
+    // Depth-first walk of the body subtree, so nodes removed by a script are
+    // not dumped from the flat node array.
+    let body = eng.dom.find(eng.dom.root, crate::web::Tag::Body);
+    let mut stack: [u16; 256] = [crate::web::NIL; 256];
+    let mut sp = 0usize;
+    if body != crate::web::NIL {
+        stack[0] = body;
+        sp = 1;
+    }
+    while sp > 0 {
+        let n = stack[sp - 1];
+        if n == crate::web::NIL {
+            sp -= 1;
+            continue;
+        }
+        let node = *eng.dom.node(n);
+        stack[sp - 1] = node.next;
+        if node.is_text {
+            let mut skip = false;
+            if node.parent != crate::web::NIL {
+                let p = eng.dom.node(node.parent).tag;
+                skip = matches!(
+                    p,
+                    crate::web::Tag::Script | crate::web::Tag::Style | crate::web::Tag::Title
+                );
+            }
+            if !skip {
+                let t = eng.dom.bytes(node.text);
+                let mut k = 0usize;
+                while k < t.len() && w < dst.len() {
+                    dst[w] = t[k];
+                    w += 1;
+                    k += 1;
+                }
+                if w < dst.len() {
+                    dst[w] = b' ';
+                    w += 1;
+                }
+            }
+        }
+        if node.first != crate::web::NIL && sp < stack.len() {
+            stack[sp] = node.first;
+            sp += 1;
+        }
+    }
+    while w > 0 && dst[w - 1] == b' ' {
+        w -= 1;
+    }
+    w as u64
+}
+
+/// Load `html`, find the element whose id is `id`, and return one field of its
+/// computed style (see `kimi_test_style_word`). Returns -1 when not found.
+#[no_mangle]
+pub extern "C" fn kimi_test_style_by_id(
+    html: u64,
+    len: u64,
+    id: u64,
+    idlen: u64,
+    field: u64,
+) -> i32 {
+    if html == 0 || id == 0 {
+        return -1;
+    }
+    let bytes = unsafe { core::slice::from_raw_parts(html as *const u8, len as usize) };
+    let want = unsafe { core::slice::from_raw_parts(id as *const u8, idlen as usize) };
+    let eng = crate::web::engine::engine();
+    eng.load_html(bytes, "about:blank", 440, 800);
+    let mut i = 0usize;
+    while i < eng.dom.count {
+        let n = eng.dom.node(i as u16);
+        if !n.is_text && eng.dom.bytes(n.id) == want {
+            return crate::web::css::kimi_test_style_word(i as u32, field as u32);
+        }
+        i += 1;
+    }
+    -1
+}
+
+/// Computed-style word of the element with id `id` after loading `html` and,
+/// when `click` is nonzero, dispatching a click on the element with id `btn`.
+/// Returns -1 when there is no such element.
+#[no_mangle]
+pub extern "C" fn kimi_test_dom_style(
+    html: u64,
+    len: u64,
+    id: u64,
+    idlen: u64,
+    click: u64,
+    field: u64,
+) -> i32 {
+    if html == 0 || id == 0 {
+        return -1;
+    }
+    let bytes = unsafe { core::slice::from_raw_parts(html as *const u8, len as usize) };
+    let want = unsafe { core::slice::from_raw_parts(id as *const u8, idlen as usize) };
+    let eng = crate::web::engine::engine();
+    eng.load_html(bytes, "about:blank", 440, 800);
+    if click != 0 {
+        let mut i = 0usize;
+        while i < eng.dom.count {
+            let n = eng.dom.node(i as u16);
+            if !n.is_text && eng.dom.bytes(n.id) == b"btn" {
+                eng.dispatch_click(i as u16);
+                break;
+            }
+            i += 1;
+        }
+    }
+    let mut i = 0usize;
+    while i < eng.dom.count {
+        let n = eng.dom.node(i as u16);
+        if !n.is_text && eng.dom.bytes(n.id) == want {
+            return crate::web::css::kimi_test_style_word(i as u32, field as u32);
+        }
+        i += 1;
+    }
+    -1
+}
+
 fn handle(screen: &Screen, ui: &mut Ui, event: k::InputEvent, clock: [u64; 7]) -> bool {
     let (width, height) = (screen.width(), screen.height());
 
     match (event.kind, event.code) {
+        (k::EV_ABS, k::ABS_MT_X) => {
+            ui.touch2 = Some((scale(event.value, width), ui.touch2.map_or(ui.touch.1, |p| p.1)));
+            false
+        }
+        (k::EV_ABS, k::ABS_MT_Y) => {
+            ui.touch2 = Some((ui.touch2.map_or(ui.touch.0, |p| p.0), scale(event.value, height)));
+            false
+        }
+        // The bridge reports how many fingers are down once per frame, after the
+        // positions, so the pinch is measured on a complete pair.
+        (k::EV_ABS, k::ABS_MT_SLOT) => {
+            if event.value >= 2 {
+                if let Some((ax, ay)) = ui.touch2 {
+                    let dx = ax - ui.touch.0;
+                    let dy = ay - ui.touch.1;
+                    let dist = Screen::isqrt((dx * dx + dy * dy) as u64).max(1) as f64;
+                    let cx = (ax + ui.touch.0) / 2;
+                    let cy = (ay + ui.touch.1) / 2;
+                    let start = match ui.pinch {
+                        Some(p) => p.start_dist,
+                        None => {
+                            ui.pinch = Some(PinchState { start_dist: dist });
+                            dist
+                        }
+                    };
+                    let pct = ((dist / start - 1.0) * 100.0) as i64;
+                    pinch_app(ui, pct, cx, cy);
+                    render(screen, ui, clock);
+                }
+            } else {
+                ui.touch2 = None;
+                ui.pinch = None;
+            }
+            true
+        }
         (k::EV_ABS, k::ABS_X) => {
             ui.touch.0 = scale(event.value, width);
+            // Dragging the pet rotates it: horizontal travel maps to yaw.
+            if let Some((start_x, base_yaw)) = ui.pet_drag {
+                let dx = (ui.touch.0 - start_x) as f32;
+                pet3d::set_user_yaw(base_yaw + dx * 0.02);
+                ui.paint_bg = true;
+                render(screen, ui, clock);
+                return true;
+            }
             if drag_move(screen, ui, clock) {
                 return true;
             }
             browser_drag_move(screen, ui);
+            // A purely horizontal pan only ever reports ABS_X, so the maps
+            // handlers have to see this axis too or sideways drags go nowhere.
+            maps_drag_move(screen, ui);
+            photos_drag_move(screen, ui);
             false
         }
         (k::EV_ABS, k::ABS_Y) => {
@@ -1426,8 +3354,8 @@ fn handle(screen: &Screen, ui: &mut Ui, event: k::InputEvent, clock: [u64; 7]) -
                     if dy_total.abs() >= dx.abs() && dx * dx + dy_total * dy_total >= 24 * 24 {
                         let point = app_point(screen, (ui.touch.0, new_y));
                         let osk_now = ui.osk && apps::text_focused(&ui.apps, app);
-                        if !(osk_now && point.1 >= keyboard::TOP)
-                            && apps::scroll_drag_hit(&ui.apps, app, point, osk_now)
+                        let osk_owns = osk_owns_point(ui, point);
+                        if !osk_owns && apps::scroll_drag_hit(&ui.apps, app, point, osk_now)
                         {
                             let dy_app = dy * 800 / screen.height();
                             if apps::drag_scroll(&mut ui.apps, app, dy_app, &mut ui.scroll_accum) {
@@ -1443,6 +3371,8 @@ fn handle(screen: &Screen, ui: &mut Ui, event: k::InputEvent, clock: [u64; 7]) -
                 return true;
             }
             browser_drag_move(screen, ui);
+            maps_drag_move(screen, ui);
+            photos_drag_move(screen, ui);
             scrolled
         }
         (k::EV_KEY, k::KEY_ESC) if event.value != 0 => {
@@ -1482,14 +3412,40 @@ fn handle(screen: &Screen, ui: &mut Ui, event: k::InputEvent, clock: [u64; 7]) -
         }
         (k::EV_KEY, k::BTN_LEFT) | (k::EV_KEY, k::BTN_TOUCH) => {
             if event.value == 0 {
+                // Finish a pet rotation drag: a near-still release is a tap.
+                if let Some((start_x, _base_yaw)) = ui.pet_drag.take() {
+                    let moved = (ui.touch.0 - start_x).abs();
+                    ui.press = None;
+                    ui.gesture.active = false;
+                    if moved < 6 {
+                        let now = k::uptime_ms();
+                        if now.saturating_sub(ui.pet_last_tap) < 350 {
+                            pet3d::spin();
+                        }
+                        ui.pet_last_tap = now;
+                        ui.pet.tap(now, ui.touch.0 < start_x);
+                        pet3d::bounce();
+                    }
+                    ui.paint_bg = true;
+                    render(screen, ui, clock);
+                    return true;
+                }
                 if ui.scene == Scene::App(AppKind::Browser) && !ui.shade {
                     let point = app_point(screen, ui.touch);
                     apps::browser_touch_up(&mut ui.apps, point);
+                }
+                if ui.scene == Scene::App(AppKind::Photos) && !ui.shade {
+                    apps::photos_touch_end(&mut ui.apps);
                 }
                 let released = ui.press.take();
                 let gesture = ui.gesture;
                 ui.gesture.active = false;
                 let now = k::uptime_ms();
+                // Whether this touch began inside the keyboard panel, judged by
+                // the press point so a finger that slides out of the panel still
+                // counts as a key press rather than a swipe.
+                let osk_owns_release =
+                    osk_owns_point(ui, app_point(screen, (gesture.start_x, gesture.start_y)));
                 let mut handled = false;
                 if released.is_some() && ui.scene != Scene::Lock {
                     let dx = ui.touch.0 - gesture.start_x;
@@ -1524,22 +3480,28 @@ fn handle(screen: &Screen, ui: &mut Ui, event: k::InputEvent, clock: [u64; 7]) -
                             || (gesture.mode == GMode::EdgeRight && dx < 0))
                     {
                         if let Scene::App(app) = ui.scene {
-                            if ui.osk {
-                                ui.osk = false;
-                                ui.shift = false;
-                                ui.symbols = false;
-                                render(screen, ui, clock);
-                            } else if app == AppKind::Browser && apps::browser_can_back(&ui.apps) {
-                                apps::browser_web_back(&mut ui.apps);
-                                render(screen, ui, clock);
-                            } else if apps::nav_back(&mut ui.apps, app) {
-                                ui.osk = apps::text_focused(&ui.apps, app);
-                                render(screen, ui, clock);
-                            } else {
-                                close_app(screen, ui, clock);
-                            }
+                            go_back(screen, ui, clock, app);
                             handled = true;
                         }
+                    } else if !ui.shade
+                        && gesture.start_y < screen.sy(48)
+                        && dy > 70
+                        && dy > dx.abs()
+                    {
+                        // Pulling down from the status bar opens the shade, the
+                        // way every phone does it; the tap above stays for the
+                        // tap-only case.
+                        toggle_shade(screen, ui, clock, true);
+                        handled = true;
+                    } else if ui.shade && dy < -70 && dy.abs() > dx.abs() {
+                        toggle_shade(screen, ui, clock, false);
+                        handled = true;
+                    } else if ui.shade
+                        && dx.abs() > 80
+                        && dx.abs() > dy.abs() * 2
+                        && dismiss_notice_swipe(ui, gesture.start_y, screen)
+                    {
+                        handled = true;
                     }
                 }
                 render(screen, ui, clock);
@@ -1552,7 +3514,11 @@ fn handle(screen: &Screen, ui: &mut Ui, event: k::InputEvent, clock: [u64; 7]) -
                             let dy = ui.touch.1 - start.1;
                             if dx * dx + dy * dy < 24 * 24 {
                                 tapped(screen, ui, ui.touch, clock);
-                            } else if ui.scene == Scene::Home && dx.abs() > 60 && dx.abs() > dy.abs() * 2 {
+                            } else if !osk_owns_release
+                                && ui.scene == Scene::Home
+                                && dx.abs() > 60
+                                && dx.abs() > dy.abs() * 2
+                            {
                                 let next = if dx < 0 { (ui.home_page + 1).min(2) } else { ui.home_page.saturating_sub(1) };
                                 if ui.searching {
                                     ui.searching = false;
@@ -1578,7 +3544,19 @@ fn handle(screen: &Screen, ui: &mut Ui, event: k::InputEvent, clock: [u64; 7]) -
                 true
             } else {
                 istamp(k::IBOX_HANDLER, k::cntpct());
+                // A dialog that appears over the shell (an Android update
+                // prompt, a permission sheet) can swallow the matching UP, so the
+                // next DOWN would be paired with a press from a minute ago and
+                // the finger would behave as if it were already down. Anything
+                // older than a few seconds is stale press, not a press.
+                if !ui.gesture.active || k::uptime_ms().saturating_sub(ui.gesture.start_ms) > 3000 {
+                    ui.press = None;
+                }
                 ui.press = Some(ui.touch);
+                apps::maps_touch_begin(&mut ui.apps, app_point(screen, ui.touch));
+                if ui.scene == Scene::App(AppKind::Photos) {
+                    apps::photos_touch_begin(&mut ui.apps, app_point(screen, ui.touch));
+                }
                 ui.scroll_accum = 0;
                 ui.gesture = Gesture {
                     start_x: ui.touch.0,
@@ -1588,7 +3566,26 @@ fn handle(screen: &Screen, ui: &mut Ui, event: k::InputEvent, clock: [u64; 7]) -
                     mode: GMode::None,
                     long_tried: false,
                 };
-                if ui.scene != Scene::Lock && !ui.shade {
+                // The keyboard, when up, outranks every gesture below. A press
+                // that lands in its panel must not start a pet drag, a bottom
+                // bar swipe, an edge swipe, a home-screen drag, or a browser
+                // pan; the tap is still delivered on release through `tapped`,
+                // which routes it to the key under the finger.
+                let osk_owns = osk_owns_point(ui, app_point(screen, ui.touch));
+                // Pressing on the 3D pet starts a rotation drag instead of any
+                // other gesture: the pet is a 3D object, so dragging turns it.
+                if !osk_owns && ui.scene == Scene::Home && ui.settings.pet && ui.settings.pet3d {
+                    let (rx, ry, rw, rh) = pet3d_rect(width, height, 0, grid_right_bottom(ui, height));
+                    if ui.touch.0 >= rx
+                        && ui.touch.0 < rx + rw
+                        && ui.touch.1 >= ry
+                        && ui.touch.1 < ry + rh
+                    {
+                        ui.pet_drag = Some((ui.touch.0, pet3d::user_yaw()));
+                        ui.gesture.mode = GMode::Consumed;
+                    }
+                }
+                if !osk_owns && ui.scene != Scene::Lock && !ui.shade {
                     let bottom_band = height - 60;
                     if ui.touch.1 >= bottom_band {
                         ui.gesture.mode = GMode::Bottom;
@@ -1600,7 +3597,7 @@ fn handle(screen: &Screen, ui: &mut Ui, event: k::InputEvent, clock: [u64; 7]) -
                         }
                     }
                 }
-                if ui.scene == Scene::Home && ui.edit_mode && !ui.searching {
+                if !osk_owns && ui.scene == Scene::Home && ui.edit_mode && !ui.searching {
                     if let Some((loc, slot)) = home_slot_hit(screen, ui, ui.touch) {
                         let allowed = match loc {
                             Loc::Folder(_, _) => ui.folder_view.is_some(),
@@ -1612,12 +3609,9 @@ fn handle(screen: &Screen, ui: &mut Ui, event: k::InputEvent, clock: [u64; 7]) -
                         }
                     }
                 }
-                if ui.scene == Scene::App(AppKind::Browser) && !ui.shade {
+                if !osk_owns && ui.scene == Scene::App(AppKind::Browser) && !ui.shade {
                     let point = app_point(screen, ui.touch);
-                    let osk_now = ui.osk && apps::text_focused(&ui.apps, AppKind::Browser);
-                    if !(osk_now && point.1 >= keyboard::TOP)
-                        && apps::browser_touch_down(&mut ui.apps, point)
-                    {
+                    if apps::browser_touch_down(&mut ui.apps, point) {
                         return false;
                     }
                 }
@@ -1804,12 +3798,63 @@ fn app_point(screen: &Screen, point: (i64, i64)) -> (i64, i64) {
     (point.0, point.1 * 800 / screen.height())
 }
 
+/// The on-screen keyboard has the highest priority of anything on screen: while
+/// it is up, every touch inside its panel belongs to it and nothing else may act
+/// on one.
+///
+/// Without this, a key press that drifts a few pixels while the finger lands
+/// gets classified as an edge or bottom-bar swipe and closes the app instead of
+/// typing, and app content underneath would see taps through the gaps between
+/// keys. The gesture bar just below the panel stays live on purpose, so the
+/// keyboard cannot trap the user in an app.
+///
+/// Returns `None` when no keyboard is showing.
+fn osk_panel(ui: &Ui) -> Option<(i64, i64)> {
+    if !ui.osk {
+        return None;
+    }
+    let active = match ui.scene {
+        Scene::App(app) => apps::text_focused(&ui.apps, app),
+        Scene::Home => ui.searching,
+        _ => false,
+    };
+    if active {
+        Some((keyboard::TOP, keyboard::BOTTOM))
+    } else {
+        None
+    }
+}
+
+/// Whether an app-space point falls inside the live keyboard panel.
+fn osk_owns_point(ui: &Ui, app_pt: (i64, i64)) -> bool {
+    match osk_panel(ui) {
+        Some((top, bottom)) => app_pt.1 >= top && app_pt.1 < bottom,
+        None => false,
+    }
+}
+
+fn maps_drag_move(screen: &Screen, ui: &mut Ui) {
+    if ui.scene != Scene::App(AppKind::Maps) || ui.shade || ui.press.is_none() {
+        return;
+    }
+    let point = app_point(screen, ui.touch);
+    apps::maps_touch_move(&mut ui.apps, point);
+}
+
 fn browser_drag_move(screen: &Screen, ui: &mut Ui) {
     if ui.scene != Scene::App(AppKind::Browser) || ui.shade || ui.press.is_none() {
         return;
     }
     let point = app_point(screen, ui.touch);
     apps::browser_touch_move(&mut ui.apps, point);
+}
+
+fn photos_drag_move(screen: &Screen, ui: &mut Ui) {
+    if ui.scene != Scene::App(AppKind::Photos) || ui.shade || ui.press.is_none() {
+        return;
+    }
+    let point = app_point(screen, ui.touch);
+    apps::photos_touch_move(&mut ui.apps, point);
 }
 
 fn tapped(screen: &Screen, ui: &mut Ui, point: (i64, i64), clock: [u64; 7]) {
@@ -1824,6 +3869,20 @@ fn tapped(screen: &Screen, ui: &mut Ui, point: (i64, i64), clock: [u64; 7]) {
         return;
     }
 
+    // A heads-up card owns the band it covers; the header chip above it keeps
+    // its own tap so a notification can never trap you in an app.
+    if ui.toast_until > k::uptime_ms()
+        && matches!(ui.scene, Scene::App(_))
+        && point.1 > 100
+        && point.1 < 180
+        && !(point.0 < 62 && point.1 < 96)
+    {
+        let app = ui.toast_app;
+        ui.toast_until = 0;
+        open_app(screen, ui, app, clock);
+        return;
+    }
+
     match ui.scene {
         Scene::Lock => unlock(screen, ui, clock),
         Scene::Recents => {
@@ -1835,10 +3894,11 @@ fn tapped(screen: &Screen, ui: &mut Ui, point: (i64, i64), clock: [u64; 7]) {
                 return;
             }
             if let Some(dir) = recents_scroll_hit(screen, point) {
+                let last = ui.recent_count.saturating_sub(RC_PER_PAGE);
                 if dir < 0 {
-                    ui.recents_scroll = ui.recents_scroll.saturating_sub(1);
-                } else if ui.recents_scroll + 4 < ui.recent_count {
-                    ui.recents_scroll += 1;
+                    ui.recents_scroll = ui.recents_scroll.saturating_sub(RC_PER_PAGE);
+                } else {
+                    ui.recents_scroll = (ui.recents_scroll + RC_PER_PAGE).min(last);
                 }
                 ui.paint_bg = true;
                 render(screen, ui, clock);
@@ -1857,7 +3917,7 @@ fn tapped(screen: &Screen, ui: &mut Ui, point: (i64, i64), clock: [u64; 7]) {
                     osk_key_home(screen, ui, key, clock);
                     return;
                 }
-                if app_point.1 >= keyboard::TOP && app_point.1 <= 770 {
+                if osk_owns_point(ui, app_point) {
                     return;
                 }
             }
@@ -1922,18 +3982,41 @@ fn tapped(screen: &Screen, ui: &mut Ui, point: (i64, i64), clock: [u64; 7]) {
                 }
                 return;
             }
-            if ui.settings.pet && ui.pet.valid {
-                let (px, py) = ui.pet.clamped_anchor(
-                    screen,
-                    screen.width() - 46,
-                    screen.height() - 128,
-                    crate::theme::pet_size() as i64,
-                );
-                if ui.pet.hit(px, py, point.0, point.1) {
-                    ui.pet.tap(k::uptime_ms(), point.0 < px);
-                    ui.paint_bg = true;
-                    render(screen, ui, clock);
-                    return;
+            if ui.settings.pet {
+                // 3D and sprite pets occupy different areas, so each has its own
+                // hit test; both must agree with what is actually drawn.
+                if ui.settings.pet3d {
+                    let (rx, ry, rw, rh) = pet3d_rect(screen.width(), screen.height(), 0, grid_right_bottom(ui, screen.height()));
+                    if point.0 >= rx
+                        && point.0 < rx + rw
+                        && point.1 >= ry
+                        && point.1 < ry + rh
+                    {
+                        let now = k::uptime_ms();
+                        if now.saturating_sub(ui.pet_last_tap) < 350 {
+                            // Second tap in quick succession: spin once.
+                            pet3d::spin();
+                        }
+                        ui.pet_last_tap = now;
+                        ui.pet.tap(now, point.0 < rx + rw / 2);
+                        pet3d::bounce();
+                        ui.paint_bg = true;
+                        render(screen, ui, clock);
+                        return;
+                    }
+                } else if ui.pet.valid {
+                    let (px, py) = ui.pet.clamped_anchor(
+                        screen,
+                        screen.width() - 46,
+                        screen.height() - 128,
+                        crate::theme::pet_size() as i64,
+                    );
+                    if ui.pet.hit(px, py, point.0, point.1) {
+                        ui.pet.tap(k::uptime_ms(), point.0 < px);
+                        ui.paint_bg = true;
+                        render(screen, ui, clock);
+                        return;
+                    }
                 }
             }
             if let Some(page) = home_page_hit(screen, point) {
@@ -1980,7 +4063,7 @@ fn tapped(screen: &Screen, ui: &mut Ui, point: (i64, i64), clock: [u64; 7]) {
                 }
                 // Swallow taps in the keyboard panel (gaps included) so they
                 // never reach app logic; the gesture bar below still closes.
-                if app_point.1 >= keyboard::TOP && app_point.1 <= 770 {
+                if osk_owns_point(ui, app_point) {
                     return;
                 }
             }
@@ -2005,8 +4088,24 @@ fn tapped(screen: &Screen, ui: &mut Ui, point: (i64, i64), clock: [u64; 7]) {
                     }
                 }
                 AppKind::Settings => {
-                    if let Some(row) = settings_hit(screen, app_point) {
-                        toggle_settings(&mut ui.settings, row);
+                    // An open sheet consumes the tap first (its back chip and
+                    // rows); otherwise a row either opens a page or flips a
+                    // switch.
+                    if !crate::settings_pages::tap(
+                        &mut ui.settings_pages,
+                        &mut ui.settings,
+                        app_point,
+                    ) {
+                        if let Some(row) = settings_hit(screen, app_point) {
+                            match row {
+                                0 | 1 | 3 => {
+                                    ui.settings_pages
+                                        .open_row(if row == 3 { 2 } else { row });
+                                }
+                                10 => ui.settings_pages.open_row(3),
+                                row => toggle_settings(&mut ui.settings, row),
+                            }
+                        }
                     }
                 }
                 AppKind::Pet => pet_app_hit(ui, app_point),
@@ -2199,9 +4298,34 @@ fn search_go_hit(screen: &Screen, point: (i64, i64)) -> bool {
         && point.1 <= screen.sy(190)
 }
 
+/// Swipe a notification card sideways to dismiss it, the way a phone does.
+/// `start_y` arrives in screen space while the cards are laid out in app
+/// space (`y_offset + 390 + row * 86`), so the press point is converted
+/// first. Returns true when a card was actually removed.
+fn dismiss_notice_swipe(ui: &mut Ui, start_y: i64, screen: &Screen) -> bool {
+    let app_y = start_y * 800 / screen.logical_height();
+    if app_y < 386 {
+        return false;
+    }
+    let row = ((app_y - 386) / 86) as usize;
+    if row >= ui.notice_count {
+        return false;
+    }
+    let mut index = row;
+    while index + 1 < ui.notice_count {
+        ui.notices[index] = ui.notices[index + 1];
+        index += 1;
+    }
+    ui.notice_count -= 1;
+    ui.notices[ui.notice_count] = Notice::EMPTY;
+    ui.paint_bg = true;
+    true
+}
+
 fn shade_tap(screen: &Screen, ui: &mut Ui, point: (i64, i64), clock: [u64; 7]) {
     let height = 800;
-    if point.1 > 610 {
+    let cards_end = 386 + ui.notice_count as i64 * 86;
+    if point.1 > cards_end + 8 {
         toggle_shade(screen, ui, clock, false);
         return;
     }
@@ -2227,11 +4351,24 @@ fn shade_tap(screen: &Screen, ui: &mut Ui, point: (i64, i64), clock: [u64; 7]) {
         open_app(screen, ui, AppKind::Settings, clock);
         return;
     }
-    if point.1 >= 396 && point.1 <= 520 {
-        // Tapping a notification just dismisses the shade so the launcher
-        // is visible.
-        toggle_shade(screen, ui, clock, false);
+    if ui.notice_count > 0 && point.1 >= 358 && point.1 < 386 && point.0 > 390 {
+        // "Clear all" beside the NOTIFICATIONS heading.
+        ui.notice_count = 0;
+        ui.notices = [Notice::EMPTY; NOTICE_MAX];
+        ui.paint_bg = true;
+        render(screen, ui, clock);
         return;
+    }
+    if point.1 >= 386 && point.1 < cards_end {
+        // Tapping a notification opens the app that posted it, the way a
+        // phone does, and closes the shade.
+        let row = ((point.1 - 386) / 86) as usize;
+        if row < ui.notice_count {
+            let app = ui.notices[row].app;
+            toggle_shade(screen, ui, clock, false);
+            open_app(screen, ui, app, clock);
+            return;
+        }
     }
     let _ = (height, clock);
 }
@@ -2252,15 +4389,16 @@ fn toggle_shade(screen: &Screen, ui: &mut Ui, clock: [u64; 7], open: bool) {
 fn unlock(screen: &Screen, ui: &mut Ui, clock: [u64; 7]) {
     let height = screen.height();
     if ui.settings.animations {
-        for step in 0..=6 {
-            let offset = height * (100 - ease(step, 6)) / 100;
+        for step in 0..=ANIM_STEPS {
+            let offset = height * (100 - ease(step, ANIM_STEPS)) / 100;
             screen.reset_dirty();
             draw_wallpaper(screen, 0, true);
-            draw_lock(screen, clock, 0);
+            draw_lock(screen, clock, ui, 0);
             draw_home(screen, clock, ui, None, offset, true);
             draw_status_bar(screen, clock, ui);
+            screen.fill_alpha(0, 0, screen.width(), screen.height(), 0x0000_0000, anim_scrim(step));
             present_dirty(screen);
-            k::sleep_ms(12);
+            k::sleep_ms(ANIM_MS);
         }
     }
     ui.scene = Scene::Home;
@@ -2272,6 +4410,11 @@ fn open_app(screen: &Screen, ui: &mut Ui, app: AppKind, clock: [u64; 7]) {
     let width = screen.width();
     if ui.scene == Scene::App(AppKind::Browser) && app != AppKind::Browser {
         apps::browser_pause(&mut ui.apps);
+    }
+    // Leaving one app for another has to refresh the outgoing snapshot as well,
+    // not just the trip back to the home screen.
+    if let Scene::App(previous) = ui.scene {
+        recents_thumb::capture(screen, previous);
     }
     apps::open(&mut ui.apps, app);
     ui.scroll_accum = 0;
@@ -2286,15 +4429,16 @@ fn open_app(screen: &Screen, ui: &mut Ui, app: AppKind, clock: [u64; 7]) {
     };
     ui.shift = false;
     if ui.settings.animations {
-        for step in 0..=6 {
-            let offset = width * (100 - ease(step, 6)) / 100;
+        for step in 0..=ANIM_STEPS {
+            let offset = width * (100 - ease(step, ANIM_STEPS)) / 100;
             screen.reset_dirty();
             draw_wallpaper(screen, 0, true);
             draw_home(screen, clock, ui, None, 0, true);
             draw_app(screen, ui, app, clock, offset, true);
             draw_status_bar(screen, clock, ui);
+            screen.fill_alpha(0, 0, screen.width(), screen.height(), 0x0000_0000, anim_scrim(step));
             present_dirty(screen);
-            k::sleep_ms(12);
+            k::sleep_ms(ANIM_MS);
         }
     }
     ui.scene = Scene::App(app);
@@ -2302,22 +4446,48 @@ fn open_app(screen: &Screen, ui: &mut Ui, app: AppKind, clock: [u64; 7]) {
     render(screen, ui, clock);
 }
 
+/// One step back inside the open app. Shared by the edge gesture and the
+/// Android back key so both behave the same: first close the keyboard, then
+/// walk the app's own history, then return to the home screen.
+fn go_back(screen: &Screen, ui: &mut Ui, clock: [u64; 7], app: AppKind) {
+    if ui.osk {
+        ui.osk = false;
+        ui.shift = false;
+        ui.symbols = false;
+        render(screen, ui, clock);
+    } else if app == AppKind::Settings && ui.settings_pages.back() {
+        render(screen, ui, clock);
+    } else if app == AppKind::Browser && apps::browser_can_back(&ui.apps) {
+        apps::browser_web_back(&mut ui.apps);
+        render(screen, ui, clock);
+    } else if apps::nav_back(&mut ui.apps, app) {
+        ui.osk = apps::text_focused(&ui.apps, app);
+        render(screen, ui, clock);
+    } else {
+        close_app(screen, ui, clock);
+    }
+}
+
 fn close_app(screen: &Screen, ui: &mut Ui, clock: [u64; 7]) {
     let width = screen.width();
     if let Scene::App(app) = ui.scene {
+        // Grab the frame before the transition starts, so the switcher shows
+        // the app as the user last saw it.
+        recents_thumb::capture(screen, app);
         if app == AppKind::Browser {
             apps::browser_pause(&mut ui.apps);
         }
         if ui.settings.animations {
-            for step in 0..=6 {
-                let offset = width * ease(step, 6) / 100;
+            for step in 0..=ANIM_STEPS {
+                let offset = width * ease(step, ANIM_STEPS) / 100;
                 screen.reset_dirty();
                 draw_wallpaper(screen, 0, true);
                 draw_home(screen, clock, ui, None, 0, true);
                 draw_app(screen, ui, app, clock, offset, true);
                 draw_status_bar(screen, clock, ui);
+                screen.fill_alpha(0, 0, width, screen.height(), 0x0000_0000, anim_scrim(step));
                 present_dirty(screen);
-            k::sleep_ms(12);
+                k::sleep_ms(ANIM_MS);
             }
         }
     }
@@ -2336,6 +4506,9 @@ fn open_recents(screen: &Screen, ui: &mut Ui, clock: [u64; 7]) {
     if let Scene::App(AppKind::Browser) = ui.scene {
         apps::browser_pause(&mut ui.apps);
     }
+    if let Scene::App(app) = ui.scene {
+        recents_thumb::capture(screen, app);
+    }
     screen.set_app_space(false);
     let height = screen.height();
     ui.osk = false;
@@ -2345,14 +4518,15 @@ fn open_recents(screen: &Screen, ui: &mut Ui, clock: [u64; 7]) {
     ui.folder_view = None;
     ui.recents_scroll = 0;
     if ui.settings.animations {
-        for step in 0..=6 {
-            let offset = height * (100 - ease(step, 6)) / 100;
+        for step in 0..=ANIM_STEPS {
+            let offset = height * (100 - ease(step, ANIM_STEPS)) / 100;
             screen.reset_dirty();
             draw_wallpaper(screen, 0, ui.settings.dark);
             draw_recents(screen, ui, offset);
             draw_status_bar(screen, clock, ui);
+            screen.fill_alpha(0, 0, screen.width(), screen.height(), 0x0000_0000, anim_scrim(step));
             present_dirty(screen);
-            k::sleep_ms(12);
+            k::sleep_ms(ANIM_MS);
         }
     }
     ui.scene = Scene::Recents;
@@ -2364,14 +4538,15 @@ fn go_home(screen: &Screen, ui: &mut Ui, clock: [u64; 7]) {
     screen.set_app_space(false);
     let height = screen.height();
     if ui.settings.animations {
-        for step in 0..=6 {
-            let offset = height * ease(step, 6) / 100;
+        for step in 0..=ANIM_STEPS {
+            let offset = height * ease(step, ANIM_STEPS) / 100;
             screen.reset_dirty();
             draw_wallpaper(screen, 0, ui.settings.dark);
             draw_recents(screen, ui, offset);
             draw_status_bar(screen, clock, ui);
+            screen.fill_alpha(0, 0, screen.width(), screen.height(), 0x0000_0000, anim_scrim(step));
             present_dirty(screen);
-            k::sleep_ms(12);
+            k::sleep_ms(ANIM_MS);
         }
     }
     ui.scene = Scene::Home;
@@ -2383,13 +4558,27 @@ fn go_home(screen: &Screen, ui: &mut Ui, clock: [u64; 7]) {
 }
 
 fn render(screen: &Screen, ui: &mut Ui, clock: [u64; 7]) {
+    // Settings can change the wallpaper, and the cached bitmap is keyed on the
+    // style, so push the choice through before anything paints.
+    set_wallpaper_style(ui.settings.wallpaper);
     screen.reset_dirty();
+    // The splash owns the frame for the first moments: it is drawn before the
+    // scene so a slow start shows the product mark instead of a half-built
+    // home screen, and a fast start shows it for `HOLD_MS` so it cannot flash.
+    let now = k::uptime_ms();
+    if ui_splash::active(now) {
+        ui_splash::draw(screen, ui_splash::elapsed(now));
+        ui.paint_bg = false;
+        present_dirty(screen);
+        return;
+    }
     let paint = ui.paint_bg;
     draw_scene(screen, ui, clock, paint);
     if ui.shade {
         draw_shade(screen, ui, clock, 0);
     } else {
         draw_status_bar(screen, clock, ui);
+        draw_heads_up(screen, ui);
     }
     ui.paint_bg = false;
     present_dirty(screen);
@@ -2402,11 +4591,51 @@ fn present_dirty(screen: &Screen) {
     }
 }
 
+/// Rect (logical) that the 3D pet occupies on Home. Shared by the renderer and
+/// the tap test so the visible character and its hit area cannot drift apart.
+/// Bottom edge (app space) of the right-hand part of the app grid: the pet may
+/// stand in the empty bottom-right corner but must not climb over an icon or its
+/// label on that side.
+fn grid_right_bottom(ui: &Ui, height: i64) -> i64 {
+    let (top, spacing, icon) = grid_metrics(height);
+    let mut last_row = 0usize;
+    let mut any = false;
+    if ui.home_page == 2 {
+        return top + spacing / 2 + 2 * spacing + icon / 2 + 40;
+    }
+    for (index, slot) in ui.layout.page(ui.home_page).iter().enumerate() {
+        if matches!(slot, Slot::Empty) || index % 4 < 2 {
+            continue;
+        }
+        any = true;
+        last_row = last_row.max(index / 4);
+    }
+    if !any {
+        return top;
+    }
+    let cy = top + spacing / 2 + last_row as i64 * spacing;
+    // Clear the label band under the last row, not just the icon: the pet is
+    // drawn with its own outline margin, and 24 px clipped the label of the
+    // bottom-right app.
+    cy + icon / 2 + 40
+}
+
+fn pet3d_rect(width: i64, height: i64, y_offset: i64, clear_y: i64) -> (i64, i64, i64, i64) {
+    let pct = crate::theme::pet_size() as i64;
+    // Stand on top of the dock instead of behind it, so the feet stay visible.
+    let dock_top = height - 120;
+    let foot = dock_top - 8;
+    let room = (foot - clear_y).max(96);
+    let hgt = (110 * pct.min(160) / 100).clamp(60, 190).min(room);
+    let wid = hgt * 3 / 4;
+    (width - 40 - wid, foot - hgt + y_offset, wid, hgt)
+}
+
 fn draw_scene(screen: &Screen, ui: &mut Ui, clock: [u64; 7], paint_bg: bool) {
     match ui.scene {
         Scene::Lock => {
             draw_wallpaper(screen, 0, true);
-            draw_lock(screen, clock, 0);
+            draw_lock(screen, clock, ui, 0);
         }
         Scene::Home => {
             let pressed = ui
@@ -2433,7 +4662,8 @@ fn draw_scene(screen: &Screen, ui: &mut Ui, clock: [u64; 7], paint_bg: bool) {
 }
 
 static mut WP_CACHE: [u32; 1080 * 1920] = [0; 1080 * 1920];
-static mut WP_STATE: u8 = 0; // 0 invalid, 1 dark, 2 light
+/// 0 invalid, otherwise `1 + style * 2 + (0 dark / 1 light)`.
+static mut WP_STATE: u8 = 0;
 
 fn draw_wallpaper(screen: &Screen, y_offset: i64, dark: bool) {
     let (pw, ph) = screen.physical_size();
@@ -2442,7 +4672,7 @@ fn draw_wallpaper(screen: &Screen, y_offset: i64, dark: bool) {
     // hundreds of dots every frame.
     if y_offset == 0 && pw == 1080 && ph == 1920 {
         unsafe {
-            let want = if dark { 1 } else { 2 };
+            let want = 1 + wallpaper_style() * 2 + if dark { 0 } else { 1 };
             if WP_STATE != want {
                 let cs = Screen::new(WP_CACHE.as_mut_ptr() as u64, 1080, 1920, 1080 * 4);
                 paint_wallpaper(&cs, 0, dark);
@@ -2464,7 +4694,40 @@ fn draw_wallpaper(screen: &Screen, y_offset: i64, dark: bool) {
     paint_wallpaper(screen, y_offset, dark);
 }
 
+/// Wallpaper style, from `wallpaper`: 0 deep indigo, 1 aurora, 2 dusk,
+/// 3 graphite. The light theme keeps the flat pale backdrop.
+///
+/// This is runtime state rather than a constant because Settings can change it;
+/// `draw_wallpaper` reads it through `WP_STYLE` so the cached bitmap can be
+/// keyed on it.
+static WP_STYLE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(1);
+const WALLPAPER_STYLES: usize = 4;
+
+fn wallpaper_style() -> u8 {
+    WP_STYLE.load(core::sync::atomic::Ordering::Relaxed).min(WALLPAPER_STYLES as u8 - 1)
+}
+
+fn set_wallpaper_style(style: u8) {
+    let style = style.min(WALLPAPER_STYLES as u8 - 1);
+    if wallpaper_style() != style {
+        WP_STYLE.store(style, core::sync::atomic::Ordering::Relaxed);
+        unsafe {
+            WP_STATE = 0;
+        }
+    }
+}
+
 fn paint_wallpaper(screen: &Screen, y_offset: i64, dark: bool) {
+    if dark {
+        if y_offset == 0 {
+            crate::wallpaper::draw(screen, wallpaper_style());
+            return;
+        }
+        // Partial repaint behind an app: the wallpaper module draws whole
+        // screens, so fall back to the flat colour for the band we own.
+        screen.fill(0, y_offset, screen.width(), screen.height() - y_offset, 0x0004_0406);
+        return;
+    }
     let color = if dark { 0x0004_0406 } else { 0x00dc_dce6 };
     screen.fill(0, y_offset, screen.width(), screen.height() - y_offset, color);
     if dark {
@@ -2488,19 +4751,42 @@ static DRAG_BG_CAPTURE: AtomicU64 = AtomicU64::new(0);
 static mut DRAG_BG: [u32; 1080 * 1920] = [0; 1080 * 1920];
 static mut DRAG_BG_VALID: bool = false;
 
-fn loc_center(loc: Loc, width: i64, height: i64) -> (i64, i64) {
+fn loc_center(ui: &Ui, loc: Loc, width: i64, height: i64) -> (i64, i64) {
     match loc {
-        Loc::Grid(i) | Loc::Grid2(i) => grid_center(width, height, i),
+        Loc::Grid(i) => grid_center_for(ui, width, height, 0, i),
+        Loc::Grid2(i) => grid_center_for(ui, width, height, 1, i),
         Loc::Dock(i) => (76 + i as i64 * 109, height - 120 + 46),
         Loc::Folder(_, _) => (width / 2, height / 2),
     }
+}
+
+/// A half-empty last row left-aligned in a four-column grid reads as a layout
+/// bug, so centre it. Returns the horizontal nudge for one slot.
+fn grid_tail_shift(ui: &Ui, page: usize, index: usize) -> i64 {
+    let slots = ui.layout.page(page);
+    if index >= slots.len() || matches!(slots[index], Slot::Empty) {
+        return 0;
+    }
+    let filled = slots.iter().filter(|s| !matches!(s, Slot::Empty)).count();
+    let tail = filled % 4;
+    // A single leftover icon centred on its own looks like a stray tile, so
+    // only short rows of two or three get centred.
+    if tail < 2 || index < filled - tail {
+        return 0;
+    }
+    (4 - tail) as i64 * 56
+}
+
+fn grid_center_for(ui: &Ui, width: i64, height: i64, page: usize, index: usize) -> (i64, i64) {
+    let (cx, cy) = grid_center(width, height, index);
+    (cx + grid_tail_shift(ui, page, index), cy)
 }
 
 fn draw_drag_overlay(screen: &Screen, ui: &Ui) {
     let (width, height) = (screen.width(), screen.height());
     let (_, _, icon) = grid_metrics(height);
     if let Some(hover) = ui.drag.and_then(|d| d.hover) {
-        let (cx, cy) = loc_center(hover, width, height);
+        let (cx, cy) = loc_center(ui, hover, width, height);
         let r = if matches!(hover, Loc::Dock(_)) { 36 } else { icon / 2 + 8 };
         screen.ring(cx, cy, r, 3, RED());
     }
@@ -2547,79 +4833,164 @@ fn drag_render(screen: &Screen, ui: &mut Ui, clock: [u64; 7]) {
     }
 }
 
+/// Heads-up card for the freshest notification while an app is in front. It
+/// slides down under the status bar when it arrives and back up as its four
+/// seconds run out; tapping it opens the app that sent it. The shade keeps the
+/// full list, so the card only repeats the newest line.
+/// Whether a heads-up card would be painted right now. The shade keeps the
+/// whole record, so the card only ever repeats the newest line over an app, and
+/// Do Not Disturb silences it without dropping the notice.
+fn heads_up_visible(ui: &Ui) -> bool {
+    ui.toast_until > k::uptime_ms()
+        && !ui.shade
+        && !ui.settings.dnd
+        && matches!(ui.scene, Scene::App(_))
+}
+
+fn draw_heads_up(screen: &Screen, ui: &Ui) {
+    if !heads_up_visible(ui) {
+        return;
+    }
+    let now = k::uptime_ms();
+    // Do Not Disturb silences the card but keeps the notice in the shade.
+    screen.set_app_space(true);
+    let width = screen.width();
+    let started = now.saturating_sub(ui.toast_start);
+    let left = ui.toast_until - now;
+    // Parked position in app space: clear of the app's own header chip, so a card
+    // never hides the way back. The travel distance carries it fully off the top
+    // during both slides. A zero stamp means "no arrival frame to animate from"
+    // (the gallery, or the first millisecond after boot), so the card starts
+    // parked.
+    let settled = 96;
+    let travel = 160;
+    let hidden = settled - travel;
+    let y = if ui.toast_start != 0 && started < 180 {
+        hidden + travel * started as i64 / 180
+    } else if left < 150 {
+        hidden + travel * left as i64 / 150
+    } else {
+        settled
+    };
+    let height = 54;
+    screen.round_rect(16, y, width - 32, height, 20, 0x001c_1c26);
+    let accent = crate::theme::ACCENT();
+    screen.circle(44, y + height / 2, 14, accent);
+    crate::icons::draw(
+        screen,
+        icon_for(ui.toast_app),
+        33,
+        y + height / 2 - 12,
+        23,
+        0x00ff_ffff,
+    );
+    screen.text(66, y + 6, ui.toast_app.label(), 1, accent);
+    let len = (ui.toast_len as usize).min(TOAST_TEXT);
+    let full = str_of(&ui.toast_text[..len]);
+    // A notice may be longer than the card: cut whole characters and mark the
+    // cut with an ellipsis rather than letting the line run under the edge.
+    let room = width - 32 - 66 - 12 - Screen::text_width("\u{2026}", 2);
+    let mut end = full.len();
+    while end > 0 && Screen::text_width(&full[..end], 2) > room {
+        end -= 1;
+        while end > 0 && !full.is_char_boundary(end) {
+            end -= 1;
+        }
+    }
+    let mut line = [0u8; TOAST_TEXT + 4];
+    line[..end].copy_from_slice(&full.as_bytes()[..end]);
+    let mut used = end;
+    if end < full.len() {
+        let ell = "\u{2026}".as_bytes();
+        line[used..used + ell.len()].copy_from_slice(ell);
+        used += ell.len();
+    }
+    screen.text(66, y + 20, str_of(&line[..used]), 2, TEXT());
+}
+
 fn draw_status_bar(screen: &Screen, clock: [u64; 7], ui: &Ui) {
     screen.set_app_space(false);
     let width = screen.width();
-    screen.fill(0, 0, width, 28, BLACK());
+    // The bar is transparent over the wallpaper and over an app's own surface:
+    // a solid black strip here read as a letterbox on the immersive build. A
+    // short scrim keeps the glyphs legible on a bright gradient.
+    crate::wallpaper::scrim(screen, 0, 34, 40);
 
     let mut time = [0u8; 5];
     format_time(clock[4], clock[5], &mut time);
     screen.text(16, 7, str_of(&time), 2, TEXT());
 
-    // Notification dot.
-    screen.circle(120, 14, 3, RED());
+    // No notification dot: a red speck with nothing behind it read as a stuck
+    // notification. Real status items belong in the shade.
 
-    // Signal bars.
-    for index in 0..4 {
-        let bar = 4 + index * 4;
-        screen.fill(
-            width - 104 + index * 7,
-            22 - bar,
-            4,
-            bar,
-            if index < 3 { TEXT() } else { MUTED() },
-        );
+    icons::draw(screen, icons::Icon::Signal, width - 108, 6, 15, TEXT());
+    if ui.settings.dnd {
+        // Silence icon to the left of the signal bars, like Android's.
+        icons::draw(screen, icons::Icon::Dnd, width - 138, 6, 15, TEXT());
     }
-    screen.text(width - 76, 7, "5G", 1, MUTED());
-
-    // Battery.
-    let battery_x = width - 44;
-    screen.round_rect(battery_x, 8, 30, 15, 4, TEXT());
-    screen.round_rect(battery_x + 2, 10, 26, 11, 3, BLACK());
-    let charge = 20 * (if ui.settings.torch { 5 } else { 14 }) / 20;
-    screen.round_rect(battery_x + 4, 12, charge, 7, 2, GREEN());
-    screen.fill(battery_x + 31, 12, 2, 7, TEXT());
+    icons::draw(screen, icons::Icon::Wifi, width - 74, 6, 15, TEXT());
+    icons::draw(screen, icons::Icon::Battery, width - 40, 5, 17, TEXT());
+    if ui.settings.torch {
+        // Charging bolt, drawn small enough to sit inside the battery outline.
+        screen.fill(width - 24, 9, 3, 9, GREEN());
+        screen.fill(width - 26, 13, 3, 3, GREEN());
+    }
 }
 
-fn draw_lock(screen: &Screen, clock: [u64; 7], y_offset: i64) {
+fn draw_lock(screen: &Screen, clock: [u64; 7], ui: &Ui, y_offset: i64) {
     screen.set_app_space(false);
     let width = screen.width();
     let center = width / 2;
 
     let mut date = [0u8; 16];
     format_date(clock, &mut date);
-    screen.text(28, screen.sy(58) + y_offset, str_of(&date), 2, MUTED());
-    screen.text(28, screen.sy(82) + y_offset, "KIMIOS PREVIEW", 1, 0x0060_606c);
+    screen.text_centered(center, screen.sy(74) + y_offset, cstr_of(&date), 2, MUTED());
 
     let mut time = [0u8; 5];
     format_time(clock[4], clock[5], &mut time);
-    let cells = 9;
-    let clock_width = Screen::dots_text_width(str_of(&time), cells);
-    screen.text_dots(
-        center - clock_width / 2,
-        screen.sy(120) + y_offset,
-        str_of(&time),
-        cells,
-        3,
-        TEXT(),
-    );
+    // Display typography, not the dot face: the dot atlas only holds together
+    // near one em per dot, and at lock-screen size it reads as loose beads.
+    let scale = 5;
+    let clock_width = Screen::text_width(str_of(&time), scale);
+    screen.text(center - clock_width / 2, screen.sy(112) + y_offset, str_of(&time), scale, TEXT());
 
-    notification_card(
-        screen,
-        28,
-        screen.sy(260) + y_offset,
-        0x00b8_c4ff,
-        "System",
-        "KimiOS 0.1 is up to date",
-        "2m",
-    );
-
-    // Fingerprint target: three broken ridges opening at the bottom.
-    for (radius, inner, outer) in [(33i64, 6usize, 54usize), (25, 9, 51), (17, 12, 48)] {
-        draw_arc(screen, center, screen.sy(540) + y_offset, radius, inner, outer, 3, RED());
+    // Real notifications, newest first. A hardcoded "System" card used to sit
+    // here, which taught nothing and hid the ones that matter.
+    let now = k::uptime_ms();
+    let mut row = 0usize;
+    let mut drawn = 0usize;
+    // Two fit above the padlock; the shade holds the rest.
+    while row < ui.notice_count && drawn < 2 {
+        let notice = ui.notices[row];
+        row += 1;
+        if notice.len == 0 {
+            continue;
+        }
+        notification_card(
+            screen,
+            28,
+            screen.sy(300) + y_offset + drawn as i64 * screen.sy(100),
+            app_accent(notice.app),
+            icon_for(notice.app),
+            notice.app.label(),
+            notice.text(),
+            notice_age(now.saturating_sub(notice.at_ms)),
+        );
+        drawn += 1;
     }
-    screen.text_centered(center, screen.sy(590) + y_offset, "Touch to unlock", 2, TEXT());
-    screen.text_centered(center, screen.sy(620) + y_offset, "tap / swipe up / enter", 1, 0x0060_606c);
+
+    // A padlock, not stacked arcs: at this size concentric ridges read as a
+    // spinner or a Wi-Fi glyph, while a keyhole reads as "locked" instantly.
+    crate::icons::draw(
+        screen,
+        crate::icons::Icon::Lock,
+        center - 44,
+        screen.sy(508) + y_offset,
+        88,
+        RED(),
+    );
+    screen.text_centered(center, screen.sy(612) + y_offset, "Touch to unlock", 2, TEXT());
+    screen.text_centered(center, screen.sy(640) + y_offset, "tap, swipe up, or press enter", 1, 0x0060_606c);
 
     draw_home_indicator(screen);
 }
@@ -2629,6 +5000,7 @@ fn notification_card(
     x: i64,
     y: i64,
     accent: u32,
+    icon: crate::icons::Icon,
     title: &str,
     body: &str,
     age: &str,
@@ -2637,7 +5009,7 @@ fn notification_card(
     let height = screen.sy(92);
     screen.round_rect(x, y, width, height, 26, SURFACE());
     screen.circle(x + 38, y + height / 2, 16, accent);
-    screen.circle(x + 38, y + height / 2, 6, BLACK());
+    crate::icons::draw(screen, icon, x + 26, y + height / 2 - 12, 24, 0x00ff_ffff);
     screen.text(x + 68, y + height * 22 / 100, title, 2, TEXT());
     screen.text(x + 68, y + height * 52 / 100, body, 1, MUTED());
     screen.text(x + width - 34, y + height * 24 / 100, age, 1, 0x0060_606c);
@@ -2673,15 +5045,24 @@ fn draw_home(
     screen.text(48, screen.sy(56) + y_offset, str_of(&time), 3, TEXT());
     let mut date = [0u8; 16];
     format_date(clock, &mut date);
-    screen.text(48, screen.sy(94) + y_offset, str_of(&date), 1, MUTED());
+    screen.text(48, screen.sy(94) + y_offset, cstr_of(&date), 1, MUTED());
     let mut temp_buf = [0u8; 20];
-    let (temp_text, glance_cond) = match apps::home_weather(&ui.apps.weather) {
-        Some((temp, cond)) => (format_i64(temp, &mut temp_buf), cond),
-        None => ("--", "NO DATA"),
-    };
-    let cond_len = glance_cond.len().min(12);
-    screen.text(width - 48 - Screen::text_width(temp_text, 3), screen.sy(60) + y_offset, temp_text, 3, RED());
-    screen.text(width - 76, screen.sy(96) + y_offset, &glance_cond[..cond_len], 1, MUTED());
+    // With no reading there is nothing to say: an empty card reads better than
+    // a dash and "NO DATA", which looks like a broken app.
+    if let Some((temp, cond)) = apps::home_weather(&ui.apps.weather) {
+        let temp_text = format_i64(temp, &mut temp_buf);
+        screen.text(width - 48 - Screen::text_width(temp_text, 3), screen.sy(60) + y_offset, temp_text, 3, TEXT());
+        // The condition sits under the temperature, right-aligned with it, and
+        // is cut down until it fits the 132 px the card leaves free.
+        let mut cond_len = cond.len();
+        while cond_len > 0
+            && (!cond.is_char_boundary(cond_len) || Screen::text_width(&cond[..cond_len], 1) > 132)
+        {
+            cond_len -= 1;
+        }
+        let cond_width = Screen::text_width(&cond[..cond_len], 1);
+        screen.text(width - 48 - cond_width, screen.sy(96) + y_offset, &cond[..cond_len], 1, MUTED());
+    }
 
     if !compact && ui.edit_mode && !ui.searching {
         screen.text(24, screen.sy(162) + y_offset, "Hold & drag to rearrange", 1, MUTED());
@@ -2727,6 +5108,59 @@ fn draw_home(
         screen.round_rect(122, music_y + screen.sy(76), (width - 190) * progress / 1000, 4, 2, RED());
     }
 
+    // Page indicator (three pages). Drawn before the pet so the avatar reads as
+    // standing in front of it rather than behind a strip of broken glyphs.
+    let dots_y = height - 142 + y_offset;
+    for page in 0..3usize {
+        let dx = width / 2 - 24 + page as i64 * 24;
+        if page == ui.home_page {
+            screen.round_rect(dx - 10, dots_y - 3, 20, 6, 3, RED());
+        } else {
+            screen.circle(dx, dots_y, 3, OUTLINE());
+        }
+    }
+
+    if ui.settings.pet && ui.folder_view.is_none() {
+        if ui.settings.pet3d {
+            // Finish a Marketplace avatar download wherever the user is, then
+            // activate it.
+            if pet3d::remote_busy() {
+                pet3d::poll_remote_install();
+            }
+            // Offscreen 3D render blitted 1:1 into the pet's rect.
+            let (px, py, wid, hgt) = pet3d_rect(width, height, y_offset, grid_right_bottom(ui, height));
+            let t = k::uptime_ms();
+            pet3d::update_pose(ui.pet.state(), (t as f32) * 0.001);
+            pet3d::update_expressions((t as f32) * 0.001);
+            // Gentle sway around the front instead of a constant spin, so the face stays visible.
+            let yaw = crate::k3d::sin((t as f32) * 0.0004) * 0.34
+                + pet3d::spin_yaw(t)
+                + pet3d::user_yaw();
+            // Soft contact shadow, so the avatar sits on the wallpaper instead of
+            // floating over it.
+            let shadow_w = (wid / 2).max(24);
+            let shadow_h = (hgt / 26).clamp(8, 18);
+            screen.round_rect_blend(
+                px + (wid - shadow_w) / 2,
+                py + hgt - shadow_h - shadow_h / 3,
+                shadow_w,
+                shadow_h,
+                shadow_h / 2,
+                0x0000_0000,
+                150,
+            );
+            pet3d::draw(screen, px, py, wid, hgt, yaw, 0.02);
+        } else if ui.pet.valid {
+            let (ax, ay) = ui.pet.clamped_anchor(
+                screen,
+                width - 46,
+                height - 128 + y_offset,
+                crate::theme::pet_size() as i64,
+            );
+            ui.pet.draw(screen, ax, ay);
+        }
+    }
+
     // App grid (persisted layout, edit-mode jiggle + drag).
     let (_, _, icon) = grid_metrics(height);
     let jiggle = if ui.edit_mode { ((k::uptime_ms() / 140) % 2) as i64 * 2 - 1 } else { 0 };
@@ -2756,12 +5190,13 @@ fn draw_home(
             screen.text_centered(width / 2, cy + y_offset, "No plugin apps yet", 2, MUTED());
         }
     } else {
-        for (index, slot) in ui.layout.page(ui.home_page).iter().enumerate() {
+        let page_slots = ui.layout.page(ui.home_page);
+        for (index, slot) in page_slots.iter().enumerate() {
             let loc = if ui.home_page == 1 { Loc::Grid2(index) } else { Loc::Grid(index) };
             if drag_from == Some(loc) {
                 continue;
             }
-            let (cx, cy) = grid_center(width, height, index);
+            let (cx, cy) = grid_center_for(ui, width, height, ui.home_page, index);
             let cx = cx + jiggle;
             draw_slot_icon(screen, ui, *slot, cx, cy + y_offset, icon, pressed == Some(*slot));
             if drag_hover == Some(loc) {
@@ -2772,16 +5207,7 @@ fn draw_home(
         }
     }
 
-    // Page indicator (three pages).
-    let dots_y = height - 152 + y_offset;
-    for page in 0..3usize {
-        let dx = width / 2 - 24 + page as i64 * 24;
-        if page == ui.home_page {
-            screen.round_rect(dx - 10, dots_y - 3, 20, 6, 3, RED());
-        } else {
-            screen.circle(dx, dots_y, 3, OUTLINE());
-        }
-    }
+    
 
     // Dock.
     let dock_y = height - 120 + y_offset;
@@ -2816,17 +5242,9 @@ fn draw_home(
         }
     }
 
-    if ui.settings.pet && ui.pet.valid && ui.folder_view.is_none() {
-        let (ax, ay) = ui.pet.clamped_anchor(
-            screen,
-            width - 46,
-            height - 128 + y_offset,
-            crate::theme::pet_size() as i64,
-        );
-        ui.pet.draw(screen, ax, ay);
-    }
     draw_home_indicator(screen);
 }
+
 
 fn slot_label(ui: &Ui, slot: Slot) -> &str {
     match slot {
@@ -2851,9 +5269,8 @@ fn draw_slot_icon(screen: &Screen, ui: &Ui, slot: Slot, cx: i64, cy: i64, size: 
                 draw_glyph(screen, folder.members[m], gx, gy, size * 2 / 5, TEXT());
             }
         }
-        Slot::Empty => {
-            screen.ring(cx, cy, size / 3, 2, OUTLINE());
-        }
+        // An empty grid slot draws nothing; a lone ring read as a stray icon.
+        Slot::Empty => {}
     }
 }
 
@@ -2895,248 +5312,190 @@ fn button_home(screen: &Screen, x: i64, y: i64, w: i64, h: i64, label: &str, bg:
     screen.text_centered(x + w / 2, y + h / 2 - 8, label, 2, fg);
 }
 
+/// Recents cards are portrait windows, two to a row, because that is the shape
+/// of the captured snapshot (120x180) and a stretched one reads as a bug.
+const RC_CARD_W: i64 = 200;
+const RC_CARD_H: i64 = 300;
+const RC_GAP_X: i64 = 16;
+const RC_GAP_Y: i64 = 14;
+const RC_TOP: i64 = 136;
+const RC_PER_PAGE: usize = 4;
+
+/// Top-left corner of recents `slot` (0..RC_PER_PAGE) in app space.
+fn rc_rect(screen: &Screen, slot: usize) -> (i64, i64) {
+    let total = 2 * RC_CARD_W + RC_GAP_X;
+    let left = (screen.width() - total) / 2;
+    let col = (slot % 2) as i64;
+    let row = (slot / 2) as i64;
+    (
+        left + col * (RC_CARD_W + RC_GAP_X),
+        RC_TOP + row * (RC_CARD_H + RC_GAP_Y),
+    )
+}
+
 fn draw_recents(screen: &Screen, ui: &Ui, y_offset: i64) {
-    screen.set_app_space(false);
+    screen.set_app_space(true);
     let width = screen.width();
-    let height = screen.height();
     draw_wallpaper(screen, 0, ui.settings.dark);
-    screen.text(24, screen.sy(60) + y_offset, "RECENTS", 2, TEXT());
-    screen.round_rect(width - 130, screen.sy(52) + y_offset, 106, 36, 18, SURFACE_HI());
-    screen.text_centered(width - 77, screen.sy(62) + y_offset, "Clear all", 1, TEXT());
+    screen.text(24, 50 + y_offset, "Recents", 3, TEXT());
+    screen.round_rect(width - 134, 50 + y_offset, 110, 40, 20, SURFACE_HI());
+    screen.text_centered(width - 79, 62 + y_offset, "Clear all", 2, TEXT());
     if ui.recent_count == 0 {
-        screen.text_centered(width / 2, screen.sy(380) + y_offset, "No recent apps", 2, MUTED());
-        screen.text_centered(width / 2, screen.sy(420) + y_offset, "Open apps from the home screen", 1, MUTED());
+        screen.text_centered(width / 2, 380 + y_offset, "No recent apps", 2, MUTED());
+        screen.text_centered(width / 2, 420 + y_offset, "Open apps from the home screen", 1, MUTED());
     }
-    for row in 0..4usize {
-        let index = ui.recents_scroll + row;
+    for slot in 0..RC_PER_PAGE {
+        let index = ui.recents_scroll + slot;
         if index >= ui.recent_count {
             break;
         }
         let app = ui.recents[index];
-        let y = screen.sy(120) + y_offset + row as i64 * (screen.sy(150) + 12);
-        let card_h = screen.sy(150);
-        screen.round_rect(40, y, width - 80, card_h, 24, SURFACE());
-        screen.gradient(56, y + 14, width - 112, card_h - 28, SURFACE_HI(), SURFACE());
-        draw_app_icon(screen, app, 92, y + card_h / 2, 56, false);
-        screen.text(140, y + 24, app.label(), 2, TEXT());
-        screen.text(140, y + 56, "Tap to open", 1, MUTED());
-        screen.text(140, y + 78, "Swipe away to dismiss", 1, OUTLINE());
-        draw_glyph(screen, app, width - 90, y + card_h / 2, 44, OUTLINE());
+        let (x, y) = rc_rect(screen, slot);
+        let y = y + y_offset;
+        // The label sits above the window, the way a task switcher titles a
+        // card, so the snapshot keeps the whole card face for itself.
+        draw_app_icon(screen, app, x + 12, y - 20, 24, false);
+        screen.text(x + 30, y - 30, app.label(), 2, TEXT());
+        screen.round_rect(x, y, RC_CARD_W, RC_CARD_H, 22, SURFACE());
+        if !recents_thumb::draw_card(screen, app, x, y, RC_CARD_W, RC_CARD_H) {
+            draw_app_icon(screen, app, x + RC_CARD_W / 2, y + RC_CARD_H / 2, 64, false);
+        }
     }
-    if ui.recent_count > 4 {
-        button_home(screen, 40, height - 170 + y_offset, 90, 36, "up", SURFACE_HI(), MUTED());
-        button_home(screen, width - 130, height - 170 + y_offset, 90, 36, "dn", SURFACE_HI(), MUTED());
+    if ui.recent_count > RC_PER_PAGE {
+        button_home(screen, 16, 748 + y_offset, 60, 30, "up", SURFACE_HI(), MUTED());
+        button_home(screen, width - 76, 748 + y_offset, 60, 30, "dn", SURFACE_HI(), MUTED());
     }
-    screen.text_centered(width / 2, height - 60 + y_offset, "Swipe up for home", 1, MUTED());
     draw_home_indicator(screen);
 }
 
-fn draw_app_icon(screen: &Screen, app: AppKind, cx: i64, cy: i64, size: i64, pressed: bool) {
-    let tile = if pressed { SURFACE_MAX() } else { SURFACE_HI() };
-    screen.round_rect(cx - size / 2, cy - size / 2, size, size, size / 4, tile);
-    screen.round_rect(
-        cx - size / 2 + 1,
-        cy - size / 2 + 1,
-        size - 2,
-        size - 2,
-        size / 4 - 1,
-        tile,
-    );
-    let glyph = if app == AppKind::Music { RED() } else { TEXT() };
-    draw_glyph(screen, app, cx, cy, size, glyph);
+/// One accent colour per app, so the grid reads as a set of products instead
+/// of twenty identical grey squares. Values are chosen to stay distinguishable
+/// on the near-black wallpaper and to sit under a white glyph.
+fn app_accent(app: AppKind) -> u32 {
+    match app {
+        AppKind::Browser => 0x002f6fed,
+        AppKind::Market => 0x007a5cf6,
+        AppKind::Photos => 0x00f2762e,
+        AppKind::Files => 0x00d9a416,
+        AppKind::Terminal => 0x004b5566,
+        AppKind::Pet => 0x0012a594,
+        AppKind::Maps => 0x000f9e6f,
+        AppKind::Clock => 0x005b63e8,
+        AppKind::Settings => 0x006b7280,
+        AppKind::Notes => 0x00d9a416,
+        AppKind::Calculator => 0x00088ec2,
+        AppKind::Music => 0x00c026d3,
+        AppKind::Weather => 0x00188fd8,
+        AppKind::AiStudio => 0x00933ce8,
+        AppKind::Monitor => 0x00cf4040,
+        AppKind::Apk => 0x00d63a5a,
+        AppKind::Dvm => 0x00e0652a,
+        AppKind::OpenCode => 0x000f7a6e,
+        AppKind::Plugins => 0x00567084,
+    }
+}
+
+/// Mix `color` toward white by `percent` (0..=100), for the lit top of a tile.
+fn lighten(color: u32, percent: u32) -> u32 {
+    let p = if percent > 100 { 100 } else { percent };
+    let mut out = 0u32;
+    for shift in [16u32, 8, 0] {
+        let channel = (color >> shift) & 0xff;
+        let lifted = channel + (255 - channel) * p / 100;
+        out |= (lifted.min(255)) << shift;
+    }
+    out
+}
+
+/// Integer square root for the icon corner insets (radius stays under 64).
+fn isqrt_small(v: i64) -> i64 {
+    let mut r = 0i64;
+    while (r + 1) * (r + 1) <= v {
+        r += 1;
+    }
+    r
+}
+
+fn draw_app_icon(screen: &Screen, app: AppKind, cx: i64, cy: i64, size: i64, pressed: bool) {    let base = app_accent(app);
+    let x = cx - size / 2;
+    let y = cy - size / 2;
+    let radius = size / 4;
+    // Soft contact shadow: the grid sits on the wallpaper, not on a card.
+    screen.round_rect_blend(x, y + 3, size, size, radius, 0x0000_0000, 90);
+    // Lit-from-above shading painted *inside* the silhouette: every row is
+    // inset by the same corner maths round_rect uses, so the gradient can never
+    // spill past a rounded corner the way a rectangular band did (that spill is
+    // what made each tile look like it had a folded tab at the top).
+    let lit = size * 62 / 100;
+    for row in 0..size {
+        let dy = if row < radius {
+            radius - row
+        } else if row >= size - radius {
+            row - (size - radius - 1)
+        } else {
+            0
+        };
+        let inset = if dy > 0 {
+            radius - isqrt_small((radius * radius - dy * dy).max(0))
+        } else {
+            0
+        };
+        // Ramp the sheen in over the first few rows instead of peaking on the
+        // very top row: at small tile sizes the corner arcs jump inwards by
+        // several pixels per row, and a maximum-brightness strip up there read
+        // as a stepped notch rather than a light source.
+        let ramp = (lit * 15 / 100).max(1);
+        let lift = if row < ramp {
+            18 * row / ramp
+        } else if row < lit {
+            18 - 18 * (row - ramp) / (lit - ramp).max(1)
+        } else {
+            0
+        };
+        screen.fill(
+            x + inset,
+            y + row,
+            (size - inset * 2).max(1),
+            1,
+            lighten(base, lift as u32),
+        );
+    }
+    if pressed {
+        screen.round_rect_blend(x, y, size, size, radius, 0x0000_0000, 60);
+    }
+    draw_glyph(screen, app, cx, cy, size, 0x00ff_ffff);
+}
+
+/// One icon per app, from the shared 24x24 set, so the home grid, a title
+/// chip, a folder preview and a recents card all show the same glyph.
+fn icon_for(app: AppKind) -> crate::icons::Icon {
+    use crate::icons::Icon;
+    match app {
+        AppKind::Music => Icon::Music,
+        AppKind::Clock => Icon::Clock,
+        AppKind::Settings => Icon::Settings,
+        AppKind::Calculator => Icon::Calculator,
+        AppKind::Notes => Icon::Notes,
+        AppKind::Maps => Icon::Maps,
+        AppKind::Photos => Icon::Photos,
+        AppKind::Files => Icon::Files,
+        AppKind::Weather => Icon::Weather,
+        AppKind::Terminal => Icon::Terminal,
+        AppKind::Browser => Icon::Browser,
+        AppKind::Apk => Icon::Files,
+        AppKind::Dvm => Icon::Terminal,
+        AppKind::Market => Icon::Market,
+        AppKind::Monitor => Icon::Settings,
+        AppKind::Plugins => Icon::More,
+        AppKind::AiStudio => Icon::Chat,
+        AppKind::OpenCode => Icon::Terminal,
+        AppKind::Pet => Icon::Pet,
+    }
 }
 
 fn draw_glyph(screen: &Screen, app: AppKind, cx: i64, cy: i64, size: i64, color: u32) {
-    let s = size;
-    let thin = (s / 16).max(2);
-    match app {
-        AppKind::Music => {
-            screen.circle(cx - s / 10, cy + s / 6, s / 9, color);
-            screen.line(cx - s / 20, cy + s / 8, cx - s / 20, cy - s / 5, s / 12, color);
-            screen.line(cx - s / 20, cy - s / 5, cx + s / 5, cy - s / 4, s / 10, color);
-        }
-        AppKind::Clock => {
-            screen.ring(cx, cy, s / 3, thin + 1, color);
-            screen.line(cx, cy, cx, cy - s / 5, thin, color);
-            screen.line(cx, cy, cx + s / 6, cy, thin, color);
-            screen.circle(cx, cy, s / 24, color);
-        }
-        AppKind::Settings => {
-            for index in 0..8 {
-                let dx = CLOCK_X[index * 7 % 60] * s / 2500;
-                let dy = CLOCK_Y[index * 7 % 60] * s / 2500;
-                let tooth = s / 9;
-                screen.round_rect(
-                    cx + dx - tooth / 2,
-                    cy + dy - tooth / 2,
-                    tooth,
-                    tooth,
-                    tooth / 3,
-                    color,
-                );
-            }
-            screen.ring(cx, cy, s / 3, thin + 1, color);
-            screen.circle(cx, cy, s / 10, color);
-        }
-        AppKind::Calculator => {
-            screen.round_rect(cx - s / 4, cy - s / 3, s / 2, s * 2 / 3, s / 12, color);
-            screen.round_rect(
-                cx - s / 4 + 2,
-                cy - s / 3 + 2,
-                s / 2 - 4,
-                s * 2 / 3 - 4,
-                s / 16,
-                SURFACE_HI(),
-            );
-            for row in 0..3 {
-                for column in 0..3 {
-                    screen.fill(
-                        cx - s / 9 + column * s / 7,
-                        cy - s / 8 + row * s / 7,
-                        s / 14,
-                        s / 14,
-                        color,
-                    );
-                }
-            }
-        }
-        AppKind::Notes => {
-            screen.round_rect(cx - s / 3, cy - s / 3, s * 2 / 3, s * 2 / 3, s / 12, color);
-            screen.round_rect(
-                cx - s / 3 + 2,
-                cy - s / 3 + 2,
-                s * 2 / 3 - 4,
-                s * 2 / 3 - 4,
-                s / 16,
-                SURFACE_HI(),
-            );
-            for row in 0..3 {
-                screen.fill(cx - s / 5, cy - s / 6 + row * s / 6, s * 2 / 5, s / 22, color);
-            }
-        }
-        AppKind::Maps => {
-            screen.ring(cx, cy - s / 8, s / 4, thin, color);
-            screen.line(cx - s / 8, cy + s / 24, cx, cy + s / 3, thin, color);
-            screen.line(cx + s / 8, cy + s / 24, cx, cy + s / 3, thin, color);
-            screen.circle(cx, cy - s / 8, s / 14, color);
-        }
-        AppKind::Photos => {
-            for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
-                screen.circle(
-                    cx + dx * s / 8,
-                    cy + dy * s / 8,
-                    s / 7,
-                    color,
-                );
-            }
-            screen.circle(cx, cy, s / 10, SURFACE_HI());
-        }
-        AppKind::Files => {
-            screen.round_rect(cx - s / 3, cy - s / 5, s * 2 / 3, s / 2, s / 14, color);
-            screen.round_rect(
-                cx - s / 3 + 2,
-                cy - s / 5 + 2,
-                s * 2 / 3 - 4,
-                s / 2 - 4,
-                s / 18,
-                SURFACE_HI(),
-            );
-            screen.fill(cx - s / 3, cy - s / 4, s / 3, s / 12, color);
-        }
-        AppKind::Weather => {
-            let sx = cx - s / 12;
-            let sy = cy - s / 8;
-            screen.circle(sx, sy, s / 7, color);
-            for index in 0..8 {
-                let dx = CLOCK_X[index * 7 % 60] * s / 4200;
-                let dy = CLOCK_Y[index * 7 % 60] * s / 4200;
-                screen.line(
-                    sx + dx,
-                    sy + dy,
-                    sx + dx * 3 / 2,
-                    sy + dy * 3 / 2,
-                    2,
-                    color,
-                );
-            }
-            screen.round_rect(cx - s / 6, cy + s / 12, s / 2, s / 5, s / 18, color);
-        }
-        AppKind::Terminal => {
-            screen.round_rect(cx - s / 3, cy - s / 3, s * 2 / 3, s * 2 / 3, s / 16, color);
-            screen.round_rect(
-                cx - s / 3 + 2,
-                cy - s / 3 + 2,
-                s * 2 / 3 - 4,
-                s * 2 / 3 - 4,
-                s / 18,
-                SURFACE_HI(),
-            );
-            screen.line(cx - s / 6, cy - s / 6, cx, cy, 3, color);
-            screen.line(cx, cy, cx - s / 6, cy + s / 6, 3, color);
-            screen.line(cx + s / 12, cy + s / 6, cx + s / 5, cy + s / 6, 3, color);
-        }
-        AppKind::Browser => {
-            screen.ring(cx, cy, s / 3, thin + 1, color);
-            screen.line(cx - s / 3, cy, cx + s / 3, cy, thin, color);
-            screen.line(cx, cy - s / 3, cx, cy + s / 3, thin, color);
-            screen.ring(cx, cy, s / 6, thin, color);
-        }
-        AppKind::Apk => {
-            screen.round_rect(cx - s / 4, cy - s / 3, s / 2, s * 2 / 3, s / 12, color);
-            screen.round_rect(cx - s / 4 + 2, cy - s / 3 + 2, s / 2 - 4, s * 2 / 3 - 4, s / 16, SURFACE_HI());
-            screen.line(cx - s / 8, cy - s / 6, cx - s / 8, cy + s / 6, 2, color);
-            screen.line(cx + s / 8, cy - s / 6, cx + s / 8, cy + s / 6, 2, color);
-            screen.line(cx - s / 8, cy, cx + s / 8, cy, 2, color);
-        }
-        AppKind::Dvm => {
-            screen.round_rect(cx - s / 3, cy - s / 3, s * 2 / 3, s * 2 / 3, s / 12, color);
-            screen.round_rect(cx - s / 3 + 2, cy - s / 3 + 2, s * 2 / 3 - 4, s * 2 / 3 - 4, s / 16, SURFACE_HI());
-            screen.line(cx - s / 10, cy - s / 6, cx - s / 10, cy + s / 6, 3, color);
-            screen.line(cx - s / 10, cy - s / 6, cx + s / 6, cy, 3, color);
-            screen.line(cx - s / 10, cy + s / 6, cx + s / 6, cy, 3, color);
-        }
-        AppKind::Market => {
-            for (dx, dy) in [(-1, -1), (1, -1), (-1, 1), (1, 1)] {
-                screen.round_rect(cx + dx * s / 5 - s / 8, cy + dy * s / 5 - s / 8, s / 4, s / 4, s / 16, color);
-            }
-        }
-        AppKind::Monitor => {
-            let base = cy + s / 4;
-            for (i, h) in [s / 4, s / 2, s / 3, s * 3 / 5].iter().enumerate() {
-                let bx = cx - s / 3 + i as i64 * s / 5;
-                screen.round_rect(bx, base - h, s / 7, *h, s / 20, color);
-            }
-            screen.fill(cx - s / 3, base + 2, s * 2 / 3, 2, color);
-        }
-        AppKind::Plugins => {
-            screen.round_rect(cx - s / 3, cy - s / 6, s * 2 / 3, s / 2, s / 12, color);
-            screen.circle(cx, cy - s / 6, s / 8, color);
-            screen.circle(cx + s / 3, cy + s / 12, s / 8, color);
-            screen.circle(cx - s / 3, cy + s / 12, s / 8, SURFACE_HI());
-        }
-        AppKind::Pet => {
-            // Little whale: rounded body, fin, eye.
-            screen.round_rect(cx - s / 3, cy - s / 5, s * 2 / 3, s / 2, s / 4, color);
-            screen.circle(cx - s / 3, cy + s / 14, s / 7, color);
-            screen.circle(cx + s / 8, cy - s / 22, s / 12, SURFACE_HI());
-            screen.fill(cx + s / 4, cy + s / 6, s / 5, s / 14, color);
-        }
-        AppKind::AiStudio => {
-            screen.round_rect(cx - s / 3, cy - s / 3, s * 2 / 3, s / 2, s / 8, color);
-            screen.fill(cx - s / 8, cy + s / 6, s / 6, s / 8, color);
-            screen.line(cx, cy - s / 5, cx, cy + s / 12, 3, SURFACE_HI());
-            screen.line(cx - s / 6, cy - s / 12, cx + s / 6, cy - s / 12, 3, SURFACE_HI());
-            screen.circle(cx + s / 4, cy - s / 4, s / 14, RED());
-        }
-        AppKind::OpenCode => {
-            screen.round_rect(cx - s / 3, cy - s / 3, s * 2 / 3, s * 2 / 3, s / 10, color);
-            screen.round_rect(cx - s / 3 + 2, cy - s / 3 + 2, s * 2 / 3 - 4, s * 2 / 3 - 4, s / 12, SURFACE_HI());
-            screen.line(cx - s / 6, cy, cx + s / 6, cy, 3, color);
-            screen.line(cx, cy - s / 6, cx, cy + s / 6, 3, color);
-            screen.circle(cx, cy, s / 6, color);
-            screen.circle(cx, cy, s / 12, SURFACE_HI());
-        }
-    }
+    let size = size.max(8);
+    crate::icons::draw(screen, icon_for(app), cx - size / 2, cy - size / 2, size, color);
 }
 
 fn draw_play(screen: &Screen, cx: i64, cy: i64, playing: bool) {
@@ -3195,14 +5554,24 @@ fn draw_app(
     let width = screen.width();
     let height = screen.height();
     if paint_bg {
-        screen.fill(x, 0, width - x, height, BLACK());
+        // Full-screen app surface: a hint lighter than the wallpaper so the page
+        // reads as its own place instead of cards floating on black.
+        screen.fill(x, 0, width - x, height, crate::theme::PANEL());
+    } else {
+        // Repaint the shell strip above the app every frame. The status bar
+        // floats over it, and repainting only the body would leave the previous
+        // minute's digits showing through the new ones.
+        screen.fill(x, 0, width - x, 93, BLACK());
     }
 
-    // Large Material 3 top app bar.
-    draw_back(screen, x + 40, 64);
-    screen.text(x + 78, 48, app.label(), 2, TEXT());
-    screen.fill(x, 92, width, 1, 0x0020_2026);
-
+    // Compact floating header: a round back chip and a large title, with no
+    // rule underneath. The old bar drew a hard 1 px divider across the whole
+    // width at y=92, which is what made every app read as a desktop window
+    // with a menu rather than a phone app.
+    //
+    // It is painted after the app body: modules that own the whole screen
+    // (Photos fills 0..h, the photo viewer fills 0..h) would otherwise paint
+    // over the chip and the title.
     let osk = x_offset == 0 && ui.osk && apps::text_focused(&ui.apps, app);
     if app == AppKind::Monitor {
         apps::monitor_sync(&mut ui.apps, &ui.recents[..ui.recent_count], ui.fps_x10);
@@ -3210,10 +5579,13 @@ fn draw_app(
     match app {
         AppKind::Calculator => draw_calculator(screen, ui, x),
         AppKind::Clock => draw_clock_app(screen, clock, x),
-        AppKind::Settings => draw_settings(screen, &ui.settings, x),
+        AppKind::Settings => draw_settings(screen, ui, x),
         AppKind::Pet => draw_pet_app(screen, ui, x),
         _ => apps::draw(screen, &mut ui.apps, app, clock, osk),
     }
+    screen.round_rect(x + 16, 46, 40, 38, 19, SURFACE_HI());
+    draw_back(screen, x + 36, 65);
+    screen.text(x + 68, 52, app.label(), 3, TEXT());
     if osk {
         let pressed = ui
             .press
@@ -3352,56 +5724,111 @@ fn draw_clock_app(screen: &Screen, clock: [u64; 7], x_offset: i64) {
 
     let mut time = [0u8; 8];
     let length = format_hms(clock[4], clock[5], clock[6], &mut time);
-    let cell = 6;
-    let text = str_of(&time[..length]);
-    let width = Screen::dots_text_width(text, cell);
-    screen.text_dots(cx - width / 2, 570, text, cell, 2, TEXT());
+    // Hours and minutes carry the reading at display size; the seconds are set
+    // small and muted so a ticking digit never reflows the pair beside it.
+    let hhmm = str_of(&time[..length.min(5)]);
+    let secs = if length > 5 { str_of(&time[5..length]) } else { "" };
+    let big = 4;
+    let small = 2;
+    let big_w = Screen::text_width(hhmm, big);
+    let sec_w = Screen::text_width(secs, small);
+    let total = big_w + 8 + sec_w;
+    let x0 = cx - total / 2;
+    screen.text(x0, 560, hhmm, big, TEXT());
+    screen.text(x0 + big_w + 8, 560 + 26, secs, small, MUTED());
 
     let mut date = [0u8; 16];
     format_date(clock, &mut date);
-    screen.text_centered(cx, 650, str_of(&date), 2, MUTED());
+    screen.text_centered(cx, 650, cstr_of(&date), 2, MUTED());
 }
 
-fn draw_settings(screen: &Screen, settings: &Settings, x_offset: i64) {
+fn draw_settings(screen: &Screen, ui: &mut Ui, x_offset: i64) {
     let x = x_offset;
     let width = screen.width();
+    // The sheets own the screen while they are open: they draw their own header
+    // and back chip, so the flat list must not paint underneath them.
+    let _ = ui.settings_pages.poll(&mut ui.settings);
+    if crate::settings_pages::draw(screen, &mut ui.settings_pages, &mut ui.settings) {
+        return;
+    }
+    let settings = &ui.settings;
     screen.fill(x, 93, width, screen.height() - 93, BLACK());
 
+    use crate::icons::Icon;
     screen.text(x + 24, 112, "CONNECTIVITY", 1, MUTED());
     let rows = [
-        ("Wi-Fi", "KimiOS-5G", settings.wifi, RED()),
-        ("Bluetooth", "Not connected", settings.bluetooth, 0x00b8_c4ff),
-        ("Do Not Disturb", "Off", settings.dnd, 0x00d8_b060),
+        ("Wi-Fi", if settings.wifi { "On" } else { "Off" }, settings.wifi, 0x0030_a46c, Icon::Wifi, false),
+        (
+            "Bluetooth",
+            "Not connected",
+            settings.bluetooth,
+            0x00b8_c4ff,
+            Icon::Bluetooth,
+            true,
+        ),
+        (
+            "Do Not Disturb",
+            "Off",
+            settings.dnd,
+            0x00d8_b060,
+            Icon::Dnd,
+            true,
+        ),
     ];
-    for (index, (label, subtitle, value, accent)) in rows.iter().enumerate() {
-        let y = 136 + index as i64 * 100;
-        screen.round_rect(x + 20, y, width - 40, 88, 28, SURFACE());
-        screen.circle(x + 58, y + 44, 18, *accent);
-        screen.text(x + 88, y + 24, label, 2, TEXT());
-        screen.text(x + 88, y + 52, subtitle, 1, MUTED());
-        draw_switch(screen, x + width - 92, y + 28, *value);
+    for (index, (label, subtitle, value, accent, glyph, light)) in rows.iter().enumerate() {
+        let y = 126 + index as i64 * 90;
+        screen.round_rect(x + 20, y, width - 40, 80, 28, SURFACE());
+        settings_disc(screen, x + 58, y + 40, *accent, *glyph, if *light { 0x0000_0000 } else { crate::theme::TEXT() });
+        screen.text(x + 88, y + 20, label, 2, TEXT());
+        screen.text(x + 88, y + 48, subtitle, 1, MUTED());
+        draw_switch(screen, x + width - 92, y + 24, *value);
     }
 
-    screen.text(x + 24, 456, "APPEARANCE", 1, MUTED());
-    screen.round_rect(x + 20, 480, width - 40, 248, 28, SURFACE());
-    screen.circle(x + 58, 524, 18, 0x009c_74e8);
-    screen.text(x + 88, 504, "Dark mode", 2, TEXT());
-    screen.text(x + 88, 532, "Nothing palette", 1, MUTED());
-    draw_switch(screen, x + width - 92, 508, settings.dark);
+    screen.text(x + 24, 404, "APPEARANCE", 1, MUTED());
+    screen.round_rect(x + 20, 422, width - 40, 228, 28, SURFACE());
+    settings_disc(screen, x + 58, 456, 0x009c_74e8, Icon::Moon, crate::theme::TEXT());
+    screen.text(x + 88, 438, "Display", 2, TEXT());
+    screen.text(x + 88, 466, "Dark mode, brightness, font", 1, MUTED());
+    draw_switch(screen, x + width - 92, 440, settings.dark);
+    screen.fill(x + 40, 490, width - 80, 1, OUTLINE());
+    settings_disc(screen, x + 58, 526, 0x00d8_9040, Icon::More, 0x0000_0000);
+    screen.text(x + 88, 508, "UI animations", 2, TEXT());
+    screen.text(x + 88, 536, "Smooth slide and fade", 1, MUTED());
+    draw_switch(screen, x + width - 92, 510, settings.animations);
     screen.fill(x + 40, 560, width - 80, 1, OUTLINE());
-    screen.circle(x + 58, 604, 18, 0x00d8_9040);
-    screen.text(x + 88, 584, "UI animations", 2, TEXT());
-    screen.text(x + 88, 612, "Experimental - disabled by default", 1, 0x00d8_9040);
-    draw_switch(screen, x + width - 92, 588, settings.animations);
-    screen.fill(x + 40, 640, width - 80, 1, OUTLINE());
-    screen.circle(x + 58, 684, 18, 0x0060_a8fa);
-    screen.text(x + 88, 664, "Desktop pet", 2, TEXT());
-    screen.text(x + 88, 692, "A little whale keeps you company", 1, MUTED());
-    draw_switch(screen, x + width - 92, 668, settings.pet);
+    settings_disc(screen, x + 58, 596, 0x0060_a8fa, Icon::Pet, 0x0000_0000);
+    screen.text(x + 88, 578, "Desktop pet", 2, TEXT());
+    screen.text(x + 88, 606, "Your 3D model on the home screen", 1, MUTED());
+    draw_switch(screen, x + width - 92, 580, settings.pet);
 
-    screen.round_rect(x + 20, 740, width - 40, 56, 28, SURFACE());
-    screen.text(x + 44, 756, "About KimiOS", 2, TEXT());
-    screen.text(x + 44, 780, "ARM64 - Material 3 / Nothing", 1, MUTED());
+    screen.round_rect(x + 20, 658, width - 40, 56, 28, SURFACE());
+    screen.text(x + 44, 672, "Wallpaper", 2, TEXT());
+    screen.text(x + 44, 696, "Tap a style", 1, MUTED());
+    for index in 0..4usize {
+        let sx = wallpaper_swatch_x(x, width, index);
+        // The tile shows the style itself, not a flat approximation of it.
+        crate::wallpaper::swatch(screen, index as u8, sx, 672, 28, 28);
+        if settings.wallpaper as usize == index {
+            screen.ring(sx + 14, 686, 16, 2, crate::theme::ACCENT());
+        }
+    }
+
+    // About device: the one row of the list that opens a page instead of
+    // flipping a switch.
+    screen.round_rect(x + 20, 722, width - 40, 52, 26, SURFACE());
+    screen.text(x + 44, 728, "About device", 2, TEXT());
+    screen.text(x + 44, 750, "Model, build, storage", 1, MUTED());
+}
+
+/// Tinted disc with a glyph inside, the leading badge every Settings row uses.
+fn settings_disc(screen: &Screen, cx: i64, cy: i64, tint: u32, glyph: crate::icons::Icon, fg: u32) {
+    screen.circle(cx, cy, 18, tint);
+    crate::icons::draw(screen, glyph, cx - 11, cy - 11, 22, fg);
+}
+
+/// Left edge of wallpaper swatch `index` on the Settings screen.
+fn wallpaper_swatch_x(x: i64, width: i64, index: usize) -> i64 {
+    x + width - 40 - (WALLPAPER_STYLES as i64 - index as i64) * 36
 }
 
 /// Pet manager: show/hide the pet, preview its state, and install or remove an
@@ -3418,6 +5845,17 @@ fn draw_centered_pair(screen: &Screen, cx: i64, y: i64, a: &str, b: &str, color:
 fn draw_pet_app(screen: &Screen, ui: &mut Ui, x_offset: i64) {
     // After the user picks files the host copies them in asynchronously, so poll
     // until both halves are present and then install without another tap.
+    if ui.pet3d_busy {
+        let now = k::uptime_ms();
+        if now.saturating_sub(ui.pet3d_poll_ms) >= 400 {
+            ui.pet3d_poll_ms = now;
+            if pet3d::install_model_from("/disk/pet/import") {
+                ui.pet3d_busy = false;
+                ui.pet_msg = 1;
+                push_notice(ui, AppKind::Pet, "New 3D model installed as the avatar");
+            }
+        }
+    }
     if ui.pet_pending {
         let now = k::uptime_ms();
         if now.saturating_sub(ui.pet_poll_ms) >= 400 {
@@ -3483,17 +5921,40 @@ fn draw_pet_app(screen: &Screen, ui: &mut Ui, x_offset: i64) {
     // Actions: pick files straight from the device, or re-install what is already there.
     pet_pill(screen, x + 20, 560, 270, 52, "Pick pack files", RED(), TEXT());
     pet_pill(screen, x + 302, 560, 158, 52, "Install", SURFACE_HI(), TEXT());
-    pet_pill(screen, x + 20, 622, 200, 46, "Remove pack", SURFACE_HI(), TEXT());
+    pet_pill(screen, x + 20, 622, 190, 46, "Remove pack", SURFACE_HI(), TEXT());
+    pet_pill(
+        screen,
+        x + 220,
+        622,
+        240,
+        46,
+        if ui.pet3d_busy { "Picking..." } else { "Pick 3D model" },
+        RED_DIM(),
+        TEXT(),
+    );
+    // Model picker: cycles through the installed library.
+    {
+        let mut name = [0u8; 96];
+        let n = pet3d::active_name(&mut name);
+        let label = if n > 0 {
+            core::str::from_utf8(&name[..n]).unwrap_or("Default")
+        } else {
+            "Default (built-in)"
+        };
+        screen.text(x + 24, 712, "Model", 1, MUTED());
+        screen.text(x + 88, 712, label, 1, TEXT());
+        pet_pill(screen, x + 300, 704, 56, 34, "<", SURFACE_HI(), TEXT());
+        pet_pill(screen, x + 364, 704, 56, 34, ">", SURFACE_HI(), TEXT());
+    }
     let installed = pet::Pet::pack_present();
     screen.text(
         x + 44,
-        686,
+        764,
         if installed { "Imported pack installed" } else { "Using the built-in whale" },
         1,
         MUTED(),
     );
-    screen.text(x + 44, 708, "Pick any .json + .png pair, or drop", 1, MUTED());
-    screen.text(x + 44, 730, "them in /disk/import/pet", 1, MUTED());
+
 
     match ui.pet_msg {
         1 => {
@@ -3551,12 +6012,40 @@ fn pet_app_hit(ui: &mut Ui, point: (i64, i64)) {
         }
     }
     if py < 560 || py >= 612 {
-        if py >= 622 && py < 668 && px >= 20 && px < 220 {
-            if pet::Pet::uninstall() {
-                ui.pet = pet::Pet::load_default();
-                ui.pet_msg = 2;
-            } else {
-                ui.pet_msg = 3;
+        if py >= 622 && py < 668 {
+            if px >= 20 && px < 210 {
+                if pet::Pet::uninstall() {
+                    ui.pet = pet::Pet::load_default();
+                    ui.pet_msg = 2;
+                } else {
+                    ui.pet_msg = 3;
+                }
+                return;
+            }
+            if px >= 220 && px < 460 {
+                // Pick a .glb/.vrm from anywhere on the device.
+                ui.pet_msg = 0;
+                k::mkdir("/disk/pet/import");
+                if k::import_file("/disk/pet/import") {
+                    ui.pet3d_busy = true;
+                    ui.pet3d_poll_ms = 0;
+                } else {
+                    ui.pet_msg = 3;
+                }
+                return;
+            }
+        }
+        if py >= 704 && py < 740 {
+            // Model picker: cycle through the installed library.
+            if px >= 300 && px < 356 {
+                let mut name = [0u8; 96];
+                pet3d::cycle_active(-1, &mut name);
+                return;
+            }
+            if px >= 364 && px < 420 {
+                let mut name = [0u8; 96];
+                pet3d::cycle_active(1, &mut name);
+                return;
             }
         }
         return;
@@ -3584,34 +6073,42 @@ fn pet_app_hit(ui: &mut Ui, point: (i64, i64)) {
 }
 
 fn draw_switch(screen: &Screen, x: i64, y: i64, on: bool) {
-    let track = if on { RED_DIM() } else { SURFACE_MAX() };
+    let track = if on { crate::theme::ACCENT_DIM() } else { SURFACE_MAX() };
     screen.round_rect(x, y, 52, 32, 16, track);
-    if on {
-        screen.round_rect(x, y, 52, 32, 16, RED_DIM());
-    }
     let knob = if on { x + 38 } else { x + 14 };
-    screen.circle(knob, y + 16, 11, if on { RED() } else { MUTED() });
+    screen.circle(knob, y + 16, 11, if on { 0x00ff_ffff } else { MUTED() });
 }
 
 fn settings_hit(screen: &Screen, point: (i64, i64)) -> Option<usize> {
     for index in 0..3 {
-        let y = 136 + index as i64 * 100;
+        let y = 126 + index as i64 * 90;
         if point.0 >= 20
             && point.0 < screen.width() - 20
             && point.1 >= y
-            && point.1 < y + 88
+            && point.1 < y + 80
         {
             return Some(index);
         }
     }
-    if point.0 >= 20 && point.0 < screen.width() - 20 && point.1 >= 480 && point.1 < 568 {
+    if point.0 >= 20 && point.0 < screen.width() - 20 && point.1 >= 422 && point.1 < 490 {
         return Some(3);
     }
-    if point.0 >= 20 && point.0 < screen.width() - 20 && point.1 >= 584 && point.1 < 648 {
+    if point.0 >= 20 && point.0 < screen.width() - 20 && point.1 >= 490 && point.1 < 560 {
         return Some(4);
     }
-    if point.0 >= 20 && point.0 < screen.width() - 20 && point.1 >= 664 && point.1 < 728 {
+    if point.0 >= 20 && point.0 < screen.width() - 20 && point.1 >= 560 && point.1 < 650 {
         return Some(5);
+    }
+    if point.1 >= 658 && point.1 < 714 {
+        for index in 0..WALLPAPER_STYLES {
+            let sx = wallpaper_swatch_x(0, screen.width(), index);
+            if point.0 >= sx - 2 && point.0 < sx + 30 {
+                return Some(6 + index);
+            }
+        }
+    }
+    if point.0 >= 20 && point.0 < screen.width() - 20 && point.1 >= 718 && point.1 < 778 {
+        return Some(10);
     }
     None
 }
@@ -3623,8 +6120,14 @@ fn toggle_settings(settings: &mut Settings, row: usize) {
         2 => settings.dnd = !settings.dnd,
         3 => settings.dark = !settings.dark,
         4 => settings.animations = !settings.animations,
-        _ => settings.pet = !settings.pet,
+            5 => settings.pet = !settings.pet,
+        row => settings.wallpaper = (row.clamp(6, 9) - 6) as u8,
     }
+    // Motion and wallpaper are shell preferences, not session state: write them
+    // through to /disk/config.cfg so the next boot starts where the user left it.
+    theme::set_animations(settings.animations);
+    theme::set_wallpaper(settings.wallpaper);
+    theme::save();
 }
 
 fn draw_placeholder(screen: &Screen, app: AppKind, x_offset: i64) {
@@ -3644,26 +6147,28 @@ fn draw_shade(screen: &Screen, ui: &Ui, clock: [u64; 7], y_offset: i64) {
     screen.set_app_space(true);
     let width = screen.width();
     let height = screen.height();
-    let sheet = 610;
 
-    // Scrim only over the part the sheet does not cover.
-    let scrim_top = (610 + y_offset).clamp(0, height);
-    if scrim_top < height {
-        screen.fill_blend(0, scrim_top, width, height - scrim_top, BLACK(), 160);
-    }
-
-    // Sheet with rounded bottom corners.
-    screen.round_rect(0, y_offset - 40, width, sheet + 40, 40, 0x000a_0a0f);
-    screen.round_rect_blend(0, y_offset + 40, width, sheet - 40, 0, 0x000a_0a0f, 255);
+    // The sheet owns the whole screen. A half-height sheet left the launcher
+    // (wallpaper, page dots, pet legs, dock) legible under the dim, so the
+    // shade reads as a translucent overlay instead of a panel. Cover edge to
+    // edge; the rounded bottom corners sit below the visible area.
+    let sheet_bottom = height;
+    screen.round_rect(
+        0,
+        y_offset - 40,
+        width,
+        sheet_bottom - y_offset + 80,
+        40,
+        0x000a_0a0f,
+    );
 
     screen.round_rect(width / 2 - 20, y_offset + 12, 40, 4, 2, 0x0050_505a);
 
-    let mut time = [0u8; 5];
-    format_time(clock[4], clock[5], &mut time);
-    screen.text(28, y_offset + 30, str_of(&time), 2, TEXT());
+    // The status bar already shows the clock; a second copy here read as two
+    // stacked times, so the sheet starts straight at its title.
     let title = "Quick settings";
-    let title_x = (width - Screen::text_width(title, 1)) / 2;
-    screen.text(title_x, y_offset + 34, title, 1, MUTED());
+    let title_x = (width - Screen::text_width(title, 2)) / 2;
+    screen.text(title_x, y_offset + 30, title, 2, MUTED());
 
     for index in 0..4 {
         let column = index % 2;
@@ -3677,12 +6182,12 @@ fn draw_shade(screen: &Screen, ui: &Ui, clock: [u64; 7], y_offset: i64) {
             _ => ui.settings.torch,
         };
         let (title, subtitle) = match index {
-            0 => ("Wi-Fi", if enabled { "KimiOS-5G" } else { "Off" }),
+            0 => ("Wi-Fi", if enabled { "On" } else { "Off" }),
             1 => ("Bluetooth", if enabled { "On" } else { "Off" }),
             2 => ("Do Not Disturb", if enabled { "On" } else { "Off" }),
             _ => ("Torch", if enabled { "On" } else { "Off" }),
         };
-        let card = if enabled { RED_DIM() } else { SURFACE_HI() };
+        let card = if enabled { crate::theme::ACCENT_DIM() } else { SURFACE_HI() };
         screen.round_rect(x, y, 208, 96, 30, card);
         shade_glyph(screen, index, x + 26, y + 30, enabled);
         screen.text(x + 22, y + 56, title, 1, TEXT());
@@ -3694,19 +6199,44 @@ fn draw_shade(screen: &Screen, ui: &Ui, clock: [u64; 7], y_offset: i64) {
     screen.text(24, y_offset + 300, "BRIGHTNESS", 1, MUTED());
     screen.round_rect(24, y_offset + 322, width - 48, 22, 11, SURFACE_HI());
     let fill = (width - 48) * ui.settings.brightness / 100;
-    screen.round_rect(24, y_offset + 322, fill, 22, 11, TEXT());
-    screen.circle(24 + fill, y_offset + 333, 14, RED());
+    screen.round_rect(24, y_offset + 322, fill, 22, 11, crate::theme::ACCENT());
+    screen.circle(24 + fill, y_offset + 333, 14, 0x00ff_ffff);
 
     screen.text(24, y_offset + 366, "NOTIFICATIONS", 1, MUTED());
-    notification_card(
-        screen,
-        24,
-        y_offset + 390,
-        0x00b8_c4ff,
-        "System",
-        "KimiOS 0.1 is up to date",
-        "2m",
-    );
+    if ui.notice_count > 0 {
+        // Right-aligned shortcut, the same place phones put it.
+        let clear = "Clear all";
+        screen.text(
+            width - 24 - Screen::text_width(clear, 1),
+            y_offset + 366,
+            clear,
+            1,
+            crate::theme::ACCENT(),
+        );
+    }
+    if ui.notice_count == 0 {
+        screen.text(24, y_offset + 392, "No notifications", 1, MUTED());
+    }
+    let now = k::uptime_ms();
+    let mut row = 0;
+    while row < ui.notice_count {
+        let notice = ui.notices[row];
+        if notice.len == 0 {
+            row += 1;
+            continue;
+        }
+        notification_card(
+            screen,
+            24,
+            y_offset + 390 + row as i64 * 86,
+            app_accent(notice.app),
+            icon_for(notice.app),
+            notice.app.label(),
+            notice.text(),
+            notice_age(now.saturating_sub(notice.at_ms)),
+        );
+        row += 1;
+    }
 
     // Settings shortcut in the header.
     screen.ring(width - 42, y_offset + 40, 11, 2, TEXT());
@@ -3794,7 +6324,7 @@ fn grid_center(width: i64, height: i64, index: usize) -> (i64, i64) {
 
 fn home_page_hit(screen: &Screen, point: (i64, i64)) -> Option<usize> {
     let width = screen.width();
-    let dots_y = screen.height() - 152;
+    let dots_y = screen.height() - 142;
     if (point.1 - dots_y).abs() > 16 {
         return None;
     }
@@ -3842,7 +6372,7 @@ fn home_slot_hit(screen: &Screen, ui: &Ui, point: (i64, i64)) -> Option<(Loc, Sl
     let (_, _, icon) = grid_metrics(height);
     let reach = icon / 2 + 10;
     for (index, slot) in ui.layout.page(ui.home_page).iter().enumerate() {
-        let (cx, cy) = grid_center(width, height, index);
+        let (cx, cy) = grid_center_for(ui, width, height, ui.home_page, index);
         if (point.0 - cx).abs() <= reach && (point.1 - cy).abs() <= reach {
             let loc = if ui.home_page == 1 { Loc::Grid2(index) } else { Loc::Grid(index) };
             return Some((loc, *slot));
@@ -3891,14 +6421,17 @@ fn edit_done_hit(screen: &Screen, point: (i64, i64)) -> bool {
 }
 
 fn recents_card_at(screen: &Screen, ui: &Ui, point: (i64, i64)) -> Option<usize> {
-    let width = screen.width();
-    for row in 0..4usize {
-        let index = ui.recents_scroll + row;
+    for slot in 0..RC_PER_PAGE {
+        let index = ui.recents_scroll + slot;
         if index >= ui.recent_count {
             break;
         }
-        let y = screen.sy(120) + row as i64 * (screen.sy(150) + 12);
-        if point.0 >= 40 && point.0 <= width - 40 && point.1 >= y && point.1 <= y + screen.sy(150) {
+        let (x, y) = rc_rect(screen, slot);
+        if point.0 >= x
+            && point.0 <= x + RC_CARD_W
+            && point.1 >= y - 34
+            && point.1 <= y + RC_CARD_H
+        {
             return Some(index);
         }
     }
@@ -3907,22 +6440,21 @@ fn recents_card_at(screen: &Screen, ui: &Ui, point: (i64, i64)) -> Option<usize>
 
 fn recents_clear_hit(screen: &Screen, point: (i64, i64)) -> bool {
     let width = screen.width();
-    point.0 >= width - 130
+    point.0 >= width - 134
         && point.0 <= width - 24
-        && point.1 >= screen.sy(52)
-        && point.1 <= screen.sy(88)
+        && point.1 >= screen.sy(50)
+        && point.1 <= screen.sy(90)
 }
 
 fn recents_scroll_hit(screen: &Screen, point: (i64, i64)) -> Option<i64> {
     let width = screen.width();
-    let y = screen.logical_height() - 170;
-    if point.1 < y || point.1 > y + 36 {
+    if point.1 < 744 || point.1 > 782 {
         return None;
     }
-    if point.0 >= 40 && point.0 <= 130 {
+    if point.0 >= 8 && point.0 <= 84 {
         return Some(-1);
     }
-    if point.0 >= width - 130 && point.0 <= width - 40 {
+    if point.0 >= width - 84 && point.0 <= width - 8 {
         return Some(1);
     }
     None
@@ -3968,7 +6500,24 @@ fn scale(value: u32, dimension: i64) -> i64 {
 
 fn ease(step: i64, total: i64) -> i64 {
     let progress = (step * 100 / total).clamp(0, 100);
-    100 - (100 - progress) * (100 - progress) / 100
+    let left = 100 - progress;
+    100 - left * left * left / 10_000
+}
+
+/// Frames and frame delay of a scene transition. Twelve frames at 14 ms is about
+/// a sixth of a second: long enough to read as a movement, short enough that a
+/// tap on the icon still feels like the thing it opened.
+const ANIM_STEPS: i64 = 12;
+const ANIM_MS: u64 = 14;
+
+/// Darkness laid over a transition frame, peaking halfway through. Without it
+/// the outgoing and incoming scenes meet at a hard vertical seam; with it the
+/// change reads as a deliberate fade-through, which is what makes the switch
+/// feel like the OS moving rather than two windows swapping.
+fn anim_scrim(step: i64) -> u32 {
+    let progress = (step * 100 / ANIM_STEPS).clamp(0, 100);
+    let mid = if progress < 50 { progress } else { 100 - progress };
+    (mid * 12 / 5) as u32
 }
 
 fn format_time(hour: u64, minute: u64, buffer: &mut [u8; 5]) {
@@ -4060,7 +6609,42 @@ fn str_of(bytes: &[u8]) -> &str {
     core::str::from_utf8(bytes).unwrap_or("")
 }
 
+/// Like `str_of`, but stops at the first NUL. Fixed-size text buffers such as
+/// the date keep their tail zeroed; drawing them whole used to paint the
+/// padding as a row of `?` glyphs.
+fn cstr_of(bytes: &[u8]) -> &str {
+    let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
+    str_of(&bytes[..end])
+}
+
 #[panic_handler]
-fn panic(_info: &PanicInfo) -> ! {
+fn panic(info: &PanicInfo) -> ! {
+    // A silent `exit(2)` tells the log nothing; the location does. Format into
+    // a fixed buffer: the GUI is no_std and may be panicking *because* an index
+    // or a length went bad, so no allocation and no cleverness.
+    struct Buf {
+        bytes: [u8; 160],
+        used: usize,
+    }
+    impl core::fmt::Write for Buf {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            for &b in s.as_bytes() {
+                if self.used < self.bytes.len() {
+                    self.bytes[self.used] = b;
+                    self.used += 1;
+                }
+            }
+            Ok(())
+        }
+    }
+    let mut buf = Buf {
+        bytes: [0u8; 160],
+        used: 0,
+    };
+    let _ = core::fmt::Write::write_fmt(&mut buf, format_args!("PANIC {}", info));
+    if let Ok(text) = core::str::from_utf8(&buf.bytes[..buf.used.min(159)]) {
+        k::print(text);
+    }
+    k::print("\n");
     k::exit(2)
 }

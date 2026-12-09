@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta name="viewport" content="width=440">
+<style>
+  html, body { margin: 0; padding: 0; font-size: 16px; }
+  #fixedhdr { position: fixed; left: 0; top: 0; width: 440px; height: 30px; background: #c00000; }
+  #flowtop { height: 200px; background: #0000cc; }
+  #section { height: 600px; background: #eeeeee; }
+  #stickyhdr { position: sticky; top: 40px; width: 440px; height: 20px; line-height: 20px; background: #00a000; }
+  #sectionbody { height: 580px; }
+  #marker { height: 40px; background: #00aaff; }
+  #clipbox { overflow: auto; width: 120px; height: 60px; background: #ffdddd; }
+  #clipchild { width: 300px; height: 200px; background: #ff0000; }
+  #hiddenbox { overflow: hidden; width: 120px; height: 60px; background: #ddffdd; }
+  #hiddenchild { width: 300px; height: 200px; background: #009900; }
+  #afterclip { height: 120px; background: #ffff00; }
+  #hite { height: 1200px; background: #ffffff; }
+</style>
+</head>
+<body><div id="fixedhdr">fixed header</div><div id="flowtop"></div><div id="section"><div id="stickyhdr"></div><div id="sectionbody"></div></div><div id="marker"></div><div id="clipbox"><div id="clipchild"></div></div><div id="hiddenbox"><div id="hiddenchild"></div></div><div id="afterclip"></div><div id="hite"></div></body>
+</html>

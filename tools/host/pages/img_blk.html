@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<html><head><title>Block images</title>
+<style>
+  body { background: #f7f7f7; color: #111111; margin: 10px; }
+  .box { background: #dde6ee; padding: 6px; }
+  .row { background: #ffffff; margin: 6px 0; }
+</style></head>
+<body>
+  <h3>Block image in a div</h3>
+  <div class="box"><img src="file:///disk/img1.png" width="120" height="80" style="display:block"></div>
+  <h3>Block image, CSS width only</h3>
+  <p class="row"><img src="file:///disk/img3.png" style="display:block;width:100px"></p>
+  <h3>Block image, no size</h3>
+  <div class="row"><img src="file:///disk/img2.jpg" style="display:block"></div>
+  <h3>Inline image for comparison</h3>
+  <p class="row">before <img src="file:///disk/img1.png"> after</p>
+</body></html>

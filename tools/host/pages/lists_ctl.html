@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html><head><title>lists and controls</title><style>
+body { margin: 8px; font-size: 16px; }
+ul.n { list-style-type: none; }
+ul.c { list-style-type: circle; }
+ul.s { list-style-type: square; }
+ul.d { list-style-type: disc; }
+ol.l { list-style-type: lower-roman; }
+select { width: 160px; }
+</style></head>
+<body>
+<ul class="d"><li>disc one</li><li>disc two<ul class="c"><li>circle nested</li><li>circle nested two<ol><li>deep decimal</li></ol></li></ul></li></ul>
+<ul class="n"><li>no bullet one</li><li>no bullet two</li></ul>
+<ol><li>first</li><li>second</li><li>third</li></ol>
+<p>language:
+<select><option>English</option><option>Deutsch</option></select>
+</p>
+<details><summary>More information</summary><p>hidden body text</p></details>
+</body></html>

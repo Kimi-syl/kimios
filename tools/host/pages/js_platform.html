@@ -1,0 +1,25 @@
+<!doctype html>
+<html>
+<head>
+<title>js platform</title>
+<style>
+  body { font-size: 16px; color: #111111; }
+  #out { color: #0033aa; }
+</style>
+</head>
+<body>
+<h2 id="h">platform</h2>
+<p id="out">pending</p>
+<script>
+  var visits = localStorage.getItem('visits') || '0';
+  localStorage.setItem('visits', String(parseInt(visits) + 1));
+  document.getElementById('out').textContent =
+    navigator.userAgent.indexOf('KimiOS') >= 0 ? 'ua ok' : 'ua miss';
+  var m = matchMedia('(min-width: 600px)');
+  if (m.matches) { document.getElementById('out').textContent = 'wide'; }
+  document.cookie = 'seen=1';
+  history.pushState({}, '', '/browser/js_platform.html');
+  setTimeout(function () { document.getElementById('h').textContent = 'timer'; }, 0);
+</script>
+</body>
+</html>

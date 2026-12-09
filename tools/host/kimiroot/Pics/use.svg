@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240" width="240" height="240">
+  <defs>
+    <g id="dot"><circle cx="0" cy="0" r="4" fill="#a00050"/></g>
+    <symbol id="card" viewBox="0 0 20 20">
+      <rect x="0" y="0" width="20" height="20" fill="#204080"/>
+      <circle cx="10" cy="10" r="6" fill="#e0a000"/>
+      <use href="#dot" x="16" y="16"/>
+    </symbol>
+    <g id="loop">
+      <rect x="0" y="0" width="12" height="12" fill="#008040"/>
+      <use href="#loop" x="4" y="4"/>
+    </g>
+  </defs>
+
+  <!-- same symbol at three sizes: 48, 32, 16 -->
+  <use href="#card" x="8" y="8" width="48" height="48"/>
+  <use xlink:href="#card" x="64" y="8" width="32" height="32"/>
+  <use href="#card" x="104" y="8" width="16" height="16"/>
+
+  <!-- a plain group reference with its own translation -->
+  <use href="#dot" x="150" y="24"/>
+  <use href="#dot" x="170" y="24"/>
+  <use href="#dot" x="190" y="24"/>
+
+  <!-- self-referencing group: must draw once and stop -->
+  <use href="#loop" x="16" y="80"/>
+
+  <!-- transform on the use element itself -->
+  <g transform="translate(150 120) rotate(25)">
+    <use href="#card" x="0" y="0" width="40" height="40"/>
+  </g>
+</svg>

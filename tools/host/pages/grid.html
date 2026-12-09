@@ -1,0 +1,27 @@
+<!doctype html><html><body style="margin:0;font-size:16px">
+<div id="a" style="display:grid;grid-template-columns:100px 1fr;gap:4px">
+  <div style="background:#eeeeee">a one</div>
+  <div style="background:#dddddd">a two</div>
+</div>
+<div id="b" style="display:grid;grid-template-columns:repeat(3, 1fr);gap:8px">
+  <div style="background:#eeeeee">b1</div>
+  <div style="background:#eeeeee">b2</div>
+  <div style="background:#eeeeee">b3</div>
+  <div style="background:#eeeeee">b4</div>
+</div>
+<div id="c" style="display:grid;grid-template-columns:auto 1fr;gap:4px">
+  <div style="background:#eeeeee">author</div>
+  <div style="background:#dddddd">a descriptive paragraph that wraps inside the fr column and keeps going</div>
+</div>
+<div id="d" style="display:grid;grid-template-columns:1fr 1fr;gap:6px">
+  <div style="display:grid;grid-template-columns:50px 1fr;gap:2px">
+    <div style="background:#eeeeee">n1</div>
+    <div style="background:#dddddd">n2</div>
+  </div>
+  <div style="background:#eeeeee">outer two</div>
+</div>
+<div id="e" style="display:grid;grid-template-columns:minmax(0,1fr) 12rem;gap:4px">
+  <div style="background:#eeeeee">e one</div>
+  <div style="background:#dddddd">e two</div>
+</div>
+</body></html>

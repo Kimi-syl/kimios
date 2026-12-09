@@ -1,0 +1,24 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>selector coverage</title><style>
+body{color:#111111;font-size:12px}
+p{color:#111111;font-size:12px}
+a[href^="http"]{color:#0000ff}
+a[href$=".png"]{color:#008800}
+input[type=checkbox]{width:40px}
+li:first-child{color:#00aa00}
+li:last-child{color:#aa0000}
+li:nth-child(2){color:#0000aa}
+div + p{color:#008888}
+h3 ~ p{font-size:20px}
+p:not(.x){font-size:18px}
+</style></head><body>
+<div>d</div>
+<p class="x">after div (adjacent sibling)</p>
+<p>first p not x</p>
+<h3>h</h3>
+<p>after h3 (general sibling)</p>
+<ul><li>one</li><li>two</li><li>three</li></ul>
+<a href="http://example.com/x">external</a>
+<a href="pic.png">png link</a>
+<input type="checkbox" checked>
+</body></html>

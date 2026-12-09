@@ -1,6 +1,8 @@
 use crate::draw::Screen;
 use crate::AppKind;
+use core::sync::atomic::Ordering;
 use libkimi as k;
+use crate::icons::Icon;
 use crate::theme::{BLACK, SURFACE, SURFACE_HI, SURFACE_MAX, OUTLINE, TEXT, MUTED, RED, RED_DIM, GREEN};
 
 
@@ -17,69 +19,26 @@ pub struct Music {
     status_len: usize,
 }
 
-pub struct Notes {
-    text: [u8; 1024],
-    len: usize,
-    editing: Option<usize>,
-    count: usize,
-    titles: [[u8; 32]; 16],
-    title_len: [u8; 16],
-    paths: [[u8; 48]; 16],
-    path_len: [u8; 16],
-    scroll: usize,
-    status: [u8; 48],
-    status_len: usize,
-}
+/// The notes app lives in its own module: one file per note under `/disk/notes`,
+/// an on-screen editor and the atomic `.new` + rename save point.
+pub type Notes = crate::notes_app::NotesApp;
 
-pub struct Maps {
-    pin: Option<(i64, i64)>,
-    has_fix: bool,
-    lat: i64,
-    lon: i64,
-    accuracy: u64,
-    status: [u8; 64],
-    status_len: usize,
-}
 
-pub struct Photos {
-    selected: Option<usize>,
-}
+/// The map is a real slippy map in its own module: it fetches OSM tiles, keeps
+/// a small encoded LRU and pans/zooms like a map app instead of opening a page.
+pub type Maps = crate::maps::MapApp;
 
-pub struct Files {
-    dir: [u8; 128],
-    dir_len: usize,
-    count: usize,
-    names: [[u8; 48]; 64],
-    name_len: [u8; 64],
-    paths: [[u8; 128]; 64],
-    path_len: [u8; 64],
-    sizes: [u64; 64],
-    is_dir: [bool; 64],
-    scroll: usize,
-    preview: Option<usize>,
-    body: [u8; 768],
-    body_len: usize,
-    binary: bool,
-    status: [u8; 48],
-    status_len: usize,
-    action: Option<usize>,
-    confirm_delete: bool,
-    prompt: u8,
-    prompt_buf: [u8; 48],
-    prompt_len: usize,
-    editor: Option<usize>,
-    edit: [u8; 2048],
-    edit_len: usize,
-    clip_path: [u8; 128],
-    clip_len: usize,
-    clip_name: [u8; 48],
-    clip_name_len: usize,
-    clip_cut: bool,
-    props: Option<usize>,
-    run_show: bool,
-    run_msg: [u8; 64],
-    run_len: usize,
-}
+/// The photo gallery lives in its own module: real files from `/disk/Pictures`
+/// and `/disk/Camera`, decoded and thumbnailed there.
+pub type Photos = crate::photos::Gallery;
+
+/// The file browser lives in its own module: real directories under `/disk`,
+/// `/disk/pet` and `/sdcard`, with image and text viewers.
+pub type Files = crate::files_app::FilesApp;
+
+/// The weather app lives in its own module: an Open-Meteo forecast with its
+/// own gradient per condition and a five-day strip.
+pub type Weather = crate::weather_app::WeatherApp;
 
 #[derive(Clone, Copy)]
 pub struct Proc {
@@ -211,67 +170,6 @@ pub fn monitor_sync(apps: &mut Apps, recents: &[AppKind], fps_x10: u64) {
     }
 }
 
-#[derive(Clone, Copy)]
-struct ForecastDay {
-    week: [u8; 3],
-    icon: u64,
-    max: i64,
-    min: i64,
-}
-
-const FEELS_NONE: i64 = i64::MIN;
-
-pub struct Weather {
-    fahrenheit: bool,
-    has_fix: bool,
-    has_data: bool,
-    temp: i64,
-    feels: i64,
-    humidity: i64,
-    wind: i64,
-    code: u64,
-    provider: u8,
-    cond: [u8; 24],
-    cond_len: usize,
-    lat: i64,
-    lon: i64,
-    accuracy: u64,
-    forecast: [ForecastDay; 9],
-    forecast_count: usize,
-    status: [u8; 64],
-    status_len: usize,
-}
-
-impl Weather {
-    fn new() -> Self {
-        Self {
-            fahrenheit: false,
-            has_fix: false,
-            has_data: false,
-            temp: 0,
-            feels: FEELS_NONE,
-            humidity: -1,
-            wind: -1,
-            code: 0,
-            provider: 0,
-            cond: [0u8; 24],
-            cond_len: 0,
-            lat: 0,
-            lon: 0,
-            accuracy: 0,
-            forecast: [ForecastDay { week: [b' '; 3], icon: 0, max: 0, min: 0 }; 9],
-            forecast_count: 0,
-            status: [0u8; 64],
-            status_len: 0,
-        }
-    }
-
-    fn set_cond(&mut self, text: &str) {
-        self.cond_len = text.len().min(self.cond.len());
-        self.cond[..self.cond_len].copy_from_slice(&text.as_bytes()[..self.cond_len]);
-    }
-}
-
 pub struct Terminal {
     pub vt: crate::vt::Vt,
     slot: Option<u64>,
@@ -283,86 +181,260 @@ pub struct Terminal {
     tui: bool,
 }
 
-const BROWSER_WIDTH: usize = 50;
-const BROWSER_LINES: usize = 90;
-const BROWSER_BODY: usize = 8000;
+/// Left edge of the page viewport. The page is edge to edge: a phone browser
+/// gives the document the full screen width, and the 20 px gutters that used to
+/// frame it made the page read as a card sitting on the wallpaper.
+const WEB_X0: i64 = 0;
+/// Top of the page viewport. The address bar owns 100..148, so the page butts
+/// straight against the chrome: a phone browser gives the page everything above
+/// the toolbar, and the old 196 left a dead band where the Back/Next/Reload text
+/// row used to be.
+const WEB_Y0: i64 = 148;
+/// Right edge of the page viewport; the scrollbar overlays its last few px.
+const WEB_X1: i64 = 480;
+/// Bottom of the page viewport: the status row (698) and the toolbar (720) sit
+/// below it.
+const WEB_Y1: i64 = 694;
 
-const WEB_X0: i64 = 20;
-const WEB_Y0: i64 = 196;
-const WEB_X1: i64 = 460;
-const WEB_Y1: i64 = 700;
+/// Host-test hook: the page viewport in logical framebuffer coordinates,
+/// `(left, top, right, bottom)`. Harnesses derive their tap points and pixel
+/// checks from this, so a chrome change cannot silently move the page under
+/// them.
+pub fn test_content_rect() -> (i64, i64, i64, i64) {
+    (WEB_X0, WEB_Y0, WEB_X1, WEB_Y1)
+}
+/// Height of one scroll row. The shared drag/keyboard helpers work in rows;
+/// the page itself scrolls in pixels and stays in sync with this.
+const BROWSER_ROW: usize = 14;
+/// Address bar pill.
+const URL_X: i64 = 16;
+const URL_Y: i64 = 100;
+const URL_W: i64 = 448;
+const URL_H: i64 = 48;
+/// Leading globe, at 22 px.
+const URL_ICON: i64 = 22;
+const URL_ICON_X: i64 = 32;
+const URL_ICON_Y: i64 = 113;
+/// Reload glyph, centred in a 30 px hit box at the pill's right end.
+const RELOAD_CX: i64 = 428;
+const RELOAD_CY: i64 = 124;
+const RELOAD_BOX: i64 = 30;
+/// The address text starts 10 px after the globe and stops 12 px short of the
+/// reload hit box. Both ends are derived from the glyph geometry rather than
+/// written down, so moving an icon cannot leave the URL running underneath it
+/// again: text is elided to `URL_TEXT_MAX`, and the reload ring draws at
+/// `RELOAD_CX - 13`, which is exactly `URL_TEXT_RIGHT + 14`.
+const URL_TEXT_X: i64 = URL_ICON_X + URL_ICON + 10;
+const URL_TEXT_Y: i64 = 114;
+const URL_TEXT_RIGHT: i64 = RELOAD_CX - RELOAD_BOX / 2 - 12;
+const URL_TEXT_MAX: i64 = URL_TEXT_RIGHT - URL_TEXT_X;
+const _: () = assert!(URL_TEXT_MAX > 0);
+
+/// Bottom toolbar: one pill, five glyph-only buttons, 88 px apart.
+const BAR_X: i64 = 16;
+const BAR_Y: i64 = 720;
+const BAR_W: i64 = 448;
+const BAR_H: i64 = 64;
+const BAR_CY: i64 = 752;
+const BAR_ICON: i64 = 26;
+/// Centre of button `i` in the toolbar, left to right.
+/// The zoom pills and the status line share the strip between the page and the
+/// toolbar; three short buttons fit there without stealing room from the page.
+const ZOOM_Y: i64 = 697;
+const ZOOM_H: i64 = 20;
+const ZOOM_W: i64 = 40;
+/// Zoom controls read as one cluster on the right -- `-`, the current scale,
+/// `+` -- because a percentage chip that sits far from the buttons reads as a
+/// status badge instead of something the buttons own.
+const ZOOM_PCT_W: i64 = 56;
+const ZOOM_PCT_X: i64 = 360;
+const ZOOM_IN_X: i64 = 424;
+const ZOOM_OUT_X: i64 = 312;
+
+fn bar_button_x(i: i64) -> i64 {
+    BAR_X + 48 + i * 88
+}
+const BAR_BACK: usize = 0;
+const BAR_FWD: usize = 1;
+const BAR_HOME: usize = 2;
+const BAR_TABS: usize = 3;
+const BAR_MENU: usize = 4;
+
+/// Tab sheet geometry: two columns of 200x150 cards, three rows.
+const TAB_MAX: usize = 8;
+const TAB_GRID: usize = 6;
+const TAB_CARD_W: i64 = 200;
+const TAB_CARD_H: i64 = 104;
+const TAB_CARD_X0: i64 = 24;
+const TAB_CARD_X1: i64 = 256;
+const TAB_CARD_Y0: i64 = 176;
+const TAB_CARD_PITCH: i64 = 120;
+/// Navigation row: `Back`/`Next`/`Reload` sized for their scale-2 labels
+/// (a 60 px pill could not hold "Reload" without the text spilling out).
+const BROWSER_ROWS_VISIBLE: usize = 34;
+const BROWSER_HISTORY: usize = 8;
+const BROWSER_HOME: &str = "example.com";
+/// URL handed to the browser at launch (`kimi <url>`-style deep link).
+const WEB_BOOT: &str = "/disk/web_boot.txt";
+/// Last successfully loaded URL, offered in the address bar next launch.
+const WEB_LAST: &str = "/disk/web_last.txt";
+/// Start page targets: (label, url), drawn two per row.
+const WEB_START: [(&str, &str); 6] = [
+    ("Hacker News", "https://news.ycombinator.com/"),
+    ("Wikipedia", "https://en.m.wikipedia.org/"),
+    ("MDN", "https://developer.mozilla.org/en-US/docs/Web/HTML"),
+    ("CNN Lite", "https://lite.cnn.com/"),
+    ("Search", "https://lite.duckduckgo.com/lite/"),
+    ("Example", "https://example.com/"),
+];
+/// Host renders only: the start gallery variant asks preview to leave the
+/// browser on its untouched start page instead of loading the sample document.
+#[cfg(not(target_os = "none"))]
+static HOST_START_SEED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Start-page chip geometry, shared by the painter and the tap handler.
+const START_CHIPS: usize = 4;
+const START_TOP: i64 = 226;
+const START_PITCH: i64 = 68;
+const START_H: i64 = 56;
+
+/// One tab's saved identity. There is no engine snapshot to restore -- the
+/// page engine holds exactly one document -- so a tab is the URL and title the
+/// browser should show when it is next loaded (see [`Browser::tab_select`]).
+#[derive(Clone, Copy)]
+struct Tab {
+    url: [u8; 128],
+    url_len: usize,
+    title: [u8; 64],
+    title_len: usize,
+}
+
+impl Tab {
+    const EMPTY: Tab = Tab {
+        url: [0u8; 128],
+        url_len: 0,
+        title: [0u8; 64],
+        title_len: 0,
+    };
+
+    fn url_str(&self) -> &str {
+        core::str::from_utf8(&self.url[..self.url_len]).unwrap_or("")
+    }
+
+    fn title_str(&self) -> &str {
+        core::str::from_utf8(&self.title[..self.title_len]).unwrap_or("")
+    }
+}
+
+/// Fill `tab` from two string slices, trimming to the fixed arrays.
+fn tab_seed(tab: &mut Tab, url: &str, title: &str) {
+    let u = url.len().min(tab.url.len());
+    tab.url[..u].copy_from_slice(&url.as_bytes()[..u]);
+    tab.url_len = u;
+    let t = title.len().min(tab.title.len());
+    tab.title[..t].copy_from_slice(&title.as_bytes()[..t]);
+    tab.title_len = t;
+}
 
 pub struct Browser {
     url: [u8; 128],
     url_len: usize,
     editing: bool,
-    lines: [[u8; BROWSER_WIDTH]; BROWSER_LINES],
-    line_len: [u8; BROWSER_LINES],
-    line_count: usize,
+    /// Scroll position in rows of `BROWSER_ROW` px (mirror of `scroll_px`).
     scroll: usize,
-    status: [u8; 64],
+    scroll_px: i64,
+    status: [u8; 96],
     status_len: usize,
     title: [u8; 64],
     title_len: usize,
-    web_ok: bool,
-    web_started: bool,
     loaded: bool,
-    last_seq: u64,
-    last_force_ms: u64,
-    fbw: i64,
-    fbh: i64,
-    stride: i64,
-    rx: i64,
-    ry: i64,
-    rw: i64,
-    rh: i64,
-    page_url: [u8; 256],
-    page_url_len: usize,
-    page_title: [u8; 96],
-    page_title_len: usize,
+    web_ok: bool,
     can_back: bool,
     can_fwd: bool,
     touch_active: bool,
+    line_count: usize,
+    hist: [[u8; 128]; BROWSER_HISTORY],
+    hist_len: [u8; BROWSER_HISTORY],
+    hist_at: usize,
+    hist_count: usize,
+    drag_y: i64,
+    drag_total: i64,
+    /// An asynchronous page fetch is in flight.
+    pending: bool,
+    pending_ms: u64,
+    pending_push: bool,
+    /// A page form control owns the keyboard instead of the address bar.
+    field_focus: bool,
+    /// The address bar was just tapped, so the whole URL is "selected" and the
+    /// next character typed replaces it. Without this a reader who taps the
+    /// bar and types ends up appending to the old address, which is the one
+    /// thing every other browser gets right.
+    url_sel: bool,
+    /// Tabs, and which one is showing. The active tab's URL and title are
+    /// mirrored into `url`/`title`, so the address bar always reads from one
+    /// place.
+    tabs: [Tab; TAB_MAX],
+    tab_count: usize,
+    tab_at: usize,
+    /// The tab switcher sheet is up.
+    show_tabs: bool,
+    show_menu: bool,
+    /// No page has been asked for: draw the start page instead of the engine,
+    /// which still holds whatever the previous tab rendered.
+    start: bool,
 }
 
 impl Browser {
+    /// A page fetch is in flight, so the shell should keep painting.
+    pub fn busy(&self) -> bool {
+        self.pending
+    }
+
     fn new() -> Self {
         let mut browser = Browser {
             url: [0u8; 128],
             url_len: 0,
             editing: true,
-            lines: [[0u8; BROWSER_WIDTH]; BROWSER_LINES],
-            line_len: [0u8; BROWSER_LINES],
-            line_count: 0,
             scroll: 0,
-            status: [0u8; 64],
+            scroll_px: 0,
+            status: [0u8; 96],
             status_len: 0,
             title: [0u8; 64],
             title_len: 0,
-            web_ok: false,
-            web_started: false,
             loaded: false,
-            last_seq: 0,
-            last_force_ms: 0,
-            fbw: 0,
-            fbh: 0,
-            stride: 0,
-            rx: 0,
-            ry: 0,
-            rw: 0,
-            rh: 0,
-            page_url: [0u8; 256],
-            page_url_len: 0,
-            page_title: [0u8; 96],
-            page_title_len: 0,
+            web_ok: false,
             can_back: false,
             can_fwd: false,
             touch_active: false,
+            line_count: 0,
+            hist: [[0u8; 128]; BROWSER_HISTORY],
+            hist_len: [0u8; BROWSER_HISTORY],
+            hist_at: 0,
+            hist_count: 0,
+            drag_y: 0,
+            drag_total: 0,
+            pending: false,
+            pending_ms: 0,
+            pending_push: false,
+            field_focus: false,
+            url_sel: false,
+            tabs: [Tab::EMPTY; TAB_MAX],
+            tab_count: 1,
+            tab_at: 0,
+            show_tabs: false,
+        show_menu: false,
+            start: true,
         };
-        let default = b"example.com";
-        browser.url[..default.len()].copy_from_slice(default);
-        browser.url_len = default.len();
+        browser.set_url(BROWSER_HOME);
+        browser.tab_store();
         browser
+    }
+
+    fn set_url(&mut self, url: &str) {
+        let n = url.len().min(self.url.len());
+        self.url[..n].copy_from_slice(&url.as_bytes()[..n]);
+        self.url_len = n;
     }
 
     fn set_status(&mut self, text: &str) {
@@ -371,88 +443,571 @@ impl Browser {
         self.status_len = length;
     }
 
-    fn init_web(&mut self) {
-        if self.web_started {
-            return;
-        }
-        self.web_started = true;
-        let Some((w, h, stride, _)) = k::fb_info() else {
-            return;
-        };
-        self.fbw = w as i64;
-        self.fbh = h as i64;
-        self.stride = (stride / 4) as i64;
-        self.rx = WEB_X0 * self.fbw / 480;
-        self.ry = WEB_Y0 * self.fbh / 800;
-        self.rw = WEB_X1 * self.fbw / 480 - self.rx;
-        self.rh = WEB_Y1 * self.fbh / 800 - self.ry;
-        if self.rw <= 0 || self.rh <= 0 || self.stride < self.fbw {
-            return;
-        }
-        self.web_ok = k::web_init(self.rw as u32, self.rh as u32);
-    }
-
     fn open(&mut self) {
-        self.init_web();
-        if self.web_ok {
-            k::web_resume();
-            self.editing = false;
-            if !self.loaded {
-                self.loaded = true;
-                if !k::web_load("https://example.com") {
-                    self.web_ok = false;
+        self.editing = false;
+        if self.loaded {
+            return;
+        }
+        self.loaded = true;
+        // A page handed to the OS at launch: `/disk/web_boot.txt` holds its URL.
+        // `k::stat` yields (kind, size): kind 1 = file, 2 = directory.
+        if let Some((kind, size)) = k::stat(WEB_BOOT) {
+            let size = if kind == 1 { size as usize } else { 0 };
+            if size > 0 && size < 512 {
+                let mut buf = [0u8; 512];
+                if let Some(handle) = k::open(WEB_BOOT) {
+                    let got = k::read_file(handle, 0, &mut buf[..size]);
+                    k::close(handle);
+                    let _ = k::unlink(WEB_BOOT);
+                    if let Ok(text) = core::str::from_utf8(&buf[..got]) {
+                        let target = text.trim();
+                        if !target.is_empty() {
+                            let mut copy = [0u8; 512];
+                            let n = target.len().min(copy.len());
+                            copy[..n].copy_from_slice(&target.as_bytes()[..n]);
+                            let again = core::str::from_utf8(&copy[..n]).unwrap_or("");
+                            if !again.is_empty() {
+                                self.load_url(again, true);
+                                return;
+                            }
+                        }
+                    }
                 }
             }
         }
-        if !self.web_ok {
-            self.editing = self.line_count == 0;
+        // Nothing to open: offer the last page instead of an empty bar.
+        if let Some((kind, size)) = k::stat(WEB_LAST) {
+            let size = if kind == 1 { size as usize } else { 0 };
+            if size > 0 && size < 128 {
+                let mut buf = [0u8; 128];
+                if let Some(handle) = k::open(WEB_LAST) {
+                    let got = k::read_file(handle, 0, &mut buf[..size]);
+                    k::close(handle);
+                    if let Ok(text) = core::str::from_utf8(&buf[..got]) {
+                        let text = text.trim();
+                        if !text.is_empty() {
+                            self.set_url(text);
+                            self.set_status("Tap GO, or pick a site");
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        self.set_status("Type an address, then GO");
+    }
+
+    fn content(&self) -> crate::web::Rect {
+        crate::web::Rect {
+            x: WEB_X0 as i32,
+            y: WEB_Y0 as i32,
+            w: (WEB_X1 - WEB_X0) as i32,
+            h: (WEB_Y1 - WEB_Y0) as i32,
         }
     }
 
-    fn sync_meta(&mut self) {
-        if !self.web_ok {
+    /// Fetch and render `url`, then record it in the history.
+    ///
+    /// Local files render synchronously (a disk read is microseconds); network
+    /// pages are fetched asynchronously and rendered by `poll` so a slow site
+    /// cannot freeze the UI.
+    fn load_url(&mut self, url: &str, push_history: bool) {
+        self.set_status("Loading...");
+        self.start = false;
+        self.scroll = 0;
+        self.scroll_px = 0;
+        let mut norm = [0u8; 512];
+        let n = crate::web::engine::normalize_url(url, &mut norm);
+        if n == 0 {
+            self.set_status("Enter an address");
             return;
         }
-        self.page_url_len = k::web_url(&mut self.page_url).min(self.page_url.len());
-        self.page_title_len = k::web_title(&mut self.page_title).min(self.page_title.len());
-        self.can_back = k::web_can_back();
-        self.can_fwd = k::web_can_forward();
+        let Ok(target) = core::str::from_utf8(&norm[..n]) else {
+            self.set_status("Enter an address");
+            return;
+        };
+        self.set_url(&target[..target.len().min(self.url.len())]);
+        if crate::web::engine::is_local(target) {
+            self.load_local(target, push_history);
+            return;
+        }
+        let dest = crate::web::engine::PAGE_TMP;
+        // Send the cookie jar's tickets for this host and keep whatever the
+        // response sets: without this a login form can never stay logged in.
+        let mut jar = [0u8; 512];
+        let jn = crate::web::cookies::header(target, &mut jar);
+        let cookie = core::str::from_utf8(&jar[..jn]).unwrap_or("");
+        if !k::fetch_async_ex(target, dest, cookie, crate::web::engine::HDR_TMP) {
+            self.set_status("Could not start the request");
+            return;
+        }
+        self.pending = true;
+        self.pending_ms = k::uptime_ms();
+        self.pending_push = push_history;
     }
 
-    fn local_point(&self, point: (i64, i64)) -> (u32, u32) {
-        let x = point.0 * self.fbw / 480 - self.rx;
-        let y = point.1 * self.fbh / 800 - self.ry;
-        (
-            x.clamp(0, self.rw - 1) as u32,
-            y.clamp(0, self.rh - 1) as u32,
-        )
+    /// Render a `/disk/...` or `file://` document without a network round trip.
+    fn load_local(&mut self, url: &str, push_history: bool) {
+        let rect = self.content();
+        let t0 = k::uptime_ms();
+        let ok = crate::web::engine::engine().load(url, rect.w, rect.h);
+        let t1 = k::uptime_ms();
+        k::print("web local render ");
+        k::print_u64(t1.saturating_sub(t0));
+        k::print(" ms\n");
+        self.web_ok = ok;
+        if !ok {
+            let text = crate::web::engine::engine().status_str();
+            self.set_status(text);
+            return;
+        }
+        if push_history {
+            self.push_history(url);
+        }
+        self.history_changed();
     }
 
-    fn blit(&self, bottom_app: i64) -> i64 {
-        if !self.web_ok {
-            return 0;
+    /// Advance the asynchronous page fetch. Returns true when the UI needs a
+    /// repaint.
+    pub fn poll(&mut self) -> bool {
+        // Pictures that arrived after the first layout get one reflow so
+        // attribute-less <img> boxes match their real size.
+        // Pictures keep arriving after the page is up; each call starts or
+        // finishes at most one download so the UI never stalls on an image.
+        let eng = crate::web::engine::engine();
+        let mut dirty = eng.step_styles().unwrap_or(false);
+        dirty |= eng.step_images();
+        // A picture that arrived after layout may have changed the box around
+        // it, so the page gets one more layout pass once the queue is quiet.
+        dirty |= eng.settle();
+        if !self.pending {
+            return dirty;
         }
-        let Some(src) = k::web_buf() else {
-            return 0;
-        };
-        let Some(dst) = k::fb_back() else {
-            return 0;
-        };
-        let mut h = self.rh;
-        if bottom_app < WEB_Y1 {
-            h = (bottom_app * self.fbh / 800 - self.ry).clamp(0, self.rh);
+        let mut progress = [0u64; 3];
+        if !k::fetch_progress(&mut progress) {
+            return dirty;
         }
-        blit_rgba_to_xrgb(
-            src,
-            self.rw,
-            h,
-            dst as *mut u32,
-            self.stride,
-            self.rx,
-            self.ry,
-            self.fbw,
-            self.fbh,
-        )
+        match progress[2] {
+            2 => {
+                self.pending = false;
+                let mut buf = crate::web::engine::page_buf();
+                let got = crate::web::engine::read_local(crate::web::engine::PAGE_TMP, buf);
+                if got == 0 {
+                    self.set_status("Could not read the page");
+                    return true;
+                }
+                let rect = self.content();
+                let mut url = [0u8; 128];
+                let n = self.url_len.min(url.len());
+                url[..n].copy_from_slice(&self.url[..n]);
+                let target = core::str::from_utf8(&url[..n]).unwrap_or("");
+                // Keep the tickets this response set before parsing, so a
+                // page that only redirects still updates the jar.
+                {
+                    let mut hb = [0u8; 4096];
+                    let hn = crate::web::engine::read_local(
+                        crate::web::engine::HDR_TMP,
+                        &mut hb,
+                    );
+                    if hn > 0 && crate::web::cookies::store_from(target, &hb[..hn]) > 0 {
+                        crate::web::cookies::save();
+                    }
+                }
+                let t0 = k::uptime_ms();
+                let ok =
+                    crate::web::engine::engine().render_document(&buf[..got], target, rect.w, rect.h);
+                let t1 = k::uptime_ms();
+                // One line per navigation: the numbers a browser has to keep
+                // small, and the only way to see a layout regression on the
+                // device without a profiler.
+                let mut line = [0u8; 96];
+                let mut used = 0usize;
+                push_str(&mut line, &mut used, b"web render ");
+                push_int(&mut line, &mut used, t1.saturating_sub(t0) as usize);
+                push_str(&mut line, &mut used, b" ms, total ");
+                push_int(&mut line, &mut used, t1.saturating_sub(self.pending_ms) as usize);
+                push_str(&mut line, &mut used, b" ms, ");
+                push_int(&mut line, &mut used, got);
+                push_str(&mut line, &mut used, b" bytes, layout ");
+                push_int(&mut line, &mut used, crate::web::engine::engine().layout_width() as usize);
+                push_str(&mut line, &mut used, b" zoom% ");
+                push_int(&mut line, &mut used, crate::web::engine::engine().zoom() as usize / 10);
+                k::print(slice_str(&line[..used]));
+                self.web_ok = ok;
+                if !ok {
+                    self.set_status("Could not parse the page");
+                    return true;
+                }
+                if self.pending_push {
+                    self.push_history(target);
+                }
+                self.history_changed();
+                true
+            }
+            3 => {
+                self.pending = false;
+                // A negative "total" carries the failing HTTP status from the host.
+                let code = progress[1] as i64;
+                if code < 0 {
+                    let mut msg = [0u8; 96];
+                    let mut n = 0usize;
+                    push_str(&mut msg, &mut n, b"HTTP ");
+                    push_int(&mut msg, &mut n, (-code) as usize);
+                    push_str(&mut msg, &mut n, http_reason((-code) as u64));
+                    self.set_status(slice_str(&msg[..n]));
+                } else {
+                    self.set_status("Could not load the page");
+                }
+                true
+            }
+            _ => {
+                if k::uptime_ms().saturating_sub(self.pending_ms) > 60_000 {
+                    self.pending = false;
+                    self.set_status("Timed out - check the connection");
+                    return true;
+                }
+                false
+            }
+        }
+    }
+
+    /// Common post-navigation bookkeeping (history flags, title, scrollbar).
+    fn history_changed(&mut self) {
+        self.sync_engine();
+        let title = crate::web::engine::engine().title_str();
+        self.set_status(title);
+        self.loaded = true;
+        // Offer the page again next launch: rewrite the one-line last-URL file.
+        if self.web_ok && self.url_len > 0 {
+            let _ = k::unlink(WEB_LAST);
+            if let Some(handle) = k::create(WEB_LAST) {
+                let _ = k::write_file(handle, 0, &self.url[..self.url_len]);
+                k::close(handle);
+            }
+        }
+    }
+
+    /// Render a document that is already in memory. Used by the host render
+    /// harness and by the built-in start page, never by ordinary navigation.
+    pub fn preview(&mut self, bytes: &[u8], base: &str) {
+        #[cfg(not(target_os = "none"))]
+        let start_only = HOST_START_SEED.swap(false, core::sync::atomic::Ordering::Relaxed);
+        #[cfg(not(target_os = "none"))]
+        if start_only {
+            return;
+        }
+        let rect = self.content();
+        self.loaded = true;
+        self.editing = false;
+        self.scroll = 0;
+        self.scroll_px = 0;
+        let ok = crate::web::engine::engine().render_document(bytes, base, rect.w, rect.h);
+        // Offline pages get their stylesheets applied right here: the disc is
+        // fast and the caller expects a finished frame.  Remote sheets keep
+        // arriving through poll() in the running app.
+        let eng = crate::web::engine::engine();
+        let mut pumped = 0;
+        while pumped < 8 && eng.step_styles() == Some(true) {
+            pumped += 1;
+        }
+        self.web_ok = ok;
+        if !ok {
+            self.set_status("Could not parse the page");
+            return;
+        }
+        self.set_url(base);
+        self.push_history(base);
+        self.sync_engine();
+        let title = crate::web::engine::engine().title_str();
+        let n = title.len().min(self.status.len());
+        self.status[..n].copy_from_slice(&title.as_bytes()[..n]);
+        self.status_len = n;
+    }
+
+    /// Open an address the way the omnibox would. Used by the frontend intent
+    /// hook so a real page can be opened without typing it on the on-screen
+    /// keyboard (which cannot produce CJK, and is slow for long URLs).
+    pub fn open_url(&mut self, url: &str) {
+        let url = trim_ascii_space(url);
+        if url.is_empty() {
+            return;
+        }
+        self.editing = false;
+        self.field_focus = false;
+        self.set_url(url);
+        self.load_url(url, true);
+    }
+
+    fn push_history(&mut self, url: &str) {
+        let n = url.len().min(128);
+        if self.hist_count < BROWSER_HISTORY {
+            self.hist[self.hist_count][..n].copy_from_slice(&url.as_bytes()[..n]);
+            self.hist_len[self.hist_count] = n as u8;
+            self.hist_count += 1;
+            self.hist_at = self.hist_count - 1;
+        } else {
+            let mut i = 1usize;
+            while i < BROWSER_HISTORY {
+                self.hist[i - 1] = self.hist[i];
+                self.hist_len[i - 1] = self.hist_len[i];
+                i += 1;
+            }
+            self.hist[BROWSER_HISTORY - 1][..n].copy_from_slice(&url.as_bytes()[..n]);
+            self.hist_len[BROWSER_HISTORY - 1] = n as u8;
+            self.hist_at = BROWSER_HISTORY - 1;
+        }
+    }
+
+    /// Pull page-derived state (document height, title) out of the engine.
+    fn sync_engine(&mut self) {
+        let engine = crate::web::engine::engine();
+        self.web_ok = engine.ok;
+        self.can_back = self.hist_at > 0;
+        self.can_fwd = self.hist_at + 1 < self.hist_count;
+        let title = engine.title_str();
+        let n = title.len().min(self.title.len());
+        self.title[..n].copy_from_slice(&title.as_bytes()[..n]);
+        self.title_len = n;
+        let height = engine.frags.height.max(0) as usize;
+        self.line_count = height / BROWSER_ROW + 1;
+        let max = engine.max_scroll() as i64;
+        if self.scroll_px > max {
+            self.scroll_px = max;
+        }
+        if self.scroll_px < 0 {
+            self.scroll_px = 0;
+        }
+        self.scroll = (self.scroll_px / BROWSER_ROW as i64) as usize;
+        engine.vp.scroll_y = self.scroll_px as i32;
+        self.tab_store();
+    }
+
+    /// Test hook: is a page control currently holding the keyboard focus?
+    pub fn field_active(&self) -> bool {
+        self.field_focus
+    }
+
+    /// Test hook: is the address bar taking keystrokes?
+    pub fn editing_active(&self) -> bool {
+        self.editing
+    }
+
+    /// Test hook: the address currently shown, as text.
+    pub fn url_str(&self) -> &str {
+        core::str::from_utf8(&self.url[..self.url_len]).unwrap_or("")
+    }
+
+    fn set_scroll_px(&mut self, px: i64) {
+        let engine = crate::web::engine::engine();
+        let max = engine.max_scroll() as i64;
+        self.scroll_px = px.clamp(0, max);
+        self.scroll = (self.scroll_px / BROWSER_ROW as i64) as usize;
+        engine.vp.scroll_y = self.scroll_px as i32;
+    }
+
+    /// The engine navigated on its own (form submit, in-page action): adopt the
+    /// new URL, title and height, and start at the top of the page.
+    fn after_page_change(&mut self) {
+        self.field_focus = false;
+        self.editing = false;
+        self.scroll_px = 0;
+        let mut copy = [0u8; 128];
+        let mut n = 0usize;
+        let ok;
+        {
+            let engine = crate::web::engine::engine();
+            ok = engine.ok;
+            engine.vp.scroll_y = 0;
+            let len = engine.url_len.min(copy.len());
+            copy[..len].copy_from_slice(&engine.url[..len]);
+            n = len;
+        }
+        if n > 0 {
+            if let Ok(text) = core::str::from_utf8(&copy[..n]) {
+                self.set_url(text);
+                self.push_history(text);
+            }
+        }
+        self.web_ok = ok;
+        if ok && self.url_len > 0 {
+            let _ = k::unlink(WEB_LAST);
+            if let Some(handle) = k::create(WEB_LAST) {
+                let _ = k::write_file(handle, 0, &self.url[..self.url_len]);
+                k::close(handle);
+            }
+        }
+        self.set_status(if ok { "Loaded" } else { "Could not load the page" });
+        self.sync_engine();
+    }
+
+    fn scroll_rows(&mut self, rows: i64) {
+        let delta = rows * BROWSER_ROW as i64;
+        self.set_scroll_px(self.scroll_px + delta);
+    }
+
+    fn back(&mut self) {
+        if self.hist_at == 0 {
+            return;
+        }
+        self.hist_at -= 1;
+        self.load_history();
+    }
+
+    fn forward(&mut self) {
+        if self.hist_at + 1 >= self.hist_count {
+            return;
+        }
+        self.hist_at += 1;
+        self.load_history();
+    }
+
+    fn load_history(&mut self) {
+        let len = self.hist_len[self.hist_at] as usize;
+        let mut url = [0u8; 128];
+        let n = len.min(url.len());
+        url[..n].copy_from_slice(&self.hist[self.hist_at][..n]);
+        if let Ok(text) = core::str::from_utf8(&url[..n]) {
+            let mut copy = [0u8; 128];
+            copy[..n].copy_from_slice(&url[..n]);
+            if let Ok(again) = core::str::from_utf8(&copy[..n]) {
+                let _ = text;
+                self.load_url(again, false);
+            }
+        }
+        self.can_back = self.hist_at > 0;
+        self.can_fwd = self.hist_at + 1 < self.hist_count;
+    }
+
+    fn reload(&mut self) {
+        let mut url = [0u8; 128];
+        let n = self.url_len.min(url.len());
+        url[..n].copy_from_slice(&self.url[..n]);
+        if let Ok(text) = core::str::from_utf8(&url[..n]) {
+            self.load_url(text, false);
+        }
+    }
+
+    /// Copy the live URL and title into the active tab, so the sheet and the
+    /// address bar can never disagree about what this tab is showing.
+    fn tab_store(&mut self) {
+        if self.tab_at >= self.tab_count {
+            self.tab_at = self.tab_count.saturating_sub(1);
+        }
+        let tab = &mut self.tabs[self.tab_at];
+        let n = self.url_len.min(tab.url.len());
+        tab.url[..n].copy_from_slice(&self.url[..n]);
+        tab.url_len = n;
+        let m = self.title_len.min(tab.title.len());
+        tab.title[..m].copy_from_slice(&self.title[..m]);
+        tab.title_len = m;
+    }
+
+    /// Open a fresh tab on the start page. Returns false when the tab limit is
+    /// reached, so the caller can leave the sheet open instead of pretending.
+    fn tab_new(&mut self) -> bool {
+        if self.tab_count >= TAB_MAX {
+            return false;
+        }
+        self.tab_store();
+        let index = self.tab_count;
+        self.tabs[index] = Tab::EMPTY;
+        self.tab_count += 1;
+        self.tab_at = index;
+        self.set_url(BROWSER_HOME);
+        self.tab_store();
+        self.loaded = false;
+        self.web_ok = false;
+        self.pending = false;
+        self.editing = false;
+        self.url_sel = false;
+        self.start = true;
+        self.show_tabs = false;
+        self.scroll = 0;
+        self.scroll_px = 0;
+        self.set_status("New tab");
+        true
+    }
+
+    /// Show tab `index`.
+    ///
+    /// The page engine holds one document and there is no snapshot of it, so a
+    /// switch restores what a tab actually owns here -- its URL, its title and
+    /// its scroll position -- and does *not* push a history entry. The page is
+    /// fetched the next time this tab is loaded (reload, or typing a new
+    /// address), which is what `pending_push = false` is for.
+    fn tab_select(&mut self, index: usize) {
+        if index >= self.tab_count || index == self.tab_at {
+            self.show_tabs = false;
+            return;
+        }
+        self.tab_store();
+        self.tab_at = index;
+        let tab = self.tabs[index];
+        let mut copy = [0u8; 128];
+        let n = tab.url_len.min(copy.len());
+        copy[..n].copy_from_slice(&tab.url[..n]);
+        if let Ok(text) = core::str::from_utf8(&copy[..n]) {
+            self.set_url(text);
+        }
+        let mut title = [0u8; 64];
+        let m = tab.title_len.min(title.len());
+        title[..m].copy_from_slice(&tab.title[..m]);
+        self.title[..m].copy_from_slice(&title[..m]);
+        self.title_len = m;
+        self.editing = false;
+        self.url_sel = false;
+        self.pending = false;
+        self.pending_push = false;
+        self.show_tabs = false;
+        self.set_status("Switched tab");
+    }
+
+    /// Close tab `index`, keeping at least one tab alive.
+    fn tab_close(&mut self, index: usize) {
+        if index >= self.tab_count {
+            return;
+        }
+        if self.tab_count <= 1 {
+            // Never leave the browser tab-less: closing the last one clears it
+            // back to the start page instead.
+            self.tabs[0] = Tab::EMPTY;
+            self.tab_at = 0;
+            self.set_url(BROWSER_HOME);
+            self.tab_store();
+            self.start = true;
+            self.loaded = false;
+            self.web_ok = false;
+            self.show_tabs = false;
+            return;
+        }
+        let mut i = index;
+        while i + 1 < self.tab_count {
+            self.tabs[i] = self.tabs[i + 1];
+            i += 1;
+        }
+        self.tab_count -= 1;
+        self.tabs[self.tab_count] = Tab::EMPTY;
+        if self.tab_at > index {
+            self.tab_at -= 1;
+        } else if self.tab_at == index {
+            self.tab_at = if index >= self.tab_count {
+                self.tab_count - 1
+            } else {
+                index
+            };
+            let tab = self.tabs[self.tab_at];
+            let mut copy = [0u8; 128];
+            let n = tab.url_len.min(copy.len());
+            copy[..n].copy_from_slice(&tab.url[..n]);
+            if let Ok(text) = core::str::from_utf8(&copy[..n]) {
+                self.set_url(text);
+            }
+            self.title_len = tab.title_len.min(self.title.len());
+            let m = self.title_len;
+            self.title[..m].copy_from_slice(&tab.title[..m]);
+            self.pending_push = false;
+            self.start = true;
+        }
     }
 }
 
@@ -460,8 +1015,8 @@ fn in_web_content(point: (i64, i64)) -> bool {
     point.0 >= WEB_X0 && point.0 < WEB_X1 && point.1 >= WEB_Y0 && point.1 < WEB_Y1
 }
 
-/// Bounds-checked RGBA→XRGB blit of a sw×sh source into the back buffer at
-/// (dx,dy); clips to max_w×max_h. Returns the number of rows written.
+/// Bounds-checked blit of an `0xRRGGBBAA` source into the back buffer at
+/// (dx,dy); clips to max_w x max_h. Returns the number of rows written.
 pub fn blit_rgba_to_xrgb(
     src: *const u8,
     sw: i64,
@@ -498,73 +1053,141 @@ pub fn blit_rgba_to_xrgb(
     h
 }
 
-pub fn browser_pause(apps: &mut Apps) {
-    let browser = &mut apps.browser;
-    if browser.web_ok {
-        if browser.touch_active {
-            k::web_touch(0, 0, 3);
-            browser.touch_active = false;
-        }
-        k::web_pause();
-    }
-}
+pub fn browser_pause(_apps: &mut Apps) {}
 
 pub fn browser_resume(apps: &mut Apps) {
-    if apps.browser.web_ok {
-        k::web_resume();
-    }
+    apps.browser.sync_engine();
 }
 
 pub fn browser_can_back(apps: &Apps) -> bool {
-    apps.browser.web_ok && apps.browser.can_back
+    apps.browser.hist_at > 0
 }
 
 pub fn browser_web_back(apps: &mut Apps) {
-    if apps.browser.web_ok && apps.browser.can_back {
-        k::web_back();
-        apps.browser.set_status("Back");
-    }
+    apps.browser.back();
 }
 
-/// Per-frame WebView pull while the Browser window is visible. Blits a new
-/// stable frame into the content rect and presents it. Returns true on blit.
-pub fn browser_frame(apps: &mut Apps, osk: bool) -> bool {
-    let browser = &mut apps.browser;
-    if !browser.web_ok {
-        return false;
+/// The engine paints in-process, so there is no per-frame WebView pull.
+pub fn browser_frame(_apps: &mut Apps, _osk: bool) -> bool {
+    false
+}
+
+/// Index of the start-page chip under `point`, if any.
+fn start_chip_at(point: (i64, i64)) -> Option<usize> {
+    if point.1 < START_TOP || point.0 < 20 || point.0 >= 460 {
+        return None;
     }
-    let now = k::uptime_ms();
-    let force = now.saturating_sub(browser.last_force_ms) >= 100;
-    if force {
-        browser.last_force_ms = now;
+    let row = (point.1 - START_TOP) / START_PITCH;
+    if row < 0 || row >= 2 {
+        return None;
     }
-    let seq = k::web_render(force);
-    if seq == 0 || seq & 1 != 0 || seq == browser.last_seq {
-        return false;
+    let within = (point.1 - START_TOP) % START_PITCH;
+    if within >= START_H {
+        return None;
     }
-    browser.last_seq = seq;
-    browser.sync_meta();
-    let bottom = if osk { crate::keyboard::TOP } else { WEB_Y1 };
-    let h = browser.blit(bottom);
-    if h > 0 {
-        k::fb_present(
-            browser.rx as u64,
-            browser.ry as u64,
-            (browser.rx + browser.rw) as u64,
-            (browser.ry + h) as u64,
-        );
+    let col = if point.0 < 230 { 0 } else { 1 };
+    let index = (row * 2 + col) as usize;
+    if index < START_CHIPS {
+        Some(index)
+    } else {
+        None
     }
-    true
 }
 
 pub fn browser_touch_down(apps: &mut Apps, point: (i64, i64)) -> bool {
-    let browser = &mut apps.browser;
-    if !browser.web_ok || browser.touch_active || !in_web_content(point) {
+    // The tab sheet and the overflow menu are modal: while either is up the page
+    // under it must not start a scroll drag, and the scrim tap that dismisses it
+    // must not also land on a link.
+    if apps.browser.show_tabs || apps.browser.show_menu {
+        return true;
+    }
+    if !in_web_content(point) {
         return false;
     }
-    let (x, y) = browser.local_point(point);
-    browser.touch_active = k::web_touch(x, y, 0);
-    browser.touch_active
+    let browser = &mut apps.browser;
+    browser.touch_active = true;
+    browser.drag_y = point.1;
+    browser.drag_total = 0;
+    true
+}
+
+/// Previous touch point forwarded to the map, packed as `x << 16 | y` with
+/// `u64::MAX` meaning "no previous point". `MapApp::drag` takes deltas while the
+/// shell only sees absolute positions.
+static MAP_DRAG_LAST: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// Start a map pan. The press point is the first reference, so a gesture that
+/// the device delivers as a single move (Android batches historical samples
+/// into one MotionEvent) still pans by the full travel instead of spending its
+/// only move on establishing the origin.
+pub fn maps_touch_begin(apps: &mut Apps, point: (i64, i64)) {
+    // A finger landing on the map stops any inertia glide immediately, so
+    // "catch the map" behaves like a real one.
+    apps.maps.stop_motion();
+    let packed = ((point.0 as u64 & 0xffff) << 16) | (point.1 as u64 & 0xffff);
+    MAP_DRAG_LAST.store(packed, Ordering::Relaxed);
+}
+
+/// Forward a touch move inside the Maps app so the map pans with the finger.
+pub fn maps_touch_move(apps: &mut Apps, point: (i64, i64)) {
+    let packed = ((point.0 as u64 & 0xffff) << 16) | (point.1 as u64 & 0xffff);
+    let previous = MAP_DRAG_LAST.swap(packed, Ordering::Relaxed);
+    if previous == u64::MAX {
+        return;
+    }
+    let px = ((previous >> 16) & 0xffff) as i64;
+    let py = (previous & 0xffff) as i64;
+    apps.maps.drag(point.0 - px, point.1 - py);
+}
+
+/// Forward a touch move inside the Photos app so a swipe steps through the
+/// gallery. The shell only sees absolute points, so the delta is measured here
+/// exactly like the Maps pan does.
+pub fn photos_touch_begin(apps: &mut Apps, point: (i64, i64)) {
+    PHOTO_DRAG_LAST.store(pack_point(point), Ordering::Relaxed);
+    apps.photos.touch_begin(point);
+}
+
+pub fn photos_touch_move(apps: &mut Apps, point: (i64, i64)) {
+    let previous = PHOTO_DRAG_LAST.swap(pack_point(point), Ordering::Relaxed);
+    if previous == u64::MAX {
+        return;
+    }
+    let px = ((previous >> 16) & 0xffff) as i64;
+    let py = (previous & 0xffff) as i64;
+    apps.photos.drag(point.0 - px, point.1 - py);
+}
+
+/// A finger lift: the viewer decides whether the accumulated drag closed it or
+/// stepped to the next photo.
+pub fn photos_touch_end(apps: &mut Apps) {
+    if PHOTO_DRAG_LAST.swap(u64::MAX, Ordering::Relaxed) != u64::MAX {
+        apps.photos.touch_end();
+    }
+}
+
+fn pack_point(point: (i64, i64)) -> u64 {
+    ((point.0 as u64 & 0xffff) << 16) | (point.1 as u64 & 0xffff)
+}
+
+/// Previous touch point forwarded to the photo viewer.
+static PHOTO_DRAG_LAST: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// True while the app still has background work that needs frames even with no
+/// input. Without this a map only fetched a tile per touch, and the photo grid
+/// filled in one thumbnail at a time only when the user prodded the screen.
+pub fn app_busy(apps: &Apps, app: AppKind) -> bool {
+    match app {
+        AppKind::Maps => apps.maps.busy(),
+        AppKind::Photos => apps.photos.busy(),
+        AppKind::Files => apps.files.busy(),
+        AppKind::Browser => apps.browser.busy(),
+        AppKind::Weather => apps.weather.busy(),
+        AppKind::Notes => apps.notes.busy(),
+        _ => false,
+    }
 }
 
 pub fn browser_touch_move(apps: &mut Apps, point: (i64, i64)) {
@@ -572,13 +1195,14 @@ pub fn browser_touch_move(apps: &mut Apps, point: (i64, i64)) {
     if !browser.touch_active {
         return;
     }
-    let (x, y) = browser.local_point(point);
-    if !in_web_content(point) {
-        browser.touch_active = false;
-        k::web_touch(x, y, 3);
+    let dy = point.1 - browser.drag_y;
+    if dy == 0 {
         return;
     }
-    k::web_touch(x, y, 2);
+    browser.drag_y = point.1;
+    browser.drag_total += dy.abs();
+    let target = browser.scroll_px - dy;
+    browser.set_scroll_px(target);
 }
 
 pub fn browser_touch_up(apps: &mut Apps, point: (i64, i64)) {
@@ -587,8 +1211,117 @@ pub fn browser_touch_up(apps: &mut Apps, point: (i64, i64)) {
         return;
     }
     browser.touch_active = false;
-    let (x, y) = browser.local_point(point);
-    k::web_touch(x, y, 1);
+    let dragged = browser.drag_total;
+    browser.drag_total = 0;
+    if dragged > 12 || !in_web_content(point) {
+        return;
+    }
+    if !browser.web_ok && !browser.pending {
+        if let Some(index) = start_chip_at(point) {
+            let (_, url) = WEB_START[index];
+            let mut copy = [0u8; 256];
+            let n = url.len().min(copy.len());
+            copy[..n].copy_from_slice(&url.as_bytes()[..n]);
+            let again = core::str::from_utf8(&copy[..n]).unwrap_or("");
+            if !again.is_empty() {
+                browser.load_url(again, true);
+            }
+            return;
+        }
+    }
+    let rect = browser.content();
+    let mut target = [0u8; 512];
+    let mut field = crate::web::NIL;
+    let mut len = 0usize;
+    {
+        let engine = crate::web::engine::engine();
+        // A form control wins over a link: tapping inside a button or a text
+        // field must not follow the surrounding anchor.
+        let dx = point.0 as i32 - rect.x;
+        let dy = point.1 as i32 - rect.y + engine.vp.scroll_y;
+        field = engine.field_at(dx, dy);
+    }
+    if field != crate::web::NIL {
+        let action = {
+            let engine = crate::web::engine::engine();
+            engine.activate_field(field, rect.w, rect.h)
+        };
+        match action {
+            1 => {
+                // Text field: raise the keyboard and route typing to the page.
+                browser.field_focus = true;
+                browser.editing = true;
+                return;
+            }
+            2 => {
+                browser.field_focus = false;
+                browser.after_page_change();
+                return;
+            }
+            _ => {
+                browser.field_focus = false;
+                return;
+            }
+        }
+    }
+    {
+        let engine = crate::web::engine::engine();
+        if let Some(href) = engine.link_at(rect, point.0 as i32, point.1 as i32) {
+            // Copy the fragment out: the string borrows the document, and the
+            // scroll below needs the engine mutably.
+            let mut frag = [0u8; 64];
+            let mut frag_len = 0usize;
+            {
+                let raw = engine.dom.str(href).as_bytes();
+                if raw.len() > 1 && raw[0] == b'#' {
+                    frag_len = (raw.len() - 1).min(frag.len());
+                    frag[..frag_len].copy_from_slice(&raw[1..1 + frag_len]);
+                }
+            }
+            if frag_len > 0 {
+                // A same-page link: jump to the named element. Reloading the
+                // page here would throw away the reader's scroll position and
+                // cost a needless request.
+                if engine.scroll_to_anchor(&frag[..frag_len]) {
+                    browser.scroll_px = engine.vp.scroll_y as i64;
+                    browser.sync_engine();
+                }
+                return;
+            }
+            len = engine.resolve(href, &mut target);
+        }
+    }
+    if len == 0 {
+        // Nothing navigable under the finger: hand the tap to the page. A
+        // DOM click listener on the element fires at once; the zoom gesture
+        // needs a second tap near the same spot, because toggling the scale
+        // on every stray touch of an inert area would be unusable.
+        let engine = crate::web::engine::engine();
+        let now = k::uptime_ms();
+        let last = LAST_TAP_MS.load(Ordering::Relaxed);
+        let packed = LAST_TAP_XY.load(Ordering::Relaxed);
+        let lx = (packed >> 32) as i32;
+        let ly = (packed & 0xffff_ffff) as i32;
+        let double = now.wrapping_sub(last) < 350
+            && (point.0 as i32 - lx).abs() < 40
+            && (point.1 as i32 - ly).abs() < 40;
+        LAST_TAP_MS.store(now, Ordering::Relaxed);
+        LAST_TAP_XY.store(
+            ((point.0 as i32 as u32 as u64) << 32) | (point.1 as i32 as u32 as u64),
+            Ordering::Relaxed,
+        );
+        if engine.tap(point.0 as i32 - rect.x, point.1 as i32 - rect.y, double) {
+            browser.scroll_px = engine.vp.scroll_y as i64;
+            browser.sync_engine();
+        }
+        return;
+    }
+    let mut url = [0u8; 512];
+    url[..len].copy_from_slice(&target[..len]);
+    if let Ok(text) = core::str::from_utf8(&url[..len]) {
+        browser.field_focus = false;
+        browser.load_url(text, true);
+    }
 }
 
 pub struct ApkApp {
@@ -936,6 +1669,53 @@ pub(crate) fn slice_str(bytes: &[u8]) -> &str {
     core::str::from_utf8(bytes).unwrap_or("")
 }
 
+fn hex_digit(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Percent-decode a URL for display only: `%20` and `+` become spaces so a
+/// search query or a deep link reads as the user typed it. Truncated escapes
+/// and stray `%` are copied through, so nothing can be misread as a control.
+pub(crate) fn display_url(src: &[u8], out: &mut [u8; 512]) -> usize {
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < src.len() && n + 1 < out.len() {
+        let c = src[i];
+        let decoded = if c == b'%' && i + 2 < src.len() {
+            match (hex_digit(src[i + 1]), hex_digit(src[i + 2])) {
+                (Some(hi), Some(lo)) => {
+                    i += 2;
+                    Some((hi << 4) | lo)
+                }
+                _ => None,
+            }
+        } else if c == b'+' {
+            Some(b' ')
+        } else {
+            None
+        };
+        let value = decoded.unwrap_or(c);
+        // Control bytes would break the text renderer, and a decoded byte may
+        // be an invalid UTF-8 fragment; keep it only when it is printable
+        // ASCII or the start of a multi-byte sequence.
+        if value >= 0x20 && value != 0x7f {
+            out[n] = value;
+            n += 1;
+        }
+        i += 1;
+    }
+    // Trim any trailing partial UTF-8 sequence so the string stays valid.
+    while n > 0 && core::str::from_utf8(&out[..n]).is_err() {
+        n -= 1;
+    }
+    n
+}
+
 // theme::save now persists custom palettes (to /disk/theme_custom.cfg with a
 // sentinel index), so always save the current theme/font selection.
 fn save_theme_cfg() {
@@ -980,10 +1760,237 @@ fn two(value: u64, buffer: &mut [u8; 2]) {
     buffer[1] = b'0' + (value % 10) as u8;
 }
 
+/// Short reason text for an HTTP failure status, appended after `HTTP <code>`.
+fn http_reason(code: u64) -> &'static [u8] {
+    match code {
+        400 => b" bad request",
+        401 => b" unauthorized",
+        403 => b" forbidden",
+        404 => b" not found",
+        405 => b" method not allowed",
+        408 => b" timeout",
+        410 => b" gone",
+        429 => b" too many requests",
+        500 => b" server error",
+        502 => b" bad gateway",
+        503 => b" unavailable",
+        504 => b" gateway timeout",
+        _ => b"",
+    }
+}
+
 fn push_str(dst: &mut [u8], used: &mut usize, src: &[u8]) {
     let take = src.len().min(dst.len() - *used);
     dst[*used..*used + take].copy_from_slice(&src[..take]);
     *used += take;
+}
+
+fn push_int(dst: &mut [u8], used: &mut usize, mut v: usize) {
+    let mut digits = [0u8; 8];
+    let mut n = 0usize;
+    if v == 0 {
+        push_str(dst, used, b"0");
+        return;
+    }
+    while v > 0 && n < digits.len() {
+        digits[n] = b'0' + (v % 10) as u8;
+        v /= 10;
+        n += 1;
+    }
+    while n > 0 {
+        n -= 1;
+        push_str(dst, used, &digits[n..n + 1]);
+    }
+}
+
+/// One-shot guard: parse the Hub disk cache the first time the Avatars tab is
+/// drawn, so a relaunch shows the list instantly instead of an empty page.
+static HUB_CACHE_TRIED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Last page tap, for the double-tap zoom gesture: the uptime in ms and the
+/// packed `(x << 32) | y` app point of that tap.
+static LAST_TAP_MS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static LAST_TAP_XY: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// One-shot guard: fetch the remote avatar catalog the first time the Avatars
+/// tab is opened in a session.
+static CATALOG_TRIED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Rows visible at once in the Avatars list.
+const AV_ROWS: i64 = 6;
+/// Vertical pitch of one Avatars row and the height of its rounded box. These
+/// follow the same two-line rhythm as the Store tab so the two tabs read alike.
+const AV_PITCH: i64 = 72;
+const AV_ROW_H: i64 = 64;
+/// y of the first Avatars row, directly under the Hub session bar.
+const AV_TOP: i64 = 244;
+/// y of the paging row under the list (Up / More / Down + count). It follows the
+/// number of rows that actually fit, so the controls stay above the keyboard.
+fn av_ctrl_y(osk: bool) -> i64 {
+    AV_TOP + av_rows(osk) * AV_PITCH + 6
+}
+
+/// Rows that fit above the on-screen keyboard, if it is open.
+fn av_rows(osk: bool) -> i64 {
+    if osk {
+        2
+    } else {
+        AV_ROWS
+    }
+}
+
+/// One Avatars row: rounded box, a 56x56 thumbnail (or a monogram when the
+/// picture has not arrived), a scale-2 name and a scale-1 subtitle. The whole
+/// row is the tap target, so no per-row button is needed.
+///
+/// `thumb` is the Hub entry index, which is all `hub::thumbs` needs to look up
+/// pixels; installed models have no Hub entry and pass `None`.
+fn av_row(screen: &Screen, y: i64, name: &str, sub: &str, sub_color: u32, thumb: Option<usize>) {
+    screen.round_rect(20, y, 440, AV_ROW_H, 16, SURFACE());
+    // Thumbnail well: the 1 px outline is the well showing through a square
+    // that is drawn one pixel inside it.
+    let (tx, ty, ts) = (32, y + 4, 56);
+    screen.round_rect(tx - 1, ty - 1, ts + 2, ts + 2, 15, OUTLINE());
+    screen.round_rect(tx, ty, ts, ts, 14, SURFACE_HI());
+    let shown = if name.is_empty() { "(untitled)" } else { name };
+    match thumb.and_then(crate::hub::thumbs::get) {
+        Some(px) => {
+            screen.image_rounded(
+                tx,
+                ty,
+                ts,
+                ts,
+                px,
+                crate::hub::thumbs::TW as i64,
+                crate::hub::thumbs::TH as i64,
+                14,
+                [0, 0, 480, 720],
+            );
+        }
+        None => {
+            // Monogram: the first glyph on a per-model accent, so a row without
+            // a picture still reads as a specific avatar instead of a hole.
+            // Exactly one glyph: two scale-2 characters already overflow the
+            // 56 px square, and "Model 906817" rendered as "Mode" ran into the
+            // name column.
+            let end = shown
+                .char_indices()
+                .nth(1)
+                .map_or(shown.len(), |(i, _)| i);
+            let tint = match thumb {
+                Some(i) => crate::hub::thumbs::tint(i),
+                None => SURFACE_MAX(),
+            };
+            screen.round_rect(tx, ty, ts, ts, 14, tint);
+            screen.text_centered(tx + ts / 2, ty + 22, &shown[..end], 2, TEXT());
+        }
+    }
+    // Truncate on a UTF-8 boundary: Hub names are mostly Japanese, and slicing
+    // mid-sequence would drop the whole label. The text column starts at 100
+    // now, so the clamp is measured against the available width rather than a
+    // fixed character count -- CJK glyphs are wider than the Latin ones the old
+    // 26-character limit was tuned for. One width probe plus a ratio estimate
+    // keeps this O(1) per row instead of re-measuring for every candidate cut.
+    const NAME_COL: i64 = 348;
+    let full = Screen::text_width(shown, 2);
+    let mut cut = shown.len();
+    if full > NAME_COL {
+        cut = ((shown.len() as i64 * NAME_COL / full.max(1)) as usize).max(1);
+        while cut > 0 && !shown.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        while cut > 0 && Screen::text_width(&shown[..cut], 2) > NAME_COL {
+            cut -= 1;
+            while cut > 0 && !shown.is_char_boundary(cut) {
+                cut -= 1;
+            }
+        }
+    }
+    screen.text(100, y + 10, &shown[..cut], 2, TEXT());
+    if !sub.is_empty() {
+        screen.text(100, y + 38, sub, 1, sub_color);
+    }
+}
+
+/// Paging controls under the Avatars list. `more` adds the Hub paging button.
+fn av_controls(screen: &Screen, y: i64, more: bool, count_text: &str) {
+    button(screen, 20, y, 72, 36, "Up", SURFACE_HI(), TEXT());
+    if more {
+        button(screen, 104, y, 104, 36, "More", RED_DIM(), TEXT());
+    }
+    button(screen, 220, y, 72, 36, "Down", SURFACE_HI(), TEXT());
+    let w = Screen::text_width(count_text, 1);
+    screen.text(448 - w, y + 12, count_text, 1, MUTED());
+}
+
+/// Case-insensitive substring match, used by the Avatars search field.
+fn av_matches(name: &str, query: &[u8]) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    let hay = name.as_bytes();
+    if query.len() > hay.len() {
+        return false;
+    }
+    let lower = |b: u8| -> u8 {
+        if b.is_ascii_uppercase() {
+            b + 32
+        } else {
+            b
+        }
+    };
+    for start in 0..=(hay.len() - query.len()) {
+        let mut ok = true;
+        for k in 0..query.len() {
+            if lower(hay[start + k]) != lower(query[k]) {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            return true;
+        }
+    }
+    false
+}
+
+/// How many catalog entries match the current query.
+fn av_match_count(query: &[u8]) -> usize {
+    let n = crate::pet3d::remote_count();
+    let mut c = 0usize;
+    for i in 0..n {
+        if let Some((name, _)) = crate::pet3d::remote_entry(i) {
+            if av_matches(name, query) {
+                c += 1;
+            }
+        }
+    }
+    c
+}
+
+/// Catalog index of the `row`-th entry matching `query`, skipping `scroll`.
+fn av_entry_at(query: &[u8], scroll: usize, row: i64) -> Option<usize> {
+    let n = crate::pet3d::remote_count();
+    let mut matched = 0usize;
+    let mut shown = 0i64;
+    for i in 0..n {
+        let (name, _) = crate::pet3d::remote_entry(i)?;
+        if !av_matches(name, query) {
+            continue;
+        }
+        if matched < scroll {
+            matched += 1;
+            continue;
+        }
+        if shown == row {
+            return Some(i);
+        }
+        matched += 1;
+        shown += 1;
+    }
+    None
 }
 
 fn coord_x10k(value: f64) -> i64 {
@@ -998,6 +2005,13 @@ fn location_fix() -> Option<(i64, i64, u64)> {
     let lat = f64::from_bits(fields[0]);
     let lon = f64::from_bits(fields[1]);
     Some((coord_x10k(lat), coord_x10k(lon), fields[2]))
+}
+
+/// The last location fix in 1e-7 degrees, the unit `maps.rs` works in.
+/// `location_fix` keeps 1e-4 degrees because that is what the settings screen
+/// prints, so convert here rather than widening the shared helper.
+pub fn map_location_x7() -> Option<(i64, i64)> {
+    location_fix().map(|(lat_x4, lon_x4, _)| (lat_x4 * 1000, lon_x4 * 1000))
 }
 
 fn format_coord(x10k: i64, buffer: &mut [u8; 24]) -> &str {
@@ -1122,26 +2136,6 @@ fn json_num_x10(data: &[u8], key: &[u8]) -> Option<i64> {
     Some(if negative { -value } else { value })
 }
 
-fn weather_text(code: u64) -> &'static str {
-    match code {
-        0 => "Clear",
-        1 => "Mainly clear",
-        2 => "Partly cloudy",
-        3 => "Overcast",
-        45 | 48 => "Fog",
-        51 | 53 | 55 => "Drizzle",
-        56 | 57 => "Freezing drizzle",
-        61 | 63 | 65 => "Rain",
-        66 | 67 => "Freezing rain",
-        71 | 73 | 75 => "Snow",
-        77 => "Snow grains",
-        80 | 81 | 82 => "Showers",
-        85 | 86 => "Snow showers",
-        95 => "Thunderstorm",
-        96 | 99 => "Thunderstorm, hail",
-        _ => "Unknown",
-    }
-}
 
 impl Music {
     fn set_status(&mut self, text: &str) {
@@ -1264,193 +2258,40 @@ pub fn home_music_toggle(apps: &mut Apps) {
     apps.music.toggle();
 }
 
-pub fn home_weather(weather: &Weather) -> Option<(i64, &str)> {
-    if !weather.has_data {
+pub fn home_weather(weather: &Weather) -> Option<(i64, &'static str)> {
+    if !weather.has_data() {
         return None;
     }
-    let temp = if weather.fahrenheit {
-        round_tenths(weather.temp * 9 / 5 + 320)
-    } else {
-        round_tenths(weather.temp)
-    };
-    let cond = if weather.cond_len > 0 {
-        slice_str(&weather.cond[..weather.cond_len])
-    } else {
-        weather_text(weather.code)
-    };
-    Some((temp, cond))
+    Some((weather.temp_degrees(), weather.condition_label()))
 }
 
-impl Notes {
-    fn set_status(&mut self, text: &str) {
-        self.status_len = text.len().min(self.status.len());
-        self.status[..self.status_len].copy_from_slice(&text.as_bytes()[..self.status_len]);
-    }
-
-    fn refresh(&mut self) {
-        let _ = k::mkdir("/disk/notes");
-        let mut buffer = [0u8; 1024];
-        let mut n = k::listdir("/disk/notes", &mut buffer).unwrap_or(0);
-        if buffer[..n].iter().all(|&b| b == 0) && k::stat("/disk/notes.txt").is_some() {
-            let mut old = [0u8; 1024];
-            if let Some(handle) = k::open("/disk/notes.txt") {
-                let got = k::read_file(handle, 0, &mut old);
-                k::close(handle);
-                if let Some(handle) = k::create("/disk/notes/1.txt") {
-                    k::write_file(handle, 0, &old[..got]);
-                    k::close(handle);
-                    k::unlink("/disk/notes.txt");
-                }
-            }
-            n = k::listdir("/disk/notes", &mut buffer).unwrap_or(0);
-        }
-        self.count = 0;
-        self.scroll = 0;
-        for name in buffer[..n].split(|&b| b == 0) {
-            if name.is_empty() || name.last() == Some(&b'/') || self.count >= 16 {
-                continue;
-            }
-            if name.len() > 35 {
-                continue;
-            }
-            let i = self.count;
-            let mut used = 0;
-            push_str(&mut self.paths[i], &mut used, b"/disk/notes/");
-            push_str(&mut self.paths[i], &mut used, name);
-            self.path_len[i] = used as u8;
-            let path = slice_str(&self.paths[i][..used]);
-            let mut head = [0u8; 64];
-            let mut title_len = 0;
-            if let Some(handle) = k::open(path) {
-                let got = k::read_file(handle, 0, &mut head);
-                k::close(handle);
-                let end = head[..got].iter().position(|&b| b == b'\n').unwrap_or(got);
-                title_len = end.min(31);
-                self.titles[i][..title_len].copy_from_slice(&head[..title_len]);
-            }
-            if title_len == 0 {
-                let base = name.strip_suffix(b".txt").unwrap_or(name);
-                title_len = base.len().min(31);
-                self.titles[i][..title_len].copy_from_slice(&base[..title_len]);
-            }
-            self.title_len[i] = title_len as u8;
-            self.count += 1;
-        }
-    }
-
-    fn open_edit(&mut self, index: usize) {
-        if index >= self.count {
-            return;
-        }
-        self.len = 0;
-        let path = slice_str(&self.paths[index][..self.path_len[index] as usize]);
-        if let Some(handle) = k::open(path) {
-            self.len = k::read_file(handle, 0, &mut self.text);
-            k::close(handle);
-        }
-        self.editing = Some(index);
-        self.status_len = 0;
-    }
-
-    fn new_note(&mut self) {
-        if self.count >= 16 {
-            self.set_status("Note limit reached (16)");
-            return;
-        }
-        let mut path = [0u8; 48];
-        let mut created = 0;
-        for number in 1..=999u64 {
-            let mut num = [0u8; 20];
-            let digits = unsigned(number, &mut num);
-            let mut used = 0;
-            push_str(&mut path, &mut used, b"/disk/notes/");
-            push_str(&mut path, &mut used, digits.as_bytes());
-            push_str(&mut path, &mut used, b".txt");
-            let candidate = slice_str(&path[..used]);
-            if k::stat(candidate).is_none() {
-                if let Some(handle) = k::create(candidate) {
-                    k::close(handle);
-                    created = used;
-                    break;
-                }
-            }
-        }
-        if created == 0 {
-            self.set_status("Could not create note");
-            return;
-        }
-        self.refresh();
-        for index in 0..self.count {
-            let len = self.path_len[index] as usize;
-            if len == created && self.paths[index][..len] == path[..created] {
-                self.open_edit(index);
-                return;
-            }
-        }
-    }
-
-    fn update_title(&mut self, index: usize) {
-        let end = self.text[..self.len].iter().position(|&b| b == b'\n').unwrap_or(self.len);
-        let mut title_len = end.min(31);
-        self.titles[index][..title_len].copy_from_slice(&self.text[..title_len]);
-        if title_len == 0 {
-            let path = &self.paths[index][..self.path_len[index] as usize];
-            let base = path.strip_prefix(b"/disk/notes/").unwrap_or(path);
-            let base = base.strip_suffix(b".txt").unwrap_or(base);
-            title_len = base.len().min(31);
-            self.titles[index][..title_len].copy_from_slice(&base[..title_len]);
-        }
-        self.title_len[index] = title_len as u8;
-    }
-
-    fn push(&mut self, byte: u8) {
-        if self.len < self.text.len() {
-            self.text[self.len] = byte;
-            self.len += 1;
-            self.status_len = 0;
-        }
-    }
-
-    fn backspace(&mut self) {
-        if self.len > 0 {
-            self.len -= 1;
-            self.status_len = 0;
-        }
-    }
-
-    fn save(&mut self) {
-        let Some(index) = self.editing else {
-            return;
-        };
-        let path = slice_str(&self.paths[index][..self.path_len[index] as usize]);
-        if let Some(handle) = k::create(path) {
-            let written = k::write_file(handle, 0, &self.text[..self.len]);
-            k::close(handle);
-            if written == self.len {
-                self.set_status("Saved");
-                self.update_title(index);
-            } else {
-                self.set_status("Short write");
-            }
-        } else {
-            self.set_status("No disk mounted");
-        }
-    }
-
-    fn delete(&mut self) {
-        let Some(index) = self.editing else {
-            return;
-        };
-        let path = slice_str(&self.paths[index][..self.path_len[index] as usize]);
-        if k::unlink(path) {
-            self.set_status("Deleted");
-        } else {
-            self.set_status("Delete failed");
-        }
-        self.editing = None;
-        self.refresh();
-    }
+/// Tap in the weather app. Returns true when the tap hit a control; the shell
+/// ignores the value, but the Files/Photos handlers report it the same way.
+fn weather_tap(apps: &mut Apps, point: (i64, i64)) -> bool {
+    apps.weather.tap(point)
 }
+
+/// Weather: the module draws the gradient body; this owns the caller-owned
+/// header strip above it (title and the time of the last reading).
+fn draw_weather(screen: &Screen, weather: &Weather, _clock: [u64; 7]) {
+    let width = screen.width();
+    let height = screen.height();
+    screen.fill(0, 93, width, height - 93, BLACK());
+    // No second title row: the shell already draws the large "Weather" header
+    // above the app surface, and the app itself carries the freshness line.
+    let mut stamp = [0u8; 8];
+    let n = weather.updated_label(&mut stamp);
+    if n > 0 {
+        let mut line = [0u8; 16];
+        let mut used = 0;
+        push_str(&mut line, &mut used, b"updated ");
+        push_str(&mut line, &mut used, &stamp[..n]);
+        let label = slice_str(&line[..used]);
+        screen.text(width - 16 - Screen::text_width(label, 1), 100, label, 1, MUTED());
+    }
+    weather.draw(screen, (0, 129, width, height - 129 - 16));
+}
+
 
 impl Terminal {
     fn new() -> Self {
@@ -1608,10 +2449,74 @@ fn terminal_run(apps: &mut Apps) {
     let cnt = k::capture_take(&mut buf);
     k::capture_end();
     if cnt > 0 {
-        t.vt.feed(&buf[..cnt]);
+        // Command output is not going through a tty, so plain "\n" has to be
+        // turned into "\r\n" the way a cooked-mode terminal would, otherwise
+        // every line would start where the previous one ended.
+        let mut out = [0u8; 16384];
+        let mut n = 0usize;
+        let mut prev = 0u8;
+        for &b in &buf[..cnt] {
+            if b == b'\n' && prev != b'\r' {
+                if n + 1 < out.len() {
+                    out[n] = b'\r';
+                    out[n + 1] = b'\n';
+                    n += 2;
+                }
+            } else if n < out.len() {
+                out[n] = b;
+                n += 1;
+            }
+            prev = b;
+        }
+        t.vt.feed(&out[..n]);
     }
     if cnt == 0 || buf[cnt - 1] != b'\n' {
         t.vt.feed(b"\r\n");
+    }
+}
+
+/// One-shot boot command: `/disk/term_boot.txt` holds a single command line that
+/// runs as soon as the Terminal opens, then the file is deleted.  This is how a
+/// script or `adb shell am start --es ...` can drive the shell without typing.
+const TERM_BOOT: &str = "/disk/term_boot.txt";
+
+/// Where a Windows program's console output is captured for the Files overlay.
+const RUN_CAPTURE: &str = "/disk/tmp/win32_run.txt";
+
+fn terminal_boot(apps: &mut Apps) {
+    let Some((kind, size)) = k::stat(TERM_BOOT) else { return };
+    if kind != 1 || size == 0 {
+        let _ = k::unlink(TERM_BOOT);
+        return;
+    }
+    let Some(handle) = k::open(TERM_BOOT) else { return };
+    let mut buf = [0u8; 1024];
+    let want = (size as usize).min(buf.len());
+    let n = k::read_file(handle, 0, &mut buf[..want]);
+    k::close(handle);
+    let _ = k::unlink(TERM_BOOT);
+    // Run each line as its own command, at most 12 of them.
+    let mut at = 0usize;
+    let mut ran = 0usize;
+    while at < n && ran < 12 {
+        let start = at;
+        while at < n && buf[at] != b'\n' {
+            at += 1;
+        }
+        let mut end = at;
+        at += 1;
+        while end > start && (buf[end - 1] == b'\r' || buf[end - 1] == b' ' || buf[end - 1] == b'\t') {
+            end -= 1;
+        }
+        let line = &buf[start..end];
+        if line.is_empty() || line[0] == b'#' {
+            continue;
+        }
+        let take = line.len().min(apps.terminal.input.len());
+        apps.terminal.input[..take].copy_from_slice(&line[..take]);
+        apps.terminal.input_len = take;
+        terminal_run(apps);
+        ran += 1;
     }
 }
 
@@ -2040,484 +2945,6 @@ pub fn busy_overlay(screen: &Screen, label: &str) {
     }
 }
 
-impl Files {
-    fn set_status(&mut self, text: &str) {
-        self.status_len = text.len().min(self.status.len());
-        self.status[..self.status_len].copy_from_slice(&text.as_bytes()[..self.status_len]);
-    }
-
-    fn push_entry(&mut self, name: &[u8], is_dir: bool, path: &[u8], size: u64) {
-        let i = self.count;
-        let nl = name.len().min(47);
-        self.names[i][..nl].copy_from_slice(&name[..nl]);
-        self.name_len[i] = nl as u8;
-        let pl = path.len().min(127);
-        self.paths[i][..pl].copy_from_slice(&path[..pl]);
-        self.path_len[i] = pl as u8;
-        self.is_dir[i] = is_dir;
-        self.sizes[i] = size;
-        self.count += 1;
-    }
-
-    fn refresh(&mut self) {
-        self.count = 0;
-        self.preview = None;
-        self.action = None;
-        self.props = None;
-        self.run_show = false;
-        self.confirm_delete = false;
-        self.scroll = 0;
-        self.status_len = 0;
-        let mut buffer = [0u8; 4096];
-        let dir_len = self.dir_len;
-        let Some(n) = k::listdir(slice_str(&self.dir[..dir_len]), &mut buffer) else {
-            self.set_status("Cannot open directory");
-            return;
-        };
-        if dir_len > 5 {
-            let parent_end = self.dir[..dir_len]
-                .iter()
-                .rposition(|&b| b == b'/')
-                .unwrap_or(0)
-                .max(5);
-            let mut parent = [0u8; 128];
-            parent[..parent_end].copy_from_slice(&self.dir[..parent_end]);
-            self.push_entry(b"..", true, &parent[..parent_end], 0);
-        }
-        for name in buffer[..n].split(|&b| b == 0) {
-            if name.is_empty() || self.count >= 64 {
-                continue;
-            }
-            let is_dir = name.last() == Some(&b'/');
-            let base = if is_dir { &name[..name.len() - 1] } else { name };
-            if base.is_empty() || base.len() > 47 || dir_len + 1 + base.len() >= 128 {
-                continue;
-            }
-            let mut path = [0u8; 128];
-            let mut used = 0;
-            push_str(&mut path, &mut used, &self.dir[..dir_len]);
-            push_str(&mut path, &mut used, b"/");
-            push_str(&mut path, &mut used, base);
-            let size = if is_dir {
-                0
-            } else {
-                k::stat(slice_str(&path[..used])).map_or(0, |(_, size)| size)
-            };
-            self.push_entry(base, is_dir, &path[..used], size);
-        }
-        if n >= buffer.len() {
-            self.set_status("Listing truncated");
-        }
-    }
-
-    fn enter(&mut self, index: usize) {
-        if index >= self.count {
-            return;
-        }
-        if self.is_dir[index] {
-            let len = self.path_len[index] as usize;
-            self.dir[..len].copy_from_slice(&self.paths[index][..len]);
-            self.dir_len = len;
-            self.refresh();
-        } else {
-            self.open_preview(index);
-        }
-    }
-
-    fn go_up(&mut self) {
-        if self.dir_len <= 5 {
-            return;
-        }
-        let end = self.dir[..self.dir_len]
-            .iter()
-            .rposition(|&b| b == b'/')
-            .unwrap_or(0)
-            .max(5);
-        self.dir_len = end;
-        self.refresh();
-    }
-
-    fn go_root(&mut self) {
-        self.dir[..5].copy_from_slice(b"/disk");
-        self.dir_len = 5;
-        self.refresh();
-    }
-
-    fn open_preview(&mut self, index: usize) {
-        if index >= self.count {
-            return;
-        }
-        let path = slice_str(&self.paths[index][..self.path_len[index] as usize]);
-        self.preview = Some(index);
-        self.body_len = 0;
-        self.binary = false;
-        if let Some(handle) = k::open(path) {
-            let count = k::read_file(handle, 0, &mut self.body);
-            k::close(handle);
-            self.body_len = count.min(self.body.len());
-            for &byte in &self.body[..self.body_len] {
-                if byte == 0 {
-                    self.binary = true;
-                    break;
-                }
-            }
-            if !self.binary {
-                for byte in &mut self.body[..self.body_len] {
-                    if *byte == b'\r' || (*byte < 32 && *byte != b'\n' && *byte != b'\t') || *byte > 126 {
-                        *byte = b'.';
-                    }
-                }
-            }
-        }
-    }
-
-    fn path_of(&self, index: usize) -> &str {
-        slice_str(&self.paths[index][..self.path_len[index] as usize])
-    }
-
-    fn is_executable(&self, index: usize) -> bool {
-        if index >= self.count || self.is_dir[index] {
-            return false;
-        }
-        let path = self.path_of(index);
-        if path.starts_with("/disk/bin/") {
-            return true;
-        }
-        let mut magic = [0u8; 4];
-        if let Some(h) = k::open(path) {
-            let n = k::read_file(h, 0, &mut magic);
-            k::close(h);
-            return n == 4 && &magic == b"\x7fELF";
-        }
-        false
-    }
-
-    fn close_overlays(&mut self) {
-        self.action = None;
-        self.props = None;
-        self.run_show = false;
-        self.confirm_delete = false;
-        self.prompt = 0;
-        self.prompt_len = 0;
-    }
-
-    fn start_prompt(&mut self, kind: u8, index: Option<usize>) {
-        self.prompt = kind;
-        self.prompt_len = 0;
-        if kind == 1 {
-            if let Some(i) = index {
-                let name = &self.names[i][..self.name_len[i] as usize];
-                let len = name.len().min(48);
-                self.prompt_buf[..len].copy_from_slice(name);
-                self.prompt_len = len;
-            }
-        }
-    }
-
-    fn prompt_push(&mut self, byte: u8) {
-        if self.prompt_len < self.prompt_buf.len() {
-            self.prompt_buf[self.prompt_len] = byte;
-            self.prompt_len += 1;
-        }
-    }
-
-    fn prompt_confirm(&mut self) {
-        if self.prompt_len == 0 {
-            self.set_status("Enter a name first");
-            return;
-        }
-        let mut target = [0u8; 176];
-        let mut used = 0;
-        push_str(&mut target, &mut used, &self.dir[..self.dir_len]);
-        push_str(&mut target, &mut used, b"/");
-        push_str(&mut target, &mut used, &self.prompt_buf[..self.prompt_len]);
-        let target_str = slice_str(&target[..used]);
-        let kind = self.prompt;
-        let ok = match kind {
-            1 => {
-                let Some(i) = self.action else {
-                    self.prompt = 0;
-                    return;
-                };
-                k::rename(self.path_of(i), target_str)
-            }
-            2 => match k::create(target_str) {
-                Some(h) => {
-                    k::close(h);
-                    true
-                }
-                None => false,
-            },
-            3 => k::mkdir(target_str),
-            _ => false,
-        };
-        self.set_status(if ok {
-            match kind { 1 => "Renamed", 2 => "File created", _ => "Folder created" }
-        } else {
-            "Operation failed (name in use?)"
-        });
-        self.prompt = 0;
-        self.prompt_len = 0;
-        self.action = None;
-        self.refresh();
-    }
-
-    fn open_editor(&mut self, index: usize) {
-        if index >= self.count || self.is_dir[index] {
-            return;
-        }
-        self.edit_len = 0;
-        if let Some(h) = k::open(self.path_of(index)) {
-            self.edit_len = k::read_file(h, 0, &mut self.edit);
-            k::close(h);
-        }
-        self.editor = Some(index);
-        self.preview = None;
-        self.action = None;
-        self.status_len = 0;
-    }
-
-    fn editor_save(&mut self) {
-        let Some(index) = self.editor else { return };
-        if index >= self.count {
-            self.editor = None;
-            return;
-        }
-        let written = match k::create(self.path_of(index)) {
-            Some(h) => {
-                let w = k::write_file(h, 0, &self.edit[..self.edit_len]);
-                k::close(h);
-                Some(w)
-            }
-            None => None,
-        };
-        self.set_status(match written {
-            Some(w) if w == self.edit_len => "Saved",
-            Some(_) => "Short write",
-            None => "Save failed",
-        });
-    }
-
-    fn clipboard_set(&mut self, index: usize, cut: bool) {
-        if index >= self.count || self.names[index][..self.name_len[index] as usize] == b".."[..] {
-            return;
-        }
-        let pl = self.path_len[index] as usize;
-        self.clip_path[..pl].copy_from_slice(&self.paths[index][..pl]);
-        self.clip_len = pl;
-        let nl = self.name_len[index] as usize;
-        self.clip_name[..nl].copy_from_slice(&self.names[index][..nl]);
-        self.clip_name_len = nl;
-        self.clip_cut = cut;
-        self.action = None;
-        self.set_status(if cut { "Move: navigate, then Paste" } else { "Copied: navigate, then Paste" });
-    }
-
-    fn paste(&mut self) {
-        if self.clip_len == 0 {
-            return;
-        }
-        let mut dst = [0u8; 176];
-        let mut used = 0;
-        push_str(&mut dst, &mut used, &self.dir[..self.dir_len]);
-        push_str(&mut dst, &mut used, b"/");
-        push_str(&mut dst, &mut used, &self.clip_name[..self.clip_name_len]);
-        let dst_str = slice_str(&dst[..used]);
-        if k::stat(dst_str).is_some() {
-            self.set_status("Destination already exists");
-            return;
-        }
-        let src = slice_str(&self.clip_path[..self.clip_len]);
-        let ok = if self.clip_cut {
-            k::rename(src, dst_str)
-        } else {
-            k::copy_file(src, dst_str)
-        };
-        self.set_status(if ok {
-            if self.clip_cut { "Moved" } else { "Pasted" }
-        } else {
-            "Paste failed"
-        });
-        if ok {
-            self.clip_len = 0;
-            self.clip_name_len = 0;
-        }
-        self.refresh();
-    }
-
-    fn delete_entry(&mut self, index: usize) {
-        if index >= self.count {
-            return;
-        }
-        let ok = if self.is_dir[index] {
-            k::rmdir(self.path_of(index))
-        } else {
-            k::unlink(self.path_of(index))
-        };
-        self.set_status(if ok { "Deleted" } else { "Delete failed (dir not empty?)" });
-        self.action = None;
-        self.confirm_delete = false;
-        self.refresh();
-    }
-
-    fn run_entry(&mut self, index: usize) {
-        if index >= self.count {
-            return;
-        }
-        let code = k::run_path(self.path_of(index), "");
-        self.run_len = 0;
-        match code {
-            Some(code) => {
-                push_str(&mut self.run_msg, &mut self.run_len, b"Exited with code ");
-                let mut num = [0u8; 20];
-                push_str(&mut self.run_msg, &mut self.run_len, unsigned(code, &mut num).as_bytes());
-                push_str(&mut self.run_msg, &mut self.run_len, b" (output on console)");
-            }
-            None => {
-                push_str(&mut self.run_msg, &mut self.run_len, b"Run unavailable on this host");
-            }
-        }
-        self.run_show = true;
-        self.action = None;
-        self.preview = None;
-    }
-
-    fn export_entry(&mut self, index: usize) {
-        if index >= self.count || self.is_dir[index] {
-            self.set_status("Only files can be exported");
-            return;
-        }
-        let _ = k::mkdir("/disk/export");
-        let mut dst = [0u8; 160];
-        let mut used = 0;
-        push_str(&mut dst, &mut used, b"/disk/export/");
-        push_str(&mut dst, &mut used, &self.names[index][..self.name_len[index] as usize]);
-        let ok = k::copy_file(self.path_of(index), slice_str(&dst[..used]));
-        self.set_status(if ok { "Exported to /disk/export (SAF share TODO)" } else { "Export failed" });
-        self.action = None;
-    }
-}
-
-impl Maps {
-    fn set_status(&mut self, text: &str) {
-        self.status_len = text.len().min(self.status.len());
-        self.status[..self.status_len].copy_from_slice(&text.as_bytes()[..self.status_len]);
-    }
-
-    fn refresh(&mut self) {
-        match location_fix() {
-            Some((lat, lon, accuracy)) => {
-                self.has_fix = true;
-                self.lat = lat;
-                self.lon = lon;
-                self.accuracy = accuracy;
-                self.set_status("Location fix acquired");
-            }
-            None => {
-                self.has_fix = false;
-                // The map card already says "Location unavailable"; keep the
-                // status line actionable instead of repeating it.
-                self.set_status("Enable location access");
-            }
-        }
-    }
-
-    fn open_live(&mut self) {
-        self.refresh();
-        if !self.has_fix {
-            return;
-        }
-        let mut url = [0u8; 128];
-        let mut used = 0;
-        push_str(&mut url, &mut used, b"https://www.openstreetmap.org/#map=15/");
-        let mut coord = [0u8; 24];
-        push_str(&mut url, &mut used, format_coord(self.lat, &mut coord).as_bytes());
-        push_str(&mut url, &mut used, b"/");
-        push_str(&mut url, &mut used, format_coord(self.lon, &mut coord).as_bytes());
-        if k::open_url(slice_str(&url[..used])) {
-            self.set_status("Opened in browser");
-        } else {
-            self.set_status("WebView unavailable");
-        }
-    }
-}
-
-impl Weather {
-    fn set_status(&mut self, text: &str) {
-        self.status_len = text.len().min(self.status.len());
-        self.status[..self.status_len].copy_from_slice(&text.as_bytes()[..self.status_len]);
-    }
-
-    fn refresh(&mut self) {
-        let Some((lat, lon, accuracy)) = location_fix() else {
-            self.has_fix = false;
-            // Avoid echoing the card's "Location unavailable" in the status line.
-            self.set_status("Enable location access");
-            return;
-        };
-        self.has_fix = true;
-        self.lat = lat;
-        self.lon = lon;
-        self.accuracy = accuracy;
-        let hk = (221_500..=226_000).contains(&lat) && (1_138_000..=1_144_500).contains(&lon);
-        let mut body = [0u8; 8192];
-        if hk {
-            if k::fetch_url(
-                "https://data.weather.gov.hk/weatherAPI/opendata/weather.php?dataType=rhrread&lang=en",
-                "/disk/weather.json",
-            )
-            .is_none()
-            {
-                self.set_status("Fetch failed - check network");
-                return;
-            }
-            let n = read_disk_file("/disk/weather.json", &mut body);
-            if !parse_hko(self, &body[..n]) {
-                self.has_data = false;
-                self.set_status("Bad weather data");
-                return;
-            }
-            self.forecast_count = 0;
-            if k::fetch_url(
-                "https://data.weather.gov.hk/weatherAPI/opendata/weather.php?dataType=fnd&lang=en",
-                "/disk/weather_fnd.json",
-            )
-            .is_some()
-            {
-                let n = read_disk_file("/disk/weather_fnd.json", &mut body);
-                parse_fnd(self, &body[..n]);
-            }
-            self.has_data = true;
-            self.set_status("Live from HKO");
-        } else {
-            let mut url = [0u8; 256];
-            let mut used = 0;
-            push_str(&mut url, &mut used, b"https://api.open-meteo.com/v1/forecast?latitude=");
-            let mut coord = [0u8; 24];
-            push_str(&mut url, &mut used, format_coord(lat, &mut coord).as_bytes());
-            push_str(&mut url, &mut used, b"&longitude=");
-            push_str(&mut url, &mut used, format_coord(lon, &mut coord).as_bytes());
-            push_str(
-                &mut url,
-                &mut used,
-                b"&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m&timezone=auto",
-            );
-            if k::fetch_url(slice_str(&url[..used]), "/disk/weather.json").is_none() {
-                self.set_status("Fetch failed - check network");
-                return;
-            }
-            let n = read_disk_file("/disk/weather.json", &mut body);
-            if !parse_open_meteo(self, &body[..n]) {
-                self.has_data = false;
-                self.set_status("Bad weather data");
-                return;
-            }
-            self.forecast_count = 0;
-            self.has_data = true;
-            self.set_status("Live from Open-Meteo");
-        }
-    }
-}
 
 fn read_disk_file(path: &str, buf: &mut [u8]) -> usize {
     let Some(handle) = k::open(path) else {
@@ -2578,24 +3005,6 @@ fn json_int(data: &[u8], key: &[u8]) -> Option<i64> {
     Some(if negative { -value } else { value })
 }
 
-fn hko_place_value(data: &[u8], section: &[u8], place: &[u8]) -> Option<i64> {
-    let start = json_find(data, section)?;
-    let mut i = start + json_find(&data[start..], b"data")?;
-    loop {
-        while i < data.len() && matches!(data[i], b' ' | b'\t' | b'\r' | b'\n' | b':' | b',' | b'[') {
-            i += 1;
-        }
-        if i >= data.len() || data[i] != b'{' {
-            return None;
-        }
-        let close = data[i..].iter().position(|&b| b == b'}')?;
-        let obj = &data[i..i + close];
-        if json_str_is(obj, b"place", place) {
-            return json_num_x10(obj, b"value");
-        }
-        i += close + 1;
-    }
-}
 
 fn json_object_at(data: &[u8], from: usize) -> Option<(usize, usize)> {
     let mut i = from;
@@ -2637,110 +3046,9 @@ fn json_object_at(data: &[u8], from: usize) -> Option<(usize, usize)> {
     None
 }
 
-fn hko_icon_text(code: u64) -> &'static str {
-    match code {
-        50 => "Sunny",
-        51 => "Sunny Periods",
-        52 => "Sunny Intervals",
-        53 => "Sunny, Few Showers",
-        54 => "Sunny, Showers",
-        60 => "Cloudy",
-        61 => "Overcast",
-        62 => "Light Rain",
-        63 => "Rain",
-        64 => "Heavy Rain",
-        65 => "Thunderstorms",
-        70..=75 => "Fine",
-        76 => "Mainly Cloudy",
-        77 => "Mainly Fine",
-        80 => "Windy",
-        81 => "Dry",
-        82 => "Humid",
-        83 => "Fog",
-        84 => "Mist",
-        85 => "Haze",
-        90 => "Hot",
-        91 => "Warm",
-        92 => "Cool",
-        93 => "Cold",
-        _ => "Unknown",
-    }
-}
 
-fn parse_hko(weather: &mut Weather, data: &[u8]) -> bool {
-    let Some(temp) = hko_place_value(data, b"temperature", b"Hong Kong Observatory") else {
-        return false;
-    };
-    weather.temp = temp;
-    weather.humidity = hko_place_value(data, b"humidity", b"Hong Kong Observatory")
-        .map(|v| v / 10)
-        .unwrap_or(-1);
-    weather.feels = FEELS_NONE;
-    weather.wind = -1;
-    weather.code = 0;
-    weather.provider = 1;
-    let icon = json_int(data, b"icon").unwrap_or(0).max(0) as u64;
-    weather.set_cond(hko_icon_text(icon));
-    true
-}
 
-fn parse_open_meteo(weather: &mut Weather, data: &[u8]) -> bool {
-    let Some(start) = json_find(data, b"current") else {
-        return false;
-    };
-    let Some(open) = data[start..].iter().position(|&b| b == b'{') else {
-        return false;
-    };
-    let obj_start = start + open;
-    let Some(close) = data[obj_start..].iter().position(|&b| b == b'}') else {
-        return false;
-    };
-    let obj = &data[obj_start..obj_start + close];
-    let Some(temp) = json_num_x10(obj, b"temperature_2m") else {
-        return false;
-    };
-    weather.temp = temp;
-    weather.humidity = json_num_x10(obj, b"relative_humidity_2m")
-        .map(|v| v / 10)
-        .unwrap_or(-1);
-    weather.feels = json_num_x10(obj, b"apparent_temperature").unwrap_or(FEELS_NONE);
-    weather.wind = json_num_x10(obj, b"wind_speed_10m").unwrap_or(-1);
-    weather.code = (json_num_x10(obj, b"weather_code").unwrap_or(0) / 10).max(0) as u64;
-    weather.provider = 2;
-    weather.set_cond(weather_text(weather.code));
-    true
-}
 
-fn parse_fnd(weather: &mut Weather, data: &[u8]) {
-    weather.forecast_count = 0;
-    let Some(start) = json_find(data, b"weatherForecast") else {
-        return;
-    };
-    let mut i = start;
-    while weather.forecast_count < 9 {
-        let Some((s, e)) = json_object_at(data, i) else {
-            break;
-        };
-        let obj = &data[s..e];
-        let mut day = ForecastDay { week: [b' '; 3], icon: 0, max: 0, min: 0 };
-        let mut week = [0u8; 16];
-        if let Some(n) = json_str(obj, b"week", &mut week) {
-            for j in 0..3 {
-                day.week[j] = if j < n { week[j].to_ascii_uppercase() } else { b' ' };
-            }
-        }
-        day.icon = json_int(obj, b"ForecastIcon").unwrap_or(0).max(0) as u64;
-        if let Some(p) = json_find(obj, b"forecastMaxtemp") {
-            day.max = json_num_x10(&obj[p..], b"value").unwrap_or(0);
-        }
-        if let Some(p) = json_find(obj, b"forecastMintemp") {
-            day.min = json_num_x10(&obj[p..], b"value").unwrap_or(0);
-        }
-        weather.forecast[weather.forecast_count] = day;
-        weather.forecast_count += 1;
-        i = e;
-    }
-}
 
 impl Apps {
     pub fn new() -> Self {
@@ -2758,68 +3066,11 @@ impl Apps {
                 status: [0u8; 48],
                 status_len: 0,
             },
-            notes: Notes {
-                text: [0u8; 1024],
-                len: 0,
-                editing: None,
-                count: 0,
-                titles: [[0u8; 32]; 16],
-                title_len: [0u8; 16],
-                paths: [[0u8; 48]; 16],
-                path_len: [0u8; 16],
-                scroll: 0,
-                status: [0u8; 48],
-                status_len: 0,
-            },
-            maps: Maps {
-                pin: None,
-                has_fix: false,
-                lat: 0,
-                lon: 0,
-                accuracy: 0,
-                status: [0u8; 64],
-                status_len: 0,
-            },
-            photos: Photos { selected: None },
-            files: Files {
-                dir: {
-                    let mut dir = [0u8; 128];
-                    dir[..5].copy_from_slice(b"/disk");
-                    dir
-                },
-                dir_len: 5,
-                count: 0,
-                names: [[0u8; 48]; 64],
-                name_len: [0u8; 64],
-                paths: [[0u8; 128]; 64],
-                path_len: [0u8; 64],
-                sizes: [0u64; 64],
-                is_dir: [false; 64],
-                scroll: 0,
-                preview: None,
-                body: [0u8; 768],
-                body_len: 0,
-                binary: false,
-                status: [0u8; 48],
-                status_len: 0,
-                action: None,
-                confirm_delete: false,
-                prompt: 0,
-                prompt_buf: [0u8; 48],
-                prompt_len: 0,
-                editor: None,
-                edit: [0u8; 2048],
-                edit_len: 0,
-                clip_path: [0u8; 128],
-                clip_len: 0,
-                clip_name: [0u8; 48],
-                clip_name_len: 0,
-                clip_cut: false,
-                props: None,
-                run_show: false,
-                run_msg: [0u8; 64],
-                run_len: 0,
-            },
+            notes: Notes::new(),
+
+            maps: Maps::new(),
+            photos: Photos::new(),
+            files: Files::new(),
             weather: Weather::new(),
             terminal,
             browser: Browser::new(),
@@ -2857,10 +3108,16 @@ impl Apps {
 pub fn open(apps: &mut Apps, app: AppKind) {
     match app {
         AppKind::Music => apps.music.refresh(),
-        AppKind::Notes => apps.notes.refresh(),
-        AppKind::Maps => apps.maps.refresh(),
-        AppKind::Weather => apps.weather.refresh(),
-        AppKind::Files => apps.files.refresh(),
+        AppKind::Notes => {
+            let _ = apps.notes.poll();
+        }
+        AppKind::Maps => apps.maps.poll(),
+        AppKind::Weather => {
+            apps.weather.poll();
+        }
+        AppKind::Files => {
+            apps.files.poll();
+        }
         AppKind::Browser => apps.browser.open(),
         AppKind::Apk => apps.apk.refresh(),
         AppKind::Dvm => apps.dvm.refresh(),
@@ -2869,6 +3126,7 @@ pub fn open(apps: &mut Apps, app: AppKind) {
         AppKind::Plugins => apps.plugins.refresh(),
         AppKind::AiStudio => ai_open(apps),
         AppKind::OpenCode => oc_open(apps),
+        AppKind::Terminal => terminal_boot(apps),
         _ => {}
     }
 }
@@ -2876,7 +3134,6 @@ pub fn open(apps: &mut Apps, app: AppKind) {
 /// Long-press hook (shell detects the hold). Returns true when consumed.
 pub fn long_press(apps: &mut Apps, app: AppKind, point: (i64, i64)) -> bool {
     match app {
-        AppKind::Files => files_long_press(apps, point),
         _ => false,
     }
 }
@@ -2900,13 +3157,13 @@ pub fn back(apps: &mut Apps, app: AppKind) -> bool {
             }
         }
         AppKind::Photos => {
-            if apps.photos.selected.take().is_some() {
+            if apps.photos.viewing().is_some() {
                 true
             } else {
                 false
             }
         }
-        AppKind::Files => apps.files.preview.take().is_some(),
+        AppKind::Files => apps.files.back(),
         _ => false,
     }
 }
@@ -2915,45 +3172,11 @@ pub fn back(apps: &mut Apps, app: AppKind) -> bool {
 /// when there is nothing left to unwind (the shell then closes the app).
 pub fn nav_back(apps: &mut Apps, app: AppKind) -> bool {
     match app {
-        AppKind::Notes => {
-            if apps.notes.editing.is_some() {
-                apps.notes.save();
-                apps.notes.editing = None;
-                true
-            } else {
-                false
-            }
-        }
-        AppKind::Files => {
-            let files = &mut apps.files;
-            if files.prompt != 0 {
-                files.prompt = 0;
-                files.prompt_len = 0;
-                files.action = None;
-                true
-            } else if files.editor.is_some() {
-                files.editor_save();
-                files.editor = None;
-                files.refresh();
-                true
-            } else if files.run_show {
-                files.run_show = false;
-                true
-            } else if files.props.take().is_some() {
-                true
-            } else if files.action.take().is_some() {
-                files.confirm_delete = false;
-                true
-            } else if files.preview.take().is_some() {
-                true
-            } else if files.dir_len > 5 {
-                files.go_up();
-                true
-            } else {
-                false
-            }
-        }
-        AppKind::Photos => apps.photos.selected.take().is_some(),
+        AppKind::Notes => apps.notes.back(),
+
+        AppKind::Files => apps.files.back(),
+
+        AppKind::Photos => apps.photos.viewing().is_some(),
         AppKind::Apk => apps.apk.selected.take().is_some(),
         AppKind::Dvm => apps.dvm.selected.take().is_some(),
         AppKind::Monitor => apps.monitor.selected.take().is_some(),
@@ -3032,16 +3255,117 @@ pub fn key_glyph(code: u16, shift: bool) -> Option<u8> {
     }
 }
 
+/// Reverse of `key_event`: the (keycode, shift) pair that types `byte`. Hardware
+/// keyboards hand the guest characters (the host already applied the layout),
+/// so this is how a USB/BT key or `adb shell input text` press re-enters the
+/// same keycode path the on-screen keyboard uses.
+pub fn keycode_for_char(byte: u8) -> Option<(u16, bool)> {
+    let pair = match byte {
+        b'1'..=b'9' => (2 + (byte - b'1') as u16, false),
+        b'0' => (11, false),
+        b'!' => (2, true),
+        b'@' => (3, true),
+        b'#' => (4, true),
+        b'$' => (5, true),
+        b'%' => (6, true),
+        b'^' => (7, true),
+        b'&' => (8, true),
+        b'*' => (9, true),
+        b'(' => (10, true),
+        b')' => (11, true),
+        b'-' => (12, false),
+        b'_' => (12, true),
+        b'=' => (13, false),
+        b'+' => (13, true),
+        0x08 => (14, false),
+        0x09 => (15, false),
+        b'q' => (16, false),
+        b'w' => (17, false),
+        b'e' => (18, false),
+        b'r' => (19, false),
+        b't' => (20, false),
+        b'y' => (21, false),
+        b'u' => (22, false),
+        b'i' => (23, false),
+        b'o' => (24, false),
+        b'p' => (25, false),
+        b'Q' => (16, true),
+        b'W' => (17, true),
+        b'E' => (18, true),
+        b'R' => (19, true),
+        b'T' => (20, true),
+        b'Y' => (21, true),
+        b'U' => (22, true),
+        b'I' => (23, true),
+        b'O' => (24, true),
+        b'P' => (25, true),
+        b'[' => (26, false),
+        b'{' => (26, true),
+        b']' => (27, false),
+        b'}' => (27, true),
+        0x0a | 0x0d => (28, false),
+        b'a' => (30, false),
+        b's' => (31, false),
+        b'd' => (32, false),
+        b'f' => (33, false),
+        b'g' => (34, false),
+        b'h' => (35, false),
+        b'j' => (36, false),
+        b'k' => (37, false),
+        b'l' => (38, false),
+        b'A' => (30, true),
+        b'S' => (31, true),
+        b'D' => (32, true),
+        b'F' => (33, true),
+        b'G' => (34, true),
+        b'H' => (35, true),
+        b'J' => (36, true),
+        b'K' => (37, true),
+        b'L' => (38, true),
+        b';' => (39, false),
+        b':' => (39, true),
+        b'\'' => (40, false),
+        b'"' => (40, true),
+        b'`' => (41, false),
+        b'~' => (41, true),
+        b'\\' => (43, false),
+        b'|' => (43, true),
+        b'z' => (44, false),
+        b'x' => (45, false),
+        b'c' => (46, false),
+        b'v' => (47, false),
+        b'b' => (48, false),
+        b'n' => (49, false),
+        b'm' => (50, false),
+        b'Z' => (44, true),
+        b'X' => (45, true),
+        b'C' => (46, true),
+        b'V' => (47, true),
+        b'B' => (48, true),
+        b'N' => (49, true),
+        b'M' => (50, true),
+        b',' => (51, false),
+        b'<' => (51, true),
+        b'.' => (52, false),
+        b'>' => (52, true),
+        b'/' => (53, false),
+        b'?' => (53, true),
+        b' ' => (57, false),
+        _ => return None,
+    };
+    Some(pair)
+}
+
 /// Whether the app currently has a focused text field (OSK visibility gate).
 pub fn text_focused(apps: &Apps, app: AppKind) -> bool {
     match app {
-        AppKind::Notes => apps.notes.editing.is_some(),
+        AppKind::Notes => apps.notes.editing() || apps.notes.searching(),
         AppKind::Terminal => !apps.terminal.tui,
         AppKind::AiStudio => true,
         AppKind::OpenCode => true,
         AppKind::Browser => apps.browser.editing,
-        AppKind::Files => apps.files.editor.is_some() || apps.files.prompt != 0,
-        AppKind::Market => apps.market.searching,
+        AppKind::Files => false,
+        AppKind::Market => apps.market.searching || apps.market.av_searching,
         _ => false,
     }
 }
@@ -3050,20 +3374,25 @@ pub fn text_focused(apps: &Apps, app: AppKind) -> bool {
 pub fn field_hit(apps: &Apps, app: AppKind, point: (i64, i64), _osk: bool) -> bool {
     match app {
         AppKind::Notes => {
-            apps.notes.editing.is_some()
-                && point.0 >= 20 && point.0 <= 460 && point.1 >= 160 && point.1 <= 614
+            (apps.notes.editing()
+                && point.0 >= 20 && point.0 <= 460 && point.1 >= 129 && point.1 <= 720)
+                || (apps.notes.searching()
+                    && point.0 >= 20 && point.0 <= 460 && point.1 >= 150 && point.1 <= 186)
         }
         AppKind::Terminal => !apps.terminal.tui && point.1 > 96 && point.1 < 770,
         AppKind::AiStudio => point.1 > 420 && point.1 < 452,
         AppKind::OpenCode => point.1 > 420 && point.1 < 452,
-        AppKind::Browser => point.0 >= 20 && point.0 < 390 && point.1 >= 104 && point.1 <= 148,
-        AppKind::Files => {
-            (apps.files.editor.is_some() && point.1 >= 160 && point.1 <= 614)
-                || (apps.files.prompt != 0 && point.1 >= 300 && point.1 <= 480)
+        AppKind::Browser => {
+            (point.0 >= 20 && point.0 < 390 && point.1 >= 104 && point.1 <= 148)
+                || (apps.browser.field_focus && in_web_content(point))
         }
-        AppKind::Market => {
-            apps.market.searching && point.0 >= 20 && point.0 < 320 && point.1 >= 150 && point.1 <= 186
-        }
+        AppKind::Files => false,
+
+        AppKind::Market => match apps.market.tab {
+            2 => apps.market.searching && point.0 >= 20 && point.0 < 300 && point.1 >= 150 && point.1 <= 186,
+            3 => apps.market.av_searching && point.0 >= 20 && point.0 < 244 && point.1 >= 150 && point.1 <= 186,
+            _ => false,
+        },
         _ => false,
     }
 }
@@ -3076,24 +3405,17 @@ pub fn key_char(code: u16, shift: bool) -> Option<(u8, bool)> {
 
 pub fn key(apps: &mut Apps, app: AppKind, code: u16, shift: bool) -> bool {
     match app {
-        AppKind::Files => files_key(apps, code, shift),
         AppKind::Plugins => plugins_key(apps, code),
         AppKind::AiStudio => ai_key(apps, code, shift),
         AppKind::OpenCode => oc_key(apps, code, shift),
         AppKind::Market => market_key(apps, code, shift),
         AppKind::Notes => {
-            if apps.notes.editing.is_none() {
+            if !apps.notes.editing() && !apps.notes.searching() {
                 return false;
             }
             match key_event(code, shift) {
-                Some((0, true)) => {
-                    apps.notes.backspace();
-                    true
-                }
-                Some((byte, _)) => {
-                    apps.notes.push(byte);
-                    true
-                }
+                Some((0, true)) => apps.notes.backspace(),
+                Some((byte, _)) => apps.notes.key(byte),
                 None => false,
             }
         }
@@ -3123,6 +3445,7 @@ pub fn key(apps: &mut Apps, app: AppKind, code: u16, shift: bool) -> bool {
                 return true;
             }
             // Line editor: type a command, Enter executes it via the loader.
+
             match code {
                 28 => { terminal_run(apps); true }
                 _ => match key_event(code, shift) {
@@ -3144,16 +3467,49 @@ pub fn key(apps: &mut Apps, app: AppKind, code: u16, shift: bool) -> bool {
             }
         }
         AppKind::Browser => {
-            if !apps.browser.editing {
+            if apps.browser.field_focus {
+                // Typing goes into the page's form control, not the address.
+                match key_event(code, shift) {
+                    Some((0, true)) => {
+                        crate::web::engine::engine().backspace();
+                        true
+                    }
+                    Some((b'\n', _)) => {
+                        let rect = apps.browser.content();
+                        let engine = crate::web::engine::engine();
+                        engine.submit_form(engine.focus, rect.w, rect.h);
+                        apps.browser.after_page_change();
+                        true
+                    }
+                    Some((byte, _)) => {
+                        let mut one = [0u8; 1];
+                        one[0] = byte;
+                        if let Ok(text) = core::str::from_utf8(&one) {
+                            crate::web::engine::engine().type_text(text);
+                        }
+                        true
+                    }
+                    None => match code {
+                        15 => crate::web::engine::engine().focus_next(shift),
+                        103 => crate::web::engine::engine().caret_up(),
+                        108 => crate::web::engine::engine().caret_down(),
+                        105 => crate::web::engine::engine().caret_left(),
+                        106 => crate::web::engine::engine().caret_right(),
+                        14 => {
+                            crate::web::engine::engine().backspace();
+                            true
+                        }
+                        _ => false,
+                    },
+                }
+            } else if !apps.browser.editing {
                 match code {
                     103 => {
-                        apps.browser.scroll = apps.browser.scroll.saturating_sub(5);
+                        apps.browser.scroll_rows(-5);
                         true
                     }
                     108 => {
-                        if apps.browser.scroll + 34 < apps.browser.line_count {
-                            apps.browser.scroll += 5;
-                        }
+                        apps.browser.scroll_rows(5);
                         true
                     }
                     _ => false,
@@ -3161,7 +3517,14 @@ pub fn key(apps: &mut Apps, app: AppKind, code: u16, shift: bool) -> bool {
             } else {
                 match key_event(code, shift) {
                     Some((0, true)) => {
-                        apps.browser.url_len = apps.browser.url_len.saturating_sub(1);
+                        // Backspace with the whole address selected clears it,
+                        // like every other browser.
+                        if apps.browser.url_sel {
+                            apps.browser.url_len = 0;
+                            apps.browser.url_sel = false;
+                        } else {
+                            apps.browser.url_len = apps.browser.url_len.saturating_sub(1);
+                        }
                         true
                     }
                     Some((b'\n', _)) => {
@@ -3170,6 +3533,10 @@ pub fn key(apps: &mut Apps, app: AppKind, code: u16, shift: bool) -> bool {
                     }
                     Some((byte, _)) => {
                         let browser = &mut apps.browser;
+                        if browser.url_sel {
+                            browser.url_len = 0;
+                            browser.url_sel = false;
+                        }
                         if browser.url_len < browser.url.len() {
                             let index = browser.url_len;
                             browser.url[index] = byte;
@@ -3233,7 +3600,18 @@ fn format_date(clock: [u64; 7], buffer: &mut [u8; 20]) -> &str {
 
 fn button(screen: &Screen, x: i64, y: i64, width: i64, height: i64, label: &str, color: u32, text_color: u32) {
     screen.round_rect(x, y, width, height, height / 2, color);
-    screen.text_centered(x + width / 2, y + height / 2 - 8, label, 2, text_color);
+    // Fit the label to the pill instead of letting it spill over the edge: the
+    // tighter of the two paddings wins, and a label that still does not fit is
+    // drawn one step smaller rather than clipped.
+    let room = (width - 14).max(0);
+    let mut scale = 2;
+    while scale > 1 && Screen::text_width(label, scale) > room {
+        scale -= 1;
+    }
+    // Centre the em box, not the baseline: subtracting a constant from the
+    // middle cut the descender of "Sign in"/"Sign out" off at the pill edge.
+    let baseline = y + (height - 11 * scale) / 2;
+    screen.text_centered(x + width / 2, baseline, label, scale, text_color);
 }
 
 pub fn tap(screen: &Screen, apps: &mut Apps, app: AppKind, point: (i64, i64), osk: bool, _clock: [u64; 7]) {
@@ -3242,12 +3620,16 @@ pub fn tap(screen: &Screen, apps: &mut Apps, app: AppKind, point: (i64, i64), os
         AppKind::Notes => notes_tap(apps, point),
         AppKind::Maps => maps_tap(apps, point),
         AppKind::Photos => photos_tap(apps, point),
-        AppKind::Files => files_tap(apps, point),
-        AppKind::Weather => weather_tap(apps, point),
+        AppKind::Files => {
+            apps.files.tap(point);
+        }
+        AppKind::Weather => {
+            weather_tap(apps, point);
+        }
         AppKind::Browser => browser_tap(apps, point, osk),
         AppKind::Apk => apk_tap(apps, point),
         AppKind::Dvm => dvm_tap(apps, point),
-        AppKind::Market => market_tap(screen, apps, point),
+        AppKind::Market => market_tap(screen, apps, point, osk),
         AppKind::Monitor => monitor_tap(apps, point),
         AppKind::Plugins => plugins_tap(screen, apps, point),
         AppKind::AiStudio => ai_tap(apps, point),
@@ -3272,13 +3654,16 @@ pub fn tap(screen: &Screen, apps: &mut Apps, app: AppKind, point: (i64, i64), os
 pub fn drag_scroll(apps: &mut Apps, app: AppKind, dy_app: i64, accum: &mut i64) -> bool {
     let tab = apps.market.tab;
     let market_count = apps.market.tab_count(tab);
+    let notes_count = apps.notes.visible_count();
+    if app == AppKind::Files {
+        return apps.files.drag(-dy_app);
+    }
     let (scroll, count, visible, row_h) = match app {
-        AppKind::Files => (&mut apps.files.scroll, apps.files.count, 17usize, 30i64),
         AppKind::Monitor => (&mut apps.monitor.scroll, apps.monitor.proc_count, 10, 28),
         AppKind::Plugins => (&mut apps.plugins.scroll, apps.plugins.count, PLUGIN_ROWS, PLG_ROW_H),
         AppKind::Market => (&mut apps.market.scroll[tab], market_count, 6, 96),
         AppKind::Music => (&mut apps.music.scroll, apps.music.count, 4, 52),
-        AppKind::Notes => (&mut apps.notes.scroll, apps.notes.count, 10, 56),
+        AppKind::Notes => (&mut apps.notes.scroll, notes_count, 10, 56),
         AppKind::Browser => (&mut apps.browser.scroll, apps.browser.line_count, 34, 14),
         _ => return false,
     };
@@ -3309,16 +3694,8 @@ pub fn scroll_drag_hit(apps: &Apps, app: AppKind, point: (i64, i64), osk: bool) 
         return false;
     }
     match app {
-        AppKind::Files => {
-            let files = &apps.files;
-            files.preview.is_none()
-                && files.editor.is_none()
-                && files.action.is_none()
-                && files.props.is_none()
-                && !files.run_show
-                && files.prompt == 0
-                && point.1 >= 196 && point.1 < 706
-        }
+        AppKind::Files => apps.files.list_hit(point),
+
         AppKind::Monitor => apps.monitor.selected.is_none() && point.1 >= 476 && point.1 < 756,
         AppKind::Plugins => {
             apps.plugins.view == 0
@@ -3328,14 +3705,11 @@ pub fn scroll_drag_hit(apps: &Apps, app: AppKind, point: (i64, i64), osk: bool) 
         }
         AppKind::Market => point.1 >= 196 && point.1 < if osk { 452 } else { 760 },
         AppKind::Music => point.1 >= 548 && point.1 < 756,
-        AppKind::Notes => apps.notes.editing.is_none() && point.1 >= 160 && point.1 < 720,
+        AppKind::Notes => !apps.notes.editing() && point.1 >= 160 && point.1 < 720,
         AppKind::Browser => {
-            let browser = &apps.browser;
-            !browser.web_ok
-                && !browser.editing
-                && !browser.touch_active
-                && point.1 >= 196
-                && point.1 < if osk { 410 } else { 700 }
+            // The page scrolls inside its own engine (see browser_touch_move),
+            // so the generic row-drag scroll must not also fire here.
+            false
         }
         _ => false,
     }
@@ -3397,323 +3771,43 @@ fn music_tap(apps: &mut Apps, point: (i64, i64)) {
 }
 
 fn notes_tap(apps: &mut Apps, point: (i64, i64)) {
-    let notes = &mut apps.notes;
-    if notes.editing.is_some() {
-        if point.1 >= 104 && point.1 <= 148 {
-            if point.0 >= 236 && point.0 <= 340 {
-                notes.save();
-            } else if point.0 >= 348 && point.0 <= 456 {
-                notes.delete();
-            }
+    let (x, y) = point;
+    if apps.notes.editing() && y >= 93 && y <= 129 {
+        // Strip controls drawn by draw_notes while the editor is open.
+        if x >= 392 && x <= 464 {
+            let _ = apps.notes.back();
+            return;
         }
-        return;
-    }
-    if point.1 >= 104 && point.1 <= 148 && point.0 >= 356 && point.0 <= 456 {
-        notes.new_note();
-        return;
-    }
-    if point.1 >= 728 && point.1 <= 764 {
-        if point.0 >= 20 && point.0 <= 140 {
-            notes.scroll = notes.scroll.saturating_sub(1);
-        } else if point.0 >= 340 && point.0 <= 460 {
-            if notes.scroll + 10 < notes.count {
-                notes.scroll += 1;
-            }
-        }
-        return;
-    }
-    if point.1 >= 160 && point.1 < 720 && point.0 >= 20 && point.0 < 460 {
-        let row = ((point.1 - 160) / 56) as usize;
-        if row < 10 {
-            let index = notes.scroll + row;
-            if index < notes.count {
-                notes.open_edit(index);
-            }
+        if x >= 312 && x <= 384 {
+            let _ = apps.notes.delete_current();
+            return;
         }
     }
+    let _ = apps.notes.tap(point);
 }
 
 fn maps_tap(apps: &mut Apps, point: (i64, i64)) {
-    if apps.maps.has_fix
-        && point.0 >= 296 && point.0 <= 440 && point.1 >= 656 && point.1 <= 700
-    {
-        apps.maps.open_live();
-        return;
-    }
-    if point.1 >= 120 && point.1 <= 620 && point.0 >= 20 && point.0 <= 460 {
-        apps.maps.pin = Some((point.0, point.1));
-    }
+    apps.maps.tap(point);
 }
 
 fn photos_tap(apps: &mut Apps, point: (i64, i64)) {
-    if apps.photos.selected.is_some() {
-        apps.photos.selected = None;
-        return;
-    }
-    for index in 0..6usize {
-        let column = index as i64 % 2;
-        let row = index as i64 / 2;
-        let x = 24 + column * 224;
-        let y = 120 + row * 156;
-        if point.0 >= x && point.0 < x + 208 && point.1 >= y && point.1 < y + 144 {
-            apps.photos.selected = Some(index);
-            return;
-        }
-    }
+    apps.photos.tap(point);
 }
 
-fn files_row_at(point: (i64, i64)) -> Option<usize> {
-    if point.1 >= 196 && point.1 < 706 && point.0 >= 20 && point.0 < 460 {
-        let row = ((point.1 - 196) / 30) as usize;
-        if row < 17 {
-            return Some(row);
-        }
-    }
-    None
-}
-
-fn files_tap(apps: &mut Apps, point: (i64, i64)) {
-    let files = &mut apps.files;
-    if files.prompt != 0 {
-        if point.1 >= 420 && point.1 <= 464 {
-            if point.0 >= 240 && point.0 <= 336 {
-                files.prompt_confirm();
-            } else if point.0 >= 348 && point.0 <= 444 {
-                files.prompt = 0;
-                files.prompt_len = 0;
-                files.action = None;
-            }
-        }
-        return;
-    }
-    if files.editor.is_some() {
-        if point.1 >= 104 && point.1 <= 148 {
-            if point.0 >= 236 && point.0 <= 340 {
-                files.editor_save();
-            } else if point.0 >= 348 && point.0 <= 456 {
-                files.editor_save();
-                files.editor = None;
-                files.refresh();
-            }
-        }
-        return;
-    }
-    if files.run_show {
-        files.run_show = false;
-        return;
-    }
-    if files.props.is_some() {
-        files.props = None;
-        return;
-    }
-    if let Some(index) = files.action {
-        if point.1 >= 216 && point.1 <= 560 && point.0 >= 56 && point.0 <= 424 {
-            let col = if point.0 < 240 { 0 } else { 1 };
-            let row = ((point.1 - 216) / 70) as usize;
-            if row < 4 {
-                match row * 2 + col {
-                    0 => {
-                        if files.is_dir[index] {
-                            files.action = None;
-                            files.enter(index);
-                        } else {
-                            files.open_preview(index);
-                            if files.binary {
-                                files.set_status("Binary file - cannot edit");
-                                files.preview = None;
-                                files.action = None;
-                            } else {
-                                files.open_editor(index);
-                            }
-                        }
-                    }
-                    1 => files.start_prompt(1, Some(index)),
-                    2 => files.clipboard_set(index, false),
-                    3 => files.clipboard_set(index, true),
-                    4 => {
-                        if files.confirm_delete {
-                            files.delete_entry(index);
-                        } else {
-                            files.confirm_delete = true;
-                        }
-                    }
-                    5 => {
-                        files.props = Some(index);
-                        files.action = None;
-                    }
-                    6 => {
-                        if files.is_executable(index) {
-                            files.run_entry(index);
-                        } else {
-                            files.set_status("Not an executable (ELF or /disk/bin)");
-                        }
-                    }
-                    _ => files.export_entry(index),
-                }
-                return;
-            }
-        }
-        if point.1 >= 576 && point.1 <= 620 {
-            files.close_overlays();
-            return;
-        }
-        files.close_overlays();
-        return;
-    }
-    if let Some(index) = files.preview {
-        if point.1 >= 676 && point.1 <= 716 {
-            if point.0 >= 20 && point.0 <= 120 {
-                if !files.binary {
-                    files.open_editor(index);
-                }
-            } else if point.0 >= 130 && point.0 <= 230 {
-                if files.is_executable(index) {
-                    files.run_entry(index);
-                } else {
-                    files.set_status("Not an executable");
-                }
-            } else if point.0 >= 240 && point.0 <= 340 {
-                files.export_entry(index);
-                files.preview = None;
-            } else if point.0 >= 350 && point.0 <= 456 {
-                files.props = Some(index);
-                files.preview = None;
-            }
-            return;
-        }
-        files.preview = None;
-        return;
-    }
-    if point.1 >= 150 && point.1 <= 186 {
-        if point.0 >= 20 && point.0 <= 90 {
-            files.go_root();
-        } else if point.0 >= 98 && point.0 <= 174 {
-            files.start_prompt(2, None);
-        } else if point.0 >= 182 && point.0 <= 258 {
-            files.start_prompt(3, None);
-        } else if point.0 >= 266 && point.0 <= 354 {
-            if files.clip_len > 0 {
-                files.paste();
-            } else {
-                let dir = slice_str(&files.dir[..files.dir_len]);
-                if k::import_file(dir) {
-                    files.set_status("Import started - refresh after");
-                } else {
-                    files.set_status("Import unavailable");
-                }
-            }
-        } else if point.0 >= 362 && point.0 <= 456 {
-            files.refresh();
-        }
-        return;
-    }
-    if point.1 >= 708 && point.1 <= 726 && files.clip_len > 0 {
-        files.clip_len = 0;
-        files.clip_name_len = 0;
-        files.set_status("Clipboard cleared");
-        return;
-    }
-    if point.1 >= 728 && point.1 <= 764 {
-        if point.0 >= 20 && point.0 <= 140 {
-            files.scroll = files.scroll.saturating_sub(1);
-        } else if point.0 >= 340 && point.0 <= 460 {
-            if files.scroll + 17 < files.count {
-                files.scroll += 1;
-            }
-        }
-        return;
-    }
-    if let Some(row) = files_row_at(point) {
-        let index = files.scroll + row;
-        if index < files.count {
-            files.enter(index);
-        }
-    }
-}
-
-fn files_long_press(apps: &mut Apps, point: (i64, i64)) -> bool {
-    let files = &mut apps.files;
-    if files.preview.is_some()
-        || files.editor.is_some()
-        || files.prompt != 0
-        || files.action.is_some()
-        || files.props.is_some()
-        || files.run_show
-    {
-        return false;
-    }
-    if let Some(row) = files_row_at(point) {
-        let index = files.scroll + row;
-        if index < files.count && files.names[index][..files.name_len[index] as usize] != b".."[..] {
-            files.action = Some(index);
-            files.confirm_delete = false;
-            return true;
-        }
-    }
-    false
-}
-
-fn files_key(apps: &mut Apps, code: u16, shift: bool) -> bool {
-    let files = &mut apps.files;
-    if files.prompt != 0 {
-        return match key_event(code, shift) {
-            Some((0, true)) => {
-                files.prompt_len = files.prompt_len.saturating_sub(1);
-                true
-            }
-            Some((b'\n', _)) => {
-                files.prompt_confirm();
-                true
-            }
-            Some((byte, _)) => {
-                files.prompt_push(byte);
-                true
-            }
-            None => false,
-        };
-    }
-    if files.editor.is_some() {
-        return match key_event(code, shift) {
-            Some((0, true)) => {
-                files.edit_len = files.edit_len.saturating_sub(1);
-                true
-            }
-            Some((byte, _)) => {
-                if files.edit_len < files.edit.len() {
-                    files.edit[files.edit_len] = byte;
-                    files.edit_len += 1;
-                }
-                true
-            }
-            None => false,
-        };
-    }
-    false
-}
-
-fn weather_tap(apps: &mut Apps, point: (i64, i64)) {
-    if point.1 >= 104 && point.1 <= 144 && point.0 >= 300 && point.0 <= 456 {
-        apps.weather.fahrenheit = !apps.weather.fahrenheit;
-        return;
-    }
-    if point.1 >= 368 && point.1 <= 408 && point.0 >= 20 && point.0 <= 160 {
-        apps.weather.refresh();
-    }
-}
 
 pub fn draw(screen: &Screen, apps: &mut Apps, app: AppKind, clock: [u64; 7], osk: bool) {
     match app {
         AppKind::Music => draw_music(screen, &apps.music),
-        AppKind::Notes => draw_notes(screen, &apps.notes, osk),
-        AppKind::Maps => draw_maps(screen, &apps.maps),
-        AppKind::Photos => draw_photos(screen, &apps.photos),
+        AppKind::Notes => draw_notes(screen, &mut apps.notes, osk),
+        AppKind::Maps => draw_maps(screen, &mut apps.maps),
+        AppKind::Photos => draw_photos(screen, &mut apps.photos),
         AppKind::Files => draw_files(screen, &apps.files, osk),
         AppKind::Weather => draw_weather(screen, &apps.weather, clock),
         AppKind::Terminal => draw_terminal(screen, &apps.terminal, osk),
         AppKind::Browser => draw_browser(screen, &mut apps.browser, osk),
         AppKind::Apk => draw_apk(screen, &apps.apk),
         AppKind::Dvm => draw_dvm(screen, &apps.dvm),
-        AppKind::Market => draw_market(screen, &apps.market, osk),
+        AppKind::Market => draw_market(screen, &mut apps.market, osk),
         AppKind::Monitor => draw_monitor(screen, &mut apps.monitor),
         AppKind::Plugins => draw_plugins(screen, &apps.plugins),
         AppKind::AiStudio => draw_ai(screen, &apps.ai, osk),
@@ -3804,575 +3898,71 @@ fn draw_play_button(screen: &Screen, cx: i64, cy: i64, playing: bool) {
     }
 }
 
-fn draw_notes(screen: &Screen, notes: &Notes, osk: bool) {
+fn draw_notes(screen: &Screen, notes: &mut Notes, _osk: bool) {
     let width = screen.width();
-    screen.fill(0, 93, width, screen.height() - 93, BLACK());
-    let Some(index) = notes.editing else {
-        screen.text(24, 110, "NOTES", 2, TEXT());
-        if notes.status_len > 0 {
-            let shown = notes.status_len.min(28);
-            screen.text(130, 118, slice_str(&notes.status[..shown]), 1, GREEN());
-        }
-        button(screen, 356, 104, 100, 44, "NEW", RED(), TEXT());
-        if notes.count == 0 {
-            screen.text_centered(width / 2, 380, "No notes yet", 2, MUTED());
-            screen.text_centered(width / 2, 416, "Tap NEW to create one", 1, MUTED());
-            return;
-        }
-        for row in 0..10usize {
-            let i = notes.scroll + row;
-            if i >= notes.count {
-                break;
-            }
-            let y = 160 + row as i64 * 56;
-            screen.round_rect(20, y, width - 40, 50, 18, SURFACE());
-            let title = slice_str(&notes.titles[i][..notes.title_len[i] as usize]);
-            let shown = title.len().min(34);
-            screen.text(40, y + 17, &title[..shown], 2, TEXT());
-        }
-        button(screen, 20, 728, 120, 36, "UP", SURFACE_HI(), MUTED());
-        button(screen, 340, 728, 120, 36, "DOWN", SURFACE_HI(), MUTED());
-        let mut buf = [0u8; 20];
-        let count = unsigned(notes.count as u64, &mut buf);
-        screen.text_centered(width / 2, 738, count, 1, MUTED());
-        return;
-    };
-    let title = slice_str(&notes.titles[index][..notes.title_len[index] as usize]);
-    let shown = title.len().min(16);
-    screen.text(24, 110, &title[..shown], 2, TEXT());
-    button(screen, 236, 104, 104, 44, "SAVE", RED(), TEXT());
-    button(screen, 348, 104, 108, 44, "DEL", SURFACE_HI(), RED());
-    let panel_height = if osk { 260 } else { 454 };
-    let text_limit = if osk { 386 } else { 580 };
-    screen.round_rect(20, 160, width - 40, panel_height, 26, SURFACE());
-    let mut x = 40i64;
-    let mut y = 180i64;
-    let mut line_length = 0;
-    for &byte in &notes.text[..notes.len] {
-        if byte == b'\n' {
-            x = 40;
-            y += 15;
-            line_length = 0;
-            continue;
-        }
-        if line_length == 50 {
-            x = 40;
-            y += 15;
-            line_length = 0;
-        }
-        if y > text_limit {
-            break;
-        }
-        let ch = [byte];
-        screen.text(x, y, slice_str(&ch), 1, TEXT());
-        x += 8;
-        line_length += 1;
-    }
-    let status_y = if osk { 430 } else { 626 };
-    if notes.status_len > 0 {
-        screen.text(24, status_y, slice_str(&notes.status[..notes.status_len]), 1, GREEN());
+    let height = screen.height();
+    screen.fill(0, 93, width, height - 93, BLACK());
+    // Caller-owned strip. The shell header already names the app, so this row
+    // carries only the catalogue count (or the editor's DEL/SAVE buttons).
+    if notes.editing() {
+        // Only the editor needs a strip plate; in list mode the same fill
+        // read as an empty band between the title and the search field.
+        screen.fill(0, 93, width, 36, SURFACE());
+        // The editor owns the strip while writing: SAVE flushes and returns,
+        // DEL removes the note, both reachable above the on-screen keyboard.
+        button(screen, width - 88, 97, 72, 30, "SAVE", RED(), TEXT());
+        button(screen, width - 168, 97, 72, 30, "DEL", SURFACE_HI(), RED());
     } else {
-        screen.text(24, status_y, "SAVE writes this note to /disk/notes", 1, MUTED());
-    }
-    if !osk {
-        screen.text(24, 654, "Back arrow saves and returns to the list", 1, MUTED());
-    }
-}
-
-fn draw_maps(screen: &Screen, maps: &Maps) {
-    let width = screen.width();
-    screen.fill(0, 93, width, screen.height() - 93, BLACK());
-    screen.round_rect(20, 108, width - 40, 512, 28, 0x0018_1c22);
-    screen.fill(28, 116, width - 56, 496, 0x0014_2028);
-    for index in 0..7 {
-        let y = 150 + index * 62;
-        screen.line(20, y, width - 20, y + 30, 2, 0x0028_3038);
-    }
-    for index in 0..5 {
-        let x = 60 + index * 90;
-        screen.line(x, 108, x - 30, 620, 3, 0x0024_2c34);
-    }
-    screen.round_rect(40, 400, 130, 100, 18, 0x0020_3830);
-    screen.text(56, 420, "Park", 1, GREEN());
-    screen.line(250, 108, 210, 620, 14, 0x0020_3850);
-    screen.line(250, 108, 210, 620, 8, 0x0030_5878);
-    screen.text(70, 250, "Kimi City", 2, TEXT());
-    screen.text(70, 278, "grid 7 / 12", 1, MUTED());
-    if let Some((px, py)) = maps.pin {
-        screen.circle(px, py, 16, RED());
-        screen.circle(px, py, 6, TEXT());
-        screen.fill(px - 3, py + 12, 6, 10, RED());
-    } else {
-        screen.text_centered(width / 2, 350, "Tap the map to drop a pin", 2, TEXT());
-    }
-    screen.round_rect(20, 636, width - 40, 104, 26, SURFACE());
-    if maps.has_fix {
-        screen.text(40, 650, "Current location", 2, TEXT());
-        let mut line = [0u8; 48];
+        let count = notes.count();
+        let mut num = [0u8; 20];
+        let mut line = [0u8; 24];
         let mut used = 0;
-        let mut coord = [0u8; 24];
-        push_str(&mut line, &mut used, format_coord(maps.lat, &mut coord).as_bytes());
-        push_str(&mut line, &mut used, b", ");
-        push_str(&mut line, &mut used, format_coord(maps.lon, &mut coord).as_bytes());
-        screen.text(40, 684, slice_str(&line[..used]), 1, MUTED());
-        button(screen, 296, 656, 144, 44, "Open map", RED(), TEXT());
-    } else {
-        screen.text(40, 650, "Location unavailable", 2, MUTED());
-        screen.text(40, 684, "Enable location to open the live map", 1, MUTED());
+        push_str(&mut line, &mut used, unsigned(count as u64, &mut num).as_bytes());
+        push_str(&mut line, &mut used, if count == 1 { b" note" } else { b" notes" });
+        let label = slice_str(&line[..used]);
+        screen.text(width - 16 - Screen::text_width(label, 1), 106, label, 1, MUTED());
     }
-    if maps.status_len > 0 {
-        screen.text(24, 752, slice_str(&maps.status[..maps.status_len]), 1, MUTED());
-    }
+    notes.draw(screen, (0, 129, width, height - 145));
+}
+fn draw_maps(screen: &Screen, maps: &mut Maps) {
+    maps.poll();
+    maps.draw(screen, (0, 96, screen.width(), screen.height() - 96));
 }
 
-fn draw_photos(screen: &Screen, photos: &Photos) {
+
+/// Files: the module draws the body inside `area`; this owns the caller-owned
+/// header strip above it (current path, item count), like the photos header.
+fn draw_files(screen: &Screen, files: &crate::files_app::FilesApp, _osk: bool) {
     let width = screen.width();
-    screen.fill(0, 93, width, screen.height() - 93, BLACK());
-    if let Some(index) = photos.selected {
-        draw_photo(screen, index, 24, 118, width - 48, 470);
-        screen.text(24, 608, "Photo", 2, TEXT());
-        let mut buf = [0u8; 20];
-        let value = unsigned((index + 1) as u64, &mut buf);
-        screen.text(88, 608, value, 2, MUTED());
-        screen.text(24, 646, "Tap anywhere to close", 1, MUTED());
-        return;
+    let height = screen.height();
+    screen.fill(0, 93, width, height - 93, BLACK());
+    screen.fill(0, 93, width, 36, SURFACE());
+    let mut shown = files.path_label();
+    while Screen::text_width(shown, 2) > width - 120 && shown.len() > 1 {
+        shown = &shown[1..];
     }
-    screen.text(24, 102, "GALLERY", 1, MUTED());
-    for index in 0..6usize {
-        let column = index as i64 % 2;
-        let row = index as i64 / 2;
-        let x = 24 + column * 224;
-        let y = 120 + row * 156;
-        draw_photo(screen, index, x, y, 208, 144);
-        screen.text(x + 6, y + 148 - 18, "img", 1, TEXT());
-    }
-    screen.text(24, 648, "Tap a photo to open it", 1, MUTED());
-}
-
-fn draw_photo(screen: &Screen, index: usize, x: i64, y: i64, width: i64, height: i64) {
-    match index % 6 {
-        0 => {
-            screen.gradient(x, y, width, height, 0x00f0_8040, 0x0040_1020);
-            screen.circle(x + width * 3 / 4, y + height / 3, height / 6, 0x00ff_e080);
-            screen.fill(x, y + height - 12, width, 12, 0x0020_1018);
-        }
-        1 => {
-            screen.gradient(x, y, width, height, 0x0030_6080, 0x0010_2030);
-            screen.fill(x, y + height / 2, width, 2, 0x0080_c0d0);
-            for line in 0..4 {
-                let yy = y + height / 2 + 8 + line * 12;
-                screen.fill(x, yy, width, 1, 0x0040_7080);
-            }
-        }
-        2 => {
-            screen.gradient(x, y, width, height, 0x0010_1420, 0x0030_2030);
-            for building in 0..5 {
-                let bx = x + 12 + building * (width - 24) / 5;
-                let bh = 20 + (building * 37 % 60);
-                screen.fill(bx, y + height - bh - 20, (width - 24) / 7, bh, 0x0020_2838);
-                for row in 0..3 {
-                    screen.fill(bx + 3, y + height - bh - 10 + row * 8, 3, 3, 0x00d0_c060);
-                }
-            }
-        }
-        3 => {
-            screen.gradient(x, y, width, height, 0x0040_6070, 0x0010_1818);
-            screen.circle(x + width / 3, y + height / 2, height / 3, 0x0028_3830);
-            screen.circle(x + width * 2 / 3, y + height / 2, height / 2, 0x0018_2820);
-            screen.fill(x, y + height - 18, width, 18, 0x0010_1414);
-        }
-        4 => {
-            screen.gradient(x, y, width, height, 0x0020_1828, 0x0060_2040);
-            for ring in 0..4 {
-                screen.ring(x + width / 2, y + height / 2, 18 + ring * 12, 2, RED());
-            }
-        }
-        _ => {
-            screen.gradient(x, y, width, height, 0x0018_2820, 0x0040_6040);
-            for step in 0..8 {
-                screen.line(x + step * width / 8, y, x, y + step * height / 8, 1, 0x0050_8060);
-            }
-        }
-    }
-}
-
-fn draw_files_editor(screen: &Screen, files: &Files, osk: bool) {
-    let width = screen.width();
-    let index = files.editor.unwrap_or(0);
-    let title = slice_str(&files.names[index][..files.name_len[index] as usize]);
-    let shown = title.len().min(24);
-    screen.text(24, 110, &title[..shown], 2, TEXT());
-    button(screen, 236, 104, 104, 44, "SAVE", RED(), TEXT());
-    button(screen, 348, 104, 108, 44, "CLOSE", SURFACE_HI(), TEXT());
-    let panel_height = if osk { 260 } else { 454 };
-    let text_limit = if osk { 386 } else { 580 };
-    screen.round_rect(20, 160, width - 40, panel_height, 26, SURFACE());
-    let mut x = 40i64;
-    let mut y = 180i64;
-    let mut line_length = 0;
-    for &byte in &files.edit[..files.edit_len] {
-        if byte == b'\n' {
-            x = 40;
-            y += 15;
-            line_length = 0;
-            continue;
-        }
-        if line_length == 50 {
-            x = 40;
-            y += 15;
-            line_length = 0;
-        }
-        if y > text_limit {
-            break;
-        }
-        screen.text(x, y, slice_str(&[byte]), 1, TEXT());
-        x += 8;
-        line_length += 1;
-    }
-    let status_y = if osk { 430 } else { 626 };
-    if files.status_len > 0 {
-        screen.text(24, status_y, slice_str(&files.status[..files.status_len]), 1, GREEN());
-    } else {
-        screen.text(24, status_y, "SAVE writes back to this file", 1, MUTED());
-    }
-    if !osk {
-        let mut buf = [0u8; 20];
-        let size = unsigned(files.edit_len as u64, &mut buf);
-        let mut line = [0u8; 48];
-        let mut used = 0;
-        push_str(&mut line, &mut used, size.as_bytes());
-        push_str(&mut line, &mut used, b" bytes (2048 max) - back saves & closes");
-        screen.text(24, 654, slice_str(&line[..used]), 1, MUTED());
-    }
-}
-
-fn draw_files_prompt(screen: &Screen, files: &Files) {
-    let width = screen.width();
-    screen.fill_blend(0, 93, width, screen.height() - 93, BLACK(), 160);
-    screen.round_rect(40, 300, width - 80, 180, 26, SURFACE_HI());
-    let label = match files.prompt { 1 => "RENAME", 2 => "NEW FILE", _ => "NEW FOLDER" };
-    screen.text(60, 316, label, 2, TEXT());
-    screen.round_rect(60, 352, width - 120, 44, 12, SURFACE());
-    let shown = files.prompt_len.min(40);
-    if shown == 0 {
-        screen.text(72, 366, "name", 1, MUTED());
-    } else {
-        screen.text(72, 366, slice_str(&files.prompt_buf[..shown]), 2, TEXT());
-    }
-    button(screen, 240, 420, 96, 44, "OK", RED(), TEXT());
-    button(screen, 348, 420, 96, 44, "Cancel", SURFACE_MAX(), MUTED());
-}
-
-fn draw_files_action(screen: &Screen, files: &Files, index: usize) {
-    let width = screen.width();
-    screen.fill_blend(0, 93, width, screen.height() - 93, BLACK(), 160);
-    screen.round_rect(40, 196, width - 80, 448, 26, SURFACE_HI());
-    let name = slice_str(&files.names[index][..files.name_len[index] as usize]);
-    let shown = name.len().min(30);
-    screen.text(56, 204, &name[..shown], 1, MUTED());
-    let labels = [
-        if files.is_dir[index] { "Open" } else { "Edit" },
-        "Rename",
-        "Copy",
-        "Move",
-        if files.confirm_delete { "SURE?" } else { "Delete" },
-        "Properties",
-        "Run",
-        "Export",
-    ];
-    for (i, label) in labels.iter().enumerate() {
-        let col = (i % 2) as i64;
-        let row = (i / 2) as i64;
-        let x = 56 + col * 188;
-        let y = 216 + row * 70;
-        let danger = i == 4;
-        let bg = if danger { if files.confirm_delete { RED() } else { RED_DIM() } } else { SURFACE_MAX() };
-        button(screen, x, y, 180, 56, label, bg, TEXT());
-    }
-    button(screen, 150, 576, 180, 44, "Cancel", SURFACE(), MUTED());
-}
-
-fn draw_files_props(screen: &Screen, files: &Files, index: usize) {
-    let width = screen.width();
-    screen.fill_blend(0, 93, width, screen.height() - 93, BLACK(), 160);
-    screen.round_rect(40, 220, width - 80, 340, 26, SURFACE_HI());
-    screen.text(60, 236, "PROPERTIES", 2, TEXT());
-    let name = slice_str(&files.names[index][..files.name_len[index] as usize]);
-    screen.text(60, 280, "Name", 1, MUTED());
-    let shown = name.len().min(34);
-    screen.text(140, 280, &name[..shown], 1, TEXT());
-    screen.text(60, 310, "Path", 1, MUTED());
-    let path = slice_str(&files.paths[index][..files.path_len[index] as usize]);
-    let plen = path.len();
-    screen.text(140, 310, &path[..plen.min(34)], 1, TEXT());
-    if plen > 34 {
-        screen.text(140, 328, &path[34..plen.min(68)], 1, TEXT());
-    }
-    screen.text(60, 358, "Kind", 1, MUTED());
-    let kind = if files.is_dir[index] {
-        "Directory"
-    } else if files.is_executable(index) {
-        "Executable"
-    } else {
-        "File"
-    };
-    screen.text(140, 358, kind, 1, TEXT());
-    screen.text(60, 388, "Size", 1, MUTED());
-    let mut buf = [0u8; 20];
-    let size = unsigned(files.sizes[index], &mut buf);
-    let mut line = [0u8; 32];
+    screen.text(16, 101, shown, 2, TEXT());
+    let mut num = [0u8; 20];
+    let mut line = [0u8; 24];
     let mut used = 0;
-    push_str(&mut line, &mut used, size.as_bytes());
-    push_str(&mut line, &mut used, b" bytes");
-    screen.text(140, 388, slice_str(&line[..used]), 1, TEXT());
-    if let Some((kind_id, _)) = k::stat(path) {
-        screen.text(60, 418, "Storage", 1, MUTED());
-        screen.text(140, 418, if kind_id == 1 { "Disk (KimiFS)" } else { "RamFS" }, 1, TEXT());
-    }
-    screen.text(60, 520, "Tap anywhere to close", 1, MUTED());
-}
-
-fn draw_files(screen: &Screen, files: &Files, osk: bool) {
-    let width = screen.width();
-    screen.fill(0, 93, width, screen.height() - 93, BLACK());
-    if files.editor.is_some() {
-        draw_files_editor(screen, files, osk);
-        return;
-    }
-    if let Some(index) = files.preview {
-        screen.round_rect(20, 104, width - 40, 560, 26, SURFACE());
-        let title = slice_str(&files.names[index][..files.name_len[index] as usize]);
-        screen.text(40, 120, title, 2, TEXT());
-        if files.binary {
-            screen.text(40, 160, "Binary file", 1, MUTED());
-        } else {
-            let mut x = 40i64;
-            let mut y = 160i64;
-            let mut column = 0;
-            for &byte in &files.body[..files.body_len] {
-                if byte == b'\n' || column == 54 {
-                    x = 40;
-                    y += 13;
-                    column = 0;
-                    if byte == b'\n' {
-                        continue;
-                    }
-                }
-                if y > 630 {
-                    break;
-                }
-                screen.text(x, y, slice_str(&[byte]), 1, TEXT());
-                x += 8;
-                column += 1;
-            }
-        }
-        screen.text(40, 642, "Tap body to close - long-press list for actions", 1, MUTED());
-        button(screen, 20, 676, 100, 40, "EDIT", if files.binary { SURFACE() } else { SURFACE_HI() }, if files.binary { MUTED() } else { TEXT() });
-        button(screen, 130, 676, 100, 40, "RUN", SURFACE_HI(), TEXT());
-        button(screen, 240, 676, 100, 40, "EXPORT", SURFACE_HI(), TEXT());
-        button(screen, 350, 676, 106, 40, "PROPS", SURFACE_HI(), TEXT());
-        if files.status_len > 0 {
-            screen.text(24, 730, slice_str(&files.status[..files.status_len]), 1, RED());
-        }
-        if let Some(index) = files.action {
-            draw_files_action(screen, files, index);
-        }
-        return;
-    }
-    screen.round_rect(20, 100, width - 40, 42, 21, SURFACE());
-    let dir = slice_str(&files.dir[..files.dir_len]);
-    let start = files.dir_len.saturating_sub(50);
-    screen.text(36, 112, &dir[start..], 1, TEXT());
-    button(screen, 20, 150, 70, 36, "Root", SURFACE_HI(), TEXT());
-    button(screen, 98, 150, 76, 36, "+File", SURFACE_HI(), TEXT());
-    button(screen, 182, 150, 76, 36, "+Dir", SURFACE_HI(), TEXT());
-    if files.clip_len > 0 {
-        button(screen, 266, 150, 88, 36, "Paste", RED(), TEXT());
-    } else {
-        button(screen, 266, 150, 88, 36, "Import", SURFACE_HI(), TEXT());
-    }
-    button(screen, 362, 150, 94, 36, "Refresh", SURFACE_HI(), MUTED());
-    for row in 0..17usize {
-        let index = files.scroll + row;
-        if index >= files.count {
-            break;
-        }
-        let y = 196 + row as i64 * 30;
-        screen.round_rect(20, y, width - 40, 28, 14, if row % 2 == 0 { SURFACE() } else { BLACK() });
-        screen.round_rect(34, y + 7, 14, 14, 3, if files.is_dir[index] { RED_DIM() } else { MUTED() });
-        let label = slice_str(&files.names[index][..files.name_len[index] as usize]);
-        let shown = label.len().min(36);
-        screen.text(60, y + 10, &label[..shown], 1, TEXT());
-        if files.is_dir[index] {
-            screen.text(width - 60, y + 10, "DIR", 1, MUTED());
-        } else {
-            let mut buf = [0u8; 20];
-            let size = unsigned(files.sizes[index], &mut buf);
-            screen.text(width - 28 - Screen::text_width(size, 1), y + 10, size, 1, MUTED());
-        }
-    }
-    if files.count == 0 {
-        screen.text_centered(width / 2, 400, "Empty directory", 2, MUTED());
-    }
-    button(screen, 20, 728, 120, 36, "UP", SURFACE_HI(), MUTED());
-    button(screen, 340, 728, 120, 36, "DOWN", SURFACE_HI(), MUTED());
-    let mut line = [0u8; 48];
-    let mut used = 0;
-    let mut buf = [0u8; 20];
-    push_str(&mut line, &mut used, unsigned(files.count as u64, &mut buf).as_bytes());
+    push_str(&mut line, &mut used, unsigned(files.item_count() as u64, &mut num).as_bytes());
     push_str(&mut line, &mut used, b" items");
-    screen.text_centered(width / 2, 738, slice_str(&line[..used]), 1, MUTED());
-    if files.clip_len > 0 {
-        let mut chip = [0u8; 64];
-        let mut cn = 0;
-        push_str(&mut chip, &mut cn, if files.clip_cut { b"MOVE: " } else { b"COPY: " });
-        let nl = files.clip_name_len.min(36);
-        push_str(&mut chip, &mut cn, &files.clip_name[..nl]);
-        push_str(&mut chip, &mut cn, b" (tap to clear)");
-        screen.text(24, 710, slice_str(&chip[..cn]), 1, RED());
-    } else if files.status_len > 0 {
-        screen.text(24, 712, slice_str(&files.status[..files.status_len]), 1, RED());
-    } else {
-        screen.text(24, 712, "Long-press an entry for actions", 1, MUTED());
-    }
-    if files.run_show {
-        screen.fill_blend(0, 93, width, screen.height() - 93, BLACK(), 160);
-        screen.round_rect(40, 300, width - 80, 160, 26, SURFACE_HI());
-        screen.text(60, 316, "EXECUTE", 2, TEXT());
-        screen.text(60, 360, slice_str(&files.run_msg[..files.run_len]), 1, TEXT());
-        screen.text(60, 420, "Tap to close", 1, MUTED());
-    } else if let Some(index) = files.props {
-        draw_files_props(screen, files, index);
-    } else if let Some(index) = files.action {
-        draw_files_action(screen, files, index);
-    }
-    if files.prompt != 0 {
-        draw_files_prompt(screen, files);
-    }
+    let label = slice_str(&line[..used]);
+    screen.text(width - 16 - Screen::text_width(label, 1), 106, label, 1, MUTED());
+    files.draw(screen, (0, 129, width, height - 129 - 16));
 }
 
-fn weather_temp_text<'a>(weather: &Weather, x10: i64, buf: &'a mut [u8; 20]) -> &'a str {
-    let value = if weather.fahrenheit { x10 * 9 / 5 + 320 } else { x10 };
-    signed(round_tenths(value), buf)
+fn draw_photos(screen: &Screen, ui_photos: &mut Photos) {
+    // The shell paints this app only while it is busy or its input is dirty,
+    // so the decode pump rides on the draw pass: one picture per frame, and
+    // `busy()` keeps the shell asking for frames until the visible rows are
+    // done.
+    ui_photos.poll();
+    ui_photos.draw(screen, false);
 }
 
-fn draw_weather(screen: &Screen, weather: &Weather, clock: [u64; 7]) {
-    let width = screen.width();
-    screen.fill(0, 93, width, screen.height() - 93, BLACK());
-    screen.round_rect(20, 104, width - 40, 240, 30, SURFACE());
-    button(screen, 304, 104, 152, 40, if weather.fahrenheit { "USE C" } else { "USE F" }, SURFACE_HI(), MUTED());
-    let unit = if weather.fahrenheit { "F" } else { "C" };
-    if weather.has_data {
-        let mut buf = [0u8; 20];
-        let text = weather_temp_text(weather, weather.temp, &mut buf);
-        screen.text(40, 132, text, 5, TEXT());
-        screen.text(40 + Screen::text_width(text, 5) + 8, 140, unit, 2, MUTED());
-        let cond = if weather.cond_len > 0 {
-            slice_str(&weather.cond[..weather.cond_len])
-        } else {
-            weather_text(weather.code)
-        };
-        screen.text(40, 220, cond, 2, TEXT());
-        if weather.feels != FEELS_NONE {
-            let mut feels = [0u8; 20];
-            let value = weather_temp_text(weather, weather.feels, &mut feels);
-            let mut line = [0u8; 48];
-            let mut used = 0;
-            push_str(&mut line, &mut used, b"Feels like ");
-            push_str(&mut line, &mut used, value.as_bytes());
-            push_str(&mut line, &mut used, b" ");
-            push_str(&mut line, &mut used, unit.as_bytes());
-            screen.text(40, 252, slice_str(&line[..used]), 1, MUTED());
-        }
-        let mut line = [0u8; 64];
-        let mut used = 0;
-        if weather.humidity >= 0 {
-            let mut buf = [0u8; 20];
-            push_str(&mut line, &mut used, b"Humidity ");
-            push_str(&mut line, &mut used, unsigned(weather.humidity as u64, &mut buf).as_bytes());
-            push_str(&mut line, &mut used, b"%");
-        }
-        if weather.wind >= 0 {
-            if used > 0 {
-                push_str(&mut line, &mut used, b"   ");
-            }
-            let mut wind = [0u8; 20];
-            push_str(&mut line, &mut used, b"Wind ");
-            push_str(&mut line, &mut used, format_tenths(weather.wind, &mut wind).as_bytes());
-            push_str(&mut line, &mut used, b" km/h");
-        }
-        if used > 0 {
-            screen.text(40, 276, slice_str(&line[..used]), 1, MUTED());
-        }
-        let provider = match weather.provider {
-            1 => "HKO - Hong Kong",
-            2 => "Open-Meteo",
-            _ => "",
-        };
-        screen.text(40, 306, provider, 1, OUTLINE());
-        screen.circle(392, 248, 34, 0x00f0_c050);
-        for (dx, dy) in [(0, -1), (1, 0), (0, 1), (-1, 0), (1, 1), (-1, 1), (1, -1), (-1, -1)] {
-            screen.line(392 + dx * 42, 248 + dy * 42, 392 + dx * 56, 248 + dy * 56, 2, 0x00f0_c050);
-        }
-    } else if weather.has_fix {
-        screen.text(40, 150, "No weather data", 2, MUTED());
-        screen.text(40, 190, "Tap Refresh to try again", 1, MUTED());
-    } else {
-        screen.text(40, 150, "Location unavailable", 2, MUTED());
-        screen.text(40, 190, "Waiting for a location fix", 1, MUTED());
-    }
-    button(screen, 20, 368, 140, 40, "Refresh", RED(), TEXT());
-    screen.text(24, 436, "CURRENT LOCATION", 1, MUTED());
-    if weather.has_fix {
-        let mut line = [0u8; 64];
-        let mut used = 0;
-        let mut coord = [0u8; 24];
-        push_str(&mut line, &mut used, b"Lat ");
-        push_str(&mut line, &mut used, format_coord(weather.lat, &mut coord).as_bytes());
-        push_str(&mut line, &mut used, b"  Lon ");
-        push_str(&mut line, &mut used, format_coord(weather.lon, &mut coord).as_bytes());
-        screen.text(24, 464, slice_str(&line[..used]), 1, TEXT());
-        let mut buf = [0u8; 20];
-        let acc = unsigned(weather.accuracy, &mut buf);
-        let mut line2 = [0u8; 48];
-        let mut used2 = 0;
-        push_str(&mut line2, &mut used2, b"Accuracy ");
-        push_str(&mut line2, &mut used2, acc.as_bytes());
-        push_str(&mut line2, &mut used2, b" m");
-        screen.text(24, 490, slice_str(&line2[..used2]), 1, MUTED());
-    } else {
-        screen.text(24, 464, "No fix", 1, MUTED());
-    }
-    if weather.provider == 1 && weather.forecast_count > 0 {
-        screen.text(24, 524, "9-DAY FORECAST", 1, MUTED());
-        for index in 0..4usize {
-            if index >= weather.forecast_count {
-                break;
-            }
-            let day = &weather.forecast[index];
-            let x = 20 + index as i64 * 110;
-            let y = 548i64;
-            screen.round_rect(x, y, 100, 150, 18, SURFACE());
-            screen.text(x + 12, y + 14, slice_str(&day.week), 1, TEXT());
-            let cond = hko_icon_text(day.icon);
-            let shown = cond.len().min(10);
-            screen.text(x + 12, y + 40, &cond[..shown], 1, MUTED());
-            let mut max_buf = [0u8; 20];
-            let max = weather_temp_text(weather, day.max, &mut max_buf);
-            let mut min_buf = [0u8; 20];
-            let min = weather_temp_text(weather, day.min, &mut min_buf);
-            let mut line = [0u8; 24];
-            let mut used = 0;
-            push_str(&mut line, &mut used, max.as_bytes());
-            push_str(&mut line, &mut used, b"/");
-            push_str(&mut line, &mut used, min.as_bytes());
-            screen.text(x + 12, y + 72, slice_str(&line[..used]), 2, TEXT());
-            screen.text(x + 12, y + 108, unit, 1, MUTED());
-        }
-    }
-    let _ = clock;
-    screen.text(24, 730, slice_str(&weather.status[..weather.status_len]), 1, MUTED());
-}
+
+
 
 fn term_fg(idx: u16, flags: u8) -> u32 {
     let mut i = idx;
@@ -4408,8 +3998,21 @@ fn draw_terminal(screen: &Screen, terminal: &Terminal, osk: bool) {
     let vt = &terminal.vt;
     let cw = TERM_CELL_W;
     let chh = TERM_CELL_H;
+    // The grid is taller than the space left above the keyboard, so only the
+    // bottom rows are drawn: the cursor row and the input line must stay
+    // visible while typing.
+    let limit = if osk { 440 } else { screen.height() - 30 };
+    let room = ((limit - TERM_Y0 - 44) / chh).max(4);
+    let visible = room.min(crate::vt::ROWS as i64);
+    // Follow the cursor instead of pinning the window to the bottom: an empty
+    // screen has its output at the top, and the input line stays just below.
+    let last = ((vt.cy as i64) + 1).max(visible).min(crate::vt::ROWS as i64);
+    let first = last - visible;
     for row in 0..crate::vt::ROWS {
-        let y = TERM_Y0 + row as i64 * chh;
+        if (row as i64) < first {
+            continue;
+        }
+        let y = TERM_Y0 + (row as i64 - first) * chh;
         let mut x = 0usize;
         while x < crate::vt::COLS {
             let c = vt.cells[row][x];
@@ -4448,12 +4051,12 @@ fn draw_terminal(screen: &Screen, terminal: &Terminal, osk: bool) {
         }
     }
     // Cursor (underline block).
-    if vt.cursor_visible && vt.cy < crate::vt::ROWS && vt.cx < crate::vt::COLS {
+    if vt.cursor_visible && (vt.cy as i64) >= first && vt.cy < crate::vt::ROWS && vt.cx < crate::vt::COLS {
         let cx = TERM_X0 + vt.cx as i64 * cw;
-        let cy = TERM_Y0 + vt.cy as i64 * chh;
+        let cy = TERM_Y0 + (vt.cy as i64 - first) * chh;
         screen.fill(cx, cy + chh - 2, cw, 2, GREEN());
     }
-    let iy = TERM_Y0 + crate::vt::ROWS as i64 * chh;
+    let iy = TERM_Y0 + visible * chh;
     if terminal.tui {
         // TUI running under the PTY: control strip instead of an input line.
         let labels = ["ESC", "TAB", "^C", "<", "^", "v", ">"];
@@ -4472,7 +4075,9 @@ fn draw_terminal(screen: &Screen, terminal: &Terminal, osk: bool) {
     push_str(&mut line, &mut ln, &terminal.input[..n]);
     screen.text_mono(12, iy, slice_str(&line[..ln]), 1, TEXT());
     if !osk && terminal.input_len == 0 {
-        screen.text_mono(12, iy + 16, "try: ls   cat etc/alpine-release   npm install cowsay   node -e 1   python3", 1, MUTED());
+        // Short enough to fit 480 px of mono: a 79-character hint ran off the
+        // right edge (the screen gallery caught it clipped).
+        screen.text_mono(12, iy + 16, "try: ls  cat etc/alpine-release  python3", 1, MUTED());
     }
 }
 
@@ -4506,543 +4111,692 @@ fn draw_ai(screen: &Screen, ai: &crate::ai::Ai, osk: bool) {
     crate::chat::draw_body(screen, &ai.chat, 196, max_y, osk, "Start the server, then type below");
 }
 
+// --- browser chrome ------------------------------------------------------
+
+/// `text` cut to `max_px` at `scale`, never splitting a UTF-8 char.
+fn fit_text(text: &str, scale: i64, max_px: i64) -> &str {
+    if Screen::text_width(text, scale) <= max_px {
+        return text;
+    }
+    let mut n = text.len();
+    while n > 0 && Screen::text_width(&text[..n], scale) > max_px {
+        n -= 1;
+    }
+    while n > 0 && !text.is_char_boundary(n) {
+        n -= 1;
+    }
+    &text[..n]
+}
+
+/// The longest char-boundary prefix of `text` that fits `max_px` at `scale`.
+fn fit_len(text: &str, scale: i64, max_px: i64) -> usize {
+    let mut n = text.len();
+    while n > 0 {
+        if text.is_char_boundary(n) && Screen::text_width(&text[..n], scale) <= max_px {
+            return n;
+        }
+        n -= 1;
+    }
+    0
+}
+
+/// The part of `text` that fits `max_px` at `scale`, and the width of the "..."
+/// that has to follow it (0 when nothing was cut). A cut lands on a word
+/// boundary when that keeps most of the available room, so "News - Example"
+/// elides as "News - Examp..." rather than a mid-word stub.
+fn elide(text: &str, scale: i64, max_px: i64) -> (&str, i64) {
+    if Screen::text_width(text, scale) <= max_px {
+        return (text, 0);
+    }
+    let dots = Screen::text_width("...", scale);
+    if dots >= max_px {
+        return (&text[..fit_len(text, scale, max_px)], 0);
+    }
+    let mut n = fit_len(text, scale, max_px - dots);
+    if let Some(sp) = text[..n].rfind(' ') {
+        if sp * 10 >= n * 7 {
+            n = sp;
+            while n > 0 && text.as_bytes()[n - 1] == b' ' {
+                n -= 1;
+            }
+        }
+    }
+    (&text[..n], dots)
+}
+
+/// Draw `text` elided to `max_px`, returning the width actually painted so a
+/// caret or selection can be placed after it.
+fn text_elided(
+    screen: &Screen,
+    x: i64,
+    y: i64,
+    text: &str,
+    scale: i64,
+    max_px: i64,
+    color: u32,
+) -> i64 {
+    let (head, dots) = elide(text, scale, max_px);
+    let head_w = Screen::text_width(head, scale);
+    screen.text(x, y, head, scale, color);
+    if dots > 0 {
+        screen.text(x + head_w, y, "...", scale, color);
+    }
+    head_w + dots
+}
+/// One glyph-only toolbar button, dimmed when its action is unavailable.
+fn bar_glyph(screen: &Screen, slot: usize, kind: crate::icons::Icon, enabled: bool) {
+    let cx = bar_button_x(slot as i64);
+    let color = if enabled { TEXT() } else { MUTED() };
+    crate::icons::draw(
+        screen,
+        kind,
+        cx - BAR_ICON / 2,
+        BAR_CY - BAR_ICON / 2,
+        BAR_ICON,
+        color,
+    );
+}
+
+/// Which toolbar slot `point` is over, if any. The whole pill is hit-testable so
+/// a thumb that lands between glyphs still gets a button.
+fn bar_button_at(point: (i64, i64)) -> Option<usize> {
+    if point.1 < BAR_Y || point.1 >= BAR_Y + BAR_H {
+        return None;
+    }
+    let mut i = 0usize;
+    while i < 5 {
+        let cx = bar_button_x(i as i64);
+        if point.0 >= cx - 44 && point.0 < cx + 44 {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn reload_hit(point: (i64, i64)) -> bool {
+    (point.0 - RELOAD_CX).abs() <= RELOAD_BOX / 2 && (point.1 - RELOAD_CY).abs() <= RELOAD_BOX / 2
+}
+
+/// 0 outside the zoom pills, 1 for A-, 2 for A+.
+fn zoom_hit(point: (i64, i64)) -> u8 {
+    if point.1 < ZOOM_Y || point.1 >= ZOOM_Y + ZOOM_H {
+        return 0;
+    }
+    if point.0 >= ZOOM_OUT_X && point.0 < ZOOM_OUT_X + ZOOM_W {
+        return 1;
+    }
+    if point.0 >= ZOOM_IN_X && point.0 < ZOOM_IN_X + ZOOM_W {
+        return 2;
+    }
+    0
+}
+
+/// Overflow panel rows.
+const MENU_ROWS: usize = 3;
+const MENU_W: i64 = 208;
+const MENU_ROW_H: i64 = 44;
+const MENU_X: i64 = 480 - 20 - MENU_W;
+const MENU_Y: i64 = 540;
+
+fn menu_row_at(point: (i64, i64)) -> Option<usize> {
+    let h = MENU_ROWS as i64 * MENU_ROW_H + 12;
+    if point.0 < MENU_X || point.0 >= MENU_X + MENU_W || point.1 < MENU_Y || point.1 >= MENU_Y + h {
+        return None;
+    }
+    let row = (point.1 - MENU_Y - 6) / MENU_ROW_H;
+    if row < 0 || row >= MENU_ROWS as i64 {
+        return None;
+    }
+    Some(row as usize)
+}
+
+/// The tab card under `point`, and whether the close box was hit. An index equal
+/// to `tab_count` is the "New tab" card.
+fn tab_card_at(browser: &Browser, point: (i64, i64)) -> Option<(usize, bool)> {
+    let mut i = 0usize;
+    while i <= browser.tab_count && i < TAB_GRID {
+        let col = (i % 2) as i64;
+        let row = (i / 2) as i64;
+        let x = if col == 0 { TAB_CARD_X0 } else { TAB_CARD_X1 };
+        let y = TAB_CARD_Y0 + row * TAB_CARD_PITCH;
+        if point.0 >= x && point.0 < x + TAB_CARD_W && point.1 >= y && point.1 < y + TAB_CARD_H {
+            // The glyph stays 22 px, but the tap target is a 44 px square
+            // centred on it, which is the smallest comfortable thumb target.
+            let ccx = x + TAB_CARD_W - 23;
+            let ccy = y + 19;
+            let close = (point.0 - ccx).abs() <= 22 && (point.1 - ccy).abs() <= 22;
+            return Some((i, close));
+        }
+        i += 1;
+    }
+    None
+}
+
 fn browser_tap(apps: &mut Apps, point: (i64, i64), osk: bool) {
-    let width = 480i64;
-    if point.0 >= width - 84 && point.0 <= width - 20 && point.1 >= 104 && point.1 <= 148 {
-        browser_go(apps);
+    // The tab sheet is modal: it owns every tap while it is up.
+    if apps.browser.show_tabs {
+        let hit = tab_card_at(&apps.browser, point);
+        match hit {
+            Some((index, on_close)) => {
+                if index >= apps.browser.tab_count {
+                    if !apps.browser.tab_new() {
+                        apps.browser.set_status("Tab limit reached");
+                    }
+                } else if on_close {
+                    apps.browser.tab_close(index);
+                } else {
+                    apps.browser.tab_select(index);
+                }
+            }
+            None => apps.browser.show_tabs = false,
+        }
+        apps.browser.sync_engine();
         return;
     }
-    let browser = &mut apps.browser;
-    if point.0 >= 20 && point.0 < width - 90 && point.1 >= 104 && point.1 <= 148 {
-        if browser.web_ok && browser.page_url_len > 0 {
-            let n = browser.page_url_len.min(browser.url.len());
-            browser.url[..n].copy_from_slice(&browser.page_url[..n]);
-            browser.url_len = n;
+
+    if apps.browser.show_menu {
+        match menu_row_at(point) {
+            Some(0) => {
+                apps.browser.show_menu = false;
+                apps.browser.start = true;
+                apps.browser.set_url(BROWSER_HOME);
+                apps.browser.tab_store();
+                apps.browser.set_status("Home");
+            }
+            Some(1) => {
+                apps.browser.show_menu = false;
+                apps.browser.reload();
+            }
+            Some(2) => {
+                apps.browser.show_menu = false;
+                if !apps.browser.tab_new() {
+                    apps.browser.set_status("Tab limit reached");
+                }
+            }
+            Some(_) => {}
+            None => apps.browser.show_menu = false,
         }
-        browser.editing = true;
+        apps.browser.sync_engine();
         return;
     }
-    if browser.web_ok && point.1 >= 152 && point.1 <= 188 {
-        if point.0 >= 20 && point.0 <= 76 {
-            if browser.can_back {
-                k::web_back();
-                browser.set_status("Back");
+
+    if !osk {
+        if let Some(slot) = bar_button_at(point) {
+            match slot {
+                BAR_BACK => {
+                    if apps.browser.can_back {
+                        apps.browser.back();
+                    }
+                }
+                BAR_FWD => {
+                    if apps.browser.can_fwd {
+                        apps.browser.forward();
+                    }
+                }
+                BAR_HOME => {
+                    apps.browser.start = true;
+                    apps.browser.set_url(BROWSER_HOME);
+                    apps.browser.tab_store();
+                    apps.browser.set_status("Home");
+                }
+                BAR_TABS => {
+                    apps.browser.tab_store();
+                    apps.browser.show_tabs = true;
+                }
+                _ => apps.browser.show_menu = true,
             }
-            return;
-        }
-        if point.0 >= 84 && point.0 <= 140 {
-            if browser.can_fwd {
-                k::web_forward();
-                browser.set_status("Forward");
-            }
-            return;
-        }
-        if point.0 >= 148 && point.0 <= 204 {
-            k::web_reload();
-            browser.set_status("Reloading...");
+            apps.browser.sync_engine();
             return;
         }
     }
-    if browser.web_ok && in_web_content(point) {
-        browser.editing = false;
-        return;
-    }
-    let scroll_y = if osk { 410 } else { 700 };
-    if point.1 >= scroll_y && point.1 <= scroll_y + 40 {
-        if point.0 >= width - 110 && point.0 <= width - 66 {
-            browser.scroll = browser.scroll.saturating_sub(5);
+
+    match zoom_hit(point) {
+        1 => {
+            let engine = crate::web::engine::engine();
+            engine.set_zoom(engine.zoom() - 100);
+            apps.browser.sync_engine();
+            apps.browser.set_status("Zoom out");
             return;
         }
-        if point.0 >= width - 60 && point.0 <= width - 16 {
-            if browser.scroll + 34 < browser.line_count {
-                browser.scroll += 5;
+        2 => {
+            let engine = crate::web::engine::engine();
+            engine.set_zoom(engine.zoom() + 100);
+            apps.browser.sync_engine();
+            apps.browser.set_status("Zoom in");
+            return;
+        }
+        _ => {}
+    }
+
+    if point.1 >= URL_Y && point.1 < URL_Y + URL_H {
+        if reload_hit(point) {
+            apps.browser.reload();
+            return;
+        }
+        if point.0 >= URL_X && point.0 < URL_X + URL_W {
+            // Touching the address bar takes the keyboard away from any page
+            // control: otherwise every keystroke keeps going into the form field
+            // the reader last touched and the URL never changes.
+            if apps.browser.field_focus {
+                apps.browser.field_focus = false;
+                crate::web::engine::engine().clear_focus();
             }
+            apps.browser.editing = true;
+            apps.browser.url_sel = true;
             return;
         }
     }
-    browser.editing = false;
+
+    // A page control keeps the keyboard; a tap on the page background
+    // clears the address-bar focus only.
+    if !apps.browser.field_focus {
+        apps.browser.editing = false;
+    }
+    apps.browser.sync_engine();
 }
 
 fn browser_go(apps: &mut Apps) {
     let browser = &mut apps.browser;
     browser.editing = false;
+    browser.field_focus = false;
+    browser.url_sel = false;
     if browser.url_len == 0 {
-        browser.set_status("Enter a host");
+        browser.set_status("Enter an address");
         return;
     }
-    let mut full = [0u8; 160];
-    let mut used = 0;
-    let url = &browser.url[..browser.url_len];
-    if !starts_ci(url, b"http://") && !starts_ci(url, b"https://") {
-        push_str(&mut full, &mut used, b"https://");
-    }
-    push_str(&mut full, &mut used, url);
-    if browser.web_ok {
-        browser.loaded = true;
-        if k::web_load(slice_str(&full[..used])) {
-            browser.set_status("Loading...");
+    let mut input = [0u8; 128];
+    let n = browser.url_len.min(input.len());
+    input[..n].copy_from_slice(&browser.url[..n]);
+    if let Ok(text) = core::str::from_utf8(&input[..n]) {
+        let text = trim_ascii_space(text);
+        if text.is_empty() {
+            browser.set_status("Enter an address");
             return;
         }
-        browser.web_ok = false;
+        if looks_like_address(text) {
+            browser.load_url(text, true);
+        } else {
+            // Not an address: this is a search. Every mainstream browser does
+            // the same, and a phone keyboard has no way to type "https://".
+            let mut query = [0u8; 320];
+            match search_url(text, &mut query) {
+                Some(u) => browser.load_url(u, true),
+                None => browser.set_status("Search query too long"),
+            }
+        }
+    } else {
+        browser.set_status("Bad address");
     }
-    browser_fetch_http(apps);
 }
 
-fn browser_fetch_http(apps: &mut Apps) {
-    let browser = &mut apps.browser;
-    browser.scroll = 0;
-    browser.line_count = 0;
-    browser.title_len = 0;
-    browser.set_status("WebView unavailable - text fetch");
+/// Trim leading and trailing ASCII spaces: a paste usually carries some.
+fn trim_ascii_space(text: &str) -> &str {
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    let mut end = bytes.len();
+    while start < end && (bytes[start] == b' ' || bytes[start] == b'\t') {
+        start += 1;
+    }
+    while end > start && (bytes[end - 1] == b' ' || bytes[end - 1] == b'\t') {
+        end -= 1;
+    }
+    &text[start..end]
+}
 
-    let mut url_buf = [0u8; 128];
-    let url_len = browser.url_len.min(128);
-    url_buf[..url_len].copy_from_slice(&browser.url[..url_len]);
-    let url = &url_buf[..url_len];
-    let url = if starts_ci(url, b"http://") {
-        &url[7..]
-    } else if starts_ci(url, b"https://") {
-        &url[8..]
-    } else {
-        url
-    };
-    let split = url.iter().position(|&b| b == b'/').unwrap_or(url.len());
-    let host = &url[..split];
-    let path = if split < url.len() { &url[split..] } else { &b"/"[..] };
+/// Is this something the network layer should fetch verbatim?
+///
+/// Anything with a scheme, a `/disk/` path, or a dotted host qualifies. A bare
+/// word, a phrase with a space, or a word with a port-less colon is a query.
+pub(crate) fn looks_like_address(text: &str) -> bool {
+    if text.starts_with('/') || text.starts_with("file:") {
+        return true;
+    }
+    if text.find("://").is_some() {
+        return true;
+    }
+    if text.find(' ').is_some() {
+        return false;
+    }
+    // `example.com`, `192.168.1.1`, `localhost:8080` style inputs.
+    let host_end = text.find('/').unwrap_or(text.len());
+    let host = &text[..host_end];
     if host.is_empty() {
-        browser.set_status("Enter a host");
-        return;
+        return false;
     }
-    let Ok(host_str) = core::str::from_utf8(host) else {
-        browser.set_status("Bad host");
-        return;
-    };
-
-    browser.set_status("Resolving...");
-    k::net_status(5000);
-    let Some(ip) = k::net_resolve(host_str) else {
-        browser.set_status("DNS failed");
-        return;
-    };
-    browser.set_status("Connecting...");
-    let Some(slot) = k::net_tcp_connect(ip, 80, 5000) else {
-        browser.set_status("Connect failed");
-        return;
-    };
-
-    let mut request = [0u8; 320];
-    let mut used = 0usize;
-    for piece in [
-        &b"GET "[..],
-        path,
-        b" HTTP/1.0\r\nHost: ",
-        host,
-        b"\r\nUser-Agent: KimiOS-Browser\r\nConnection: close\r\n\r\n",
-    ] {
-        if used + piece.len() > request.len() {
-            break;
-        }
-        request[used..used + piece.len()].copy_from_slice(piece);
-        used += piece.len();
+    if host.find('.').is_some() {
+        return true;
     }
-    k::net_tcp_send(slot, &request[..used]);
-    browser.set_status("Downloading...");
-
-    let mut body = [0u8; BROWSER_BODY];
-    let mut body_len = 0usize;
-    loop {
-        let mut chunk = [0u8; 1024];
-        let count = k::net_tcp_recv(slot, &mut chunk, 4000);
-        if count == 0 {
-            break;
-        }
-        let take = count.min(BROWSER_BODY - body_len);
-        body[body_len..body_len + take].copy_from_slice(&chunk[..take]);
-        body_len += take;
-        if body_len >= BROWSER_BODY {
-            break;
-        }
+    if let Some(colon) = host.find(':') {
+        // A scheme-less port (`localhost:8080`) is a host; `foo:bar` is not.
+        return host[colon + 1..].chars().all(|c| c.is_ascii_digit())
+            && colon > 0
+            && host[colon + 1..].len() > 0;
     }
-    k::net_tcp_close(slot);
+    false
+}
 
-    let start = header_end(&body[..body_len]);
-    html_to_lines(&body[start..body_len], browser);
-    if browser.line_count == 0 {
-        browser.set_status("Empty page");
-    } else {
-        browser.set_status("Done");
+/// Host-test aid: decide what `text` should become and, when it is a query,
+/// write the search URL into `out`.
+///
+/// Returns 0 for an address (nothing written), 1 for a search with the URL in
+/// `out`, and 2 when the encoded query does not fit.
+pub fn test_browser_target(text: &str, out: &mut [u8; 320]) -> u8 {
+    if looks_like_address(text) {
+        return 0;
+    }
+    match search_url(text, out) {
+        Some(_) => 1,
+        None => 2,
     }
 }
 
-fn header_end(data: &[u8]) -> usize {
-    let mut i = 0;
-    while i + 3 < data.len() {
-        if &data[i..i + 4] == b"\r\n\r\n" {
-            return i + 4;
+/// Percent-encode a query and wrap it in the DuckDuckGo Lite endpoint.
+pub(crate) fn search_url<'a>(text: &str, out: &'a mut [u8; 320]) -> Option<&'a str> {
+    const PREFIX: &[u8] = b"https://lite.duckduckgo.com/lite/?q=";
+    let mut n = 0usize;
+    for &b in PREFIX {
+        if n >= out.len() {
+            return None;
         }
-        if &data[i..i + 2] == b"\n\n" {
-            return i + 2;
-        }
-        i += 1;
+        out[n] = b;
+        n += 1;
     }
-    0
-}
-
-fn eq_ci(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_ascii_lowercase() == *y)
-}
-
-fn starts_ci(data: &[u8], prefix: &[u8]) -> bool {
-    data.len() >= prefix.len() && eq_ci(&data[..prefix.len()], prefix)
-}
-
-fn tag_base(tag: &[u8]) -> &[u8] {
-    let mut t = tag;
-    if t.first() == Some(&b'/') {
-        t = &t[1..];
+    for &b in text.as_bytes() {
+        let piece: [u8; 3];
+        let slice: &[u8] = if b == b' ' {
+            &[b'+'][..]
+        } else if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.' || b == b'~' {
+            &[b][..]
+        } else {
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            piece = [b'%', HEX[(b >> 4) as usize], HEX[(b & 0x0f) as usize]];
+            &piece[..]
+        };
+        if n + slice.len() > out.len() {
+            return None;
+        }
+        out[n..n + slice.len()].copy_from_slice(slice);
+        n += slice.len();
     }
-    if t.last() == Some(&b'/') {
-        t = &t[..t.len() - 1];
-    }
-    t
-}
-
-fn is_block_tag(tag: &[u8]) -> bool {
-    let t = tag_base(tag);
-    matches!(
-        t,
-        b"p" | b"div" | b"br" | b"li" | b"tr" | b"table" | b"ul" | b"ol"
-            | b"h1" | b"h2" | b"h3" | b"h4" | b"h5" | b"h6"
-            | b"section" | b"article" | b"header" | b"footer" | b"blockquote"
-            | b"pre" | b"hr" | b"head" | b"body" | b"html" | b"main" | b"nav"
-    )
-}
-
-fn decode_entity(entity: &[u8]) -> Option<u8> {
-    match entity {
-        b"amp" => Some(b'&'),
-        b"lt" => Some(b'<'),
-        b"gt" => Some(b'>'),
-        b"quot" => Some(b'"'),
-        b"apos" => Some(b'\''),
-        b"nbsp" => Some(b' '),
-        _ => {
-            if let Some(rest) = entity.strip_prefix(b"#") {
-                let (digits, radix) = if let Some(hex) = rest.strip_prefix(b"x") {
-                    (hex, 16)
-                } else {
-                    (rest, 10)
-                };
-                let mut value = 0u32;
-                for &d in digits {
-                    let digit = match d {
-                        b'0'..=b'9' => (d - b'0') as u32,
-                        b'a'..=b'f' => (d - b'a' + 10) as u32,
-                        b'A'..=b'F' => (d - b'A' + 10) as u32,
-                        _ => return None,
-                    };
-                    value = value * radix + digit;
-                    if value > 0x10FFFF {
-                        return None;
-                    }
-                }
-                if value < 128 {
-                    Some(value as u8)
-                } else {
-                    Some(b'?')
-                }
-            } else {
-                None
-            }
-        }
-    }
-}
-
-struct LineWriter<'a> {
-    browser: &'a mut Browser,
-    current: [u8; BROWSER_WIDTH],
-    length: usize,
-    pending_space: bool,
-}
-
-impl<'a> LineWriter<'a> {
-    fn new(browser: &'a mut Browser) -> Self {
-        Self { browser, current: [0u8; BROWSER_WIDTH], length: 0, pending_space: false }
-    }
-
-    fn flush(&mut self) {
-        if self.length > 0 && self.browser.line_count < BROWSER_LINES {
-            let index = self.browser.line_count;
-            self.browser.lines[index][..self.length].copy_from_slice(&self.current[..self.length]);
-            self.browser.line_len[index] = self.length as u8;
-            self.browser.line_count += 1;
-        }
-        self.length = 0;
-    }
-
-    fn newline(&mut self) {
-        if self.length > 0 {
-            self.flush();
-        } else if self.browser.line_count > 0
-            && self.browser.line_len[self.browser.line_count - 1] > 0
-            && self.browser.line_count < BROWSER_LINES
-        {
-            self.browser.line_len[self.browser.line_count] = 0;
-            self.browser.line_count += 1;
-        }
-        self.pending_space = false;
-    }
-
-    fn put(&mut self, byte: u8) {
-        if byte == b' ' || byte == b'\t' || byte == b'\n' || byte == b'\r' {
-            self.pending_space = true;
-            return;
-        }
-        if byte < 0x20 {
-            return;
-        }
-        if self.pending_space && self.length > 0 {
-            if self.length + 1 >= BROWSER_WIDTH {
-                self.flush();
-            } else {
-                self.current[self.length] = b' ';
-                self.length += 1;
-            }
-            self.pending_space = false;
-        }
-        if self.length >= BROWSER_WIDTH {
-            self.flush();
-        }
-        if self.length < BROWSER_WIDTH {
-            self.current[self.length] = byte;
-            self.length += 1;
-        }
-    }
-}
-
-fn html_to_lines(html: &[u8], browser: &mut Browser) {
-    let mut title_buf = [0u8; 64];
-    let mut title_len = 0usize;
-    let mut writer = LineWriter::new(browser);
-    let mut i = 0usize;
-    let n = html.len();
-    let mut in_tag = false;
-    let mut in_script = false;
-    let mut in_style = false;
-    let mut in_comment = false;
-    let mut in_title = false;
-    let mut in_entity = false;
-    let mut attr_started = false;
-    let mut tag = [0u8; 24];
-    let mut tag_len = 0usize;
-    let mut entity = [0u8; 12];
-    let mut entity_len = 0usize;
-
-    while i < n {
-        let c = html[i];
-        if in_comment {
-            if c == b'-' && starts_ci(&html[i..], b"-->") {
-                in_comment = false;
-                i += 3;
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-        if in_script {
-            if c == b'<' && starts_ci(&html[i..], b"</script") {
-                in_script = false;
-                i += 8;
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-        if in_style {
-            if c == b'<' && starts_ci(&html[i..], b"</style") {
-                in_style = false;
-                i += 7;
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-        if in_entity {
-            if c == b';' {
-                if let Some(decoded) = decode_entity(&entity[..entity_len]) {
-                    if in_title {
-                        if title_len < title_buf.len() {
-                            title_buf[title_len] = decoded;
-                            title_len += 1;
-                        }
-                    } else {
-                        writer.put(decoded);
-                    }
-                }
-                in_entity = false;
-                entity_len = 0;
-                i += 1;
-                continue;
-            }
-            if entity_len < entity.len() && (c.is_ascii_alphanumeric() || c == b'#') {
-                entity[entity_len] = c;
-                entity_len += 1;
-                i += 1;
-                continue;
-            }
-            in_entity = false;
-            entity_len = 0;
-            writer.put(b'&');
-        }
-        if in_tag {
-            if c == b'>' {
-                in_tag = false;
-                let t = &tag[..tag_len];
-                if eq_ci(t, b"script") {
-                    in_script = true;
-                } else if eq_ci(t, b"style") {
-                    in_style = true;
-                } else if eq_ci(t, b"title") {
-                    in_title = true;
-                } else if eq_ci(t, b"/title") {
-                    in_title = false;
-                } else if is_block_tag(t) {
-                    writer.newline();
-                }
-                tag_len = 0;
-                i += 1;
-                continue;
-            }
-            if c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' {
-                attr_started = true;
-            } else if !attr_started && tag_len < tag.len() {
-                tag[tag_len] = c.to_ascii_lowercase();
-                tag_len += 1;
-            }
-            i += 1;
-            continue;
-        }
-        if c == b'<' {
-            if starts_ci(&html[i..], b"<!--") {
-                in_comment = true;
-                i += 4;
-                continue;
-            }
-            in_tag = true;
-            tag_len = 0;
-            attr_started = false;
-            i += 1;
-            continue;
-        }
-        if c == b'&' {
-            in_entity = true;
-            entity_len = 0;
-            i += 1;
-            continue;
-        }
-        if in_title {
-            if title_len < title_buf.len() && c >= 0x20 {
-                title_buf[title_len] = c;
-                title_len += 1;
-            }
-            i += 1;
-            continue;
-        }
-        writer.put(c);
-        i += 1;
-    }
-    writer.flush();
-    browser.title[..title_len].copy_from_slice(&title_buf[..title_len]);
-    browser.title_len = title_len;
-}
-
-fn nav_button(screen: &Screen, x: i64, y: i64, w: i64, h: i64, label: &str, enabled: bool) {
-    let (bg, fg) = if enabled { (SURFACE_HI(), TEXT()) } else { (SURFACE(), MUTED()) };
-    screen.round_rect(x, y, w, h, h / 2, bg);
-    screen.text_centered(x + w / 2, y + h / 2 - 8, label, 2, fg);
+    core::str::from_utf8(&out[..n]).ok()
 }
 
 fn draw_browser(screen: &Screen, browser: &mut Browser, osk: bool) {
     let width = screen.width();
-    screen.fill(0, 93, width, screen.height() - 93, BLACK());
+    let height = screen.height();
+    screen.fill(0, 93, width, height - 93, BLACK());
+    browser.sync_engine();
 
-    if browser.web_ok {
-        browser.sync_meta();
-    }
+    // --- address pill -----------------------------------------------------
+    screen.round_rect(URL_X, URL_Y, URL_W, URL_H, 24, SURFACE());
+    crate::icons::draw(screen, Icon::Globe, URL_ICON_X, URL_ICON_Y, URL_ICON, MUTED());
 
-    screen.round_rect(20, 104, width - 110, 44, 22, SURFACE_HI());
-    if browser.editing {
-        if browser.url_len == 0 {
-            screen.text(36, 118, "enter address", 1, 0x0050_505a);
-        } else {
-            let shown = browser.url_len.min(40);
-            screen.text(36, 118, slice_str(&browser.url[..shown]), 1, TEXT());
-        }
-    } else if browser.web_ok && browser.page_url_len > 0 {
-        let shown = browser.page_url_len.min(44);
-        screen.text(36, 118, slice_str(&browser.page_url[..shown]), 1, MUTED());
-    } else if browser.url_len > 0 {
-        let shown = browser.url_len.min(40);
-        screen.text(36, 118, slice_str(&browser.url[..shown]), 1, MUTED());
+    // While the field is being edited the raw text is shown, so a decode/encode
+    // round trip can never swallow something the user just typed.
+    let mut decoded = [0u8; 512];
+    let shown_text: &str = if browser.editing {
+        slice_str(&browser.url[..browser.url_len])
     } else {
-        screen.text(36, 118, "enter address", 1, 0x0050_505a);
-    }
-    screen.round_rect(width - 84, 104, 64, 44, 22, RED());
-    screen.text_centered(width - 52, 116, "GO", 2, TEXT());
-
-    if browser.web_ok {
-        nav_button(screen, 20, 152, 56, 36, "<", browser.can_back);
-        nav_button(screen, 84, 152, 56, 36, ">", browser.can_fwd);
-        nav_button(screen, 148, 152, 56, 36, "R", true);
-        let title = slice_str(&browser.page_title[..browser.page_title_len]);
-        let shown = title.len().min(28);
-        screen.text(216, 162, &title[..shown], 1, TEXT());
-    } else if browser.title_len > 0 {
-        let shown = browser.title_len.min(44);
-        screen.text(20, 162, slice_str(&browser.title[..shown]), 2, TEXT());
-    }
-
-    if browser.web_ok {
-        screen.fill(19, 195, 442, 1, OUTLINE());
-        screen.fill(19, 700, 442, 1, OUTLINE());
-        screen.fill(19, 195, 1, 506, OUTLINE());
-        screen.fill(460, 195, 1, 506, OUTLINE());
-        let seq = k::web_render(false);
-        if seq != 0 && seq & 1 == 0 {
-            browser.last_seq = seq;
-        }
-        if browser.last_seq != 0 {
-            let bottom = if osk { crate::keyboard::TOP } else { WEB_Y1 };
-            browser.blit(bottom);
-        } else {
-            screen.text_centered(width / 2, 380, "Loading...", 2, MUTED());
-        }
+        let n = display_url(&browser.url[..browser.url_len], &mut decoded);
+        slice_str(&decoded[..n])
+    };
+    let url_scale = if Screen::text_width(shown_text, 2) <= URL_TEXT_MAX {
+        2
     } else {
-        let mut y = 196i64;
-        let visible_lines = if osk { 15 } else { 34 };
-        let end = (browser.scroll + visible_lines).min(browser.line_count);
-        for index in browser.scroll..end {
-            let length = browser.line_len[index] as usize;
-            screen.text(20, y, slice_str(&browser.lines[index][..length]), 1, TEXT());
-            y += 14;
+        1
+    };
+    if shown_text.is_empty() {
+        screen.text(URL_TEXT_X, URL_TEXT_Y, "search or address", 2, MUTED());
+    } else {
+        let y = if url_scale == 2 { URL_TEXT_Y } else { URL_TEXT_Y + 6 };
+        let ink = if browser.editing { TEXT() } else { MUTED() };
+        let (head, dots) = elide(shown_text, url_scale, URL_TEXT_MAX);
+        let text_w = Screen::text_width(head, url_scale) + dots;
+        // A freshly tapped address bar highlights its text, so a reader can see
+        // that the next key replaces the address instead of extending it.
+        if browser.editing && browser.url_sel {
+            screen.fill(
+                URL_TEXT_X - 4,
+                y - 4,
+                (text_w + 8).min(URL_TEXT_MAX + 8),
+                url_scale * 11 + 8,
+                SURFACE_HI(),
+            );
         }
-        if browser.line_count == 0 {
-            screen.text_centered(width / 2, 380, "Type a host and press GO", 2, MUTED());
-            if !osk {
-                screen.text_centered(width / 2, 416, "Text mode - no host WebView", 1, 0x0050_505a);
+        text_elided(screen, URL_TEXT_X, y, shown_text, url_scale, URL_TEXT_MAX, ink);
+        if browser.editing && (k::uptime_ms() / 500) % 2 == 0 {
+            let caret_x = URL_TEXT_X + text_w + 2;
+            screen.fill(caret_x, y, 2, url_scale * 10 + 2, TEXT());
+        }
+    }
+    // The reload glyph sits at the pill's right cap; touching it reloads.
+    crate::icons::draw(
+        screen,
+        Icon::Reload,
+        RELOAD_CX - 13,
+        RELOAD_CY - 13,
+        26,
+        if browser.pending { MUTED() } else { TEXT() },
+    );
+    if browser.pending {
+        // Indeterminate: a short segment sweeping the pill's lower edge, then
+        // bouncing back, so a slow request never looks like a dead button.
+        let span = URL_W - 80;
+        let seg = 72i64;
+        let t = ((k::uptime_ms() / 9) % (span as u64 * 2)) as i64;
+        let off = if t > span { span * 2 - t } else { t };
+        screen.round_rect(URL_X + 40 + off, URL_Y + URL_H - 4, seg, 3, 2, RED());
+    }
+
+    // --- page -------------------------------------------------------------
+    let rect = browser.content();
+    if browser.web_ok && !browser.start {
+        crate::web::engine::engine().draw(screen, rect);
+        let max = crate::web::engine::engine().max_scroll() as i64;
+        if max > 0 {
+            let track = rect.h as i64 - 8;
+            let bar = (track * rect.h as i64 / (rect.h as i64 + max)).clamp(18, track);
+            let pos = (track - bar) * browser.scroll_px / max;
+            screen.round_rect(WEB_X1 - 6, WEB_Y0 + 4 + pos, 4, bar, 2, 0x0040_4048);
+        }
+    } else if browser.pending {
+        // First navigation away from the start page: say that something is
+        // happening instead of redrawing chips that look tappable while a
+        // request is already in flight.
+        let st = slice_str(&browser.status[..browser.status_len]);
+        let n = st.len().min(44);
+        let dots = ["", ".", "..", "..."][((k::uptime_ms() / 350) % 4) as usize];
+        screen.text_centered(width / 2, 360, "Loading", 2, TEXT());
+        screen.text_centered(width / 2, 396, dots, 2, MUTED());
+        screen.text_centered(width / 2, 430, &st[..n], 1, MUTED());
+    } else {
+        // An empty page is either "you have not typed anything yet" or the
+        // report of the last failed navigation; say which.
+        let st = slice_str(&browser.status[..browser.status_len]);
+        let failed = st.starts_with("HTTP ")
+            || st.starts_with("Could not")
+            || st.starts_with("Timed out");
+        if failed {
+            let n = st.len().min(40);
+            screen.text_centered(width / 2, 360, &st[..n], 2, 0x00e0_8a8a);
+            screen.text_centered(width / 2, 396, "Tap the address bar to try again", 1, MUTED());
+        } else {
+            screen.text(24, 186, "Favourites", 2, TEXT());
+            let mut i = 0;
+            while i < START_CHIPS {
+                let row = (i / 2) as i64;
+                let col = (i % 2) as i64;
+                // Full-bleed page: two 200 px chips and a 20 px gutter centre on
+                // the screen (30..450), which is also where the hint below is
+                // centred, instead of leaving a 40 px margin on the right.
+                let x = 30 + col * 220;
+                let y = START_TOP + row * START_PITCH;
+                screen.round_rect(x, y, 200, START_H, 14, SURFACE_HI());
+                screen.text_centered(x + 100, y + 16, WEB_START[i].0, 2, TEXT());
+                i += 1;
             }
+            if browser.start && browser.url_len == 0 {
+                screen.text_centered(
+                    width / 2,
+                    START_TOP + 2 * START_PITCH + 12,
+                    "Type an address above",
+                    1,
+                    MUTED(),
+                );
+            }
+            screen.text_centered(width / 2, 660, "Content loads over the network.", 1, MUTED());
         }
     }
 
-    let scroll_y = if osk { 410 } else { 700 };
-    if !browser.web_ok {
-        screen.round_rect(width - 110, scroll_y, 44, 40, 12, SURFACE_HI());
-        screen.text_centered(width - 88, scroll_y + 10, "up", 1, TEXT());
-        screen.round_rect(width - 60, scroll_y, 44, 40, 12, SURFACE_HI());
-        screen.text_centered(width - 38, scroll_y + 10, "dn", 1, TEXT());
-    }
     if !osk {
-        screen.text(20, scroll_y + 12, slice_str(&browser.status[..browser.status_len]), 1, MUTED());
+        // --- status row ---------------------------------------------------
+        let status = slice_str(&browser.status[..browser.status_len]);
+        let sn = status.len().min(30);
+        screen.text(16, ZOOM_Y + 4, &status[..sn], 1, MUTED());
+
+        let zoom = crate::web::engine::engine().zoom();
+        let mut pct = [0u8; 20];
+        let mut digits = [0u8; 20];
+        let mut dn = 0usize;
+        let mut left = (zoom / 10).max(0) as u64;
+        while left > 0 && dn < digits.len() {
+            digits[dn] = b'0' + (left % 10) as u8;
+            left /= 10;
+            dn += 1;
+        }
+        if dn == 0 {
+            pct[0] = b'0';
+        }
+        let mut n = 0usize;
+        while dn > 0 {
+            dn -= 1;
+            pct[n] = digits[dn];
+            n += 1;
+        }
+        pct[n] = b'%';
+        n += 1;
+        let pct_text = slice_str(&pct[..n]);
+        // The scale is always visible, in a fixed chip between the two buttons:
+        // a percentage that only appears once the page has been zoomed reads as
+        // a warning, and a reader cannot tell what 100% would look like.
+        let _ = width;
+        // 11 px text on a near-black chip: a 2x label inside a 20 px pill runs
+        // edge to edge and the digits look clipped, while 1x on SURFACE_HI was
+        // the fuzzy grey the round-12 render showed.
+        screen.round_rect(ZOOM_PCT_X, ZOOM_Y, ZOOM_PCT_W, ZOOM_H, 10, SURFACE());
+        screen.text_centered(
+            ZOOM_PCT_X + ZOOM_PCT_W / 2,
+            ZOOM_Y + 7,
+            pct_text,
+            1,
+            TEXT(),
+        );
+
+        // Signs as geometry, not letters: the atlas has no reliable minus or
+        // plus glyph at this size (maps.rs draws its buttons the same way), and
+        // an `A` at 11 px next to a two-texel stroke read as a dash floating in
+        // the pill. A three-texel arm centred in its own pill reads as a button
+        // at 1x and at 2x, and the percentage between the pair carries the
+        // meaning that the `A` used to.
+        let zoom_out_ink = if zoom > crate::web::engine::MIN_ZOOM {
+            TEXT()
+        } else {
+            MUTED()
+        };
+        screen.round_rect(ZOOM_OUT_X, ZOOM_Y, ZOOM_W, ZOOM_H, 10, SURFACE_HI());
+        screen.fill(ZOOM_OUT_X + 12, ZOOM_Y + 9, 17, 3, zoom_out_ink);
+        let zoom_in_ink = if zoom < crate::web::engine::MAX_ZOOM {
+            TEXT()
+        } else {
+            MUTED()
+        };
+        screen.round_rect(ZOOM_IN_X, ZOOM_Y, ZOOM_W, ZOOM_H, 10, SURFACE_HI());
+        screen.fill(ZOOM_IN_X + 12, ZOOM_Y + 9, 17, 3, zoom_in_ink);
+        screen.fill(ZOOM_IN_X + 19, ZOOM_Y + 4, 3, 13, zoom_in_ink);
+
+        // --- bottom toolbar ----------------------------------------------
+        screen.round_rect(BAR_X, BAR_Y, BAR_W, BAR_H, 20, SURFACE());
+        bar_glyph(screen, BAR_BACK, Icon::ArrowLeft, browser.can_back);
+        bar_glyph(screen, BAR_FWD, Icon::ArrowRight, browser.can_fwd);
+        bar_glyph(screen, BAR_HOME, Icon::Home, true);
+        bar_glyph(screen, BAR_TABS, Icon::Tabs, true);
+        bar_glyph(screen, BAR_MENU, Icon::More, true);
+        if browser.tab_count > 1 {
+            // A tab count badge, so the reader knows the sheet has more than
+            // the page they are looking at.
+            let mut buf = [0u8; 20];
+            let count = unsigned(browser.tab_count as u64, &mut buf);
+            let cx = bar_button_x(BAR_TABS as i64);
+            screen.round_rect(cx + 6, BAR_CY - 18, 20, 14, 7, RED());
+            screen.text_centered(cx + 16, BAR_CY - 15, count, 1, TEXT());
+        }
+    }
+
+    // --- tab switcher -----------------------------------------------------
+    if browser.show_tabs {
+        // A solid band across the chrome, so the sheet's heading never sits on
+        // top of the dimmed address bar, then a scrim over the page under it.
+        screen.fill(0, 93, width, TAB_CARD_Y0 - 93 - 10, BLACK());
+        screen.fill_blend(0, TAB_CARD_Y0 - 10, width, height - (TAB_CARD_Y0 - 10), BLACK(), 232);
+        screen.text(24, 110, "Tabs", 2, TEXT());
+        let mut buf = [0u8; 20];
+        let count = unsigned(browser.tab_count as u64, &mut buf);
+        screen.text(width - 28 - Screen::text_width(count, 1), 116, count, 1, MUTED());
+
+        let mut i = 0usize;
+        while i <= browser.tab_count && i < TAB_GRID {
+            let col = (i % 2) as i64;
+            let row = (i / 2) as i64;
+            let x = if col == 0 { TAB_CARD_X0 } else { TAB_CARD_X1 };
+            let y = TAB_CARD_Y0 + row * TAB_CARD_PITCH;
+            let is_new = i >= browser.tab_count;
+            if is_new {
+                screen.round_rect(x, y, TAB_CARD_W, TAB_CARD_H, 14, SURFACE());
+                let cx = x + TAB_CARD_W / 2;
+                let cy = y + TAB_CARD_H / 2 - 8;
+                screen.fill(cx - 12, cy - 1, 24, 3, MUTED());
+                screen.fill(cx - 1, cy - 12, 3, 24, MUTED());
+                screen.text_centered(cx, y + TAB_CARD_H - 40, "New tab", 1, MUTED());
+            } else {
+                let active = i == browser.tab_at;
+                if active {
+                    screen.round_rect(x, y, TAB_CARD_W, TAB_CARD_H, 14, RED_DIM());
+                    screen.round_rect(x + 2, y + 2, TAB_CARD_W - 4, TAB_CARD_H - 4, 12, SURFACE_HI());
+                } else {
+                    screen.round_rect(x, y, TAB_CARD_W, TAB_CARD_H, 14, SURFACE());
+                }
+                let tab = browser.tabs[i];
+                let title = tab.title_str();
+                let title = if title.is_empty() { "Untitled" } else { title };
+                text_elided(screen, x + 16, y + 16, title, 2, TAB_CARD_W - 56, TEXT());
+                text_elided(screen, x + 16, y + 46, tab.url_str(), 1, TAB_CARD_W - 32, MUTED());
+                // The close box: a small X in the card's top-right corner.
+                crate::icons::draw(screen, Icon::Close, x + TAB_CARD_W - 34, y + 8, 22, MUTED());
+            }
+            i += 1;
+        }
+        screen.text_centered(width / 2, TAB_CARD_Y0 + 3 * TAB_CARD_PITCH + 10, "Tap outside to close", 1, MUTED());
+    }
+
+    // --- overflow menu ----------------------------------------------------
+    if browser.show_menu {
+        // Modal like the tab sheet: dim the page, then float a bordered card so
+        // the panel reads as a surface instead of glyphs on top of content.
+        screen.fill_blend(0, 93, width, height - 93, BLACK(), 200);
+        let h = MENU_ROWS as i64 * MENU_ROW_H + 12;
+        screen.round_rect(MENU_X - 1, MENU_Y - 1, MENU_W + 2, h + 2, 17, 0x0030_3036);
+        screen.round_rect(MENU_X, MENU_Y, MENU_W, h, 16, SURFACE_HI());
+        let labels = ["Home", "Reload", "New tab"];
+        let mut i = 0usize;
+        while i < MENU_ROWS {
+            let y = MENU_Y + 6 + i as i64 * MENU_ROW_H;
+            screen.text(MENU_X + 20, y + 14, labels[i], 2, TEXT());
+            if i + 1 < MENU_ROWS {
+                screen.fill(MENU_X + 16, y + MENU_ROW_H - 1, MENU_W - 32, 1, OUTLINE());
+            }
+            i += 1;
+        }
     }
 }
 
@@ -5123,7 +4877,7 @@ fn draw_apk(screen: &Screen, apk: &ApkApp) {
             screen.text(150, 664, "methods", 1, MUTED());
             screen.text(210, 664, slice_str(&num_buf(info.dex_methods)), 1, TEXT());
         }
-        screen.text(20, 700, "inspection only — tap to go back", 1, MUTED());
+        screen.text(20, 700, "inspection only ??tap to go back", 1, MUTED());
         return;
     }
 
@@ -5881,6 +5635,17 @@ pub struct Market {
     run_title_len: usize,
     store: [StoreRow; 320],
     store_count: usize,
+    /// Avatars tab: search query, focus, and scroll offset.
+    av_search: [u8; 24],
+    av_search_len: usize,
+    av_searching: bool,
+    av_scroll: usize,
+    toast: [u8; 72],
+    toast_len: usize,
+    toast_is_error: bool,
+    toast_until_ms: u64,
+    seen_dl_error: u32,
+    seen_dl_done: bool,
 }
 
 const EMPTY_ITEM: MarketItem = MarketItem {
@@ -5941,6 +5706,16 @@ impl Market {
             run_title_len: 0,
             store: [EMPTY_STORE; 320],
             store_count: 0,
+            av_search: [0; 24],
+            av_search_len: 0,
+            av_searching: false,
+            av_scroll: 0,
+            toast: [0; 72],
+            toast_len: 0,
+            toast_is_error: false,
+            toast_until_ms: 0,
+            seen_dl_error: 0,
+            seen_dl_done: false,
         };
         m.set_status("Themes, fonts & the plugin store (Alpine / npm)");
         m
@@ -5950,6 +5725,40 @@ impl Market {
         let b = s.as_bytes();
         self.status_len = b.len().min(64);
         self.status[..self.status_len].copy_from_slice(&b[..self.status_len]);
+    }
+
+    fn set_toast(&mut self, is_error: bool, s: &str) {
+        let b = s.as_bytes();
+        self.toast_len = b.len().min(self.toast.len());
+        self.toast[..self.toast_len].copy_from_slice(&b[..self.toast_len]);
+        self.toast_is_error = is_error;
+        self.toast_until_ms = k::uptime_ms() + 3500;
+    }
+
+    fn sync_download_status(&mut self) {
+        use crate::vroid_dl::Phase;
+        match crate::vroid_dl::phase() {
+            Phase::Failed => {
+                let code = crate::vroid_dl::error_code();
+                if code != self.seen_dl_error {
+                    self.seen_dl_error = code;
+                    let mut text = [0u8; 72];
+                    let n = crate::vroid_dl::status_text(&mut text);
+                    self.set_toast(true, slice_str(&text[..n]));
+                }
+            }
+            Phase::Done => {
+                if !self.seen_dl_done {
+                    self.seen_dl_done = true;
+                    self.set_toast(false, "Download complete - avatar activated");
+                }
+            }
+            Phase::Idle => {
+                self.seen_dl_error = 0;
+                self.seen_dl_done = false;
+            }
+            _ => {}
+        }
     }
 
     fn push(&mut self, name: &str, desc: &str, kind: u8, source: u8, index: usize, installed: bool) {
@@ -6000,7 +5809,7 @@ impl Market {
         if self.tab == 2 {
             self.rebuild_store();
         }
-        for t in 0..3 {
+        for t in 0..4 {
             let n = self.tab_count(t);
             if self.scroll[t] + 6 > n { self.scroll[t] = n.saturating_sub(6); }
         }
@@ -6507,7 +6316,7 @@ fn item_active(it: &MarketItem) -> bool {
     }
 }
 
-fn market_tap(screen: &Screen, apps: &mut Apps, point: (i64, i64)) {
+fn market_tap(screen: &Screen, apps: &mut Apps, point: (i64, i64), osk: bool) {
     let m = &mut apps.market;
     // Output panel: only "Back" dismisses it.
     if m.run_show {
@@ -6532,7 +6341,13 @@ fn market_tap(screen: &Screen, apps: &mut Apps, point: (i64, i64)) {
         return;
     }
     if point.1 >= 100 && point.1 <= 142 {
-        let tab = ((point.0 - 20) / 112).clamp(0, 2) as usize;
+        let rects = market_tab_rects();
+        let mut tab = 3usize;
+        for t in 0..4 {
+            if point.0 >= rects[t].0 && point.0 < rects[t].0 + rects[t].1 {
+                tab = t;
+            }
+        }
         if tab != m.tab {
             m.tab = tab;
             m.searching = false;
@@ -6541,10 +6356,45 @@ fn market_tap(screen: &Screen, apps: &mut Apps, point: (i64, i64)) {
             if tab == 2 {
                 m.rebuild_store();
             }
+            // Pull the avatar catalog once, the first time the tab is opened, so
+            // the list is not empty on a fresh install.
+            if tab == 3
+                && crate::pet3d::remote_count() == 0
+                && !crate::pet3d::remote_busy()
+                && !CATALOG_TRIED.swap(true, core::sync::atomic::Ordering::Relaxed)
+            {
+                let _ = crate::pet3d::fetch_catalog();
+                m.av_scroll = 0;
+            }
         }
         return;
     }
     if point.1 >= 150 && point.1 <= 186 {
+        if m.tab == 3 {
+            // Search field, or load a catalog source.
+            if point.0 < 244 {
+                m.av_searching = true;
+                return;
+            }
+            if point.0 >= 252 && point.0 < 348 {
+                if crate::hub::load_first_page() {
+                    m.set_status("VRoid Hub catalog loaded");
+                    m.av_scroll = 0;
+                } else {
+                    m.set_status("Hub fetch failed");
+                }
+                return;
+            }
+            if point.0 >= 356 {
+                if crate::pet3d::fetch_catalog() {
+                    m.set_status("Avatar catalog updated");
+                    m.av_scroll = 0;
+                } else {
+                    m.set_status("Catalog fetch failed");
+                }
+            }
+            return;
+        }
         if m.tab == 2 {
             if point.0 >= 20 && point.0 < 300 {
                 m.searching = true;
@@ -6570,7 +6420,13 @@ fn market_tap(screen: &Screen, apps: &mut Apps, point: (i64, i64)) {
             return;
         }
     }
-    if point.1 >= 760 {
+    // Toast strip (all tabs): tapping it acknowledges and clears the notice.
+    if point.1 >= 732 && point.1 < 768 && m.toast_len > 0 {
+        m.toast_len = 0;
+        crate::vroid_dl::acknowledge();
+        return;
+    }
+    if point.1 >= 760 && m.tab != 3 {
         if point.0 < 160 {
             m.scroll[m.tab] = m.scroll[m.tab].saturating_sub(1);
         } else if point.0 > 320 {
@@ -6579,9 +6435,118 @@ fn market_tap(screen: &Screen, apps: &mut Apps, point: (i64, i64)) {
         }
         return;
     }
-    if point.1 >= 196 && point.0 >= 20 && point.0 < 460 {
+    if point.1 >= 204 && point.0 >= 20 && point.0 < 460 {
         let row = ((point.1 - 196) / 96) as usize;
         if row >= 6 { return; }
+        if m.tab == 3 {
+            // VRoid Hub session bar sits above the list.
+            if point.1 < AV_TOP && point.0 >= 330 {
+                if crate::oauthflow::signed_in() {
+                    crate::oauthflow::sign_out();
+                    m.set_toast(false, "Signed out of VRoid Hub");
+                } else if crate::oauthflow::status() == crate::oauthflow::Status::Waiting {
+                    crate::oauthflow::sign_out();
+                    m.set_toast(false, "Sign-in cancelled");
+                } else if crate::oauthflow::begin() {
+                    m.set_toast(false, "Approve in the browser, then return");
+                } else {
+                    m.set_toast(true, "Cannot start sign-in");
+                }
+                return;
+            }
+            let hub_n = crate::hub::count();
+            let ctrl_y = av_ctrl_y(osk);
+            if point.1 >= ctrl_y && point.1 < ctrl_y + 44 {
+                let more = hub_n > 0 && point.0 >= 104 && point.0 < 208;
+                if more {
+                    if crate::hub::load_next_page() {
+                        m.set_status("Loaded more");
+                    } else {
+                        m.set_status("No more pages");
+                    }
+                    return;
+                }
+                let total = if hub_n > 0 {
+                    hub_n
+                } else {
+                    av_match_count(&m.av_search[..m.av_search_len])
+                };
+                if point.0 < 100 {
+                    m.av_scroll = m.av_scroll.saturating_sub(AV_ROWS as usize);
+                } else if point.0 >= 220 {
+                    let max = total.saturating_sub(AV_ROWS as usize);
+                    if m.av_scroll < max {
+                        m.av_scroll = (m.av_scroll + AV_ROWS as usize).min(max);
+                    }
+                }
+                return;
+            }
+            if point.1 < AV_TOP {
+                return;
+            }
+            let row3 = (point.1 - AV_TOP) / AV_PITCH;
+            if row3 >= av_rows(osk) {
+                return;
+            }
+            if hub_n > 0 {
+                if let Some((_name, dl, _)) = crate::hub::entry(m.av_scroll + row3 as usize) {
+                    if !dl {
+                        m.set_toast(true, "Creator disabled download");
+                    } else if crate::vroid_dl::busy() {
+                        m.set_toast(true, "A download is already running");
+                    } else if !crate::oauthflow::signed_in() {
+                        m.set_toast(true, "Downloadable - sign in first");
+                    } else {
+                        let ix = m.av_scroll + row3 as usize;
+                        let id = crate::hub::entry_id(ix).unwrap_or("");
+                        let name = crate::hub::entry(ix).map(|e| e.0).unwrap_or("model");
+                        if crate::vroid_dl::begin(id, name) {
+                            m.set_toast(false, "Requesting download...");
+                        } else {
+                            m.set_toast(true, "Could not start download");
+                        }
+                    }
+                }
+                return;
+            }
+            if crate::pet3d::remote_count() > 0 {
+                let mut query = [0u8; 24];
+                let qn = m.av_search_len.min(query.len());
+                query[..qn].copy_from_slice(&m.av_search[..qn]);
+                let entry = av_entry_at(&query[..qn], m.av_scroll, row3);
+                if let Some(i) = entry {
+                    if crate::pet3d::remote_installed(i) {
+                        m.set_status("Already installed");
+                    } else if crate::pet3d::start_remote_install(i) {
+                        m.set_status("Downloading...");
+                    } else {
+                        m.set_status("Download failed");
+                    }
+                }
+                return;
+            }
+            let mut buf = [0u8; 512];
+            let n = crate::pet3d::list_models(crate::pet3d::CATALOG_DIR, &mut buf);
+            let mut off = 0usize;
+            let mut idx = 0usize;
+            while off < n {
+                let rest = &buf[off..n];
+                let len = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+                if idx as i64 == row3 {
+                    if let Ok(name) = core::str::from_utf8(&rest[..len]) {
+                        if crate::pet3d::install_catalog_model(name) {
+                            m.set_status("Installed - open Pet to use it");
+                        } else {
+                            m.set_status("Install failed");
+                        }
+                    }
+                    return;
+                }
+                off += len + 1;
+                idx += 1;
+            }
+            return;
+        }
         if m.tab == 2 {
             let pos = m.scroll[2] + row;
             if pos < m.store_count {
@@ -6598,6 +6563,37 @@ fn market_tap(screen: &Screen, apps: &mut Apps, point: (i64, i64)) {
 
 fn market_key(apps: &mut Apps, code: u16, shift: bool) -> bool {
     let m = &mut apps.market;
+    if m.tab == 3 {
+        // Avatars search field.
+        if !m.av_searching {
+            return false;
+        }
+        match key_event(code, shift) {
+            Some((0, true)) => {
+                m.av_search_len = m.av_search_len.saturating_sub(1);
+                m.av_scroll = 0;
+                true
+            }
+            Some((b'\n', _)) => {
+                m.av_searching = false;
+                true
+            }
+            Some((byte, _)) => {
+                if m.av_search_len < m.av_search.len() {
+                    m.av_search[m.av_search_len] = byte;
+                    m.av_search_len += 1;
+                }
+                m.av_scroll = 0;
+                true
+            }
+            None => false,
+        }
+    } else {
+        market_key_store(m, code, shift)
+    }
+}
+
+fn market_key_store(m: &mut Market, code: u16, shift: bool) -> bool {
     if m.tab != 2 || !m.searching {
         return false;
     }
@@ -6625,7 +6621,47 @@ fn market_key(apps: &mut Apps, code: u16, shift: bool) -> bool {
     }
 }
 
-fn draw_market(screen: &Screen, m: &Market, osk: bool) {
+fn draw_toast(screen: &Screen, m: &Market) {
+    if m.toast_len == 0
+        || k::uptime_ms() >= m.toast_until_ms
+    {
+        return;
+    }
+    screen.round_rect(20, 732, 440, 34, 17, if m.toast_is_error { RED_DIM() } else { SURFACE_HI() });
+    screen.text(32, 740, slice_str(&m.toast[..m.toast_len]), 1, TEXT());
+}
+
+/// Tab pills sized to their own labels. They used to be a fixed 96 px, which
+/// clipped the last letters of "Avatars" (the widest label) against the pill
+/// edge; the row still has to stay inside the 440 px content width, so the
+/// padding shrinks before any label would be cut.
+fn market_tab_rects() -> [(i64, i64); 4] {
+    const LABELS: [&str; 4] = ["Themes", "Fonts", "Store", "Avatars"];
+    let mut widths = [0i64; 4];
+    let mut total = 0i64;
+    for t in 0..4 {
+        widths[t] = Screen::text_width(LABELS[t], 2) + 30;
+        total += widths[t];
+    }
+    let gap = if total + 3 * 8 <= 440 { 8 } else { 6 };
+    let avail = 440 - 3 * gap;
+    if total > avail {
+        let extra = (total - avail) / 4 + 1;
+        for t in 0..4 {
+            widths[t] = (widths[t] - extra).max(40);
+        }
+    }
+    let mut out = [(0i64, 0i64); 4];
+    let mut x = 20i64;
+    for t in 0..4 {
+        out[t] = (x, widths[t]);
+        x += widths[t] + gap;
+    }
+    out
+}
+
+fn draw_market(screen: &Screen, m: &mut Market, osk: bool) {
+    m.sync_download_status();
     let width = screen.width();
     screen.fill(0, 93, width, screen.height() - 93, BLACK());
 
@@ -6657,13 +6693,24 @@ fn draw_market(screen: &Screen, m: &Market, osk: bool) {
         if m.run_len == 0 {
             screen.text_centered(width / 2, 380, "Working...", 2, MUTED());
         }
+        draw_toast(screen, m);
         return;
     }
 
-    let tabs = ["Themes", "Fonts", "Store"];
-    for t in 0..3 {
-        let x = 20 + t as i64 * 112;
-        let w = 108;
+    m.sync_download_status();
+
+    // Populate the Hub list from its on-disk cache the first time the tab is
+    // drawn, so a relaunch shows models immediately instead of an empty list.
+    if m.tab == 3 && crate::hub::count() == 0
+        && !HUB_CACHE_TRIED.swap(true, core::sync::atomic::Ordering::Relaxed)
+    {
+        let _ = crate::hub::load_cached();
+    }
+
+    let tabs = ["Themes", "Fonts", "Store", "Avatars"];
+    let rects = market_tab_rects();
+    for t in 0..4 {
+        let (x, w) = rects[t];
         let active = m.tab == t;
         screen.round_rect(x, 100, w, 42, 21, if active { RED_DIM() } else { SURFACE() });
         screen.text_centered(x + w / 2, 110, tabs[t], 2, if active { TEXT() } else { MUTED() });
@@ -6688,9 +6735,277 @@ fn draw_market(screen: &Screen, m: &Market, osk: bool) {
     } else {
         let status_shown = m.status_len.min(32);
         screen.text(24, 162, slice_str(&m.status[..status_shown]), 1, MUTED());
-        button(screen, 200, 150, 120, 36, "Import", RED_DIM(), TEXT());
-        button(screen, 330, 150, 126, 36, "Refresh", SURFACE_HI(), TEXT());
+        if m.tab == 3 {
+            // Search field plus catalog sources. Typography matches the buttons
+            // beside it (scale 2) so the header row reads as one unit.
+            screen.round_rect(20, 150, 224, 36, 18, if m.av_searching { SURFACE_HI() } else { SURFACE() });
+            let label = if m.av_search_len > 0 {
+                slice_str(&m.av_search[..m.av_search_len])
+            } else {
+                "Search avatars..."
+            };
+            let mut shown = label.len().min(16);
+            while shown > 0 && !label.is_char_boundary(shown) {
+                shown -= 1;
+            }
+            while shown > 0 && Screen::text_width(&label[..shown], 2) > 188 {
+                shown -= 1;
+            }
+            screen.text(
+                36,
+                158,
+                &label[..shown],
+                2,
+                if m.av_search_len > 0 { TEXT() } else { MUTED() },
+            );
+            button(screen, 252, 150, 96, 36, "Hub", RED_DIM(), TEXT());
+            button(screen, 356, 150, 96, 36, "Refresh", SURFACE_HI(), TEXT());
+        } else {
+            button(screen, 200, 150, 120, 36, "Import", RED_DIM(), TEXT());
+            button(screen, 330, 150, 126, 36, "Refresh", SURFACE_HI(), TEXT());
+        }
     }
+
+    if m.tab == 3 {
+        // Avatars: remote catalog (real 3rd-party VRMs) with a bundled fallback.
+        let _ = crate::pet3d::poll_remote_install();
+        let remote_n = crate::pet3d::remote_count();
+        let rows = av_rows(osk);
+        let ctrl_y = av_ctrl_y(osk);
+
+        // VRoid Hub session. A download licence needs a signed-in user, not an
+        // API key, so this bar gates the whole Hub list below it.
+        let session = crate::oauthflow::status();
+        let signed = session == crate::oauthflow::Status::SignedIn;
+        let action = match session {
+            crate::oauthflow::Status::Unconfigured => "",
+            crate::oauthflow::Status::SignedOut => "Sign in",
+            crate::oauthflow::Status::Waiting => "Cancel",
+            crate::oauthflow::Status::SignedIn => "Sign out",
+            crate::oauthflow::Status::Failed => "Retry",
+        };
+        // One status bar: while a download is in flight it replaces the session
+        // label, with its progress drawn along the bottom edge of the same pill,
+        // so the list below keeps a constant top edge.
+        let dl_phase = crate::vroid_dl::phase();
+        let dl_active = crate::vroid_dl::busy()
+            || dl_phase == crate::vroid_dl::Phase::Done
+            || dl_phase == crate::vroid_dl::Phase::Failed;
+        let mut head_buf = [0u8; 72];
+        let (hn, head_color) = if dl_active {
+            let n = crate::vroid_dl::status_text(&mut head_buf);
+            let color = if dl_phase == crate::vroid_dl::Phase::Failed {
+                RED()
+            } else {
+                TEXT()
+            };
+            (n, color)
+        } else {
+            (
+                crate::oauthflow::session_label(&mut head_buf),
+                if signed { GREEN() } else { MUTED() },
+            )
+        };
+        screen.round_rect(20, 196, 440, 40, 12, SURFACE());
+        screen.text(28, 206, slice_str(&head_buf[..hn]), 1, head_color);
+        if !action.is_empty() {
+            let fill = if signed { SURFACE_HI() } else { RED_DIM() };
+            button(screen, 338, 200, 110, 32, action, fill, TEXT());
+        }
+        if dl_active {
+            let mut p = [0u64; 2];
+            if crate::vroid_dl::progress(&mut p) {
+                let pct = if p[1] > 0 { p[0] * 100 / p[1] } else { 0 };
+                let w = 440 * pct.min(100) as i64 / 100;
+                screen.round_rect(20, 231, 440, 4, 2, SURFACE_HI());
+                if w > 0 {
+                    screen.round_rect(20, 231, w, 4, 2, RED());
+                }
+            }
+        }
+
+        // When the Hub catalog has been loaded it takes precedence: it is the
+        // real VRoid Hub listing, filtered here because the API ignores search.
+        // One background thumbnail step per frame: start a download, or finish
+        // the one in flight. Never blocks this draw.
+        crate::hub::thumbs::poll();
+        let hub_n = crate::hub::count();
+        if hub_n > 0 {
+            let mut shown = 0i64;
+            let mut idx = 0usize;
+            for i in 0..hub_n {
+                let Some((name, downloadable, tris)) = crate::hub::entry(i) else {
+                    continue;
+                };
+                if !av_matches(name, &m.av_search[..m.av_search_len]) {
+                    continue;
+                }
+                if idx < m.av_scroll {
+                    idx += 1;
+                    continue;
+                }
+                if shown >= rows {
+                    break;
+                }
+                let y = AV_TOP + shown * AV_PITCH;
+                let mut sub = [0u8; 28];
+                let mut sn = 0usize;
+                push_str(&mut sub, &mut sn, if downloadable { b"Downloadable" } else { b"View only" });
+                if tris > 0 {
+                    push_str(&mut sub, &mut sn, b"  ");
+                    push_int(&mut sub, &mut sn, tris as usize);
+                    push_str(&mut sub, &mut sn, b" tris");
+                }
+                av_row(
+                    screen,
+                    y,
+                    name,
+                    slice_str(&sub[..sn]),
+                    if downloadable { GREEN() } else { MUTED() },
+                    Some(i),
+                );
+                idx += 1;
+                shown += 1;
+            }
+            if shown == 0 {
+                screen.text_centered(width / 2, AV_TOP + 60, "No matches", 2, MUTED());
+            }
+            let mut cnt = [0u8; 40];
+            let mut cn = 0usize;
+            push_str(&mut cnt, &mut cn, b"Hub ");
+            push_int(&mut cnt, &mut cn, hub_n);
+            av_controls(screen, ctrl_y, true, slice_str(&cnt[..cn]));
+            draw_toast(screen, m);
+            return;
+        }
+
+        // Download progress for whichever entry is in flight.
+        if crate::pet3d::remote_busy() {
+            if let Some((done, total)) = crate::pet3d::remote_progress() {
+                let pct = if total > 0 { done * 100 / total } else { 0 };
+                let mut txt = [0u8; 40];
+                let mut n = 0usize;
+                for &b in b"Downloading " {
+                    txt[n] = b;
+                    n += 1;
+                }
+                let mut v = pct.min(999);
+                let mut digits = [0u8; 4];
+                let mut dn = 0usize;
+                if v == 0 {
+                    digits[0] = b'0';
+                    dn = 1;
+                }
+                while v > 0 {
+                    digits[dn] = b'0' + (v % 10) as u8;
+                    v /= 10;
+                    dn += 1;
+                }
+                while dn > 0 {
+                    dn -= 1;
+                    txt[n] = digits[dn];
+                    n += 1;
+                }
+                txt[n] = b'%';
+                n += 1;
+                screen.text(24, 744, slice_str(&txt[..n]), 1, RED());
+            }
+        }
+
+        if remote_n > 0 {
+            // Filter by the search query (case-insensitive substring), then show
+            // a window of the matches so the whole catalog is reachable.
+            let mut matched = 0usize;
+            let mut shown = 0i64;
+            for i in 0..remote_n {
+                let Some((name, _url)) = crate::pet3d::remote_entry(i) else {
+                    continue;
+                };
+                if !av_matches(name, &m.av_search[..m.av_search_len]) {
+                    continue;
+                }
+                if matched < m.av_scroll {
+                    matched += 1;
+                    continue;
+                }
+                if shown >= rows {
+                    break;
+                }
+                let y = AV_TOP + shown * AV_PITCH;
+                let installed = crate::pet3d::remote_installed(i);
+                av_row(
+                    screen,
+                    y,
+                    name,
+                    if installed { "Installed" } else { "Tap to install" },
+                    if installed { GREEN() } else { MUTED() },
+                    None,
+                );
+                matched += 1;
+                shown += 1;
+            }
+            if shown == 0 {
+                screen.text_centered(
+                    width / 2,
+                    AV_TOP + 60,
+                    if m.av_search_len > 0 { "No matches" } else { "No avatars" },
+                    2,
+                    MUTED(),
+                );
+            }
+            // Result count and scroll affordances.
+            let total = av_match_count(&m.av_search[..m.av_search_len]);
+            let mut cnt = [0u8; 24];
+            let mut cn = 0usize;
+            push_int(&mut cnt, &mut cn, (m.av_scroll + 1).min(total));
+            push_str(&mut cnt, &mut cn, b" / ");
+            push_int(&mut cnt, &mut cn, total);
+            av_controls(screen, ctrl_y, false, slice_str(&cnt[..cn]));
+            draw_toast(screen, m);
+            return;
+        }
+
+        let mut buf = [0u8; 512];
+        let n = crate::pet3d::list_models(crate::pet3d::CATALOG_DIR, &mut buf);
+        let mut off = 0usize;
+        let mut idx = 0i64;
+        while off < n && idx < rows {
+            let rest = &buf[off..n];
+            let len = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+            if len > 0 {
+                if let Ok(name) = core::str::from_utf8(&rest[..len]) {
+                    let y = AV_TOP + idx * AV_PITCH;
+                    let installed = crate::pet3d::is_installed(name);
+                    av_row(
+                        screen,
+                        y,
+                        name,
+                        if installed { "Installed" } else { "Tap to install" },
+                        if installed { GREEN() } else { MUTED() },
+                        None,
+                    );
+                }
+            }
+            off += len + 1;
+            idx += 1;
+        }
+        if n == 0 {
+            // An empty list is a state, not an error: say what the two ways to
+            // fill it are instead of printing a bare "no catalog" in the void.
+            // Centred in the list area (roughly y 196..740), not at its top.
+            screen.text_centered(width / 2, 420, "No avatars yet", 2, TEXT());
+            let hint = if crate::oauthflow::signed_in() {
+                "Tap Refresh to load the Hub, or install a model from a file"
+            } else {
+                "Sign in to VRoid Hub, or tap Refresh to retry the catalog"
+            };
+            screen.text_centered(width / 2, 454, hint, 1, MUTED());
+        }
+        draw_toast(screen, m);
+        return;
+    }
+
+    draw_toast(screen, m);
 
     let max_y = if osk { 452 } else { 760 };
     let mut row = 0i64;
@@ -6808,7 +7123,7 @@ fn draw_market(screen: &Screen, m: &Market, osk: bool) {
 #[cfg(not(target_os = "none"))]
 pub fn test_scroll(apps: &Apps, app: AppKind) -> u64 {
     match app {
-        AppKind::Files => apps.files.scroll as u64,
+        AppKind::Files => apps.files.scroll_top() as u64,
         AppKind::Monitor => apps.monitor.scroll as u64,
         AppKind::Plugins => apps.plugins.scroll as u64,
         AppKind::Market => apps.market.scroll[apps.market.tab] as u64,
@@ -6822,11 +7137,16 @@ pub fn test_scroll(apps: &Apps, app: AppKind) -> u64 {
 #[cfg(not(target_os = "none"))]
 pub fn test_state(apps: &Apps, app: AppKind) -> u64 {
     match app {
-        AppKind::Notes => apps.notes.editing.map_or(0, |i| i as u64 + 1),
-        AppKind::Files => apps.files.preview.map_or(0, |i| i as u64 + 1),
+        AppKind::Notes => apps.notes.editing() as u64,
         AppKind::Monitor => apps.monitor.selected.unwrap_or(0),
         AppKind::Plugins => apps.plugins.selected.map_or(0, |i| i as u64 + 1),
-        AppKind::Market => crate::theme::active_theme() as u64 + 1,
+        AppKind::Market => {
+            let m = &apps.market;
+            (m.tab as u64)
+                | ((m.searching as u64) << 8)
+                | ((m.av_searching as u64) << 9)
+                | ((m.av_search_len as u64) << 16)
+        }
         AppKind::Music => apps.music.track as u64 + 1,
         AppKind::Browser => apps.browser.touch_active as u64,
         _ => 0,
@@ -6992,26 +7312,13 @@ fn seed_label(prefix: &[u8], i: usize, buf: &mut [u8; 32]) -> usize {
 pub fn test_seed(apps: &mut Apps, app: AppKind) {
     let mut buf = [0u8; 32];
     match app {
-        AppKind::Files => {
-            let files = &mut apps.files;
-            files.count = 40;
-            for i in 0..40 {
-                let n = seed_label(b"file", i, &mut buf);
-                files.names[i][..n].copy_from_slice(&buf[..n]);
-                files.name_len[i] = n as u8;
-                files.is_dir[i] = false;
-                files.sizes[i] = i as u64;
-            }
+        AppKind::Weather => {
+            #[cfg(not(target_os = "none"))]
+            apps.weather.test_seed_fixture();
         }
-        AppKind::Notes => {
-            let notes = &mut apps.notes;
-            notes.count = 16;
-            for i in 0..16 {
-                let n = seed_label(b"note", i, &mut buf);
-                notes.titles[i][..n].copy_from_slice(&buf[..n]);
-                notes.title_len[i] = n as u8;
-            }
-        }
+
+        AppKind::Notes => {}
+
         AppKind::Music => {
             let music = &mut apps.music;
             music.count = 16;
@@ -7053,6 +7360,9 @@ pub fn test_seed(apps: &mut Apps, app: AppKind) {
         }
         AppKind::Market => {
             let m = &mut apps.market;
+            m.tab = 3;
+            m.av_searching = false;
+            m.av_search_len = 0;
             m.count = 12;
             for i in 0..12 {
                 let n = seed_label(b"theme", i, &mut buf);
@@ -7070,60 +7380,60 @@ pub fn test_seed(apps: &mut Apps, app: AppKind) {
             let browser = &mut apps.browser;
             browser.line_count = 90;
             browser.editing = false;
-            for i in 0..90 {
-                let n = seed_label(b"line", i, &mut buf);
-                browser.lines[i][..n].copy_from_slice(&buf[..n]);
-                browser.line_len[i] = n as u8;
+            // A loaded page with history, and a second tab, so the gallery shows
+            // the new chrome over content instead of the start page. The host
+            // harness puts a real document into the engine first
+            // (`kimi_test_render_page`), and `sync_engine` then reports the page
+            // as loaded; the seeded second tab keeps a fixed title either way.
+            browser.set_url("news.example.org/2026/12");
+            browser.start = false;
+            browser.hist_at = 1;
+            browser.hist_count = 2;
+            browser.tab_count = 2;
+            browser.tab_at = 0;
+            browser.tab_store();
+            tab_seed(&mut browser.tabs[1], "docs.example.org/guide", "Guide - Docs");
+            // Two extra states for the harness: the tab sheet and the overflow
+            // menu, chosen by a marker file so one gallery run can capture all
+            // three from the same render entry point.
+            #[cfg(not(target_os = "none"))]
+            {
+                let mut marker = [0u8; 16];
+                let n = read_disk_file("/disk/tmp/browser_variant", &mut marker);
+                let mode = &marker[..n];
+                if mode.starts_with(b"tabs") {
+                    browser.show_tabs = true;
+                } else if mode.starts_with(b"menu") {
+                    browser.show_menu = true;
+                } else if mode.starts_with(b"start") {
+                    HOST_START_SEED.store(true, core::sync::atomic::Ordering::Relaxed);
+                    // The untouched start page: no address, nothing loaded, one
+                    // tab, so the gallery can judge the empty state on its own.
+                    browser.set_url("");
+                    browser.start = true;
+                    browser.web_ok = false;
+                    browser.tab_count = 1;
+                    browser.tab_at = 0;
+                    browser.hist_at = 0;
+                    browser.hist_count = 1;
+                    browser.set_status("");
+                    browser.tab_store();
+                }
             }
         }
         _ => {}
     }
 }
 
-/// Host-only test hook: parse a canned weather JSON body (mode 1 = HKO
-/// rhrread, 2 = Open-Meteo current, 3 = HKO fnd) into `out`.
+
+/// Host-only test hook kept for the C harness: parse a canned Open-Meteo body
+/// (mode 2) through the weather app's parser and report the fields.
 #[cfg(not(target_os = "none"))]
 pub fn weather_parse_test(data: &[u8], mode: u64, out: &mut [i64]) -> bool {
-    let mut weather = Weather::new();
-    match mode {
-        1 => {
-            if !parse_hko(&mut weather, data) {
-                return false;
-            }
-            out[0] = weather.temp;
-            out[1] = weather.humidity;
-            out[2] = weather.wind;
-            out[3] = weather.feels;
-            out[4] = weather.cond_len as i64;
-            out[5] = weather.provider as i64;
-            true
-        }
-        2 => {
-            if !parse_open_meteo(&mut weather, data) {
-                return false;
-            }
-            out[0] = weather.temp;
-            out[1] = weather.humidity;
-            out[2] = weather.wind;
-            out[3] = weather.feels;
-            out[4] = weather.code as i64;
-            out[5] = weather.provider as i64;
-            true
-        }
-        3 => {
-            parse_fnd(&mut weather, data);
-            out[0] = weather.forecast_count as i64;
-            if weather.forecast_count > 0 {
-                let day = weather.forecast[0];
-                out[1] = day.max;
-                out[2] = day.min;
-                out[3] = day.icon as i64;
-                out[4] = day.week[0] as i64;
-                out[5] = day.week[1] as i64;
-                out[6] = day.week[2] as i64;
-            }
-            weather.forecast_count > 0
-        }
-        _ => false,
+    // The old HKO feed went away with the old app; only the Open-Meteo body is
+    // parsed now, which is what the shell actually fetches.
+    if mode != 2 {
+        return false;
     }
+    crate::weather_app::test_parse(data, out)
 }

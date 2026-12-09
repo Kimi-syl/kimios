@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<html><head><style>
+*{margin:0;padding:0;font-size:16px;line-height:1.5}
+.cols{display:block}
+.col{display:block;background:#dde}
+.side{float:right;width:120px;height:40px;background:#cde;border:1px solid #888}
+.probe{background:#efe;height:40px}
+@media (min-width:640px){
+  .cols{display:flex}
+  .col{width:50%}
+  .probe{background:#fdd}
+}
+</style></head><body>
+<div class="cols"><div class="col">left column text</div><div class="col">right column text</div></div>
+<div class="side">side box</div>
+<p class="probe">probe paragraph</p>
+</body></html>

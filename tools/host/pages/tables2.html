@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html><head><title>Tables</title>
+<style>
+  body { background: #f7f7f7; color: #111111; margin: 10px; }
+  table { border: 1px solid #777777; border-spacing: 4px; }
+  td, th { border: 1px solid #cccccc; padding: 2px; }
+  .fixed { table-layout: fixed; width: 300px; }
+  .pct td:first-child { width: 30%; }
+  .mid td { vertical-align: middle; height: 40px; }
+  .sep { border-collapse: separate; border-spacing: 8px; }
+  .col { border-collapse: collapse; }
+  caption { color: #333333; }
+</style></head>
+<body>
+  <h4>colspan and rowspan</h4>
+  <table id="accept">
+    <tr><th colspan="3">Header spanning three columns</th></tr>
+    <tr><td rowspan="2">Left tall cell with several words of text</td><td>b1</td><td>c1</td></tr>
+    <tr><td>b2</td><td>c2</td></tr>
+    <tr><td>a3</td><td>b3</td><td>c3</td></tr>
+  </table>
+  <h4>table-layout fixed, width 300</h4>
+  <table class="fixed">
+    <tr><td style="width:120px">fixed first</td><td>auto second</td><td>auto third</td></tr>
+    <tr><td>a much longer cell that would grow in auto layout</td><td>x</td><td>y</td></tr>
+  </table>
+  <h4>percentage column width</h4>
+  <table class="pct" style="width:400px">
+    <tr><td>thirty percent</td><td>rest of the table width</td></tr>
+    <tr><td>r2</td><td>r2b</td></tr>
+  </table>
+  <h4>caption and vertical-align middle</h4>
+  <table class="mid">
+    <caption>Caption above the rows</caption>
+    <tr><th>head</th><th>head two</th></tr>
+    <tr><td>short</td><td>tall cell with a couple of words to wrap</td></tr>
+  </table>
+  <h4>collapsed borders</h4>
+  <table class="col">
+    <tr><td>c1</td><td>c2</td></tr>
+    <tr><td>c3</td><td>c4</td></tr>
+  </table>
+</body></html>

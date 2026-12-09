@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html><head><style>
+body { margin: 0; background: #ffffff; color: #111111; font-size: 15px; }
+.caption { color: #666666; margin: 8px 0 2px; }
+.tablelike { display: table; width: 100%; }
+.tr { display: table-row; }
+.tc { display: table-cell; padding: 4px 6px; border: 1px solid #cccccc; }
+.flexrow { display: flex; }
+.flexrow > div { display: inline-block; padding: 4px 8px; background: #e8eef8; }
+.tabs { white-space: nowrap; margin: 0; padding: 0; }
+.tabs li { display: inline-block; list-style: none; padding: 4px 10px;
+           border: 1px solid #cccccc; margin-right: 6px; background: #f4f4f4; }
+.chips a { display: inline-flex; padding: 6px 10px; background: #eeeeee;
+           border-radius: 2px; margin-right: 8px; color: #202122; }
+</style></head>
+<body>
+<p class="caption">table-row + table-cell</p>
+<div class="tablelike">
+  <div class="tr"><div class="tc">Article</div><div class="tc">Talk</div><div class="tc">Third cell</div></div>
+</div>
+<p class="caption">display:flex row of inline-blocks</p>
+<div class="flexrow"><div>Language</div><div>Edit</div><div>Share</div></div>
+<p class="caption">ul with inline-block li</p>
+<ul class="tabs"><li>Article</li><li>Talk</li></ul>
+<p class="caption">consecutive table-cell siblings (implicit row)</p>
+<div class="cells"><span class="tc">Alpha</span><span class="tc">Beta</span><span class="tc">Gamma</span></div>
+<p class="caption">wide bare cells wrap into anonymous rows</p>
+<div class="cells"><div class="tc" style="width:200px">One</div><div class="tc" style="width:200px">Two</div><div class="tc" style="width:200px">Three</div><div class="tc" style="width:200px">Four</div></div>
+<p class="caption">inline-flex chips</p>
+<div class="chips"><a>Language</a><a>View source</a><a>Share</a></div>
+<p>End.</p>
+</body></html>

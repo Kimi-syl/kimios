@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="240" height="120" viewBox="0 0 240 120">
+  <!-- stroke-only geometry: the Debian nav icons are fill-only, so this file
+       exercises the stroke path (width, caps, joins, fill="none"). -->
+  <g fill="none" stroke="#000" stroke-width="10">
+    <path d="M 15 20 h 70" stroke-linecap="butt"/>
+    <path d="M 15 50 h 70" stroke-linecap="round"/>
+    <path d="M 15 80 h 70" stroke-linecap="square"/>
+    <path d="M 120 15 l 30 40 l 30 -40 l 30 40" stroke-linejoin="round"/>
+    <path d="M 120 70 l 30 40 l 30 -40 l 30 40" stroke-linejoin="bevel" stroke="#c00"/>
+    <g transform="translate(200 0) rotate(25)">
+      <path d="M 8 10 v 40" stroke="#06c" stroke-linecap="square"/>
+    </g>
+  </g>
+</svg>

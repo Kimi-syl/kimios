@@ -19,8 +19,39 @@
 /disk256.img
 /ios/host-harness/elftest/out/
 tools/__pycache__/
+tools/imagedec/target/
+tools/host/out/
 
 # iOS iSH dependency build artifacts (rebuilt by ios/deps/*.sh)
 ios/deps/ish/
 ios/deps/cache/
 ios/deps/rootfs/
+
+# OAuth client credentials for the VRoid Hub application. Never commit these.
+/.oauth-credentials.json
+tools/imagedec/fixtures/*.rgba
+
+# live page captures (third-party content; take one with tools/dev/probe-url.ps1)
+tools/host/pages/hn*.html
+tools/win32/__pycache__/
+/out/
+baseline.txt
+tools/host/out/
+
+# Large page captures pulled from the device on demand (tools/dev/probe-url.ps1)
+tools/host/pages/wiki_vr.htm
+
+# Mobile (Minerva) Wikipedia capture and the stylesheets it references: local
+# fixtures only, third-party content, fetched with a mobile Chrome user agent.
+tools/host/pages/wiki_m.html
+tools/host/kimiroot/w/
+
+# Mobile MDN capture and its stylesheets: local fixture only, third-party
+# content, fetched with a mobile Chrome user agent (see tools/dev/probe-url.ps1).
+tools/host/pages/mdn.html
+tools/host/kimiroot/static/
+
+# third-party sample avatars (large; keep local for the spring harness)
+/assets/models/*.vrm
+/tools/host/out/
+

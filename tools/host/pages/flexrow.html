@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+body { margin: 8px; background: #ffffff; color: #202020; font-size: 16px; }
+.row { display: flex; background: #eeeeee; margin-bottom: 8px; }
+.row div { padding: 4px 8px; margin-right: 4px; background: #ccddee; }
+.rowend { justify-content: end; background: #dddddd; }
+.rowcenter { justify-content: center; background: #e8e8e8; }
+.tabs { display: flex; margin: 0; padding: 0; list-style: none; background: #f0f0f0; }
+.tabs li { display: list-item; padding: 6px 10px; margin-right: 2px; background: #dbe6f0; }
+.col { display: flex; flex-direction: column; background: #f5f5f5; }
+.col div { padding: 2px 6px; }
+.wide { display: flex; }
+.wide div { padding: 4px; background: #e0e0e0; margin-right: 4px; }
+</style>
+</head>
+<body>
+<div class="row"><div>One</div><div>Two</div><div>Three</div></div>
+<div class="row"><img width="24" height="18" alt="icon"><div>chip after image</div><img width="16" height="16" alt="dot"></div>
+<div class="row rowend"><div>Right one</div><div>Right two</div></div>
+<div class="row rowcenter"><div>Centred chip</div></div>
+<ul class="tabs"><li>Article</li><li>Talk</li></ul>
+<div class="col"><div>column first</div><div>column second</div></div>
+<div class="wide"><div>alpha alpha alpha alpha</div><div>beta beta beta beta</div><div>gamma gamma</div><div>delta delta</div><div>epsilon</div></div>
+<p>Text after the flex rows must start on a new line below them.</p>
+</body>
+</html>

@@ -3,6 +3,7 @@
 //! Alpha coverage at a fixed reference em; the renderer scales bilinearly.
 
 #[derive(Clone, Copy)]
+#[repr(C)]
 pub struct Glyph {
     pub advance: u16,
     pub x0: i16,
@@ -10,6 +11,16 @@ pub struct Glyph {
     pub w: u16,
     pub h: u16,
     pub offset: u32,
+}
+
+/// One `.kfont` v2 codepoint mapping. `repr(C)` because the bundled CJK atlas
+/// borrows its cmap straight out of the file, where each record is a 4-byte
+/// codepoint followed by a 2-byte glyph index (plus 2 bytes of padding).
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct CmapEntry {
+    pub cp: u32,
+    pub glyph: u16,
 }
 
 pub struct Font {
@@ -20,7 +31,7 @@ pub struct Font {
     /// Sorted (codepoint, glyph_index) map. Empty => implicit ASCII 0x20..=0x7e
     /// indexed by `glyphs[cp - 0x20]` (the built-in atlases). Non-empty =>
     /// arbitrary Unicode coverage (`.kfont` v2 downloadable fonts).
-    pub cmap: &'static [(u32, u16)],
+    pub cmap: &'static [CmapEntry],
     pub alpha: &'static [u8],
 }
 
@@ -28,9 +39,9 @@ impl Font {
     /// Resolve a Unicode codepoint to its glyph, via cmap or ASCII fallback.
     pub fn glyph_for(&self, cp: u32) -> Option<&Glyph> {
         if !self.cmap.is_empty() {
-            match self.cmap.binary_search_by_key(&cp, |&(c, _)| c) {
+            match self.cmap.binary_search_by_key(&cp, |e| e.cp) {
                 Ok(i) => {
-                    let idx = self.cmap[i].1 as usize;
+                    let idx = self.cmap[i].glyph as usize;
                     if idx < self.glyphs.len() { Some(&self.glyphs[idx]) } else { None }
                 }
                 Err(_) => None,

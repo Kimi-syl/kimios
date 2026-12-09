@@ -5,10 +5,13 @@
 // syscall routes here (kimi_host_syscall) instead of trapping to EL1. Display
 // uses ANativeWindow (CPU framebuffer from the SurfaceView), input comes from
 // UIKit-style touches via JNI, FS is the app sandbox, net is BSD sockets.
-// No QEMU — native ARM64. Mirrors ios/app/Sources/KimiHost.swift + KimiFS/KimiNet.
+// No QEMU ??native ARM64. Mirrors ios/app/Sources/KimiHost.swift + KimiFS/KimiNet.
 
 #include <jni.h>
+// NEON is ARM-only; the same source builds for x86_64 in the emulator variant.
+#if defined(__aarch64__)
 #include <arm_neon.h>
+#endif
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
 #include <android/log.h>
@@ -23,6 +26,12 @@
 #include <errno.h>
 #include <time.h>
 #include <sys/stat.h>
+
+// The Rust staticlib's compiler_builtins carries a debug-info reference to the
+// panic personality even with panic=abort. Android's dynamic loader refuses to
+// dlopen a library with any unresolved symbol, so define it here (it is never
+// called: the userland aborts rather than unwinding).
+void rust_eh_personality(void) {}
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <sys/socket.h>
@@ -34,6 +43,9 @@
 
 #define LOG(...) __android_log_print(ANDROID_LOG_INFO, "KimiOS", __VA_ARGS__)
 #define ERROR UINT64_MAX
+// Async fetches run in parallel slots; the browser keeps up to four image
+// downloads in flight, each with its own destination file and progress words.
+#define FETCH_SLOTS 4
 // HAL_PIXEL_FORMAT_BGRX_8888 (not exposed as a WINDOW_FORMAT_ constant in the
 // NDK). Matches the GUI's 0x00RRGGBB memory layout (B,G,R,X) for memcpy blits.
 #ifndef WINDOW_FORMAT_BGRX_8888
@@ -60,7 +72,11 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
 // (attached via AttachCurrentThread) resolves against the SYSTEM classloader
 // and cannot see app classes, so every GUI-thread JNI call must use these.
 static jclass g_bridge;
-static jmethodID g_fetch_async_mid, g_fetch_progress_mid, g_fetch_auth_mid;
+static jmethodID g_fetch_async_mid, g_fetch_progress_mid, g_fetch_auth_mid, g_fetch_hdr_mid, g_fetch_post_mid;
+static jmethodID g_fetch_ex_mid;
+static jmethodID g_fetch_async_ex_mid;
+static jmethodID g_fetch_async_ex_slot_mid, g_fetch_progress_slot_mid;
+static jmethodID g_fetch_post_async_mid;
 static jmethodID g_fetch_mid, g_local_time_mid, g_location_mid, g_open_url_mid,
                  g_audio_mid, g_audio_query_mid, g_import_mid,
                  g_sysinfo_mid, g_proclist_mid;
@@ -308,6 +324,26 @@ static void move(int x, int y) {
     input_push(pack_ev(3, 1, ay));
 }
 
+// Two-finger state for pinch: pointer 0 keeps the plain ABS_X/ABS_Y stream, the
+// second finger rides the multi-touch axes, and ABS_MT_SLOT carries how many
+// fingers are down so the shell only measures a complete pair. `count == 1`
+// ends the gesture.
+static void pointers(int count, int x0, int y0, int x1, int y1) {
+    uint32_t ax0 = (uint32_t)((int64_t)x0 * 32767 / FB_W);
+    uint32_t ay0 = (uint32_t)((int64_t)y0 * 32767 / FB_H);
+    input_push(pack_ev(3, 0, ax0));
+    input_push(pack_ev(3, 1, ay0));
+    if (count >= 2) {
+        uint32_t ax1 = (uint32_t)((int64_t)x1 * 32767 / FB_W);
+        uint32_t ay1 = (uint32_t)((int64_t)y1 * 32767 / FB_H);
+        input_push(pack_ev(3, 0x35, ax1));
+        input_push(pack_ev(3, 0x36, ay1));
+        input_push(pack_ev(3, 0x2f, 2));
+    } else {
+        input_push(pack_ev(3, 0x2f, 1));
+    }
+}
+
 // ===================== display =====================
 static void blit_to_window(void) {
     if (!window) return;
@@ -322,8 +358,10 @@ static void blit_to_window(void) {
         uint32_t *d = dst + (size_t)y * buf.stride;
         const uint32_t *s = front + (size_t)y * FB_W;
         int x = 0;
+#if defined(__aarch64__)
         for (; x + 4 <= w; x += 4)
             vst1q_u32(d + x, vshrq_n_u32(vrev32q_u8(vld1q_u32(s + x)), 8));
+#endif
         for (; x < w; x++) d[x] = __builtin_bswap32(s[x]) >> 8;
     }
     ANativeWindow_unlockAndPost(window);
@@ -550,7 +588,10 @@ static uint64_t fs_linux_run(uint64_t a0) {
     const char *base = strrchr(bin, '/'); base = base ? base + 1 : bin;
     int is_node = strstr(base, "node") != NULL;
     int is_py = strstr(base, "python") != NULL;
-    int is_sh = strcmp(base, "sh") == 0 || strcmp(base, "busybox") == 0;
+    int is_sh = strcmp(base, "sh") == 0;
+    // A bare `busybox` multiplexer takes the applet name as its first
+    // argument (busybox id, busybox ls -l), never `-c`.
+    int is_busybox = strcmp(base, "busybox") == 0;
     int is_npm = strcmp(base, "npm") == 0 || strcmp(base, "npx") == 0;
     static char npmcli[600];
     static char tokbuf[4096];
@@ -586,6 +627,69 @@ static uint64_t fs_linux_run(uint64_t a0) {
     rq->out_len = olen; rq->code = (uint64_t)code;
     return (uint64_t)code;
 }
+// SYS 64: run a Win32 PE32+ image with the kernel32/msvcrt shim layer.
+// Request: { exe_ptr, exe_len, args_ptr, args_len, out_ptr, out_len, code }.
+// `exe` is a /disk path or a sysroot-relative name; `out` is a /disk file that
+// receives the guest's stdout+stderr. `code` gets the guest exit status (or a
+// negative KIMI_W32_ERR_* value).
+struct win32_run_req {
+    uint64_t exe_ptr, exe_len, args_ptr, args_len, out_ptr, out_len, code;
+};
+
+extern int kimi_win32_run(const char *exe, int argc, char **argv, FILE *out, char *err,
+                          size_t errlen);
+extern int kimi_split_cmdline(const char *args, char ***argv_out, int *argc_out);
+extern void kimi_free_argv(char **argv, int argc);
+
+static uint64_t fs_win32_run(uint64_t a0) {
+    struct win32_run_req *rq = (struct win32_run_req *)a0;
+    char exe[512], arg[4096], out[512];
+    str_arg(rq->exe_ptr, rq->exe_len, exe, sizeof exe);
+    str_arg(rq->args_ptr, rq->args_len, arg, sizeof arg);
+    str_arg(rq->out_ptr, rq->out_len, out, sizeof out);
+    if (!exe[0]) return ERROR;
+    char path[600];
+    if (!strncmp(exe, "/disk/", 6)) {
+        const char *rel = exe + 6;
+        if (!*rel || !safe_rel(rel)) return ERROR;
+        disk_path(rel, path, sizeof path);
+    } else if (exe[0] == '/') {
+        // Absolute path that is already on the device filesystem (e.g. the
+        // app's own files dir passed in by MainActivity).
+        snprintf(path, sizeof path, "%s", exe);
+    } else {
+        snprintf(path, sizeof path, "%s/alpine/root/%s", diskRoot, exe);
+    }
+    char outpath[600] = "";
+    FILE *fp = NULL;
+    if (out[0]) {
+        if (!strncmp(out, "/disk/", 6)) {
+            if (!safe_rel(out + 6)) return ERROR;
+            disk_path(out + 6, outpath, sizeof outpath);
+        } else if (out[0] == '/') {
+            snprintf(outpath, sizeof outpath, "%s", out);
+        } else {
+            return ERROR;
+        }
+        fp = fopen(outpath, "wb");
+        if (!fp) return ERROR;
+    } else {
+        fp = fopen("/dev/null", "wb");
+        if (!fp) return ERROR;
+    }
+    char **argv = NULL;
+    int argc = 0;
+    if (arg[0]) kimi_split_cmdline(arg, &argv, &argc);
+    char err[512];
+    err[0] = 0;
+    int rc = kimi_win32_run(path, argc, argv, fp, err, sizeof err);
+    fclose(fp);
+    kimi_free_argv(argv, argc);
+    rq->code = (uint64_t)(int64_t)rc;
+    if (rc < 0) LOG("win32_run %s -> %d (%s)", path, rc, err);
+    return 0;
+}
+
 // SYS 57: start async download to /disk/<dest> (progress via SYS 58).
 static uint64_t fs_fetch_async(const char *url, const char *dest) {
     if (strncmp(dest, "/disk/", 6)) return ERROR;
@@ -593,6 +697,7 @@ static uint64_t fs_fetch_async(const char *url, const char *dest) {
     if (!safe_rel(rel)) return ERROR;
     char p[512]; disk_path(rel, p, sizeof p);
     if (!g_bridge || !g_fetch_async_mid) return ERROR;
+    LOG("fetchAsync url='%s' dest='%s'", url, p);
     int attached = 0; JNIEnv *env = gui_env(&attached);
     if (!env) return ERROR;
     jstring ju = (*env)->NewStringUTF(env, url);
@@ -604,6 +709,140 @@ static uint64_t fs_fetch_async(const char *url, const char *dest) {
     gui_done(env, attached);
     return 0;
 }
+// SYS 65: async download with a cookie header and a response-header capture.
+struct fetch_async_ex_req {
+    uint64_t url_ptr, url_len;
+    uint64_t dest_ptr, dest_len;
+    uint64_t cookie_ptr, cookie_len;
+    uint64_t hdr_ptr, hdr_len;
+};
+
+static uint64_t fs_fetch_async_ex_common(struct fetch_async_ex_req *rq, uint64_t slot) {
+    char url[1024], dest[512], cookie[1024], hdr[512], p[512], hp[512];
+    if (!rq) return ERROR;
+    if (!str_arg(rq->url_ptr, rq->url_len, url, sizeof url)) return ERROR;
+    if (!str_arg(rq->dest_ptr, rq->dest_len, dest, sizeof dest)) return ERROR;
+    cookie[0] = '\0';
+    if (rq->cookie_len && !str_arg(rq->cookie_ptr, rq->cookie_len, cookie, sizeof cookie)) return ERROR;
+    hdr[0] = '\0';
+    if (rq->hdr_len && !str_arg(rq->hdr_ptr, rq->hdr_len, hdr, sizeof hdr)) return ERROR;
+    if (strncmp(dest, "/disk/", 6)) return ERROR;
+    if (!safe_rel(dest + 6)) return ERROR;
+    disk_path(dest + 6, p, sizeof p);
+    hp[0] = '\0';
+    if (hdr[0]) {
+        if (strncmp(hdr, "/disk/", 6)) return ERROR;
+        if (!safe_rel(hdr + 6)) return ERROR;
+        disk_path(hdr + 6, hp, sizeof hp);
+    }
+    if (!g_bridge) return ERROR;
+    if (slot == 0 ? !g_fetch_async_ex_mid : !g_fetch_async_ex_slot_mid) return ERROR;
+    LOG("fetchAsyncEx slot=%d url='%s' dest='%s' cookie=%ds hdr='%s'",
+        (int)slot, url, p, (int)strlen(cookie), hp);
+    int attached = 0; JNIEnv *env = gui_env(&attached);
+    if (!env) return ERROR;
+    jstring ju = (*env)->NewStringUTF(env, url);
+    jstring jd = (*env)->NewStringUTF(env, p);
+    jstring jc = cookie[0] ? (*env)->NewStringUTF(env, cookie) : NULL;
+    jstring jh = hp[0] ? (*env)->NewStringUTF(env, hp) : NULL;
+    if (!(*env)->ExceptionCheck(env)) {
+        if (slot == 0)
+            (*env)->CallStaticLongMethod(env, g_bridge, g_fetch_async_ex_mid, ju, jd, jc, jh);
+        else
+            (*env)->CallStaticLongMethod(env, g_bridge, g_fetch_async_ex_slot_mid,
+                                         ju, jd, jc, jh, (jlong)slot);
+    }
+    if (ju) (*env)->DeleteLocalRef(env, ju);
+    if (jd) (*env)->DeleteLocalRef(env, jd);
+    if (jc) (*env)->DeleteLocalRef(env, jc);
+    if (jh) (*env)->DeleteLocalRef(env, jh);
+    gui_done(env, attached);
+    return 0;
+}
+
+// SYS 65: legacy shape, always slot 0.
+static uint64_t fs_fetch_async_ex(uint64_t a0) {
+    return fs_fetch_async_ex_common((struct fetch_async_ex_req *)(uintptr_t)a0, 0);
+}
+
+// SYS 66: same request plus a trailing `slot` word.
+struct fetch_async_slot_req {
+    uint64_t url_ptr, url_len;
+    uint64_t dest_ptr, dest_len;
+    uint64_t cookie_ptr, cookie_len;
+    uint64_t hdr_ptr, hdr_len;
+    uint64_t slot;
+};
+
+static uint64_t fs_fetch_async_ex_slot(uint64_t a0) {
+    struct fetch_async_slot_req *rq = (struct fetch_async_slot_req *)(uintptr_t)a0;
+    struct fetch_async_ex_req base;
+    if (!rq || rq->slot >= FETCH_SLOTS) return ERROR;
+    base.url_ptr = rq->url_ptr; base.url_len = rq->url_len;
+    base.dest_ptr = rq->dest_ptr; base.dest_len = rq->dest_len;
+    base.cookie_ptr = rq->cookie_ptr; base.cookie_len = rq->cookie_len;
+    base.hdr_ptr = rq->hdr_ptr; base.hdr_len = rq->hdr_len;
+    return fs_fetch_async_ex_common(&base, rq->slot);
+}
+
+// SYS 68: async POST into a download slot. Same shape as SYS 66 plus the body
+// and its content type, so `fetch(url, {method:"POST", body})` in the browser
+// engine streams the response into a slot exactly like a GET does.
+struct fetch_async_post_req {
+    uint64_t url_ptr, url_len;
+    uint64_t dest_ptr, dest_len;
+    uint64_t body_ptr, body_len;
+    uint64_t ctype_ptr, ctype_len;
+    uint64_t cookie_ptr, cookie_len;
+    uint64_t hdr_ptr, hdr_len;
+    uint64_t slot;
+};
+
+static uint64_t fs_fetch_async_post_slot(uint64_t a0) {
+    struct fetch_async_post_req *rq = (struct fetch_async_post_req *)(uintptr_t)a0;
+    char url[1024], dest[512], body[4096], ctype[128], cookie[1024], hdr[512], p[512], hp[512];
+    if (!rq || rq->slot >= FETCH_SLOTS) return ERROR;
+    if (!str_arg(rq->url_ptr, rq->url_len, url, sizeof url)) return ERROR;
+    if (!str_arg(rq->dest_ptr, rq->dest_len, dest, sizeof dest)) return ERROR;
+    if (!str_arg(rq->body_ptr, rq->body_len, body, sizeof body)) return ERROR;
+    ctype[0] = '\0';
+    if (rq->ctype_len && !str_arg(rq->ctype_ptr, rq->ctype_len, ctype, sizeof ctype)) return ERROR;
+    cookie[0] = '\0';
+    if (rq->cookie_len && !str_arg(rq->cookie_ptr, rq->cookie_len, cookie, sizeof cookie)) return ERROR;
+    hdr[0] = '\0';
+    if (rq->hdr_len && !str_arg(rq->hdr_ptr, rq->hdr_len, hdr, sizeof hdr)) return ERROR;
+    if (strncmp(dest, "/disk/", 6)) return ERROR;
+    if (!safe_rel(dest + 6)) return ERROR;
+    disk_path(dest + 6, p, sizeof p);
+    hp[0] = '\0';
+    if (hdr[0]) {
+        if (strncmp(hdr, "/disk/", 6)) return ERROR;
+        if (!safe_rel(hdr + 6)) return ERROR;
+        disk_path(hdr + 6, hp, sizeof hp);
+    }
+    if (!g_bridge || !g_fetch_post_async_mid) return ERROR;
+    LOG("fetchAsyncPost slot=%d url='%s' dest='%s' body=%dB", (int)rq->slot, url, p, (int)strlen(body));
+    int attached = 0; JNIEnv *env = gui_env(&attached);
+    if (!env) return ERROR;
+    jstring ju = (*env)->NewStringUTF(env, url);
+    jstring jd = (*env)->NewStringUTF(env, p);
+    jstring jb = (*env)->NewStringUTF(env, body);
+    jstring jc = ctype[0] ? (*env)->NewStringUTF(env, ctype) : NULL;
+    jstring jk = cookie[0] ? (*env)->NewStringUTF(env, cookie) : NULL;
+    jstring jh = hp[0] ? (*env)->NewStringUTF(env, hp) : NULL;
+    if (!(*env)->ExceptionCheck(env))
+        (*env)->CallStaticLongMethod(env, g_bridge, g_fetch_post_async_mid,
+                                     ju, jd, jb, jc, jk, jh, (jint)rq->slot);
+    if (ju) (*env)->DeleteLocalRef(env, ju);
+    if (jd) (*env)->DeleteLocalRef(env, jd);
+    if (jb) (*env)->DeleteLocalRef(env, jb);
+    if (jc) (*env)->DeleteLocalRef(env, jc);
+    if (jk) (*env)->DeleteLocalRef(env, jk);
+    if (jh) (*env)->DeleteLocalRef(env, jh);
+    gui_done(env, attached);
+    return 0;
+}
+
 // SYS 58: write [done,total,state] into u64[3] at a0.
 static uint64_t fs_fetch_progress(uint64_t a0) {
     if (!g_bridge || !g_fetch_progress_mid) return ERROR;
@@ -611,6 +850,28 @@ static uint64_t fs_fetch_progress(uint64_t a0) {
     if (!env) return ERROR;
     uint64_t *o = (uint64_t *)a0;
     jobject arr = (*env)->CallStaticObjectMethod(env, g_bridge, g_fetch_progress_mid);
+    if (arr && !(*env)->ExceptionCheck(env)) {
+        jlong *v = (*env)->GetLongArrayElements(env, (jlongArray)arr, NULL);
+        if (v) {
+            o[0] = (uint64_t)v[0]; o[1] = (uint64_t)v[1]; o[2] = (uint64_t)v[2];
+            (*env)->ReleaseLongArrayElements(env, (jlongArray)arr, v, JNI_ABORT);
+        }
+        (*env)->DeleteLocalRef(env, arr);
+    }
+    gui_done(env, attached);
+    return 0;
+}
+
+// SYS 67: [done,total,state] for one download slot.
+static uint64_t fs_fetch_progress_slot(uint64_t a0, uint64_t slot) {
+    if (slot >= FETCH_SLOTS) return ERROR;
+    if (!g_bridge || !g_fetch_progress_slot_mid) return ERROR;
+    int attached = 0; JNIEnv *env = gui_env(&attached);
+    if (!env) return ERROR;
+    uint64_t *o = (uint64_t *)a0;
+    if (!o) { gui_done(env, attached); return ERROR; }
+    jobject arr = (*env)->CallStaticObjectMethod(env, g_bridge,
+                                                 g_fetch_progress_slot_mid, (jint)slot);
     if (arr && !(*env)->ExceptionCheck(env)) {
         jlong *v = (*env)->GetLongArrayElements(env, (jlongArray)arr, NULL);
         if (v) {
@@ -643,6 +904,165 @@ static uint64_t fs_fetch_auth(const char *url, const char *dest, const char *bea
     if (ju) (*env)->DeleteLocalRef(env, ju);
     if (jd) (*env)->DeleteLocalRef(env, jd);
     if (jb) (*env)->DeleteLocalRef(env, jb);
+    gui_done(env, attached);
+    return result;
+}
+
+// SYS 61: GET with one extra request header (e.g. VRoid Hub's X-Api-Version).
+static uint64_t fs_fetch_hdr(uint64_t up, uint64_t ul, uint64_t dp, uint64_t dl,
+                             uint64_t np, uint64_t nl, uint64_t vp, uint64_t vl) {
+    char url[1024], dest[512], name[128], value[256];
+    str_arg(up, ul, url, sizeof url);
+    str_arg(dp, dl, dest, sizeof dest);
+    str_arg(np, nl, name, sizeof name);
+    str_arg(vp, vl, value, sizeof value);
+    if (strncmp(dest, "/disk/", 6)) return ERROR;
+    const char *rel = dest + 6;
+    if (!safe_rel(rel)) return ERROR;
+    char p[512]; disk_path(rel, p, sizeof p);
+    if (!g_bridge || !g_fetch_hdr_mid) return ERROR;
+    int attached = 0; JNIEnv *env = gui_env(&attached);
+    if (!env) return ERROR;
+    uint64_t result = ERROR;
+    jstring ju = (*env)->NewStringUTF(env, url);
+    jstring jd = (*env)->NewStringUTF(env, p);
+    jstring jn = (*env)->NewStringUTF(env, name);
+    jstring jv = (*env)->NewStringUTF(env, value);
+    if (!(*env)->ExceptionCheck(env)) {
+        jlong n = (*env)->CallStaticLongMethod(env, g_bridge, g_fetch_hdr_mid, ju, jd, jn, jv);
+        if (!(*env)->ExceptionCheck(env) && n >= 0) result = (uint64_t)n;
+    }
+    if (ju) (*env)->DeleteLocalRef(env, ju);
+    if (jd) (*env)->DeleteLocalRef(env, jd);
+    if (jn) (*env)->DeleteLocalRef(env, jn);
+    if (jv) (*env)->DeleteLocalRef(env, jv);
+    gui_done(env, attached);
+    return result;
+}
+
+// SYS 62: POST a form body to a URL with one extra request header.
+// Used by the VRoid Hub OAuth token exchange, which is a POST with a
+// form-encoded body and a mandatory X-Api-Version header.
+static uint64_t fs_fetch_post(uint64_t up, uint64_t ul, uint64_t dp, uint64_t dl,
+                              uint64_t bp, uint64_t bl, uint64_t cp, uint64_t cl,
+                              uint64_t np, uint64_t nl, uint64_t vp, uint64_t vl) {
+    char url[1024], dest[512], content_type[128], name[128], value[256];
+    str_arg(up, ul, url, sizeof url);
+    str_arg(dp, dl, dest, sizeof dest);
+    str_arg(cp, cl, content_type, sizeof content_type);
+    str_arg(np, nl, name, sizeof name);
+    str_arg(vp, vl, value, sizeof value);
+    if (strncmp(dest, "/disk/", 6)) return ERROR;
+    const char *rel = dest + 6;
+    if (!safe_rel(rel)) return ERROR;
+    char p[512]; disk_path(rel, p, sizeof p);
+    if (!g_bridge || !g_fetch_post_mid) return ERROR;
+    if (bl > (uint64_t)(64 * 1024)) return ERROR; // token bodies are tiny
+    int attached = 0; JNIEnv *env = gui_env(&attached);
+    if (!env) return ERROR;
+    uint64_t result = ERROR;
+    jstring ju = (*env)->NewStringUTF(env, url);
+    jstring jd = (*env)->NewStringUTF(env, p);
+    jstring jc = (*env)->NewStringUTF(env, content_type);
+    jstring jn = (*env)->NewStringUTF(env, name);
+    jstring jv = (*env)->NewStringUTF(env, value);
+    // The body can legitimately contain '&' and '=' but never a NUL, so a
+    // bounded copy into a local buffer is safe.
+    char body[4096];
+    uint64_t blen = bl < sizeof body ? bl : sizeof body - 1;
+    memcpy(body, (const void *)bp, blen);
+    body[blen] = 0;
+    jstring jb = (*env)->NewStringUTF(env, body);
+    if (!(*env)->ExceptionCheck(env)) {
+        jlong n = (*env)->CallStaticLongMethod(env, g_bridge, g_fetch_post_mid,
+                                               ju, jd, jb, jc, jn, jv);
+        if (!(*env)->ExceptionCheck(env) && n >= 0) result = (uint64_t)n;
+    }
+    if (ju) (*env)->DeleteLocalRef(env, ju);
+    if (jd) (*env)->DeleteLocalRef(env, jd);
+    if (jb) (*env)->DeleteLocalRef(env, jb);
+    if (jc) (*env)->DeleteLocalRef(env, jc);
+    if (jn) (*env)->DeleteLocalRef(env, jn);
+    if (jv) (*env)->DeleteLocalRef(env, jv);
+    gui_done(env, attached);
+    return result;
+}
+
+// SYS 63: general HTTP(S) request: method, body, four headers, redirect policy,
+// response-header capture. The license POST needs Authorization +
+// X-Api-Version + Content-Type simultaneously; the redirect needs to be
+// stopped so the bearer token is not leaked to the CDN.
+struct fetch_ex_req {
+    uint64_t mp, ml, up, ul, dp, dl, bp, bl;
+    uint64_t n0p, n0l, v0p, v0l, n1p, n1l, v1p, v1l;
+    uint64_t n2p, n2l, v2p, v2l, n3p, n3l, v3p, v3l;
+    uint64_t follow, hp, hl;
+};
+static uint64_t fs_fetch_ex(uint64_t a0, uint64_t, uint64_t) {
+    struct fetch_ex_req *rq = (struct fetch_ex_req *)(uintptr_t)a0;
+    char method[16], url[1024], dest[512], body[65536];
+    char name[4][128], value[4][512], headers_out[512];
+    str_arg(rq->mp, rq->ml, method, sizeof method);
+    str_arg(rq->up, rq->ul, url, sizeof url);
+    str_arg(rq->dp, rq->dl, dest, sizeof dest);
+    if (strncmp(dest, "/disk/", 6)) return ERROR;
+    const char *rel = dest + 6;
+    if (!safe_rel(rel)) return ERROR;
+    char p[512]; disk_path(rel, p, sizeof p);
+    if (rq->bl > sizeof body - 1) return ERROR;
+    memcpy(body, (const void *)(uintptr_t)rq->bp, rq->bl);
+    body[rq->bl] = 0;
+    for (int i = 0; i < 4; i++) {
+        const uint64_t *q = (const uint64_t *)rq;
+        uint64_t np = q[8 + i * 4], nl = q[9 + i * 4];
+        uint64_t vp = q[10 + i * 4], vl = q[11 + i * 4];
+        if (!nl) { name[i][0] = value[i][0] = 0; continue; }
+        str_arg(np, nl, name[i], sizeof name[i]);
+        str_arg(vp, vl, value[i], sizeof value[i]);
+    }
+    if (rq->hl && str_arg(rq->hp, rq->hl, headers_out, sizeof headers_out)) {
+        if (strncmp(headers_out, "/disk/", 6)) return ERROR;
+        if (!safe_rel(headers_out + 6)) return ERROR;
+        char hp[512]; disk_path(headers_out + 6, hp, sizeof hp);
+        snprintf(headers_out, sizeof headers_out, "%s", hp);
+    } else headers_out[0] = 0;
+    if (!g_bridge || !g_fetch_ex_mid) return ERROR;
+    int attached = 0; JNIEnv *env = gui_env(&attached);
+    if (!env) return ERROR;
+    uint64_t result = ERROR;
+    jstring jm = (*env)->NewStringUTF(env, method);
+    jstring ju = (*env)->NewStringUTF(env, url);
+    jstring jd = (*env)->NewStringUTF(env, p);
+    jstring jb = (*env)->NewStringUTF(env, body);
+    // GUI thread has the system classloader: derive String's class from an
+    // existing jstring instead of calling FindClass("java/lang/String").
+    jclass strcls = ju ? (jclass)(*env)->GetObjectClass(env, ju) : NULL;
+    jobjectArray jn = strcls ? (*env)->NewObjectArray(env, 4, strcls, NULL) : NULL;
+    jobjectArray jv = strcls ? (*env)->NewObjectArray(env, 4, strcls, NULL) : NULL;
+    jstring ho = (*env)->NewStringUTF(env, headers_out);
+    for (int i = 0; i < 4; i++) {
+        jstring jni = (*env)->NewStringUTF(env, name[i]);
+        jstring jvi = (*env)->NewStringUTF(env, value[i]);
+        if (jn) (*env)->SetObjectArrayElement(env, jn, i, jni);
+        if (jv) (*env)->SetObjectArrayElement(env, jv, i, jvi);
+        if (jni) (*env)->DeleteLocalRef(env, jni);
+        if (jvi) (*env)->DeleteLocalRef(env, jvi);
+    }
+    if (!(*env)->ExceptionCheck(env)) {
+        jlongArray arr = (jlongArray)(*env)->CallStaticObjectMethod(env, g_bridge, g_fetch_ex_mid,
+                jm, ju, jd, jb, jn, jv, (jboolean)(rq->follow ? JNI_TRUE : JNI_FALSE), ho);
+        if (!(*env)->ExceptionCheck(env) && arr && (*env)->GetArrayLength(env, arr) >= 2) {
+            jlong *e = (*env)->GetLongArrayElements(env, arr, NULL);
+            if (e && e[0] >= 0 && e[1] >= 0) result = (uint64_t)e[1];
+            if (e) (*env)->ReleaseLongArrayElements(env, arr, e, JNI_ABORT);
+        }
+        if (arr) (*env)->DeleteLocalRef(env, arr);
+    }
+    (*env)->DeleteLocalRef(env, jm); (*env)->DeleteLocalRef(env, ju);
+    (*env)->DeleteLocalRef(env, jd); (*env)->DeleteLocalRef(env, jb);
+    (*env)->DeleteLocalRef(env, jn); (*env)->DeleteLocalRef(env, jv);
+    (*env)->DeleteLocalRef(env, ho);
+    if (strcls) (*env)->DeleteLocalRef(env, strcls);
     gui_done(env, attached);
     return result;
 }
@@ -846,7 +1266,7 @@ static uint64_t fs_copy(const char *src, const char *dst) {
     if (r == ERROR) unlink(dp);
     return r;
 }
-static uint64_t fs_rename(const char *o, const char *n) { if (strncmp(o, "/disk/", 6) || strncmp(n, "/disk/", 6)) return ERROR; char op[512], np[512]; disk_path(o + 6, op, sizeof op); disk_path(n + 6, np, sizeof np); if (!file_exists(op) || file_exists(np)) return ERROR; return rename(op, np) == 0 ? 0 : ERROR; }
+static uint64_t fs_rename(const char *o, const char *n) { if (strncmp(o, "/disk/", 6) || strncmp(n, "/disk/", 6)) return ERROR; char op[512], np[512]; disk_path(o + 6, op, sizeof op); disk_path(n + 6, np, sizeof np); if (!file_exists(op)) return ERROR; if (file_exists(np) && unlink(np) != 0) return ERROR; return rename(op, np) == 0 ? 0 : ERROR; }
 static uint64_t disk_file_count(void) { uint64_t n = 0; DIR *d = opendir(diskRoot); if (d) { struct dirent *e; while ((e = readdir(d))) if (e->d_name[0] != '.') n++; closedir(d); } return n; }
 
 // ===================== net =====================
@@ -927,7 +1347,7 @@ static uint64_t proc_spawn(uint64_t a1) {
         if (!file_exists(exe)) snprintf(exe, sizeof exe, "%s/bin/%s", sysroot, b0);
         if (!file_exists(exe)) snprintf(exe, sizeof exe, "%s/usr/local/bin/%s", sysroot, b0);
         if (!file_exists(exe)) {
-            // Bare name that is a busybox applet (top/vi/ls/…): run it via the
+            // Bare name that is a busybox applet (top/vi/ls/??: run it via the
             // real busybox binary, avoiding the broken absolute symlinks.
             if (!file_exists(bb)) return ERROR;
             snprintf(exe, sizeof exe, "%s", bb);
@@ -1241,6 +1661,23 @@ uint64_t kimi_host_syscall(uint64_t n, uint64_t a0, uint64_t a1, uint64_t a2, ui
         }
     case 7: case 9: case 35: case 10: case 24: case 38: return ERROR;
     case 60: return call_str_out(g_ui_read_mid, (char *)a0, a1); // SYS_UI_READ
+    case 61: { // SYS_FETCH_HDR: GET with one extra header
+        struct fetch_hdr_req { uint64_t up, ul, dp, dl, np, nl, vp, vl; } *rq = (void *)a0;
+        return fs_fetch_hdr(rq->up, rq->ul, rq->dp, rq->dl, rq->np, rq->nl, rq->vp, rq->vl);
+    }
+    case 62: { // SYS_FETCH_POST: POST a form body with one extra header
+        struct fetch_post_req {
+            uint64_t up, ul, dp, dl, bp, bl, cp, cl, np, nl, vp, vl;
+        } *rq = (void *)a0;
+        return fs_fetch_post(rq->up, rq->ul, rq->dp, rq->dl, rq->bp, rq->bl,
+                             rq->cp, rq->cl, rq->np, rq->nl, rq->vp, rq->vl);
+    }
+    case 63: return fs_fetch_ex(a0, a1, a2); // SYS_FETCH_EX
+    case 64: return fs_win32_run(a0);        // SYS_WIN32_RUN
+    case 65: return fs_fetch_async_ex(a0);   // SYS_FETCH_ASYNC_EX
+    case 66: return fs_fetch_async_ex_slot(a0);      // SYS_FETCH_ASYNC_SLOT
+    case 67: return fs_fetch_progress_slot(a0, a1);  // SYS_FETCH_PROGRESS_SLOT
+    case 68: return fs_fetch_async_post_slot(a0);    // SYS_FETCH_ASYNC_POST
     default: LOG("unhandled syscall %llu", (unsigned long long)n); return ERROR;
     }
 }
@@ -1265,7 +1702,15 @@ Java_com_kimios_libos_KimiBridge_nativeInit(JNIEnv *env, jclass cls, jstring fil
         g_bridge = (jclass)(*env)->NewGlobalRef(env, local);
         g_fetch_mid       = (*env)->GetStaticMethodID(env, g_bridge, "nativeFetchUrl",  "(Ljava/lang/String;Ljava/lang/String;)J");
         g_fetch_async_mid = (*env)->GetStaticMethodID(env, g_bridge, "nativeFetchAsync","(Ljava/lang/String;Ljava/lang/String;)J");
+        g_fetch_async_ex_mid = (*env)->GetStaticMethodID(env, g_bridge, "nativeFetchAsyncEx","(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)J");
+        g_fetch_async_ex_slot_mid = (*env)->GetStaticMethodID(env, g_bridge, "nativeFetchAsyncExSlot","(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)J");
+    g_fetch_post_async_mid = (*env)->GetStaticMethodID(env, g_bridge, "nativeFetchPostAsyncSlot","(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)J");
+        g_fetch_progress_slot_mid = (*env)->GetStaticMethodID(env, g_bridge, "nativeFetchProgressSlot","(I)[J");
         g_fetch_auth_mid = (*env)->GetStaticMethodID(env, g_bridge, "nativeFetchAuth","(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)J");
+    g_fetch_hdr_mid = (*env)->GetStaticMethodID(env, g_bridge, "nativeFetchHdr","(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)J");
+        g_fetch_post_mid = (*env)->GetStaticMethodID(env, g_bridge, "nativeFetchPost","(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)J");
+        g_fetch_ex_mid = (*env)->GetStaticMethodID(env, g_bridge, "nativeFetchEx",
+            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;ZLjava/lang/String;)[J");
         g_fetch_progress_mid = (*env)->GetStaticMethodID(env, g_bridge, "fetchProgress", "()[J");
         g_local_time_mid  = (*env)->GetStaticMethodID(env, g_bridge, "nativeLocalTime", "()[J");
         g_location_mid    = (*env)->GetStaticMethodID(env, g_bridge, "nativeLocation",   "()[J");
@@ -1338,6 +1783,12 @@ Java_com_kimios_libos_KimiBridge_nativeMove(JNIEnv *env, jclass cls, jint x, jin
     (void)env; (void)cls; move(x, y);
 }
 
+JNIEXPORT void JNICALL
+Java_com_kimios_libos_KimiBridge_nativePointers(JNIEnv *env, jclass cls, jint count,
+                                                jint x0, jint y0, jint x1, jint y1) {
+    (void)env; (void)cls; pointers(count, x0, y0, x1, y1);
+}
+
 // Test/bridge entry for SYS_LINUX_RUN (the shell's node/python/alpine path).
 JNIEXPORT jint JNICALL
 Java_com_kimios_libos_KimiBridge_nativeLinuxRun(JNIEnv *env, jclass cls, jstring jbin, jstring jarg) {
@@ -1356,6 +1807,13 @@ Java_com_kimios_libos_KimiBridge_nativeLinuxRun(JNIEnv *env, jclass cls, jstring
     (*env)->ReleaseStringUTFChars(env, jbin, bin);
     (*env)->ReleaseStringUTFChars(env, jarg, arg);
     return (jint)code;
+}
+
+extern uint64_t kimi_push_key(uint32_t ch);
+JNIEXPORT void JNICALL
+Java_com_kimios_libos_KimiBridge_nativeKey(JNIEnv *env, jclass cls, jint unicode, jint keycode) {
+    (void)env; (void)cls; (void)keycode;
+    kimi_push_key((uint32_t)unicode);
 }
 
 extern uint64_t kimi_test_kpkg(void);
@@ -1413,6 +1871,66 @@ Java_com_kimios_libos_KimiBridge_nativeOpenApp(JNIEnv *env, jclass cls, jint kin
     (void)env; (void)cls;
     kimi_request_app((uint64_t)kind);
     return 0;
+}
+
+// Frontend entry for "am start --es url https://example.com": hands the
+// address to the GUI thread, which opens it in the in-guest browser.
+extern uint64_t kimi_request_url(uint64_t, uint64_t);
+extern uint64_t kimi_request_back(void);
+JNIEXPORT jint JNICALL
+Java_com_kimios_libos_KimiBridge_nativeOpenInBrowser(JNIEnv *env, jclass cls, jstring url) {
+    (void)cls;
+    if (url == NULL) return -1;
+    const char *text = (*env)->GetStringUTFChars(env, url, NULL);
+    if (text == NULL) return -1;
+    jsize n = (*env)->GetStringUTFLength(env, url);
+    kimi_request_url((uint64_t)(uintptr_t)text, (uint64_t)n);
+    (*env)->ReleaseStringUTFChars(env, url, text);
+    return 0;
+}
+
+// The Android back key reaches the guest instead of finishing the activity:
+// the guest closes its keyboard, walks the page/app history, or goes home.
+JNIEXPORT jint JNICALL
+Java_com_kimios_libos_KimiBridge_nativeRequestBack(JNIEnv *env, jclass cls) {
+    (void)env; (void)cls;
+    kimi_request_back();
+    return 0;
+}
+
+// Hub token refresh: the POST blocks, so Java asks "pending?" from its
+// watchdog thread and then calls the blocking entry there. Doing it on the GUI
+// thread froze the splash for tens of seconds on a slow link.
+extern uint64_t kimi_refresh_pending(void);
+extern uint64_t kimi_refresh_token(void);
+
+JNIEXPORT jint JNICALL
+Java_com_kimios_libos_KimiBridge_nativeRefreshPending(JNIEnv *env, jclass cls) {
+    (void)env; (void)cls;
+    return (jint)kimi_refresh_pending();
+}
+
+JNIEXPORT jint JNICALL
+Java_com_kimios_libos_KimiBridge_nativeRefreshToken(JNIEnv *env, jclass cls) {
+    (void)env; (void)cls;
+    return (jint)kimi_refresh_token();
+}
+
+// Test/bridge entry for the VRoid Hub OAuth callback capture (intent extra
+// "oauthcap"). Drives a synthetic kimios:// redirect through the WebView.
+extern uint64_t kimi_test_oauth_capture(void);
+JNIEXPORT jint JNICALL
+Java_com_kimios_libos_KimiBridge_nativeOAuthCapture(JNIEnv *env, jclass cls) {
+    (void)env; (void)cls;
+    return (jint)kimi_test_oauth_capture();
+}
+
+// Test/bridge entry for SYS download verification (intent extra "vroiddl").
+extern uint64_t kimi_test_vroid_download(void);
+JNIEXPORT jint JNICALL
+Java_com_kimios_libos_KimiBridge_nativeVroidDownload(JNIEnv *env, jclass cls) {
+    (void)env; (void)cls;
+    return (jint)kimi_test_vroid_download();
 }
 
 // Test/bridge entry for SYS_PLUGIN_API/RUN (intent extras "api"/"plugin").

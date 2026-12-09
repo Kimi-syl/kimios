@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html><head><style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{margin:8px;font-size:14px;line-height:1.4;background:#fff}
+table{border-collapse:collapse;width:300px}
+td{border:1px solid #888;height:60px;padding:2px;background:#eef}
+.mid{vertical-align:middle}
+.top{vertical-align:top}
+.bot{vertical-align:bottom}
+.row{height:60px;background:#fee;border:1px solid #c99}
+.ib{display:inline-block;width:40px;height:40px;background:#9c9;border:1px solid #375;vertical-align:middle}
+.ib2{display:inline-block;width:40px;height:20px;background:#f9c;border:1px solid #975;vertical-align:top}
+.ib3{display:inline-block;width:40px;height:20px;background:#9cf;border:1px solid #579;vertical-align:bottom}
+.tall{display:inline-block;width:30px;height:60px;background:#ddd;border:1px solid #555;vertical-align:top}
+.sm-m{display:inline-block;width:30px;height:20px;background:#f99;border:1px solid #933;vertical-align:middle}
+.sm-b{display:inline-block;width:30px;height:20px;background:#99f;border:1px solid #339;vertical-align:bottom}
+.sm-t{display:inline-block;width:30px;height:20px;background:#9f9;border:1px solid #393;vertical-align:top}
+</style></head><body>
+<table>
+<tr><td class="top">top</td><td class="mid">mid</td><td class="bot">bot</td></tr>
+</table>
+<p>text before <span class="ib">x</span> after middle</p>
+<p>text before <span class="ib2">y</span> after top</p>
+<p>text before <span class="ib3">z</span> after bottom</p>
+<p><span class="tall">T</span><span class="sm-t">t</span><span class="sm-m">m</span><span class="sm-b">b</span></p>
+<p>plain text baseline reference</p>
+</body></html>

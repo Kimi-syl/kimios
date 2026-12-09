@@ -8,7 +8,7 @@
 
 #![allow(non_snake_case)]
 
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 
 use crate::font_data::{self, Font};
 use libkimi as k;
@@ -58,6 +58,14 @@ pub fn MUTED() -> u32 { P.muted.load(Ordering::Relaxed) }
 pub fn RED() -> u32 { P.accent.load(Ordering::Relaxed) }
 pub fn RED_DIM() -> u32 { P.accent_dim.load(Ordering::Relaxed) }
 pub fn GREEN() -> u32 { P.green.load(Ordering::Relaxed) }
+
+/// Interactive accent: switches, selection rings, active indicators. Blue on
+/// purpose - RED() stays the brand and destructive colour, so a column of "on"
+/// switches must not read as a column of warnings.
+pub fn ACCENT() -> u32 { 0x004f_8dff }
+
+/// Track colour under an on switch, one step darker than ACCENT().
+pub fn ACCENT_DIM() -> u32 { 0x0023_4c8f }
 pub fn PANEL() -> u32 { P.panel.load(Ordering::Relaxed) }
 
 /// A built-in theme preset (also the layout used by downloadable theme files).
@@ -220,13 +228,22 @@ pub fn pet_size_step(up: bool) -> usize {
 }
 
 /// The font used for proportional UI text (`Screen::text`).
+///
+/// The default face is the sans atlas generated into `assets/sans.kfont`
+/// (Arial at 12 px): the built-in bitmap face is a serif, and mixing a serif
+/// shell with the sans pages the browser draws made the whole UI read as
+/// dated. 0 therefore means "sans"; the other indices stay as user choices and
+/// fall back to the built-in face when the atlas is missing.
 pub fn ui_font() -> &'static Font {
     match FONT.load(Ordering::Relaxed) {
         1 => &font_data::DOT,
         2 => &font_data::MONO,
         3 => &font_data::PIXEL,
         4 => crate::font_store::font().unwrap_or(&font_data::SANS),
-        _ => &font_data::SANS,
+        _ => match crate::font_store::sans() {
+            Some(f) => f,
+            None => &font_data::SANS,
+        },
     }
 }
 
@@ -235,8 +252,31 @@ pub fn ui_font() -> &'static Font {
 const CFG: &str = "/disk/config.cfg";
 const CUSTOM_CFG: &str = "/disk/theme_custom.cfg";
 
+/// Home/lock wallpaper style (0..=3), persisted next to the theme so a chosen
+/// wallpaper survives a reboot. Defaults to the aurora gradient.
+pub static WALLPAPER: AtomicU8 = AtomicU8::new(1);
+
+/// Whether scene changes animate. Persisted for the same reason.
+pub static ANIMATIONS: AtomicBool = AtomicBool::new(true);
+
+pub fn wallpaper() -> u8 {
+    WALLPAPER.load(Ordering::Relaxed)
+}
+
+pub fn set_wallpaper(style: u8) {
+    WALLPAPER.store(style.min(3), Ordering::Relaxed);
+}
+
+pub fn animations() -> bool {
+    ANIMATIONS.load(Ordering::Relaxed)
+}
+
+pub fn set_animations(on: bool) {
+    ANIMATIONS.store(on, Ordering::Relaxed);
+}
+
 pub fn save() {
-    let mut buf = [0u8; 48];
+    let mut buf = [0u8; 96];
     let mut n = 0usize;
     n = put(&mut buf, n, b"theme=");
     if is_custom() {
@@ -249,6 +289,10 @@ pub fn save() {
     n = put_dec(&mut buf, n, FONT.load(Ordering::Relaxed));
     n = put(&mut buf, n, b"\npetsize=");
     n = put_dec(&mut buf, n, pet_size());
+    n = put(&mut buf, n, b"\nwallpaper=");
+    n = put_dec(&mut buf, n, wallpaper() as usize);
+    n = put(&mut buf, n, b"\nanimations=");
+    n = put_dec(&mut buf, n, if animations() { 1 } else { 0 });
     n = put(&mut buf, n, b"\n");
     if let Some(h) = k::create(CFG) {
         k::write_file(h, 0, &buf[..n]);

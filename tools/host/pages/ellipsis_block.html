@@ -1,0 +1,18 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>block ellipsis</title>
+<style>
+body{margin:10px;font-size:16px;background:#ffffff}
+.box{width:140px;overflow:hidden;text-overflow:ellipsis;background:#e8e8ff;margin-bottom:6px;padding:2px}
+.word{white-space:normal}
+.pre{white-space:pre}
+.clip{white-space:normal}
+.plain{white-space:normal;text-overflow:clip;background:#ffe8e8}
+.nowrap{white-space:nowrap}
+</style></head>
+<body>
+<div class="box word">Supercalifragilisticexpialidocious</div>
+<div class="box pre">preformatted_text_that_never_wraps_at_all_and_keeps_going</div>
+<div class="box clip plain">Supercalifragilisticexpialidocious</div>
+<div class="box nowrap"><span>span</span> text that is nowrap and long</div>
+<div class="box">Short wraps fine here</div>
+</body></html>

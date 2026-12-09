@@ -10,7 +10,7 @@
 //! parser (every state is bounded and always returns to GROUND).
 
 pub const COLS: usize = 76;
-pub const ROWS: usize = 24;
+pub const ROWS: usize = 40;
 
 pub const DEFAULT_FG: u16 = 256;
 pub const DEFAULT_BG: u16 = 257;

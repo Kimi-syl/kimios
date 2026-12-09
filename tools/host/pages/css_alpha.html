@@ -1,0 +1,32 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>alpha and bg longhands</title><style>
+body{margin:0;background:#ffffff;color:#222222;font:16px/1.5 sans-serif}
+div{height:24px;font-size:12px}
+.a{background:rgba(255,0,0,0.5)}
+.b{background:#11223344}
+.c{background:hsl(120 50% 50%)}
+.d{color:rgba(0,0,0,0.55)}
+.e{background:url(x.png) no-repeat center / cover #26475bff}
+.f{background-image:linear-gradient(90deg,#ff0000,#0000ff);background-position-x:center}
+.g{background-position-y:10px;background-color:#808080}
+.g2{background-position:center 10px}
+.g3{background-position-y:30px}
+.h{font-weight:bold;font:14px sans-serif}
+.i{background:url(y.png) repeat-x left top #102030}
+.k{background-image:linear-gradient(90deg,#ff0000,#0000ff);background:#eeeeee}
+.l{background:url(z.png) no-repeat 5px 6px;background-color:#445566}
+</style></head><body>
+<div class="a">a half red</div>
+<div class="b">b 8 digit hex</div>
+<div class="c">c hsl green</div>
+<div class="d">d translucent text</div>
+<div class="e">e shorthand cover</div>
+<div class="f">f position-x</div>
+<div class="g">g position-y first</div>
+<div class="g2">g2 position pair</div>
+<div class="g3">g3 position-y only</div>
+<div class="h">h font reset</div>
+<div class="i">i repeat pos colour</div>
+<div class="k">k shorthand reset</div>
+<div class="l">l colour after shorthand</div>
+</body></html>

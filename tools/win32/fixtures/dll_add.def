@@ -1,0 +1,6 @@
+LIBRARY add
+EXPORTS
+    add @1
+    concat @2
+    dll_attach_count @3
+    dll_detach_count @4

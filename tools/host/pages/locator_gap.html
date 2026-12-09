@@ -1,0 +1,13 @@
+<!DOCTYPE html>
+<html><head><title>locator gap</title><style>
+body { margin: 8px; font: 12px sans-serif; color: #111; background: #fff; }
+.g { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 4px; }
+.g div { background: #3366cc; color: #fff; height: 24px; }
+</style></head><body>
+<div class="g">
+  <div locator="s">cell 1</div>
+  <div locator=".s">cell 2 after gap</div>
+  <div locator="s.s">two cells one gap</div>
+  <div locator="..s">after two gaps</div>
+</div>
+</body></html>

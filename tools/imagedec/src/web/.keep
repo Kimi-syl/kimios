@@ -1,0 +1,1 @@
+Rust resolves the #[path] on mod image inside main.rs's inline mod web relative to this directory, so src/web/../../../../user/... walks back to the repository root. Keeping the directory (with this placeholder) is what makes the path expression valid; do not delete it.

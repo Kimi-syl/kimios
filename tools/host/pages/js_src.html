@@ -1,0 +1,15 @@
+<!doctype html>
+<html>
+<head><title>external scripts</title></head>
+<body>
+<h2 id="t">pending</h2>
+<div id="m">module did not run</div>
+<script src="js_src_a.js"></script>
+<script>
+  document.write('<p id="out">inline saw ' + window.ANSWER + '</p>');
+</script>
+<script type="module">
+  document.getElementById('m').textContent = 'module ran';
+</script>
+</body>
+</html>

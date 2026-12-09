@@ -1,0 +1,22 @@
+<!doctype html>
+<html><head><title>dropdown</title>
+<style>
+body { margin: 0; background: #f8f9fa; color: #202122; }
+.vector-dropdown { display: inline-block; }
+.vector-dropdown .vector-dropdown-content {
+  position: absolute; top: 100%; left: -1px; opacity: 0; height: 0;
+  visibility: hidden; overflow: hidden auto; z-index: 50;
+  background-color: #ffffff; padding: 16px 16px; font-size: 14px;
+}
+.vector-dropdown-label { display: inline-block; padding: 8px; border: 1px solid #c8ccd1; }
+</style>
+</head><body>
+<div class="vector-dropdown">
+<input class="vector-dropdown-checkbox" type="checkbox" id="dd-checkbox">
+<label class="vector-dropdown-label" for="dd-checkbox">Main menu</label>
+<div class="vector-dropdown-content"><ul><li><a href="/disk/preview.html">Alpha</a></li><li><a href="/disk/preview.html">Beta</a></li><li><a href="/disk/preview.html">Gamma</a></li></ul></div>
+</div>
+<p id="after">after the dropdown</p>
+<div id="absviz" style="position:absolute;top:300px;left:0;width:100px;height:40px;background:#ffcc00">abs</div>
+<p id="afterabs">after absolute</p>
+</body></html>

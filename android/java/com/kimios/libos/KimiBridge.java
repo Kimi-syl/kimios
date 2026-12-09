@@ -19,6 +19,10 @@ public final class KimiBridge {
     public static native void nativeStart();
     public static native void nativeTouch(int x, int y, int down);
     public static native void nativeMove(int x, int y);
+    public static native void nativePointers(int count, int x0, int y0, int x1, int y1);
+
+    /** One character from a hardware keyboard (USB/BT or adb input text). */
+    public static native void nativeKey(int unicode, int keycode);
 
     /** Run a Linux ELF guest natively (forked child on the Android kernel).
      *  Returns the guest exit code. Blocks; call from a background thread. */
@@ -54,10 +58,42 @@ public final class KimiBridge {
     /** Test hook: open an app by AppKind discriminant (0=Music..14=Monitor). */
     public static native int nativeOpenApp(int kind);
 
+    /** Open {@code url} in the in-guest browser (intent extra "url"). */
+    public static native int nativeOpenInBrowser(String url);
+
+    /** Forward the Android back key to the guest, which decides what "back"
+     *  means here: close the keyboard, walk the page or app history, go home. */
+    public static native int nativeRequestBack();
+
+    /** Is a Hub token refresh due? Pure state in the guest: no network, so a
+     *  watchdog thread can poll it while the GUI thread keeps painting. */
+    public static native int nativeRefreshPending();
+
+    /** Run the due Hub token refresh. Blocks for the length of the POST, so
+     *  call it from a worker thread, never from the GUI thread. */
+    public static native int nativeRefreshToken();
+
+    /** Test hook: drive the VRoid Hub OAuth callback capture with a synthetic
+     *  kimios:// redirect (intent extra "oauthcap"). 1 = started. */
+    public static native int nativeOAuthCapture();
+
+    /** Test hook: start one cached-Hub model download (intent extra "vroiddl"). */
+    public static native int nativeVroidDownload();
+
     /** Test hook (SYS_PLUGIN_API/RUN): id=null starts/queries the Plugin API
      *  server and returns its port; otherwise runs plugin id (background=1
      *  detaches). Returns the syscall result (ERROR = -1). */
     public static native long nativePluginTest(String id, int background);
+
+    /** User-Agent for page fetches: a real mobile browser so sites send
+     *  the narrow-screen layout they built for this width. */
+    private static final String BROWSER_UA = "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36 KimiOS/1.0";
+
+    /** User-Agent for machine endpoints (map tiles, feeds) that police their
+     *  traffic by app name. OSM's tile servers answer 418 "Access blocked" to a
+     *  browser-impersonating UA with no contact, and their policy asks for a
+     *  descriptive one, so tiles get this instead of {@link #BROWSER_UA}. */
+    private static final String APP_UA = "KimiOS/0.9 (+https://kimios.dev; mobile client)";
 
     // Host services for GUI-thread syscalls. Set by MainActivity on the Java
     // side so the static methods below never need a Context passed through C.
@@ -121,48 +157,312 @@ public final class KimiBridge {
         } catch (Exception e) { android.util.Log.e("KimiOS", "fetchAuth: " + e); return -1; }
     }
 
+    /** GET url -> dest with one extra request header. Returns bytes or -1. */
+    public static long nativeFetchHdr(String url, String dest, String name, String value) {
+        try {
+            java.io.File f = new java.io.File(dest);
+            java.io.File parent = f.getParentFile();
+            if (parent != null) parent.mkdirs();
+            java.net.HttpURLConnection c = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
+            c.setInstanceFollowRedirects(true);
+            c.setConnectTimeout(15000);
+            c.setReadTimeout(25000);
+            c.setRequestProperty("User-Agent", "KimiOS-libos");
+            if (name != null && name.length() > 0) c.setRequestProperty(name, value == null ? "" : value);
+            int code = c.getResponseCode();
+            if (code != 200) { c.disconnect(); return -1; }
+            java.io.InputStream in = c.getInputStream();
+            java.io.FileOutputStream out = new java.io.FileOutputStream(f);
+            byte[] buf = new byte[8192]; long total = 0; int n;
+            while ((n = in.read(buf)) > 0) { out.write(buf, 0, n); total += n; }
+            out.close(); in.close(); c.disconnect();
+            return total;
+        } catch (Exception e) { android.util.Log.e("KimiOS", "fetchHdr: " + e); return -1; }
+    }
+
+    /**
+     * POST a body to url, writing the response to dest, plus one extra header.
+     * Returns bytes written on 2xx, or -1. On a non-2xx status the response
+     * body is still written so the caller can read the server's error JSON.
+     */
+    public static long nativeFetchPost(String url, String dest, String body,
+                                       String contentType, String name, String value) {
+        try {
+            java.io.File f = new java.io.File(dest);
+            java.io.File parent = f.getParentFile();
+            if (parent != null) parent.mkdirs();
+            java.net.HttpURLConnection c = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
+            c.setInstanceFollowRedirects(false);
+            c.setConnectTimeout(15000);
+            c.setReadTimeout(25000);
+            c.setRequestMethod("POST");
+            c.setDoOutput(true);
+            c.setRequestProperty("User-Agent", "KimiOS-libos");
+            c.setRequestProperty("Content-Type",
+                    (contentType == null || contentType.length() == 0)
+                            ? "application/x-www-form-urlencoded" : contentType);
+            if (name != null && name.length() > 0) c.setRequestProperty(name, value == null ? "" : value);
+            byte[] payload = (body == null ? "" : body).getBytes("UTF-8");
+            c.setFixedLengthStreamingMode(payload.length);
+            java.io.OutputStream os = c.getOutputStream();
+            os.write(payload);
+            os.close();
+            int code = c.getResponseCode();
+            java.io.InputStream in = (code >= 200 && code < 300) ? c.getInputStream() : c.getErrorStream();
+            long total = 0;
+            if (in != null) {
+                java.io.FileOutputStream out = new java.io.FileOutputStream(f);
+                byte[] buf = new byte[8192]; int n;
+                while ((n = in.read(buf)) > 0) { out.write(buf, 0, n); total += n; }
+                out.close(); in.close();
+            }
+            c.disconnect();
+            android.util.Log.d("KimiOS", "fetchPost " + code + " " + total + "B");
+            return (code >= 200 && code < 300) ? total : -1;
+        } catch (Exception e) { android.util.Log.e("KimiOS", "fetchPost: " + e); return -1; }
+    }
+
+    /**
+     * General HTTP(S) request. Returns {status, bytes} for any HTTP response;
+     * {-1,-1} only for transport/validation failure. Non-2xx bodies are written
+     * to dest so the caller can read server error JSON. When responseHeaderFile
+     * is set, status and all response headers (including Location) go there.
+     * Redirect handling is per-connection; callers carrying a bearer token pass
+     * follow=false so it never leaks to a CDN presigned URL.
+     */
+    public static long[] nativeFetchEx(String method, String url, String dest, String body,
+                                       String[] headerNames, String[] headerValues,
+                                       boolean follow, String responseHeaderFile) {
+        long[] fail = new long[]{-1, -1};
+        try {
+            java.io.File f = new java.io.File(dest);
+            java.io.File parent = f.getParentFile();
+            if (parent != null) parent.mkdirs();
+            java.net.HttpURLConnection c = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
+            c.setInstanceFollowRedirects(follow);
+            c.setConnectTimeout(15000);
+            c.setReadTimeout(60000);
+            c.setRequestMethod(method);
+            c.setRequestProperty("User-Agent", BROWSER_UA);
+            for (int i = 0; headerNames != null && i < headerNames.length; i++) {
+                if (headerNames[i] != null && headerNames[i].length() > 0)
+                    c.setRequestProperty(headerNames[i], headerValues[i] == null ? "" : headerValues[i]);
+            }
+            if ("POST".equals(method) && body != null) {
+                byte[] payload = body.getBytes("UTF-8");
+                c.setDoOutput(true);
+                c.setFixedLengthStreamingMode(payload.length);
+                java.io.OutputStream os = c.getOutputStream();
+                os.write(payload); os.close();
+            }
+            int code = c.getResponseCode(); // non-2xx does not throw here
+            java.io.InputStream in = (code >= 200 && code < 300) ? c.getInputStream() : c.getErrorStream();
+            java.io.FileOutputStream out = new java.io.FileOutputStream(f); // truncate stale data
+            byte[] buf = new byte[8192]; long total = 0; int n;
+            if (in != null) while ((n = in.read(buf)) > 0) { out.write(buf, 0, n); total += n; }
+            out.close();
+            if (in != null) in.close();
+            if (responseHeaderFile != null && responseHeaderFile.length() > 0) {
+                java.io.File hf = new java.io.File(responseHeaderFile);
+                java.io.File hp = hf.getParentFile();
+                if (hp != null) hp.mkdirs();
+                StringBuilder sb = new StringBuilder();
+                sb.append("STATUS ").append(code).append('\n');
+                for (int i = 0; ; i++) {
+                    String key = c.getHeaderFieldKey(i);
+                    String val = c.getHeaderField(i);
+                    if (key == null && val == null) break;
+                    if (key == null) continue;
+                    sb.append(key).append(": ").append(val == null ? "" : val).append('\n');
+                }
+                java.io.FileOutputStream ho = new java.io.FileOutputStream(hf);
+                ho.write(sb.toString().getBytes("UTF-8")); ho.close();
+            }
+            c.disconnect();
+            android.util.Log.d("KimiOS", "fetchEx " + method + " " + code + " " + total + "B");
+            return new long[]{code, total};
+        } catch (Exception e) { android.util.Log.e("KimiOS", "fetchEx: " + e); return fail; }
+    }
+
     // ---- async download with real progress (for installers) ----
-    private static volatile long dlDone, dlTotal;
-    private static volatile int dlState; // 0 idle, 1 running, 2 done, 3 error
+    /** How many downloads may be in flight at once. The browser fetches images
+     *  through slots 0..FETCH_SLOTS-1 so a page with a dozen pictures does not
+     *  serialise every round trip. Slot 0 is what every legacy caller uses. */
+    static final int FETCH_SLOTS = 4;
+    // One progress triple per slot, so two images downloading at the same time
+    // cannot overwrite each other's counters. Atomic variants are used because
+    // the download threads write them while the GUI thread polls them.
+    private static final java.util.concurrent.atomic.AtomicLongArray dlDone =
+        new java.util.concurrent.atomic.AtomicLongArray(FETCH_SLOTS);
+    private static final java.util.concurrent.atomic.AtomicLongArray dlTotal =
+        new java.util.concurrent.atomic.AtomicLongArray(FETCH_SLOTS);
+    private static final java.util.concurrent.atomic.AtomicIntegerArray dlState =
+        new java.util.concurrent.atomic.AtomicIntegerArray(FETCH_SLOTS); // 0 idle, 1 running, 2 done, 3 error
 
     /** Start a background HTTP(S) GET -> file, updating dlDone/dlTotal. */
     public static long nativeFetchAsync(String url, String dest) {
-        dlDone = 0; dlTotal = 0; dlState = 1;
-        final String u = url, d = dest;
+        return nativeFetchAsyncExSlot(url, dest, null, null, 0);
+    }
+
+    /** Same as {@link #nativeFetchAsync(String,String)} but sends `cookie` (a
+     *  ready-to-use `a=1; b=2` header, or null) and, when `headerFile` is not
+     *  null, writes every response header of every hop to it so the guest can
+     *  keep a cookie jar. Redirects are followed by hand because
+     *  HttpURLConnection hides the 302's Set-Cookie otherwise. */
+    public static long nativeFetchAsyncEx(final String url, final String dest,
+                                          final String cookie, final String headerFile) {
+        return nativeFetchAsyncExSlot(url, dest, cookie, headerFile, 0);
+    }
+
+    /** Same as {@link #nativeFetchAsyncEx} but in download slot `slot`
+     *  (0..FETCH_SLOTS-1). Each slot keeps its own destination file and its own
+     *  progress triple, so several requests can run concurrently. */
+    public static long nativeFetchAsyncExSlot(final String url, final String dest,
+                                              final String cookie, final String headerFile,
+                                              final int slot) {
+        return startFetch(url, dest, null, null, cookie, headerFile, slot);
+    }
+
+    /** Asynchronous POST: `body` (UTF-8 text) goes out on the first hop and the
+     *  response streams to `dest`, with the same slot/progress semantics as the
+     *  GET variants so the guest polls one download slot either way. */
+    public static long nativeFetchPostAsyncSlot(final String url, final String dest,
+                                                final String body, final String contentType,
+                                                final String cookie, final String headerFile,
+                                                final int slot) {
+        return startFetch(url, dest, body, contentType, cookie, headerFile, slot);
+    }
+
+    private static long startFetch(final String url, final String dest, final String body,
+                                   final String contentType, final String cookie,
+                                   final String headerFile, final int slot) {
+        if (slot < 0 || slot >= FETCH_SLOTS) return -1;
+        dlDone.set(slot, 0);
+        dlTotal.set(slot, 0);
+        dlState.set(slot, 1);
+        final String u = url, d = dest, b = body, ct = contentType;
         new Thread(new Runnable() {
             @Override public void run() {
+                java.io.FileWriter hw = null;
                 try {
                     java.io.File f = new java.io.File(d);
                     java.io.File parent = f.getParentFile();
                     if (parent != null) parent.mkdirs();
-                    java.net.HttpURLConnection c = (java.net.HttpURLConnection) new java.net.URL(u).openConnection();
-                    c.setInstanceFollowRedirects(true);
-                    c.setConnectTimeout(30000);
-                    c.setReadTimeout(60000);
-                    c.setRequestProperty("User-Agent", "KimiOS-libos");
-                    int code = c.getResponseCode();
-                    if (code != 200) { dlState = 3; c.disconnect(); return; }
+                    if (headerFile != null) {
+                        try { hw = new java.io.FileWriter(headerFile, false); }
+                        catch (Throwable ignored) { hw = null; }
+                    }
+                    // Tickets the server hands us along the chain, in order.
+                    java.util.LinkedHashMap<String, String> jar =
+                        new java.util.LinkedHashMap<String, String>();
+                    if (cookie != null) {
+                        for (String part : cookie.split(";")) {
+                            int eq = part.indexOf('=');
+                            if (eq > 0) jar.put(part.substring(0, eq).trim(), part.substring(eq + 1).trim());
+                        }
+                    }
+                    String cur = u;
+                    int code = 0;
+                    java.net.HttpURLConnection c = null;
+                    for (int hop = 0; hop < 6; hop++) {
+                        c = (java.net.HttpURLConnection) new java.net.URL(cur).openConnection();
+                        c.setInstanceFollowRedirects(false);
+                        c.setConnectTimeout(30000);
+                        c.setReadTimeout(60000);
+                        boolean tiles = cur.contains("openstreetmap.org");
+                        c.setRequestProperty("User-Agent", tiles ? APP_UA : BROWSER_UA);
+                        if (tiles) c.setRequestProperty("Referer", "https://kimios.dev/");
+                        StringBuilder ck = new StringBuilder();
+                        for (java.util.Map.Entry<String, String> e : jar.entrySet()) {
+                            if (ck.length() > 0) ck.append("; ");
+                            ck.append(e.getKey()).append('=').append(e.getValue());
+                        }
+                        if (ck.length() > 0) c.setRequestProperty("Cookie", ck.toString());
+                        if (hop == 0 && b != null) {
+                            byte[] bytes = b.getBytes("UTF-8");
+                            c.setDoOutput(true);
+                            c.setRequestMethod("POST");
+                            c.setRequestProperty("Content-Type",
+                                ct != null ? ct : "application/x-www-form-urlencoded");
+                            c.setFixedLengthStreamingMode(bytes.length);
+                            java.io.OutputStream os = c.getOutputStream();
+                            try { os.write(bytes); os.flush(); }
+                            finally { try { os.close(); } catch (Throwable ignored) { } }
+                        }
+                        code = c.getResponseCode();
+                        // Absorb this hop's cookies before deciding what to do.
+                        java.util.List<String> sc = c.getHeaderFields().get("Set-Cookie");
+                        if (sc != null) for (String v : sc) {
+                            int semi = v.indexOf(';');
+                            String pair = semi >= 0 ? v.substring(0, semi) : v;
+                            int eq = pair.indexOf('=');
+                            if (eq > 0) {
+                                String cn = pair.substring(0, eq).trim();
+                                String cv = pair.substring(eq + 1).trim();
+                                if (cv.length() == 0) jar.remove(cn);
+                                else jar.put(cn, cv);
+                            }
+                        }
+                        if (hw != null) {
+                            hw.write("STATUS " + code + "\n");
+                            hw.write("X-Kimi-Hop " + hop + " " + cur + "\n");
+                            for (java.util.Map.Entry<String, java.util.List<String>> e
+                                 : c.getHeaderFields().entrySet()) {
+                                if (e.getKey() == null) continue;
+                                for (String v : e.getValue())
+                                    hw.write(e.getKey() + ": " + v + "\n");
+                            }
+                            hw.flush();
+                        }
+                        String loc = c.getHeaderField("Location");
+                        if (code >= 300 && code < 400 && loc != null && hop < 5) {
+                            java.net.URL base = new java.net.URL(cur);
+                            cur = new java.net.URL(base, loc).toString();
+                            c.disconnect();
+                            continue;
+                        }
+                        break;
+                    }
+                    if (hw != null) { hw.close(); hw = null; }
+                    if (c == null) throw new java.io.IOException("no response");
+                    if (code < 200 || code >= 300) {
+                        // Report the status back through dlTotal (negative) so the
+                        // guest can say "HTTP 404 not found" instead of guessing.
+                        dlTotal.set(slot, -code);
+                        android.util.Log.i("KimiOS", "asyncFetch[" + u + "] HTTP " + code);
+                        dlState.set(slot, 3);
+                        c.disconnect();
+                        return;
+                    }
                     long total = c.getContentLengthLong();
-                    dlTotal = total > 0 ? total : 0;
+                    dlTotal.set(slot, total > 0 ? total : 0);
                     java.io.InputStream in = c.getInputStream();
                     java.io.FileOutputStream out = new java.io.FileOutputStream(f);
                     byte[] buf = new byte[65536];
                     int n; long tot = 0;
-                    while ((n = in.read(buf)) > 0) { out.write(buf, 0, n); tot += n; dlDone = tot; }
+                    while ((n = in.read(buf)) > 0) { out.write(buf, 0, n); tot += n; dlDone.set(slot, tot); }
                     out.close(); in.close(); c.disconnect();
-                    dlState = 2;
+                    dlState.set(slot, 2);
                 } catch (Throwable e) {
-                    android.util.Log.e("KimiOS", "asyncFetch: " + e);
-                    dlState = 3;
+                    android.util.Log.e("KimiOS", "asyncFetch[" + u + "]: " + e);
+                    dlState.set(slot, 3);
+                } finally {
+                    try { if (hw != null) hw.close(); } catch (Throwable ignored) { }
                 }
             }
-        }, "kimi-dl").start();
+        }, "kimi-dl-" + slot).start();
         return 0;
     }
 
-    /** [done, total, state] for the async download. */
+    /** [done, total, state] for download slot 0 (legacy callers). */
     public static long[] fetchProgress() {
-        return new long[] { dlDone, dlTotal, dlState };
+        return nativeFetchProgressSlot(0);
+    }
+
+    /** [done, total, state] for download slot `slot`. */
+    public static long[] nativeFetchProgressSlot(int slot) {
+        if (slot < 0 || slot >= FETCH_SLOTS) return new long[] { 0, 0, 0 };
+        return new long[] { dlDone.get(slot), dlTotal.get(slot), dlState.get(slot) };
     }
 
     /** Called from C (SYS_LOCAL_TIME): local device time as

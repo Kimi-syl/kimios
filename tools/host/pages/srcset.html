@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html><head><title>srcset</title>
+<style>
+  body { background: #ffffff; color: #111111; margin: 8px; }
+  img { border: 1px solid #999999; margin: 4px 0; }
+</style></head>
+<body>
+  <h3>srcset only (320w / 640w / 1280w, viewport 440)</h3>
+  <img srcset="file:///disk/img1.png 320w, file:///disk/img2.jpg 640w, file:///disk/img3.png 1280w">
+
+  <h3>src beats srcset</h3>
+  <img src="file:///disk/img4.gif" srcset="file:///disk/img2.jpg 640w">
+
+  <h3>picture with two sources, img has no src</h3>
+  <picture>
+    <source srcset="file:///disk/img3.png 800w">
+    <source srcset="file:///disk/img1.png 200w">
+    <img alt="from source">
+  </picture>
+
+  <h3>plain img</h3>
+  <img src="file:///disk/img4.gif">
+</body></html>

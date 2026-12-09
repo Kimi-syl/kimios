@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html>
+<head>
+<style>
+  body { margin: 0; font: 16px sans-serif; }
+  .g { background: #ddd; }
+  :root {
+    --layout-sidebar-min: 15rem;
+    --layout-sidebar-gap: 2rem;
+    --layout-content-min: 31rem;
+    --layout-2-sidebars: [full-start left-sidebar-start] minmax(var(--layout-sidebar-min),1fr) [left-sidebar-end] var(--layout-sidebar-gap) [content-start] var(--layout-content-min) [content-end] var(--layout-sidebar-gap) [right-sidebar-start] minmax(var(--layout-sidebar-min),1fr) [right-sidebar-end full-end];
+  }
+  .two { display: grid; grid-template-columns: var(--layout-2-sidebars); gap: 4px; }
+</style>
+</head>
+<body>
+<div class="two"><div class="g">left side</div><div class="g">content here</div><div class="g">right side</div></div>
+</body>
+</html>

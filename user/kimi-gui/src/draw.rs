@@ -24,6 +24,66 @@ fn advance_units(font: &Font, ch: char, glyph: &font_data::Glyph) -> i64 {
     }
 }
 
+/// Em size at which text switches to the 24 px title atlas. Callers pass
+/// `11 * scale`, so this is scale 2 and up (titles, big numbers); scale-1 body
+/// text stays on the 12 px atlas it was tuned for.
+const BIG_EM: i64 = 20;
+
+/// Em size at which text switches to the 48 px display atlas (lock-screen and
+/// Home-header clocks at scale 4-5). Below this the 24 px atlas is still the
+/// closer fit: upscaling it to a 44 px clock would only put the uneven stems
+/// back, which is why the boundary sits at 4x the 11 px scale.
+const DISPLAY_EM: i64 = 44;
+
+/// Resolve one character to the face and glyph that draw (or measure) it.
+///
+/// Pick the face closest to the requested size, in this order: the 48 px
+/// display atlas at `DISPLAY_EM` and above, the 24 px title atlas at `BIG_EM`
+/// and above, the caller's face, and finally the bundled CJK fallback. A face
+/// narrower than the request still wins when it has the glyph: it is the least
+/// upscaled one, and every caller rescales advances by the em ratio.
+pub(crate) fn resolve_glyph<'a>(
+    ch: char,
+    size: i64,
+    base: &'a Font,
+) -> Option<(&'a Font, &'a font_data::Glyph)> {
+    if size >= DISPLAY_EM {
+        if let Some(display) = crate::font_store::ui48() {
+            if let Some(g) = display.glyph_for(ch as u32) {
+                return Some((display, g));
+            }
+        }
+    }
+    if size >= BIG_EM {
+        if let Some(big) = crate::font_store::ui24() {
+            if let Some(g) = big.glyph_for(ch as u32) {
+                return Some((big, g));
+            }
+        }
+    }
+    if let Some(g) = base.glyph_for(ch as u32) {
+        return Some((base, g));
+    }
+    if let Some(fb) = crate::font_store::cjk() {
+        if let Some(g) = fb.glyph_for(ch as u32) {
+            return Some((fb, g));
+        }
+    }
+    None
+}
+
+/// Advance in the primary font's em units: the pen is tracked at 1/primary-em
+/// resolution, so a glyph drawn by a different face (24 px atlas, CJK fallback)
+/// has its advance converted before it is accumulated.
+fn scale_advance(primary: &Font, face: &Font, ch: char, glyph: &font_data::Glyph) -> i64 {
+    let adv = advance_units(face, ch, glyph);
+    if face.em == primary.em {
+        adv
+    } else {
+        adv * primary.em as i64 / face.em as i64
+    }
+}
+
 pub struct Screen {
     pixels: *mut u32,
     physical_width: i64,
@@ -125,11 +185,11 @@ impl Screen {
         unsafe { self.pixels.add((py * self.stride + px) as usize).read() }
     }
 
-    fn map_x(&self, x: i64) -> i64 {
+    pub fn map_x(&self, x: i64) -> i64 {
         x * self.physical_width / LOGICAL_WIDTH
     }
 
-    fn map_y(&self, y: i64) -> i64 {
+    pub fn map_y(&self, y: i64) -> i64 {
         y * self.physical_height / self.height()
     }
 
@@ -201,7 +261,7 @@ impl Screen {
         }
     }
 
-    /// Blit an RGBA8 sprite sub-cell (`cw`×`ch` at `sx,sy` inside a `sw`×`sh`
+    /// Blit an RGBA8 sprite sub-cell (`cw`?`ch` at `sx,sy` inside a `sw`?`sh`
     /// atlas) at logical `(dx,dy)`, nearest-neighbour scaled by `scale`
     /// art-pixels and alpha-blended. `mirror` flips horizontally. Used by the
     /// pet overlay; pixel-art stays crisp because each art pixel maps to an
@@ -324,6 +384,195 @@ impl Screen {
         }
     }
 
+    /// Blit a `0xRRGGBBAA` pixel buffer into an arbitrary destination rect
+    /// (nearest neighbour), clipped to a screen-space rect `clip = [x0,y0,x1,y1]`.
+    /// Used by the browser engine to draw images at CSS sizes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn image_scaled(
+        &self,
+        dx: i64,
+        dy: i64,
+        dw: i64,
+        dh: i64,
+        src: &[u32],
+        sw: i64,
+        sh: i64,
+        clip: [i64; 4],
+    ) {
+        if dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0 || src.is_empty() {
+            return;
+        }
+        let x0 = dx.max(clip[0]);
+        let y0 = dy.max(clip[1]);
+        let x1 = (dx + dw).min(clip[2]);
+        let y1 = (dy + dh).min(clip[3]);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let pscale = (self.physical_width / LOGICAL_WIDTH).max(1);
+        let _ = pscale;
+        let px0 = self.map_x(x0).clamp(0, self.physical_width);
+        let py0 = self.map_y(y0).clamp(0, self.physical_height);
+        let px1 = self.map_x(x1).clamp(0, self.physical_width);
+        let py1 = self.map_y(y1).clamp(0, self.physical_height);
+        if px1 <= px0 || py1 <= py0 {
+            return;
+        }
+        self.mark_dirty(px0, py0, px1, py1);
+        let dw_px = (px1 - px0).max(1);
+        let dh_px = (py1 - py0).max(1);
+        let mut py = py0;
+        while py < py1 {
+            let sy = ((py - py0) * sh / dh_px).clamp(0, sh - 1);
+            let mut px = px0;
+            while px < px1 {
+                let sx = ((px - px0) * sw / dw_px).clamp(0, sw - 1);
+                let p = src[(sy * sw + sx) as usize];
+                let a = p & 0xff;
+                if a != 0 {
+                    let color = (p >> 8) & 0x00ff_ffff;
+                    if a >= 250 {
+                        self.phys_fill(px, py, 1, 1, color);
+                    } else {
+                        self.phys_blend(px, py, color, a);
+                    }
+                }
+                px += 1;
+            }
+            py += 1;
+        }
+    }
+
+    /// Like [`image_scaled`](Self::image_scaled), but masks the corners to a
+    /// rounded rectangle of `radius` logical pixels. With a square destination
+    /// and a radius of half its side this is a circle, which is what
+    /// `border-radius: 50%` on an avatar needs.
+    pub fn image_rounded(
+        &self,
+        dx: i64,
+        dy: i64,
+        dw: i64,
+        dh: i64,
+        src: &[u32],
+        sw: i64,
+        sh: i64,
+        radius: i64,
+        clip: [i64; 4],
+    ) {
+        if radius <= 0 {
+            self.image_scaled(dx, dy, dw, dh, src, sw, sh, clip);
+            return;
+        }
+        if dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0 || src.is_empty() {
+            return;
+        }
+        let x0 = dx.max(clip[0]);
+        let y0 = dy.max(clip[1]);
+        let x1 = (dx + dw).min(clip[2]);
+        let y1 = (dy + dh).min(clip[3]);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let px0 = self.map_x(x0).clamp(0, self.physical_width);
+        let py0 = self.map_y(y0).clamp(0, self.physical_height);
+        let px1 = self.map_x(x1).clamp(0, self.physical_width);
+        let py1 = self.map_y(y1).clamp(0, self.physical_height);
+        if px1 <= px0 || py1 <= py0 {
+            return;
+        }
+        self.mark_dirty(px0, py0, px1, py1);
+        let dw_px = (px1 - px0).max(1);
+        let dh_px = (py1 - py0).max(1);
+        // Corner geometry in sixteenths of a logical pixel, so the mask edge
+        // gets a one-pixel alpha ramp instead of a staircase.
+        let r = radius.min(dw.min(dh) / 2).max(1) * 16;
+        let wide = dw * 16;
+        let high = dh * 16;
+        let mut py = py0;
+        while py < py1 {
+            let sy = ((py - py0) * sh / dh_px).clamp(0, sh - 1);
+            let ly = ((py - py0) * high / dh_px).min(high);
+            let cy = ly.clamp(r, high - r);
+            let dyl = ly - cy;
+            let mut px = px0;
+            while px < px1 {
+                let lx = ((px - px0) * wide / dw_px).min(wide);
+                let cx = lx.clamp(r, wide - r);
+                let dxl = lx - cx;
+                let dist = Self::isqrt((dxl * dxl + dyl * dyl) as u64) as i64;
+                let cover = (r - dist + 8).clamp(0, 16);
+                if cover > 0 {
+                    let sx = ((px - px0) * sw / dw_px).clamp(0, sw - 1);
+                    let p = src[(sy * sw + sx) as usize];
+                    let mut a = p & 0xff;
+                    if a != 0 {
+                        if cover < 16 {
+                            a = a * cover as u32 / 16;
+                        }
+                        let color = (p >> 8) & 0x00ff_ffff;
+                        if a >= 250 {
+                            self.phys_fill(px, py, 1, 1, color);
+                        } else if a > 0 {
+                            self.phys_blend(px, py, color, a);
+                        }
+                    }
+                }
+                px += 1;
+            }
+            py += 1;
+        }
+    }
+
+    /// Integer square root, shared with the painter's rounded-corner masks.
+    pub fn isqrt(value: u64) -> u64 {
+        let mut v = value;
+        let mut result = 0u64;
+        let mut bit = 1u64 << 62;
+        while bit > v {
+            bit >>= 2;
+        }
+        while bit != 0 {
+            if v >= result + bit {
+                v -= result + bit;
+                result = (result >> 1) + bit;
+            } else {
+                result >>= 1;
+            }
+            bit >>= 2;
+        }
+        result
+    }
+
+    /// Fill a rect with `color` (0xRRGGBB) at `alpha` (0..=255) blended over
+    /// whatever is below. Used by the browser painter for translucent CSS
+    /// backgrounds.
+    pub fn fill_alpha(&self, x: i64, y: i64, width: i64, height: i64, color: u32, alpha: u32) {
+        if alpha == 0 || width <= 0 || height <= 0 {
+            return;
+        }
+        if alpha >= 255 {
+            self.fill(x, y, width, height, color);
+            return;
+        }
+        let px0 = self.map_x(x).clamp(0, self.physical_width);
+        let py0 = self.map_y(y).clamp(0, self.physical_height);
+        let px1 = self.map_x(x + width).clamp(0, self.physical_width);
+        let py1 = self.map_y(y + height).clamp(0, self.physical_height);
+        if px0 >= px1 || py0 >= py1 {
+            return;
+        }
+        self.mark_dirty(px0, py0, px1, py1);
+        let mut py = py0;
+        while py < py1 {
+            let mut px = px0;
+            while px < px1 {
+                self.phys_blend(px, py, color, alpha);
+                px += 1;
+            }
+            py += 1;
+        }
+    }
+
     pub fn fill(&self, x: i64, y: i64, width: i64, height: i64, color: u32) {
         self.phys_fill(
             self.map_x(x),
@@ -343,8 +592,24 @@ impl Screen {
         let y0 = self.map_y(y).max(0);
         let y1 = self.map_y(y + height).min(self.physical_height);
         let total = (y1 - y0).max(1);
+        // Interpolate in 16-bit fixed point and dither the last fraction of a
+        // step across a 4-row repeating pattern. Without this a near-black
+        // gradient over 1900 physical rows quantises to ~8-row bands, which is
+        // exactly what made the home backdrop look stripy.
         for row in y0..y1 {
-            let color = lerp_color(top, bottom, ((row - y0) * 255 / total) as u32);
+            let t = (row - y0) * 65535 / total;
+            let mut color = 0u32;
+            let mut shift = 0u32;
+            while shift < 24 {
+                let a = ((top >> shift) & 0xff) as i64;
+                let b = ((bottom >> shift) & 0xff) as i64;
+                let fp = a * (65535 - t) + b * t;
+                // Ordered dither: one quarter of a code step, cycling 0,1,2,3.
+                let dither = ((row & 3) * 16384) as i64;
+                let v = ((fp + dither) / 65535).clamp(0, 255) as u32;
+                color |= (v & 0xff) << shift;
+                shift += 8;
+            }
             self.phys_fill(x0, row, x1 - x0, 1, color);
         }
     }
@@ -532,14 +797,40 @@ impl Screen {
         // together ("KimiOS 0.1 is up to date" rendered as "KimiOS0lisuptodate").
         let mut pen_fp = x * em;
         for ch in text.chars() {
-            let Some(glyph) = font.glyph_for(ch as u32) else {
-                pen_fp += (size * 4 / 10) * em;
+            // A space never needs ink, and it must never pick up the `?` that
+            // marks a missing glyph: a font whose atlas happens to have no
+            // space record would then put `?` in every word gap. Keep the same
+            // floor `layout::char_px` uses so wrapping and painting agree.
+            if ch == ' ' {
+                let adv = match resolve_glyph(' ', size, font) {
+                    Some((face, g)) => scale_advance(font, face, ' ', g),
+                    None => em / 3,
+                };
+                pen_fp += adv * size;
+                continue;
+            }
+            // Fall back to the 24 px title atlas for big text and to the
+            // bundled CJK atlas for codepoints the Latin faces do not cover
+            // (Japanese Hub model names).
+            let Some((use_font, glyph)) = resolve_glyph(ch, size, font) else {
+                // No live font can draw this codepoint (rare hanzi outside GB2312
+                // level 1, emoji, private use). Draw the placeholder `?` so a
+                // reader sees that a character is missing instead of silently
+                // losing it, and keep the pen advancing at the same rate.
+                if let Some((pf, q)) = resolve_glyph('?', size, font) {
+                    if q.w > 0 && q.h > 0 {
+                        self.draw_font_glyph(pf, q, pen_fp / em, y, size, color);
+                    }
+                    pen_fp += scale_advance(font, pf, '?', q) * size;
+                } else {
+                    pen_fp += (size * 4 / 10) * em;
+                }
                 continue;
             };
             if glyph.w > 0 && glyph.h > 0 {
-                self.draw_font_glyph(font, glyph, pen_fp / em, y, size, color);
+                self.draw_font_glyph(use_font, glyph, pen_fp / em, y, size, color);
             }
-            pen_fp += advance_units(font, ch, glyph) * size;
+            pen_fp += scale_advance(font, use_font, ch, glyph) * size;
         }
         pen_fp / em
     }
@@ -603,11 +894,13 @@ impl Screen {
     pub fn font_width(text: &str, size: i64, font: &Font) -> i64 {
         let em = font.em as i64;
         // Accumulate in 1/em px to stay exactly consistent with `font_text`,
-        // which matters for `text_centered` alignment of small text.
+        // which matters for `text_centered` alignment of small text. The face
+        // picker is the same one the painter uses, so a big title measures in
+        // the 24 px atlas exactly as it is drawn.
         let mut width_fp = 0i64;
         for ch in text.chars() {
-            match font.glyph_for(ch as u32) {
-                Some(g) => width_fp += advance_units(font, ch, g) * size,
+            match resolve_glyph(ch, size, font) {
+                Some((face, g)) => width_fp += scale_advance(font, face, ch, g) * size,
                 None => width_fp += (size * 4 / 10) * em,
             }
         }
@@ -620,6 +913,66 @@ impl Screen {
     }
 
     /// Nothing OS dot-matrix type (Ndot-55) for clocks.
+
+    /// Nearest-neighbour version of `draw_font_glyph`, with a coverage
+    /// threshold. The dot matrix face is a 128 em atlas whose dots are a few
+    /// pixels wide, so scaling it down bilinearly (which is what `text_dots`
+    /// did) smears the dots into a ragged smudge. Sampling nearest turns each
+    /// source pixel into a crisp square, which is the LED look the clock wants.
+    fn draw_font_glyph_hard(
+        &self,
+        font: &Font,
+        glyph: &font_data::Glyph,
+        pen_x: i64,
+        pen_y: i64,
+        size: i64,
+        color: u32,
+    ) {
+        let em = font.em as i64;
+        let gx = pen_x + glyph.x0 as i64 * size / em;
+        let gy = pen_y + glyph.y0 as i64 * size / em;
+        let gw = ((glyph.w as i64 * size + em - 1) / em).max(1);
+        let gh = ((glyph.h as i64 * size + em - 1) / em).max(1);
+        let ox = self.map_x(gx);
+        let oy = self.map_y(gy);
+        let pw = (self.map_x(gx + gw) - ox).max(1);
+        let ph = (self.map_y(gy + gh) - oy).max(1);
+        self.mark_dirty(ox, oy, ox + pw, oy + ph);
+
+        let w = glyph.w as i64;
+        let h = glyph.h as i64;
+        let base = glyph.offset as usize;
+        for py in 0..ph {
+            let sv = (py * h / ph).min(h - 1);
+            let row = base + (sv * w) as usize;
+            for px in 0..pw {
+                let su = (px * w / pw).min(w - 1);
+                if font.alpha[row + su as usize] > 96 {
+                    self.phys_blend(ox + px, oy + py, color, 255);
+                }
+            }
+        }
+    }
+
+    /// Draw `text` with the dot matrix face at `size` px, nearest-neighbour.
+    /// Advances match `text_dots`, so widths stay interchangeable.
+    pub fn text_dots_hard(&self, x: i64, y: i64, text: &str, size: i64, color: u32) -> i64 {
+        let font = &font_data::DOT;
+        let em = font.em as i64;
+        let mut pen_fp = x * em;
+        for ch in text.chars() {
+            let Some(glyph) = font.glyph_for(ch as u32) else {
+                pen_fp += em / 2 * size;
+                continue;
+            };
+            if glyph.w > 0 && glyph.h > 0 {
+                self.draw_font_glyph_hard(font, glyph, pen_fp / em, y, size, color);
+            }
+            pen_fp += scale_advance(font, font, ch, glyph) * size;
+        }
+        pen_fp / em
+    }
+
     pub fn text_dots(&self, x: i64, y: i64, text: &str, cell: i64, _radius: i64, color: u32) -> i64 {
         self.font_text(x, y, text, cell * 8, color, &font_data::DOT)
     }
@@ -649,4 +1002,68 @@ fn lerp_color(top: u32, bottom: u32, t: u32) -> u32 {
         ((a * (255 - t) + b * t) / 255) & 0xff
     };
     (mix(16) << 16) | (mix(8) << 8) | mix(0)
+}
+
+/// Harness check for the 24 px title atlas and the 48 px display atlas. One bit
+/// per check: 0 the title atlas loaded, 1 'A' present, 2 'g' present, 3 '%'
+/// present, 4 U+2014 em dash present, 5 `Glyph` is 16 bytes, 6 "Market" measures
+/// wider at 24 px than at 12 px, 7 the 24 px 'M' has ink in its first atlas row,
+/// 16 the 48 px atlas fails to load, 32 digit '8' at 48 px does not resolve to a
+/// 48 px glyph (either bit means a broken display atlas).
+/// Returns 0 when the title atlas did not attach, so a missing blob fails loudly.
+#[no_mangle]
+pub extern "C" fn kimi_test_font_big() -> u64 {
+    let Some(big) = crate::font_store::ui24() else {
+        return 0;
+    };
+    let mut bits = 1u64;
+    if big.glyph_for(b'A' as u32).is_some() {
+        bits |= 1 << 1;
+    }
+    if big.glyph_for(b'g' as u32).is_some() {
+        bits |= 1 << 2;
+    }
+    if big.glyph_for(b'%' as u32).is_some() {
+        bits |= 1 << 3;
+    }
+    if big.glyph_for(0x2014).is_some() {
+        bits |= 1 << 4;
+    }
+    if core::mem::size_of::<font_data::Glyph>() == 16 {
+        bits |= 1 << 5;
+    }
+    let small = Screen::font_width("Market", 12, crate::theme::ui_font());
+    let large = Screen::font_width("Market", 24, big);
+    if large > small {
+        bits |= 1 << 6;
+    }
+    if let Some(m) = big.glyph_for(b'M' as u32) {
+        let row = m.w as usize;
+        let start = m.offset as usize;
+        if m.w > 0 && m.h > 0 && start + row <= big.alpha.len() {
+            let mut ink = false;
+            for i in 0..row {
+                if big.alpha[start + i] > 0 {
+                    ink = true;
+                }
+            }
+            if ink {
+                bits |= 1 << 7;
+            }
+        }
+    }
+    // The display atlas is part of the same picker ladder, so the probe checks
+    // both ends of it: the blob must load and 48 px digits must come from it
+    // (not from an upscaled 24 px glyph).
+    if crate::font_store::ui48().is_none() {
+        bits |= 1 << 16;
+    }
+    if let Some(g) = resolve_glyph('8', 48, crate::theme::ui_font()) {
+        if g.0.em != 48 {
+            bits |= 1 << 32;
+        }
+    } else {
+        bits |= 1 << 32;
+    }
+    bits
 }
