@@ -101,6 +101,10 @@ pub struct LayoutBox {
     pub min_height: Dimension,
     pub line_height: f32,
     pub white_space_nowrap: bool,
+    /// kimi patch: width and origin of the last wrapped line of a text box.
+    pub last_line_width: f32,
+    pub last_line_x: f32,
+    pub last_line_y: f32,
     pub float_right: bool,
     pub border_radius: f32,
     pub text_decoration: TextDecoration,
@@ -461,6 +465,11 @@ fn measure_text_width(text: &str, font_size: f32, face: crate::font::Face) -> f3
     crate::font::FontduFont::shared().measure_text_in(text, font_size, face)
 }
 
+/// kimi patch: text width for the min-content pass in `layout_taffy`.
+pub(crate) fn text_width(text: &str, font_size: f32, face: crate::font::Face) -> f32 {
+    measure_text_width(text, font_size, face)
+}
+
 
 // ---------------------------------------------------------------------------
 // Layout algorithm
@@ -515,6 +524,9 @@ pub(crate) fn build_layout_box(node: &StyledNode) -> LayoutBox {
             min_height: Dimension::Auto,
             line_height: 0.0,
             white_space_nowrap: false,
+            last_line_width: 0.0,
+            last_line_x: 0.0,
+            last_line_y: 0.0,
             float_right: false,
             border_radius: 0.0,
             text_decoration: TextDecoration::None,
@@ -580,6 +592,9 @@ pub(crate) fn build_layout_box(node: &StyledNode) -> LayoutBox {
         min_height: node.min_height,
         line_height: node.line_height,
         white_space_nowrap: node.white_space_nowrap,
+        last_line_width: 0.0,
+        last_line_x: 0.0,
+        last_line_y: 0.0,
         float_right: node.float_right,
         border_radius: node.border_radius,
         text_decoration: node.text_decoration,
@@ -897,20 +912,33 @@ impl LayoutBox {
                 line_height = 0.0;
             }
 
-            // For text nodes, use remaining available width so text can wrap properly
-            let layout_width = if matches!(child.content, BoxContent::Text(_)) {
-                let remaining = content_x + available_width - cursor_x;
-                remaining.max(child_width + child_margin_h)
+            // For text nodes, use remaining available width so text can wrap properly.
+            // kimi patch: inline elements get the same remaining width, so a long
+            // inline box (HN's <span class="titleline">) wraps inside the line
+            // instead of being laid out at its max-content width and clipped.
+            let layout_width = if matches!(child.content, BoxContent::Text(_) | BoxContent::Inline) {
+                (content_x + available_width - cursor_x).max(0.0)
             } else {
                 child_width + child_margin_h
             };
             child.layout(cursor_x, cursor_y, layout_width, 0.0);
-            cursor_x += child.margin_box_width();
+            // kimi patch: after a text or inline box that wrapped, the next inline
+            // box starts at the end of its last line, not past the widest line.
+            let wrapped = matches!(child.content, BoxContent::Text(_) | BoxContent::Inline)
+                && child.last_line_width > 0.0;
+            if wrapped {
+                cursor_x = child.last_line_x + child.last_line_width
+                    + child.margin.left + child.border.left + child.padding.left
+                    + child.padding.right + child.border.right + child.margin.right;
+                cursor_y = child.last_line_y;
+            } else {
+                cursor_x += child.margin_box_width();
+            }
             let mut h = child.margin_box_height();
             if matches!(child.content, BoxContent::Image { .. }) {
                 h += below_image;
             }
-            line_height = line_height.max(h);
+            line_height = if wrapped { child.computed_line_height() } else { line_height.max(h) };
         }
 
         // Post-pass: reposition float:right children to the right edge
@@ -1366,12 +1394,35 @@ impl LayoutBox {
         // If we have inline children, lay them out horizontally
         self.layout_inline_children();
 
-        // Height = max child height (not sum — inline children are horizontal)
-        let max_child_height: f32 = self
+        // kimi patch: report the last line's width so the next inline box in the
+        // parent flow starts after it instead of after the widest line.
+        self.last_line_width = self
+            .children
+            .last()
+            .map(|c| {
+                if matches!(c.content, BoxContent::Text(_) | BoxContent::Inline) && c.last_line_width > 0.0 {
+                    c.last_line_width
+                } else {
+                    c.width
+                }
+            })
+            .unwrap_or(0.0);
+        if let Some(c) = self.children.last() {
+            if matches!(c.content, BoxContent::Text(_) | BoxContent::Inline) && c.last_line_width > 0.0 {
+                self.last_line_x = c.last_line_x;
+                self.last_line_y = c.last_line_y;
+            }
+        }
+
+        // Height = the lowest child bottom: inline children may wrap onto several
+        // lines, so the tallest single child would miss the wrapped ones (kimi patch).
+        let content_top = self.content_y();
+        let max_bottom = self
             .children
             .iter()
-            .map(|c| c.margin_box_height())
-            .fold(0.0f32, |a, b| a.max(b));
+            .map(|c| c.y + c.margin_box_height())
+            .fold(content_top, f32::max);
+        let max_child_height = max_bottom - content_top;
 
         self.height = match self.explicit_height {
             Dimension::Px(h) => h,
@@ -1492,6 +1543,9 @@ impl LayoutBox {
         if has_trailing_space {
             current_line_width += space_width;
         }
+        self.last_line_width = current_line_width;
+        self.last_line_x = self.x;
+        self.last_line_y = self.y + (line_count.saturating_sub(1)) as f32 * line_height;
         max_line_width = max_line_width.max(current_line_width);
 
         self.width = match self.explicit_width {

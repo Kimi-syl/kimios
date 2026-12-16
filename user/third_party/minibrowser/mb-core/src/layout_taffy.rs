@@ -38,7 +38,40 @@ pub fn layout_tree(styled_root: &StyledNode, viewport_width: f32, viewport_heigh
         return layout::layout_tree(styled_root, viewport_width, viewport_height);
     }
     place(&tree, &leaves, &runs, root_id, &mut root, 0.0, 0.0);
+    // kimi patch: `KIMI_MB_DEBUG=1` prints the laid-out tree (layout debugging aid).
+    if std::env::var("KIMI_MB_DEBUG").is_ok() {
+        dump(&root, 0);
+    }
     root
+}
+
+/// kimi patch: indented x/y/w/h dump of a laid-out box tree.
+fn dump(b: &LayoutBox, depth: usize) {
+    if depth > 40 {
+        return;
+    }
+    let tag = match &b.content {
+        BoxContent::Text(s) => format!("text {:?}", &s[..s.len().min(60)]),
+        BoxContent::Image { .. } => "img".to_string(),
+        BoxContent::Inline => "inline".to_string(),
+        BoxContent::Block => "block".to_string(),
+        BoxContent::Flex => "flex".to_string(),
+        BoxContent::Grid => "grid".to_string(),
+        BoxContent::Anonymous => "anon".to_string(),
+    };
+    eprintln!(
+        "{:indent$}{} x={:.0} y={:.0} w={:.0} h={:.0}",
+        "",
+        tag,
+        b.x,
+        b.y,
+        b.width,
+        b.height,
+        indent = depth * 2
+    );
+    for c in &b.children {
+        dump(c, depth + 1);
+    }
 }
 
 struct Builder {
@@ -152,7 +185,7 @@ fn measure_leaf(template: &LayoutBox, memo: &mut Vec<(u32, (f32, f32))>, known: 
             let max_content = run(1.0e6).0.ceil();
             match avail.width {
                 AvailableSpace::Definite(w) => max_content.min(w),
-                AvailableSpace::MinContent => run(0.0).0.ceil(),
+                AvailableSpace::MinContent => leaf_min_content(template).ceil(),
                 AvailableSpace::MaxContent => max_content,
             }
         }
@@ -162,6 +195,42 @@ fn measure_leaf(template: &LayoutBox, memo: &mut Vec<(u32, (f32, f32))>, known: 
         None => run(width.ceil()).1,
     };
     Size { width, height }
+}
+
+/// Narrowest width a leaf can take without its inline content overflowing:
+/// the widest unbreakable word (plus the inline box's own horizontal extras).
+/// Taffy needs this for flex shrinking: without it a cell whose text does not
+/// wrap measures as wide as its whole paragraph, so the row cannot shrink and
+/// the text is clipped at the viewport edge.
+fn leaf_min_content(b: &LayoutBox) -> f32 {
+    match &b.content {
+        BoxContent::Text(s) => {
+            if b.white_space_nowrap {
+                layout::text_width(s, b.font_size, b.face())
+            } else {
+                s.split_whitespace()
+                    .map(|w| layout::text_width(w, b.font_size, b.face()))
+                    .fold(0.0f32, f32::max)
+            }
+        }
+        BoxContent::Image { intrinsic_w, .. } => match b.explicit_width {
+            layout::Dimension::Px(w) => w,
+            _ => *intrinsic_w as f32,
+        },
+        _ => b
+            .children
+            .iter()
+            .map(|c| {
+                let extra = c.margin.left
+                    + c.margin.right
+                    + c.padding.left
+                    + c.padding.right
+                    + c.border.left
+                    + c.border.right;
+                leaf_min_content(c) + extra
+            })
+            .fold(0.0f32, f32::max),
+    }
 }
 
 /// Measures with left alignment: centred text at a huge width would read as wide.

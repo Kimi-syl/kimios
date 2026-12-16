@@ -68,6 +68,11 @@ rm -rf "$STAGE"; mkdir -p "$STAGE/usr/bin"
 cp target/x86_64-unknown-linux-gnu/release/kimi-mb "$STAGE/usr/bin/kimi-mb-x86_64"
 [ -n "$A64" ] && cp "$A64" "$STAGE/usr/bin/kimi-mb-aarch64"
 chmod 755 "$STAGE/usr/bin/"*
+# Drop the symbol tables: the guest is shipped in the APK asset, so size matters
+# and the binaries are never debugged on the device.
+strip "$STAGE/usr/bin/kimi-mb-x86_64" 2>/dev/null || true
+[ -n "$A64" ] && { aarch64-linux-gnu-strip "$STAGE/usr/bin/kimi-mb-aarch64" 2>/dev/null || true; }
+ls -l "$STAGE/usr/bin/"
 tar -czf "$REPO/android/assets/kimi-mb.tar.gz" -C "$STAGE" usr
 ls -l "$REPO/android/assets/kimi-mb.tar.gz"
 tar -tzvf "$REPO/android/assets/kimi-mb.tar.gz"
