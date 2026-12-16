@@ -350,6 +350,17 @@ pub struct Browser {
     title_len: usize,
     loaded: bool,
     web_ok: bool,
+    /// The page on screen was rendered by the guest MiniBrowser and its pixels
+    /// live in `crate::mb::frame()`. Our in-process engine stays loaded as the
+    /// fallback for pages the guest refuses.
+    mb_ok: bool,
+    /// Scroll offset the guest frame was rendered at.
+    mb_scroll: i64,
+    /// Where a drag wants the guest frame to be; the renderer is only re-run
+    /// once the finger has been still for a moment, because a guest render
+    /// costs tens of milliseconds.
+    mb_target: i64,
+    mb_render_at: u64,
     can_back: bool,
     can_fwd: bool,
     touch_active: bool,
@@ -404,6 +415,10 @@ impl Browser {
             title_len: 0,
             loaded: false,
             web_ok: false,
+            mb_ok: false,
+            mb_scroll: 0,
+            mb_target: 0,
+            mb_render_at: 0,
             can_back: false,
             can_fwd: false,
             touch_active: false,
@@ -516,6 +531,12 @@ impl Browser {
         self.start = false;
         self.scroll = 0;
         self.scroll_px = 0;
+        // Drop the guest frame so the loading state is not painted over a page
+        // that belongs to the previous navigation.
+        self.mb_ok = false;
+        self.mb_scroll = 0;
+        self.mb_target = 0;
+        crate::mb::reset();
         let mut norm = [0u8; 512];
         let n = crate::web::engine::normalize_url(url, &mut norm);
         if n == 0 {
@@ -570,12 +591,24 @@ impl Browser {
     /// Advance the asynchronous page fetch. Returns true when the UI needs a
     /// repaint.
     pub fn poll(&mut self) -> bool {
+        // A guest frame re-renders only when a drag settles, so the finger can
+        // outrun the renderer without the frame lagging behind every move.
+        let mut dirty = false;
+        if self.mb_ok && self.mb_target != self.mb_scroll && k::uptime_ms() >= self.mb_render_at {
+            if crate::mb::render(crate::web::engine::PAGE_TMP, self.mb_target) {
+                self.mb_scroll = crate::mb::scroll();
+                self.mb_target = self.mb_scroll;
+                dirty = true;
+            } else {
+                self.mb_ok = false;
+            }
+        }
         // Pictures that arrived after the first layout get one reflow so
         // attribute-less <img> boxes match their real size.
         // Pictures keep arriving after the page is up; each call starts or
         // finishes at most one download so the UI never stalls on an image.
         let eng = crate::web::engine::engine();
-        let mut dirty = eng.step_styles().unwrap_or(false);
+        dirty |= eng.step_styles().unwrap_or(false);
         dirty |= eng.step_images();
         // A picture that arrived after layout may have changed the box around
         // it, so the page gets one more layout pass once the queue is quiet.
@@ -614,15 +647,34 @@ impl Browser {
                     }
                 }
                 let t0 = k::uptime_ms();
-                let ok =
-                    crate::web::engine::engine().render_document(&buf[..got], target, rect.w, rect.h);
+                // Prefer the guest renderer when it is installed: it has the
+                // real cascade and layout. Our engine renders as the fallback
+                // and stays the source of truth for scroll and zoom when it
+                // does.
+                let guest = crate::mb::render(crate::web::engine::PAGE_TMP, 0);
+                let mut ok = true;
+                if !guest {
+                    ok = crate::web::engine::engine().render_document(
+                        &buf[..got],
+                        target,
+                        rect.w,
+                        rect.h,
+                    );
+                }
+                self.mb_ok = guest;
+                self.mb_scroll = 0;
                 let t1 = k::uptime_ms();
                 // One line per navigation: the numbers a browser has to keep
                 // small, and the only way to see a layout regression on the
                 // device without a profiler.
                 let mut line = [0u8; 96];
                 let mut used = 0usize;
-                push_str(&mut line, &mut used, b"web render ");
+                let tag: &[u8] = if guest {
+                    b"web render [mb] "
+                } else {
+                    b"web render [own] "
+                };
+                push_str(&mut line, &mut used, tag);
                 push_int(&mut line, &mut used, t1.saturating_sub(t0) as usize);
                 push_str(&mut line, &mut used, b" ms, total ");
                 push_int(&mut line, &mut used, t1.saturating_sub(self.pending_ms) as usize);
@@ -1201,6 +1253,14 @@ pub fn browser_touch_move(apps: &mut Apps, point: (i64, i64)) {
     }
     browser.drag_y = point.1;
     browser.drag_total += dy.abs();
+    if browser.mb_ok {
+        // A guest frame cannot be re-rendered per move (tens of milliseconds),
+        // so the drag only moves a target; `poll` collapses it into one render
+        // once the finger has been still for a moment.
+        browser.mb_target = (browser.mb_target - dy).clamp(0, crate::mb::max_scroll());
+        browser.mb_render_at = k::uptime_ms() + 140;
+        return;
+    }
     let target = browser.scroll_px - dy;
     browser.set_scroll_px(target);
 }
@@ -1230,6 +1290,25 @@ pub fn browser_touch_up(apps: &mut Apps, point: (i64, i64)) {
         }
     }
     let rect = browser.content();
+    // A guest frame carries its own link rectangles, in viewport coordinates.
+    if browser.mb_ok {
+        let lx = point.0 - rect.x as i64;
+        let ly = point.1 - rect.y as i64;
+        if let Some(href) = crate::mb::hit(lx, ly) {
+            let mut current = [0u8; 256];
+            let n = browser.url_len.min(current.len());
+            current[..n].copy_from_slice(&browser.url[..n]);
+            let mut url = [0u8; 512];
+            let base = core::str::from_utf8(&current[..n]).unwrap_or("");
+            let un = crate::mb::resolve(base, href, &mut url);
+            if un > 0 {
+                if let Ok(next) = core::str::from_utf8(&url[..un]) {
+                    browser.load_url(next, true);
+                }
+            }
+            return;
+        }
+    }
     let mut target = [0u8; 512];
     let mut field = crate::web::NIL;
     let mut len = 0usize;
@@ -4591,7 +4670,27 @@ fn draw_browser(screen: &Screen, browser: &mut Browser, osk: bool) {
 
     // --- page -------------------------------------------------------------
     let rect = browser.content();
-    if browser.web_ok && !browser.start {
+    if browser.mb_ok && crate::mb::ready() {
+        // The guest renderer hands back a finished frame for the page area, so
+        // there is nothing left to lay out or paint: blit and scroll.
+        screen.blit_rgba(
+            rect.x as i64,
+            rect.y as i64,
+            480,
+            546,
+            crate::mb::frame(),
+            480,
+            546,
+            [WEB_X0, WEB_Y0, WEB_X1, WEB_Y1],
+        );
+        let max = crate::mb::max_scroll();
+        if max > 0 {
+            let track = rect.h as i64 - 8;
+            let bar = (track * rect.h as i64 / (rect.h as i64 + max)).clamp(18, track);
+            let pos = (track - bar) * browser.mb_scroll / max;
+            screen.round_rect(WEB_X1 - 6, WEB_Y0 + 4 + pos, 4, bar, 2, 0x0040_4048);
+        }
+    } else if browser.web_ok && !browser.start {
         crate::web::engine::engine().draw(screen, rect);
         let max = crate::web::engine::engine().max_scroll() as i64;
         if max > 0 {

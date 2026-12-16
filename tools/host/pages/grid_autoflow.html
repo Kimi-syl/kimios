@@ -1,0 +1,33 @@
+<!doctype html>
+<html><head>
+<meta name="viewport" content="width=480">
+<title>grid: auto placement and separate row gap</title>
+<style>
+  body { margin: 0; background: #ffffff; }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    column-gap: 10px;
+    row-gap: 20px;
+  }
+  #a { height: 30px; background: #cc2222; }
+  #b { height: 50px; background: #2255cc; }
+  #c { height: 30px; background: #229933; }
+  #d { height: 40px; background: #dd9922; }
+  #e { height: 20px; background: #9922cc; }
+  #f { height: 30px; background: #22cccc; }
+  #g { height: 25px; background: #888888; }
+  #after { height: 10px; background: #000000; }
+</style>
+</head><body>
+<div id="g1" class="grid">
+  <div id="a"></div>
+  <div id="b"></div>
+  <div id="c"></div>
+  <div id="d"></div>
+  <div id="e"></div>
+  <div id="f"></div>
+  <div id="g"></div>
+</div>
+<div id="after"></div>
+</body></html>

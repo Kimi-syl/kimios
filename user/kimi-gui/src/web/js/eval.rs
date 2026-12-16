@@ -2559,6 +2559,7 @@ impl<'a> Interp<'a> {
             }
             N_LOC_RELOAD => {
                 super::platform::record_navigation(b"reload", b"");
+                crate::web::nav::request_reload();
                 self.log_location(b"reload", b"");
                 Ok(Value::Undefined)
             }
@@ -2571,15 +2572,34 @@ impl<'a> Interp<'a> {
                 Ok(Value::Undefined)
             }
             N_HIST_BACK => {
+                crate::web::nav::request_history(-1);
                 self.log_location(b"back", b"");
                 Ok(Value::Undefined)
             }
             N_HIST_FORWARD => {
+                crate::web::nav::request_history(1);
                 self.log_location(b"forward", b"");
                 Ok(Value::Undefined)
             }
             N_HIST_GO => {
                 let d = a0.to_num();
+                let mut steps = 0i32;
+                if d.is_finite() && d > 0.0 {
+                    steps = d as i32;
+                } else if d.is_finite() && d < 0.0 {
+                    steps = d as i32;
+                }
+                steps = steps.min(32).max(-32);
+                if steps == 0 {
+                    crate::web::nav::request_reload();
+                } else {
+                    let dir = if steps < 0 { -1i8 } else { 1i8 };
+                    let mut i = 0i32;
+                    while i < steps.abs() {
+                        crate::web::nav::request_history(dir);
+                        i += 1;
+                    }
+                }
                 let mut n = [0u8; 40];
                 let nlen = value::fmt_num(d, &mut n);
                 self.log_location(b"go", &n[..nlen]);

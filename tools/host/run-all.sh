@@ -130,6 +130,14 @@ if [ -f "$HERE/harness_forms.c" ] && [ -f "$HERE/pages/form_submit.html" ]; then
     qemu-aarch64-static "$HOME/harness-out/forms" "$HERE/pages/form_submit.html" "$ROOT" || fail=1
 fi
 
+# Form serialization (GET/POST query and body) and reload/history intents.
+if [ -f "$HERE/harness_form_nav.c" ] && [ -f "$HERE/pages/form_get.html" ]; then
+    $CC -o "$HOME/harness-out/form_nav" "$HERE/harness_form_nav.c" "$FS" "$STUB" "$LIB" \
+        -lpthread -lm -static || { echo "LINK FAILED: form_nav"; fail=1; }
+    echo "--- form_nav"
+    qemu-aarch64-static "$HOME/harness-out/form_nav" "$HERE" || fail=1
+fi
+
 # Out-of-flow boxes: a fixed header must not move when the page scrolls.
 if [ -f "$HERE/harness_position.c" ] && [ -f "$HERE/pages/position_long.html" ]; then
     $CC -o "$HOME/harness-out/position" "$HERE/harness_position.c" "$FS" "$STUB" "$LIB" \
@@ -219,6 +227,16 @@ if [ -f "$HERE/harness_css_xform.c" ]; then
         -lpthread -lm -static || { echo "LINK FAILED: css_xform"; fail=1; }
     echo "--- css_xform"
     qemu-aarch64-static "$HOME/harness-out/css_xform" "$HERE/pages" || fail=1
+fi
+
+# CSS grid: fixed / `fr` / `repeat()` tracks, explicit px row tracks, separate
+# row/column gaps, row-major auto placement, nested grids and stretched item
+# boxes are checked against exact frag rects plus one sampled fill per cell.
+if [ -f "$HERE/harness_grid.c" ]; then
+    $CC -o "$HOME/harness-out/grid" "$HERE/harness_grid.c" "$STUB" "$LIB" \
+        -lpthread -lm -static || { echo "LINK FAILED: grid"; fail=1; }
+    echo "--- grid"
+    qemu-aarch64-static "$HOME/harness-out/grid" "$HERE/pages" || fail=1
 fi
 
 # CSS transitions: a deterministic clock drives background-colour, opacity,

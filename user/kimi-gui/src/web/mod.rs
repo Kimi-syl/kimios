@@ -22,10 +22,12 @@
 pub mod cookies;
 pub mod css;
 pub mod engine;
+pub mod forms;
 pub mod html;
 pub mod image;
 pub mod js;
 pub mod layout;
+pub mod nav;
 pub mod paint;
 
 use crate::draw::Screen;
@@ -897,6 +899,12 @@ pub struct Style {
     /// layout pass can parse tracks without another cascade slot per track.
     /// Empty means "one column" (the grid falls back to block flow anyway).
     pub grid_cols: Str,
+    /// `grid-template-rows` handle and `row-gap` packed into one `u16` so the
+    /// per-node Style does not grow: low byte = 1-based index into css.rs'
+    /// grid text table (0 = no explicit row template), high byte = row gap
+    /// code (0 = unset, n = n-1 px, so 0..254 px; rows then fall back to
+    /// `gap`). Layout parses the row tracks; `gap_row_px` decodes the gap.
+    pub grid_rows: u16,
     /// Column span for grid items (`grid-column: span N`); 0 = auto (one
     /// track), clamped to 1..=MAX_GRID_TRACKS by the layout pass. Kept as a
     /// plain number rather than the raw declaration so layout never re-parses
@@ -1073,6 +1081,7 @@ impl Style {
         mask_img: Str::EMPTY,
         mask_flags: 0,
         grid_cols: Str::EMPTY,
+        grid_rows: 0,
         grid_col_span: 0,
         grid_col_start: 0,
         grid_area: Str::EMPTY,
@@ -1358,6 +1367,13 @@ pub enum Prop {
     Transform,
     /// Origin point for [`Prop::Transform`] (`transform-origin`).
     TransformOrigin,
+    /// `grid-template-rows`, kept as raw text like [`Prop::GridCols`]
+    /// (`Val::Px` = 1-based index into the grid text table, 0 = absent).
+    GridRows,
+    /// `row-gap` / the row component of `gap` -> the high byte of
+    /// `Style.grid_rows` (`Val::Px`; 0 = unset so rows fall back to the
+    /// column gap).
+    GapRow,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

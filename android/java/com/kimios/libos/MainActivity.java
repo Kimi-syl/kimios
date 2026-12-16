@@ -72,6 +72,12 @@ public class MainActivity extends Activity
         new Thread(new Runnable() {
             @Override public void run() { Models.ensure(MainActivity.this); }
         }, "kimi-models").start();
+        // The browser's guest renderer is a static Linux binary unpacked into
+        // the Alpine sysroot; until this finishes the shell falls back to the
+        // in-process engine.
+        new Thread(new Runnable() {
+            @Override public void run() { Toolbox.ensureGuest(MainActivity.this); }
+        }, "kimi-mb-unpack").start();
         // Hub token refresh talks to the network, and the guest only checks
         // whether one is due, so the blocking half runs here instead of in the
         // draw loop (where it froze the splash for tens of seconds on a slow

@@ -27,6 +27,7 @@
 uint64_t kimi_test_settings_store(void);
 uint64_t kimi_test_settings_pages(void);
 uint64_t kimi_test_settings_pages_render(uint32_t *out, uint64_t cap, uint64_t variant);
+uint64_t kimi_test_settings_about(uint8_t *out, uint64_t cap, uint64_t mode);
 
 /* Provided by tools/host/kimi_host_fs.c: guest /disk -> <root>. */
 void kimi_fs_root(const char *root);
@@ -84,7 +85,8 @@ int main(int argc, char **argv)
     static const char *const page_names[] = {
         "pages.open_mapping", "pages.back", "pages.wifi_off", "pages.scan",
         "pages.network_switch", "pages.pair", "pages.display", "pages.font",
-        "pages.about", "pages.render_all"};
+        "pages.about", "pages.render_all", "pages.about_live",
+        "pages.about_fallback", "pages.brightness_apply"};
     const char *root = argc > 1 ? argv[1] : "/tmp/settings-root";
     uint32_t *fb;
     uint64_t store, pages;
@@ -96,7 +98,48 @@ int main(int argc, char **argv)
     store = kimi_test_settings_store();
     pages = kimi_test_settings_pages();
     report_bits("store", store, store_names, 3);
-    report_bits("pages", pages, page_names, 10);
+    report_bits("pages", pages, page_names, 13);
+
+    /* About device: the host fixture must show through, the forced-unavailable
+     * path must say `Unavailable` rather than inventing zeroes, and the same
+     * must hold when the platform reports no sysinfo at all. */
+    {
+        char buf[256];
+        uint64_t n;
+
+        n = kimi_test_settings_about((uint8_t *)buf, sizeof buf - 1, 0);
+        if (n > sizeof buf - 1)
+            n = sizeof buf - 1;
+        buf[n] = '\0';
+        printf("[settings] about-live %s", buf);
+        if (!strstr(buf, "22.0 GB free / 32.0 GB") || !strstr(buf, "2.0 GB / 4.0 GB") ||
+            !strstr(buf, "73% \xc2\xb7 Charging")) {
+            printf("[settings] FAIL about.fixture_values\n");
+            failures++;
+        }
+        n = kimi_test_settings_about((uint8_t *)buf, sizeof buf - 1, 1);
+        if (n > sizeof buf - 1)
+            n = sizeof buf - 1;
+        buf[n] = '\0';
+        printf("[settings] about-forced %s", buf);
+        if (strstr(buf, "22.0") || !strstr(buf, "storage=Unavailable") ||
+            !strstr(buf, "ram=Unavailable") || !strstr(buf, "battery=Unavailable")) {
+            printf("[settings] FAIL about.unavailable_mode\n");
+            failures++;
+        }
+        setenv("KIMI_HOST_SYSINFO", "none", 1);
+        n = kimi_test_settings_about((uint8_t *)buf, sizeof buf - 1, 0);
+        if (n > sizeof buf - 1)
+            n = sizeof buf - 1;
+        buf[n] = '\0';
+        unsetenv("KIMI_HOST_SYSINFO");
+        printf("[settings] about-unavailable %s", buf);
+        if (strstr(buf, "22.0") || !strstr(buf, "storage=Unavailable") ||
+            !strstr(buf, "battery=Unavailable")) {
+            printf("[settings] FAIL about.env_unavailable\n");
+            failures++;
+        }
+    }
 
     fb = (uint32_t *)calloc((size_t)RENDER_W * RENDER_H, 4);
     if (!fb) {

@@ -25,6 +25,7 @@ mod pet3d;
 mod sha256;
 mod vroid_dl;
 mod web;
+mod mb;
 mod xform;
 mod icons;
 mod wallpaper;
@@ -1460,6 +1461,41 @@ pub extern "C" fn kimi_test_font() -> u64 {
             Some(g) if g.w != 0 || g.h != 0 => fail |= 524288,
             Some(_) => {}
         },
+    }
+    fail
+}
+
+/// Host test hook: URL resolution for the guest browser frame. This is pure
+/// string handling, so it runs on the dev box instead of the emulator.
+#[no_mangle]
+pub extern "C" fn kimi_test_mb() -> u64 {
+    let mut out = [0u8; 512];
+    let mut fail = 0u64;
+    let cases: [(&str, &str, &str); 7] = [
+        ("https://example.com/a/b", "c.html", "https://example.com/a/c.html"),
+        ("https://example.com/a/b", "/x", "https://example.com/x"),
+        ("https://example.com/a/b", "//cdn.example.org/x", "https://cdn.example.org/x"),
+        ("https://example.com/a/b", "../up", "https://example.com/up"),
+        ("https://example.com", "q", "https://example.com/q"),
+        ("https://example.com/a/b", "https://other.example/z", "https://other.example/z"),
+        ("https://example.com/a/b", "./same.html", "https://example.com/a/same.html"),
+    ];
+    let mut bit = 1u64;
+    for (base, href, want) in cases {
+        let n = crate::mb::resolve(base, href, &mut out);
+        let got = core::str::from_utf8(&out[..n]).unwrap_or("");
+        if got != want {
+            fail |= bit;
+        }
+        bit <<= 1;
+    }
+    // Fragments and non-navigable schemes must not turn into a page load.
+    if crate::mb::resolve("https://example.com/a", "#top", &mut out) != 0 {
+        fail |= bit;
+    }
+    bit <<= 1;
+    if crate::mb::resolve("https://example.com/a", "mailto:x@y", &mut out) != 0 {
+        fail |= bit;
     }
     fail
 }
@@ -3094,6 +3130,188 @@ pub extern "C" fn kimi_test_render_page(html: u64, len: u64, base: u64, out: u64
     let dst = unsafe { core::slice::from_raw_parts_mut(out as *mut u32, (W * H) as usize) };
     dst.copy_from_slice(unsafe { &*core::ptr::addr_of!(PAGE_FB) });
     W * H * 4
+}
+
+// ---------------------------------------------------------------------------
+// TEMP (forms + navigation round): host probes. Strip with the rest of the
+// `kimi_test_*` hooks at the end of the session.
+// ---------------------------------------------------------------------------
+
+static mut PROBE_DOM: crate::web::Dom = crate::web::Dom::EMPTY;
+static mut PROBE_BASE: [u8; 512] = [0; 512];
+static mut PROBE_BASE_LEN: usize = 0;
+
+fn probe_cstr(ptr: u64) -> &'static [u8] {
+    if ptr == 0 {
+        return b"";
+    }
+    let mut n = 0usize;
+    // SAFETY: the harness passes NUL-terminated strings.
+    unsafe {
+        while *(ptr as *const u8).add(n) != 0 && n < 4096 {
+            n += 1;
+        }
+        core::slice::from_raw_parts(ptr as *const u8, n)
+    }
+}
+
+fn probe_node_by_id(dom: &crate::web::Dom, id: &[u8]) -> u16 {
+    let mut i = 0usize;
+    while i < dom.count && i < crate::web::MAX_NODES {
+        let n = dom.node(i as u16);
+        if !n.is_text && dom.bytes(n.id) == id {
+            return i as u16;
+        }
+        i += 1;
+    }
+    crate::web::NIL
+}
+
+/// Parse `html` into the probe DOM with `base` as the document URL; returns the
+/// number of `<form>` elements.
+#[no_mangle]
+pub extern "C" fn kimi_test_forms_load(html: u64, len: u64, base: u64) -> u64 {
+    if html == 0 || len == 0 {
+        return 0;
+    }
+    // SAFETY: harness passes a valid buffer.
+    let bytes = unsafe { core::slice::from_raw_parts(html as *const u8, len as usize) };
+    // SAFETY: single-threaded harness.
+    unsafe {
+        PROBE_DOM.clear();
+    }
+    let _ = crate::web::html::parse(probe_dom_mut(), bytes);
+    let b = probe_cstr(base);
+    let n = b.len().min(512);
+    // SAFETY: single-threaded harness.
+    unsafe {
+        PROBE_BASE[..n].copy_from_slice(&b[..n]);
+        PROBE_BASE_LEN = n;
+    }
+    crate::web::forms::count(probe_dom()) as u64
+}
+
+fn probe_base_str() -> &'static str {
+    // SAFETY: single-threaded harness.
+    unsafe {
+        core::str::from_utf8(&PROBE_BASE[..PROBE_BASE_LEN]).unwrap_or("about:blank")
+    }
+}
+
+/// The probe DOM cell, without creating a reference to the `static mut`.
+fn probe_dom() -> &'static crate::web::Dom {
+    // SAFETY: single-threaded harness; the reference lives for the run.
+    unsafe { &*core::ptr::addr_of!(PROBE_DOM) }
+}
+
+/// Mutable probe DOM cell.
+fn probe_dom_mut() -> &'static mut crate::web::Dom {
+    // SAFETY: single-threaded harness; the reference lives for the run.
+    unsafe { &mut *core::ptr::addr_of_mut!(PROBE_DOM) }
+}
+
+fn probe_write_submit(f: &crate::web::forms::FormSubmit, out: u64, cap: u64) -> u64 {
+    let mut tmp = [0u8; 6144];
+    let n = crate::web::forms::describe(f, &mut tmp);
+    let m = n.min(cap as usize);
+    // SAFETY: `m` bytes fit in the caller's buffer.
+    unsafe {
+        core::ptr::copy_nonoverlapping(tmp.as_ptr(), out as *mut u8, m);
+    }
+    m as u64
+}
+
+/// Submit through a control looked up by `id`: a click on a submit button, or
+/// Enter when `enter` != 0 (text inputs only). Writes `METHOD url[\nbody]`;
+/// returns the byte count (0 = not a submittable control).
+#[no_mangle]
+pub extern "C" fn kimi_test_form_submit_by_id(id: u64, out: u64, cap: u64, enter: u64) -> u64 {
+    if out == 0 || cap == 0 {
+        return 0;
+    }
+    let want = probe_cstr(id);
+    let node = probe_node_by_id(probe_dom(), want);
+    if node == crate::web::NIL {
+        return 0;
+    }
+    let base = probe_base_str();
+    let sub = if enter != 0 {
+        crate::web::forms::enter_from_node(probe_dom(), base.as_bytes(), node)
+    } else {
+        crate::web::forms::submit_from_node(probe_dom(), base.as_bytes(), node)
+    };
+    match sub {
+        Some(f) => probe_write_submit(&f, out, cap),
+        None => 0,
+    }
+}
+
+/// Implicit submission of the `index`-th form (no submitter pair), for the
+/// "Enter with no button" case and for plain markup checks.
+#[no_mangle]
+pub extern "C" fn kimi_test_form_submit_index(index: u64, out: u64, cap: u64) -> u64 {
+    if out == 0 || cap == 0 {
+        return 0;
+    }
+    let form = crate::web::forms::form_node(probe_dom(), index as usize);
+    if form == crate::web::NIL {
+        return 0;
+    }
+    let base = probe_base_str();
+    match crate::web::forms::submit_form(probe_dom(), base.as_bytes(), form, crate::web::NIL) {
+        Some(f) => probe_write_submit(&f, out, cap),
+        None => 0,
+    }
+}
+
+/// Clear the probe navigation state (history + pending request).
+#[no_mangle]
+pub extern "C" fn kimi_test_nav_reset() {
+    crate::web::nav::reset();
+}
+
+/// Push a page URL onto the probe history; returns the entry count.
+#[no_mangle]
+pub extern "C" fn kimi_test_nav_push(url: u64) -> u64 {
+    let u = probe_cstr(url);
+    crate::web::nav::push(u);
+    crate::web::nav::len() as u64
+}
+
+/// Drain the pending navigation intent: returns 0 none / 1 reload / 2 back /
+/// 3 forward and writes the URL to load into `out`.
+#[no_mangle]
+pub extern "C" fn kimi_test_nav_take(out: u64, cap: u64) -> u64 {
+    let mut url = [0u8; crate::web::nav::NAV_URL_MAX];
+    let kind = crate::web::nav::take_request(&mut url);
+    if out != 0 && cap > 0 {
+        let n = url.len().min(cap as usize);
+        // SAFETY: `n` bytes fit in the caller's buffer.
+        unsafe {
+            core::ptr::copy_nonoverlapping(url.as_ptr(), out as *mut u8, n);
+        }
+    }
+    match kind {
+        None => 0,
+        Some(crate::web::nav::NavKind::Reload) => 1,
+        Some(crate::web::nav::NavKind::Back) => 2,
+        Some(crate::web::nav::NavKind::Forward) => 3,
+    }
+}
+
+/// Current history cursor URL (NUL-terminated copy into `out`).
+#[no_mangle]
+pub extern "C" fn kimi_test_nav_current(out: u64, cap: u64) -> u64 {
+    let mut url = [0u8; crate::web::nav::NAV_URL_MAX];
+    let n = crate::web::nav::current(&mut url);
+    let m = n.min(cap as usize);
+    if out != 0 && m > 0 {
+        // SAFETY: `m` bytes fit in the caller's buffer.
+        unsafe {
+            core::ptr::copy_nonoverlapping(url.as_ptr(), out as *mut u8, m);
+        }
+    }
+    m as u64
 }
 
 /// Renders `html` with the page scrolled by `scroll` pixels and copies the

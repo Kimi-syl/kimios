@@ -17,6 +17,7 @@ uint64_t kimi_test_oauth(void);
 uint64_t kimi_test_vroid_dl(void);
 uint64_t kimi_test_font(void);
 uint64_t kimi_test_kpkg(void);
+uint64_t kimi_test_mb(void);
 
 /* libkimi routes hosted syscalls through these; the pure-logic checks need no
  * real I/O, so they answer "unavailable". Without them the link fails with
@@ -34,10 +35,11 @@ int main(void) {
     uint64_t vroid = kimi_test_vroid_dl();
     uint64_t font = kimi_test_font();
     uint64_t kpkg = kimi_test_kpkg();
-    printf("[host] pkce=%llu oauth=%llu vroid_dl=%llu font=%llu kpkg=%llu\n",
+    uint64_t mb = kimi_test_mb();
+    printf("[host] pkce=%llu oauth=%llu vroid_dl=%llu font=%llu kpkg=%llu mb=%llu\n",
            (unsigned long long)pkce, (unsigned long long)oauth,
            (unsigned long long)vroid, (unsigned long long)font,
-           (unsigned long long)kpkg);
+           (unsigned long long)kpkg, (unsigned long long)mb);
     /* The packaged-app test needs /disk, so it is informational only. */
-    return (pkce == 0 && oauth == 0 && vroid == 0 && font == 0) ? 0 : 1;
+    return (pkce == 0 && oauth == 0 && vroid == 0 && font == 0 && mb == 0) ? 0 : 1;
 }

@@ -101,7 +101,7 @@ fn set_rem_base(px: i32) {
 /// in the enum, so adding a variant after it must move this constant's anchor
 /// too: the `const _` check below fails the build if `ALL_PROPS` then names a
 /// property with no cascade slot.
-const NPROPS: usize = Prop::TransformOrigin as usize + 1;
+const NPROPS: usize = Prop::GapRow as usize + 1;
 
 /// Every property the cascade can carry must have a slot above.
 const _: () = assert!(ALL_PROPS.len() <= NPROPS);
@@ -504,7 +504,7 @@ fn push_grid_str(s: Str) -> Option<usize> {
     Some(idx)
 }
 
-fn grid_str_at(idx: usize) -> Option<Str> {
+pub(crate) fn grid_str_at(idx: usize) -> Option<Str> {
     if idx >= MAX_GRID_STRS || idx >= unsafe { GRID_STRS_N } {
         return None;
     }
@@ -3271,7 +3271,7 @@ impl Cascade {
     }
 }
 
-const ALL_PROPS: [Prop; 89] = [
+const ALL_PROPS: [Prop; 91] = [
     Prop::Unknown,
     Prop::Color,
     Prop::BgColor,
@@ -3330,6 +3330,7 @@ const ALL_PROPS: [Prop; 89] = [
     Prop::BgImage,
     Prop::MaskImage,
     Prop::Gap,
+    Prop::GapRow,
     Prop::Aspect,
     Prop::TextTransform,
     Prop::OverflowX,
@@ -3341,6 +3342,7 @@ const ALL_PROPS: [Prop; 89] = [
     Prop::BgSize,
     // Grid track text, box model and line-breaking hints layout consumes.
     Prop::GridCols,
+    Prop::GridRows,
     Prop::GridColSpan,
     Prop::GridColStart,
     Prop::GridAreas,
@@ -3385,7 +3387,7 @@ const ALL_PROPS: [Prop; 89] = [
 
 // Order in which winning declarations are applied. Flex factors and generated
 // content apply last; `content` only ever fires for `::before`/`::after` rules.
-const APPLY_ORDER: [Prop; 85] = [
+const APPLY_ORDER: [Prop; 87] = [
     Prop::Display,
     // `flex-direction` and `justify-content` apply after `display` so a
     // `display: flex; flex-direction: column` pair ends with `flex = 2`.
@@ -3434,6 +3436,7 @@ const APPLY_ORDER: [Prop; 85] = [
     Prop::BgImage,
     Prop::MaskImage,
     Prop::Gap,
+    Prop::GapRow,
     Prop::Aspect,
     Prop::TextTransform,
     Prop::OverflowX,
@@ -3449,6 +3452,7 @@ const APPLY_ORDER: [Prop; 85] = [
     Prop::BgRepeat,
     // Box model, floats and line breaking: harmless at the end of the list.
     Prop::GridCols,
+    Prop::GridRows,
     Prop::GridColSpan,
     Prop::GridColStart,
     Prop::GridAreas,
@@ -3916,6 +3920,14 @@ fn apply_val(dom: Option<&Dom>, s: &mut Style, prop: Prop, val: Val, base_fs: i1
                 s.gap = clamp_range(v as i32, 0, 4096);
             }
         }
+        // `row-gap`: packed into the high byte of `grid_rows` (0 = unset, so
+        // the row spacing falls back to the column gap).
+        Prop::GapRow => {
+            if let Val::Px(v) = val {
+                let code = (clamp_range(v as i32, 0, 254) + 1) as u16;
+                s.grid_rows = (s.grid_rows & 0x00FF) | (code << 8);
+            }
+        }
         Prop::Aspect => {
             if let Val::Px(v) = val {
                 s.aspect = clamp_range(v as i32, 0, 10000);
@@ -4046,6 +4058,18 @@ fn apply_val(dom: Option<&Dom>, s: &mut Style, prop: Prop, val: Val, base_fs: i1
                     if let Some(g) = grid_str_at(idx) {
                         s.grid_cols = g;
                     }
+                }
+            }
+            _ => {}
+        },
+        // `grid-template-rows`: 1-based handle into `GRID_STRS`, low byte of
+        // `Style.grid_rows` (the high byte holds the row gap).
+        Prop::GridRows => match val {
+            Val::None => s.grid_rows &= 0xFF00,
+            Val::Px(_) => {
+                if let Some(idx) = neg_index(val) {
+                    let handle = (idx as u16).saturating_add(1) & 0x00FF;
+                    s.grid_rows = (s.grid_rows & 0xFF00) | handle;
                 }
             }
             _ => {}
@@ -6958,6 +6982,9 @@ fn copy_prop(dst: &mut Style, p: Prop, src: &Style) {
         Prop::FlexDir => dst.flex = src.flex,
         Prop::Justify => dst.justify = src.justify,
         Prop::Gap => dst.gap = src.gap,
+        Prop::GapRow => {
+            dst.grid_rows = (dst.grid_rows & 0x00FF) | (src.grid_rows & 0xFF00)
+        }
         Prop::Aspect => dst.aspect = src.aspect,
         Prop::TextTransform => dst.transform = src.transform,
         Prop::OverflowX => dst.overflow_x = src.overflow_x,
@@ -6986,6 +7013,7 @@ fn copy_prop(dst: &mut Style, p: Prop, src: &Style) {
         Prop::TransformOrigin => dst.tf_origin = src.tf_origin,
         Prop::NoOp => {}
         Prop::GridCols => dst.grid_cols = src.grid_cols,
+        Prop::GridRows => dst.grid_rows = (dst.grid_rows & 0xFF00) | (src.grid_rows & 0x00FF),
         Prop::GridColSpan => dst.grid_col_span = src.grid_col_span,
         Prop::GridColStart => dst.grid_col_start = src.grid_col_start,
         // Named placement and line numbers travel with the computed style.
@@ -7779,24 +7807,39 @@ fn parse_declaration(
                 }
             }
         }
-        // `gap` / `row-gap` / `column-gap`: one spacing value, so a pair
-        // collapses to the larger. Resolved against the initial font size;
-        // layout only needs the row spacing in px.
-        Prop::Gap => {
-            let mut best: i16 = 0;
+        // `gap` / `row-gap` / `column-gap`: up to two lengths, the row one first
+        // (CSS order). A single value sets both axes. The two axes are kept
+        // apart so a grid can use different row and column spacing; `GapRow`
+        // alone only touches the row axis.
+        Prop::Gap | Prop::GapRow => {
+            let mut first: i16 = -1;
+            let mut last: i16 = -1;
+            let mut n = 0usize;
             let mut i = 0usize;
             while let Some((s, e, next)) = next_token(value, i) {
                 i = next;
                 if let Some(v) = parse_len(&value[s..e]) {
                     if let Some(px) = len_px(v, 16, MEDIA_VW, MEDIA_VH) {
                         let px = clamp_range(px, 0, 4096);
-                        if px > best {
-                            best = px;
+                        if n == 0 {
+                            first = px;
+                        } else {
+                            last = px;
                         }
+                        n += 1;
                     }
                 }
             }
-            c.offer(Prop::Gap, Val::Px(best), spec, order);
+            if first < 0 {
+                return;
+            }
+            let (row, col) = if last < 0 { (first, first) } else { (first, last) };
+            if prop == Prop::GapRow {
+                c.offer(Prop::GapRow, Val::Px(first), spec, order);
+            } else {
+                c.offer(Prop::Gap, Val::Px(col), spec, order);
+                c.offer(Prop::GapRow, Val::Px(row), spec, order);
+            }
         }
         // `aspect-ratio`: `16 / 9` or a single number, stored x100.
         Prop::Aspect => {
@@ -7888,6 +7931,26 @@ fn parse_declaration(
                 if let Some(text) = text {
                     if let Some(idx) = push_grid_str(text) {
                         c.offer(Prop::GridCols, Val::Px(-(idx as i16) - 1), spec, order);
+                    }
+                }
+            }
+        }
+        // `grid-template-rows`: raw row track text, same handle convention as
+        // the columns; web-layout parses it into row heights.
+        Prop::GridRows => {
+            let (a, b) = trim_range(value, 0, value.len());
+            if b > a {
+                let text = if base == NO_BASE {
+                    push_grid_text(&value[a..b])
+                } else {
+                    Some(Str {
+                        off: base + a as u32,
+                        len: (b - a) as u32,
+                    })
+                };
+                if let Some(text) = text {
+                    if let Some(idx) = push_grid_str(text) {
+                        c.offer(Prop::GridRows, Val::Px(-(idx as i16) - 1), spec, order);
                     }
                 }
             }
@@ -9263,11 +9326,15 @@ fn prop_for_name(name: &[u8]) -> Prop {
         // The shorthands only ever contribute their image here; the other
         // components (repeat/size/position) are painting concerns.
         Prop::MaskImage
+    } else if name.eq_ignore_ascii_case(b"row-gap")
+        || name.eq_ignore_ascii_case(b"grid-row-gap")
+    {
+        // The row component travels separately so a grid can have different
+        // row and column spacing (`gap: 4px 12px`).
+        Prop::GapRow
     } else if name.eq_ignore_ascii_case(b"gap")
-        || name.eq_ignore_ascii_case(b"row-gap")
         || name.eq_ignore_ascii_case(b"column-gap")
         || name.eq_ignore_ascii_case(b"grid-gap")
-        || name.eq_ignore_ascii_case(b"grid-row-gap")
         || name.eq_ignore_ascii_case(b"grid-column-gap")
     {
         Prop::Gap
@@ -9308,6 +9375,11 @@ fn prop_for_name(name: &[u8]) -> Prop {
     {
         // Raw track text; layout parses it (or falls back to block flow).
         Prop::GridCols
+    } else if name.eq_ignore_ascii_case(b"grid-template-rows")
+        || name.eq_ignore_ascii_case(b"-ms-grid-rows")
+    {
+        // Raw row track text, same handling as the columns.
+        Prop::GridRows
     } else if name.eq_ignore_ascii_case(b"grid-column") {
         // Item placement: `span N`, `N`, `A / span N` or `A / B`.
         Prop::GridColSpan

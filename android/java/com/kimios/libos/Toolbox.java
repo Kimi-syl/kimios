@@ -38,6 +38,37 @@ public final class Toolbox {
         }
     }
 
+    /**
+     * Guest browser renderer (`kimi-mb`), shipped as assets/kimi-mb.tar.gz.
+     *
+     * It is a static Linux binary built from the vendored MiniBrowser, not a
+     * shell feature: it renders a page to one RGBA frame off the UI thread and
+     * exits, so it is unpacked into the Alpine sysroot like any other guest
+     * program (mode 0755, because this one really is exec'd).
+     */
+    public static void ensureGuest(Context ctx) {
+        File root = new File(ctx.getFilesDir(), "disk/alpine/root");
+        File marker = new File(ctx.getFilesDir(), "disk/.kimi-mb.v1");
+        if (marker.exists()) return;
+        try {
+            InputStream raw = ctx.getAssets().open("kimi-mb.tar.gz");
+            GZIPInputStream gz = new GZIPInputStream(raw);
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] buf = new byte[65536];
+            int r;
+            while ((r = gz.read(buf)) > 0) bos.write(buf, 0, r);
+            gz.close();
+            root.mkdirs();
+            extractTar(bos.toByteArray(), root);
+            marker.getParentFile().mkdirs();
+            if (!marker.createNewFile() && !marker.exists()) {
+                android.util.Log.i("KimiOS", "guest marker create failed");
+            }
+            android.util.Log.i("KimiOS", "guest renderer extracted");
+        } catch (Throwable t) {
+            android.util.Log.i("KimiOS", "guest extract failed: " + t);
+        }
+    }
     private static void extractTar(byte[] t, File root) throws Exception {
         int off = 0;
         while (off + 512 <= t.length) {

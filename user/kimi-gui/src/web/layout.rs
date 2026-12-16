@@ -6112,6 +6112,25 @@ fn layout_grid(
     if ncols == 0 {
         return None;
     }
+    // Row tracks: `grid-template-rows` shares the column parser (px, percent,
+    // `auto`, `fr`, `repeat()`, `minmax()`). Only px and `auto` rows are
+    // honoured: a percent or `fr` row behaves like `auto` (it grows to the
+    // tallest item) because the grid container rarely has a definite height to
+    // share between rows.
+    let mut row_tracks = [GTRACK_AUTO; MAX_GRID_TRACKS];
+    let mut n_rows_tracks = 0usize;
+    // The row template handle is the low byte; the high byte carries the row
+    // gap (see `Style::grid_rows`), so mask before indexing the table.
+    let row_handle = (st.grid_rows & 0x00FF) as usize;
+    if row_handle > 0 {
+        if let Some(rt) = crate::web::css::grid_str_at(row_handle - 1) {
+            n_rows_tracks = parse_grid_tracks(
+                crate::web::css::grid_text(dom, rt),
+                fs,
+                &mut row_tracks,
+            );
+        }
+    }
     // Auto placement: the direct element children in document order, one
     // column each unless the item declares a span (phase B). Out-of-flow
     // children keep their painter phase and are measured against the grid
@@ -6214,14 +6233,23 @@ fn layout_grid(
                 cur_row = cur_row.saturating_add(1);
             }
         }
-        item_row[kk] = row;
+        item_row[kk] = row.min((MAX_GRID_ITEMS as i32) - 1);
         item_col[kk] = col;
         item_span[kk] = span;
         grid_mark(&mut occ, row, col, span);
         kk += 1;
     }
-    let gap = st.gap.max(0) as i32;
-    let inner = (width - gap.saturating_mul((ncols as i32) - 1)).max(1);
+    let col_gap = st.gap.max(0) as i32;
+    // `row-gap` (or the first value of a two-value `gap`) separates rows only;
+    // it travels packed into the high byte of `grid_rows` (0 = unset, so the
+    // row spacing falls back to the column gap).
+    let row_code = (st.grid_rows >> 8) as i32;
+    let row_gap = if row_code > 0 {
+        row_code - 1
+    } else {
+        col_gap
+    };
+    let inner = (width - col_gap.saturating_mul((ncols as i32) - 1)).max(1);
     // `auto` tracks take the widest max-content width of the items placed in
     // that column (clamped to the container).
     let mut item_w = [0i32; MAX_GRID_ITEMS];
@@ -6413,49 +6441,45 @@ fn layout_grid(
     c = 0;
     while c < ncols {
         col_x[c] = cx;
-        cx = cx.saturating_add(col_w[c]).saturating_add(gap);
+        cx = cx.saturating_add(col_w[c]).saturating_add(col_gap);
         c += 1;
     }
-    // Rows: every row is as tall as its tallest item (vertical margins do not
-    // collapse inside a grid), then `gap` separates the rows. Explicit
-    // placement can put items in any row, so the distinct rows are collected
-    // in ascending order first and each row's items are laid out back to back.
-    let mut row_order = [0i32; MAX_GRID_ITEMS];
-    let mut n_rows = 0usize;
+    // Rows: an explicit `grid-template-rows` px track keeps its height; `auto`,
+    // percent and `fr` tracks grow to the tallest item, since the container
+    // has no definite height to share between rows. Rows without a declared
+    // track are `auto`. Vertical margins do not collapse inside a grid, then
+    // `row-gap` separates consecutive rows. Explicit placement can put items
+    // in any row, so every row index up to the largest used one is walked.
+    let mut n_rows = n_rows_tracks.min(MAX_GRID_ITEMS);
     k = 0;
     while k < n_items {
         let r = item_row[k];
-        let mut j = 0usize;
-        let mut seen = false;
-        while j < n_rows {
-            if row_order[j] == r {
-                seen = true;
-                break;
+        if r >= 0 {
+            let used = (r as usize).saturating_add(1);
+            if used > n_rows {
+                n_rows = used.min(MAX_GRID_ITEMS);
             }
-            if row_order[j] > r {
-                break;
-            }
-            j += 1;
-        }
-        if !seen && n_rows < MAX_GRID_ITEMS {
-            let mut t = n_rows;
-            while t > j {
-                row_order[t] = row_order[t - 1];
-                t -= 1;
-            }
-            row_order[j] = r;
-            n_rows += 1;
         }
         k += 1;
     }
     let mut row_y = y;
+    // Frag range and used height of every item, kept so a row can stretch the
+    // boxes of items with `height: auto` to the row height once the row is
+    // known (CSS Grid's default `align-self: stretch`). Text inside a
+    // stretched item keeps its start alignment.
+    let mut item_frag0 = [0usize; MAX_GRID_ITEMS];
+    let mut item_h = [0i32; MAX_GRID_ITEMS];
     let mut ri = 0usize;
     while ri < n_rows {
-        let row = row_order[ri];
+        // An explicit px track sets the row's minimum height; items can make
+        // it taller (`grid-template-rows: 40px` with a 60 px card keeps 60).
         let mut row_h = 0i32;
+        if ri < n_rows_tracks && row_tracks[ri].kind == 0 {
+            row_h = row_tracks[ri].val.max(0);
+        }
         k = 0;
         while k < n_items {
-            if item_row[k] == row {
+            if item_row[k] == ri as i32 {
                 let item = items[k];
                 let cst = styles.get(item);
                 let ml = cst.margin.l.max(0) as i32;
@@ -6469,12 +6493,13 @@ fn layout_grid(
                 while s < item_span[k] && item_col[k] + s < ncols {
                     tracks_w = tracks_w.saturating_add(col_w[item_col[k] + s]);
                     if s + 1 < item_span[k] && item_col[k] + s + 1 < ncols {
-                        tracks_w = tracks_w.saturating_add(gap);
+                        tracks_w = tracks_w.saturating_add(col_gap);
                     }
                     s += 1;
                 }
                 let iw = (tracks_w - ml - mr).max(1);
                 let iy = row_y.saturating_add(mt);
+                item_frag0[k] = frags.count;
                 let h = layout_block(
                     dom,
                     styles,
@@ -6493,20 +6518,43 @@ fn layout_grid(
                     FloatBox::NONE,
                 );
                 let total = mt.saturating_add(h).saturating_add(mb);
+                item_h[k] = total;
                 if total > row_h {
                     row_h = total;
                 }
             }
             k += 1;
         }
-        row_y = row_y.saturating_add(row_h.max(1)).saturating_add(gap);
+        // Default grid alignment is `stretch`: an item with `height: auto`
+        // fills its row. Only the item's own background/border boxes grow;
+        // its content keeps start alignment.
+        k = 0;
+        while k < n_items {
+            if item_row[k] == ri as i32 {
+                let cst = styles.get(items[k]);
+                let delta = row_h - item_h[k];
+                if delta > 0 && cst.height <= 0 {
+                    let mut f = item_frag0[k];
+                    while f < frags.count {
+                        let fr = &mut frags.items[f];
+                        if fr.node == items[k]
+                            && (fr.kind == FragKind::Bg || fr.kind == FragKind::Border)
+                        {
+                            fr.rect.h = fr.rect.h.saturating_add(delta);
+                        }
+                        f += 1;
+                    }
+                }
+            }
+            k += 1;
+        }
+        row_y = row_y.saturating_add(row_h.max(1));
+        if ri + 1 < n_rows {
+            row_y = row_y.saturating_add(row_gap);
+        }
         ri += 1;
     }
-    let mut bottom = row_y;
-    if n_items > 0 {
-        bottom = bottom.saturating_sub(gap);
-    }
-    Some((bottom - y).max(0))
+    Some((row_y - y).max(0))
 }
 
 // ---------------------------------------------------------------------------

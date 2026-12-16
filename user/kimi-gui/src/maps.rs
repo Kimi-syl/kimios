@@ -86,8 +86,21 @@ const RETRY_BASE: u16 = 40;
 const RETRY_MAX: u16 = 480;
 /// How many requests may start in one `poll` (politeness).
 const START_PER_POLL: usize = 2;
-/// Decodes per frame.
-const DECODE_PER_FRAME: usize = 2;
+/// Decodes per frame. One tile is ~5-10 ms of PNG/JPEG work, and the shell
+/// paints only while the app is busy, so two decodes in a frame may hold the
+/// frame past an animation step. One decode plus a small time budget keeps
+/// eases and glides moving while tiles stream in behind them.
+const DECODE_PER_FRAME: usize = 1;
+/// Wall-clock budget for decode work in one frame, when the clock works. One
+/// decode normally fits; this stops a pathologically slow decoder from
+/// stalling the frame even that once.
+const DECODE_BUDGET_MS: u64 = 3;
+/// A held finger with no movement for this long reloads the visible tiles.
+const LONG_PRESS_MS: u64 = 600;
+/// After this many frames with a mandatory (visible) tile still missing, stop
+/// waiting for the previous level's pixels and fall back to placeholders, so a
+/// tile that never arrives cannot pin stale imagery on screen.
+const PENDING_ROUNDS_MAX: u8 = 2;
 /// After this many failures a tile stops asking for repaints and stops being
 /// requested at all, so a tile that cannot be stored cannot hammer the server.
 const MAX_FAILS: u8 = 4;
@@ -772,6 +785,21 @@ pub struct MapApp {
     /// click at the lift point when a pinch ends, so taps that arrive inside
     /// `DOUBLE_TAP_MS` of a pinch belong to the gesture and must be dropped.
     pinch_ms: u64,
+    /// Wall clock when the current touch went down (`stop_motion` is called on
+    /// touch-down by the shell) and whether it moved since. Together these tell
+    /// a long-press (reload) from a tap (drop pin).
+    press_ms: u64,
+    press_moved: bool,
+    /// Consecutive draw passes that still had a mandatory (visible) tile
+    /// missing. Counts up while the current level cannot be completed and is
+    /// reset as soon as every visible tile draws from real pixels.
+    pending_rounds: u8,
+    /// Rect of the "(c) OpenStreetMap" chip, recorded by `draw_overlays` so a tap
+    /// can hit-test it without recomputing the text width.
+    attr_rect: (i64, i64, i64, i64),
+    /// Counters for the host probe (long-press reloads and copyright taps).
+    reloads: u32,
+    osm_opens: u32,
     /// `true` once a tile load has been attempted, so `busy` can stop asking
     /// for repaints when the network is simply unavailable.
     had_activity: bool,
@@ -818,6 +846,12 @@ impl MapApp {
             tap_ms: 0,
             tap_pos: (0, 0),
             pinch_ms: 0,
+            press_ms: 0,
+            press_moved: false,
+            pending_rounds: 0,
+            attr_rect: (0, 0, 0, 0),
+            reloads: 0,
+            osm_opens: 0,
             had_activity: false,
         };
         app.set_center_latlon(app.lat7, app.lon7);
@@ -880,6 +914,10 @@ impl MapApp {
         if z == old {
             return;
         }
+        // Where the layer is on screen *right now*: a button press during an
+        // ease must continue from the rendered size, not restart from 1.0 or
+        // from the previous step's start (that compounded two animations).
+        let cur_scale = self.render_scale().0;
         let (ax, ay, aw, ah) = self.area;
         if aw > 0 && ah > 0 {
             // Geographic point under the anchor, before the zoom changes.
@@ -902,9 +940,10 @@ impl MapApp {
             self.set_center_deg(lat, lon);
         }
         // 2^(old-z): zooming in starts small and grows to 1.0, zooming out
-        // starts large and shrinks, both around the anchor.
+        // starts large and shrinks, both around the anchor. Multiplying by the
+        // currently rendered scale keeps a mid-ease press continuous.
         let delta = old as i64 - z as i64;
-        self.scale_from = f_ldexp(1.0, delta);
+        self.scale_from = cur_scale * f_ldexp(1.0, delta);
         self.scale_t = 1;
         let now = k::uptime_ms();
         self.scale_ms = ZOOM_ANIM_MS as u64;
@@ -922,6 +961,9 @@ impl MapApp {
         // the tapped point; the old motion must not keep moving the world under
         // the animation.
         self.glide = None;
+        // A new level starts its "young" clock: the first couple of draw passes
+        // may borrow the previous level's pixels for tiles still in flight.
+        self.pending_rounds = 0;
     }
 
     /// Two-finger pinch step from the host shell. `delta_pct` is the **total**
@@ -1548,6 +1590,26 @@ impl MapApp {
         } else {
             TILE
         };
+        // Frame budget for decoder work: one tile a frame, and never more than
+        // a few milliseconds, so an ease/glide is not held hostage by a slow
+        // PNG or JPEG. When the clock is unavailable (headless harness) the
+        // per-frame count is the whole budget.
+        let decode_t0 = k::uptime_ms();
+        // With `DECODE_PER_FRAME == 1` the count is the binding limit; the
+        // millisecond budget only matters if it is ever raised, and the first
+        // decode of a frame is always allowed so a slow frame still makes
+        // progress instead of stalling the level forever.
+        let decode_budget_ok = |n: usize| -> bool {
+            n < DECODE_PER_FRAME
+                && (n == 0
+                    || decode_t0 == 0
+                    || k::uptime_ms().saturating_sub(decode_t0) <= DECODE_BUDGET_MS)
+        };
+        // A mandatory tile is one the current level needs on screen: visible,
+        // not decoded yet, and not written off. While one is missing the level
+        // is still "young" and the previous level's pixels are allowed to fill
+        // the gap.
+        let mut mandatory_missing = false;
         let mut ty = v.ty0;
         while ty <= v.ty1 {
             let mut tx = v.tx0;
@@ -1568,7 +1630,7 @@ impl MapApp {
                         screen.image_scaled(sx, sy, ts, ts, pix, TILE, TILE, clip);
                     }
                     painted = true;
-                } else if decodes < DECODE_PER_FRAME {
+                } else if decode_budget_ok(decodes) {
                     if let Some(c) = cache_slot(key) {
                         unsafe {
                             let base = core::ptr::addr_of!(ENC[c]) as *const u8;
@@ -1582,6 +1644,63 @@ impl MapApp {
                                 painted = true;
                             } else {
                                 self.mark_failed(key);
+                            }
+                        }
+                    }
+                }
+                if decoded_slot(key).is_none() && !tile_given_up(key) {
+                    mandatory_missing = true;
+                }
+                // Previous level as a placeholder: the tile at z-1 that covers
+                // this one is drawn at 2x, positioned so its quadrant lines up,
+                // and clipped to this tile. Swapping to the new level's own
+                // placeholders is deferred: that only happens once the level has
+                // been pending for `PENDING_ROUNDS_MAX` passes.
+                if !painted && self.zoom > MIN_ZOOM && self.parent_placeholder_ok() {
+                    let pz = self.zoom - 1;
+                    let ptx = tx.div_euclid(2).rem_euclid(1i64 << pz);
+                    let pty = ty.div_euclid(2);
+                    let pkey = tile_key(pz, ptx, pty);
+                    let mut slot = decoded_slot(pkey);
+                    if slot.is_none() && decode_budget_ok(decodes) {
+                        if let Some(c) = cache_slot(pkey) {
+                            unsafe {
+                                let base = core::ptr::addr_of!(ENC[c]) as *const u8;
+                                let enc =
+                                    core::slice::from_raw_parts(base, META[c].len as usize);
+                                if decode_into_ring(pkey, enc).is_some() {
+                                    decodes += 1;
+                                    slot = decoded_slot(pkey);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(r) = slot {
+                        unsafe {
+                            let base = core::ptr::addr_of!(DEC[r]) as *const u32;
+                            let pix = core::slice::from_raw_parts(base, TILE_PX);
+                            let px0 = sx0 - tx.rem_euclid(2) as i64 * ts;
+                            let py0 = sy0 - ty.rem_euclid(2) as i64 * ts;
+                            let pxs = off(px0, anchor.0);
+                            let pys = off(py0, anchor.1);
+                            let c0 = [
+                                sx.max(clip[0]),
+                                sy.max(clip[1]),
+                                (sx + ts).min(clip[2]),
+                                (sy + ts).min(clip[3]),
+                            ];
+                            if c0[0] < c0[2] && c0[1] < c0[3] {
+                                screen.image_scaled(
+                                    pxs,
+                                    pys,
+                                    ts * 2,
+                                    ts * 2,
+                                    pix,
+                                    TILE,
+                                    TILE,
+                                    c0,
+                                );
+                                painted = true;
                             }
                         }
                     }
@@ -1621,6 +1740,14 @@ impl MapApp {
                 }
             }
             ty += 1;
+        }
+        // Age the "young level" state: a level whose mandatory tiles never show
+        // up stops borrowing the previous level's pixels after a couple of
+        // passes, so a permanently missing tile is visible as a placeholder.
+        if mandatory_missing {
+            self.pending_rounds = self.pending_rounds.saturating_add(1);
+        } else {
+            self.pending_rounds = 0;
         }
         self.draw_overlays(screen, area);
     }
@@ -1749,6 +1876,15 @@ impl MapApp {
         let axr = ax + aw - tw - pad * 2 - 44;
         Self::panel(screen, axr, ay + ah - 54, tw + pad * 2, 14, 4);
         screen.text(axr + pad, ay + ah - 52, attr, 1, theme::MUTED());
+        // OSM raster is the per-tile fallback, and its licence asks for visible
+        // attribution too. This chip is also a control: tapping it opens the
+        // copyright page (the rect is recorded for `tap`).
+        let osm = "\u{a9} OpenStreetMap";
+        let ow = Screen::text_width(osm, 1) + pad * 2;
+        let oxr = (axr - ow - 4).max(ax + 6);
+        Self::panel(screen, oxr, ay + ah - 54, ow, 14, 4);
+        screen.text(oxr + pad, ay + ah - 52, osm, 1, theme::MUTED());
+        self.attr_rect = (oxr, ay + ah - 54, ow, 14);
         // North indicator: this map is always north-up, and a small compass is
         // the cue that says so at a glance (below the zoom chip so nothing
         // overlaps).
@@ -1862,6 +1998,12 @@ impl MapApp {
     /// A tap at screen coordinates `p` (`(x, y)` in the same space `draw` was
     /// given). Drops the pin, or hits a control, or zooms on double-tap.
     pub fn tap(&mut self, p: (i64, i64)) {
+        // How long the finger was down, measured before `stop_motion` resets
+        // the press clock below. `press_ms` is set on touch-down by the shell.
+        let now = k::uptime_ms();
+        let held = now.saturating_sub(self.press_ms);
+        let long_press =
+            self.press_ms != 0 && held >= LONG_PRESS_MS && !self.press_moved;
         // A new touch stops any glide/inertia where it is.
         self.stop_motion();
         // A two-finger gesture ends with a pointer-up that the shell may report
@@ -1887,7 +2029,20 @@ impl MapApp {
             self.glide_home();
             return;
         }
+        // The attribution chip is interactive: tapping it opens the OSM
+        // copyright page through the shell's existing URL-request channel.
+        if self.attr_rect.2 > 0 && inside(self.attr_rect, x, y) {
+            self.open_osm_copyright();
+            return;
+        }
         if aw <= 0 || ah <= 0 || x < ax || y < ay || x >= ax + aw || y >= ay + ah {
+            return;
+        }
+        // A held finger with no movement reloads the current level's tiles
+        // instead of dropping a pin.
+        if long_press {
+            self.reload_visible();
+            self.tap_ms = 0;
             return;
         }
         let now = k::uptime_ms();
@@ -1926,10 +2081,72 @@ impl MapApp {
         self.vx = 0.0;
         self.vy = 0.0;
         self.glide = None;
+        // The shell calls this when a finger lands, so this is also where a
+        // press starts: a release 600 ms later without movement is a long
+        // press (reload), not a tap (drop pin).
+        self.press_ms = k::uptime_ms();
+        self.press_moved = false;
+    }
+
+    /// Open the OSM copyright page. The shell already owns the URL-request channel
+/// that the OS uses for `am start --es url ...` deep links, so a Maps tap only
+/// has to hand it the address; no new app-switching path is introduced.
+    fn open_osm_copyright(&mut self) {
+        self.osm_opens = self.osm_opens.saturating_add(1);
+        let url = b"https://www.openstreetmap.org/copyright";
+        #[cfg(not(target_os = "none"))]
+        {
+            let _ = crate::kimi_request_url(url.as_ptr() as u64, url.len() as u64);
+        }
+        #[cfg(target_os = "none")]
+        let _ = url;
+    }
+
+    /// Forget the stored pixels of every visible tile so `poll` requests them
+    /// again. Used by a long press; keeps the map where it is.
+    fn reload_visible(&mut self) {
+        let Some(v) = self.visible() else { return };
+        let tiles = 1i64 << self.zoom;
+        self.reloads = self.reloads.saturating_add(1);
+        self.pending_rounds = 0;
+        unsafe {
+            let mut ty = v.ty0;
+            while ty <= v.ty1 {
+                let mut tx = v.tx0;
+                while tx <= v.tx1 {
+                    let key = tile_key(self.zoom, tx.rem_euclid(tiles), ty);
+                    for i in 0..CACHE {
+                        if META[i].key == key {
+                            META[i].len = 0;
+                            META[i].fails = 0;
+                            META[i].retry = 0;
+                        }
+                    }
+                    for i in 0..RING {
+                        if DEC_KEY[i] == key {
+                            DEC_KEY[i] = 0;
+                        }
+                    }
+                    tx += 1;
+                }
+                ty += 1;
+            }
+        }
+    }
+
+    /// A missing tile may be covered with the previous zoom level's pixels
+    /// (upscaled 2x) only while the level is young; after a couple of passes it
+    /// is better to show the honest placeholder than to keep stale imagery.
+    fn parent_placeholder_ok(&self) -> bool {
+        self.pending_rounds <= PENDING_ROUNDS_MAX
     }
 
     /// A drag of `(dx, dy)` screen pixels; velocity is kept for inertia.
     pub fn drag(&mut self, dx: i64, dy: i64) {
+        // Any real movement means the press is a pan, not a long press.
+        if dx.abs() > 1 || dy.abs() > 1 {
+            self.press_moved = true;
+        }
         if dx == 0 && dy == 0 {
             // A finger that has stopped moving bleeds off the momentum, so a
             // slow drag that ends at rest does not fling when it lifts.
@@ -2399,7 +2616,7 @@ mod probe {
     /// the right place, and `busy` reporting work that is still owed.
     #[no_mangle]
     pub extern "C" fn kimi_test_map_bugs() -> u64 {
-        let mut ok = [false; 28];
+        let mut ok = [false; 33];
         let area = (0i64, 96i64, 480i64, 704i64);
         let mut app = MapApp::new();
         app.set_location(515_074_000, -1_278_000);
@@ -2429,7 +2646,7 @@ mod probe {
         ok[2] = app.zoom() == z1;
 
         // 4. A pan stops the view following the fix, so the shell's per-frame
-        //    `set_location` cannot drag the map back; ⌖ (recentre) resumes it.
+        //    `set_location` cannot drag the map back; ??(recentre) resumes it.
         app.drag(180, 140);
         let panned = app.center();
         app.set_location(374_220_000, -1_220_841_000);
@@ -2805,6 +3022,74 @@ mod probe {
         let idle_chip = an.animating();
         ok[27] = busy_chip && !idle_chip;
 
+        // 29. A zoom-button press during an ease continues from the rendered
+        //     scale: no jump back to the step's start, and the glide is gone.
+        let mut pg = MapApp::new();
+        pg.set_location(515_074_000, -1_278_000);
+        pg.draw(&screen, area);
+        pg.zoom_at(pg.zoom() + 1, (cx, cy));
+        // Simulate a mid-ease frame: 90 % of the way from 0.55 to 1.0.
+        pg.scale_from = 0.55;
+        pg.scale_t = 1;
+        pg.scale_ms = 180;
+        pg.scale_start = k::uptime_ms().saturating_sub(162);
+        pg.vx = 12.0;
+        let cur = pg.render_scale().0;
+        let before_zoom = pg.zoom();
+        pg.tap((pg.btn_zoom_in.0 + 10, pg.btn_zoom_in.1 + 10));
+        let cont = (pg.scale_from - cur * 0.5).abs() < 0.02;
+        ok[28] = pg.zoom() == before_zoom + 1 && pg.vx == 0.0 && pg.glide.is_none() && cont;
+
+        // 30. Decode budget is one tile a frame, and the placeholder policy lets
+        //     a missing mandatory tile borrow the previous level for at most
+        //     PENDING_ROUNDS_MAX passes.
+        let mut ph = MapApp::new();
+        ph.pending_rounds = 0;
+        let young_parent = ph.parent_placeholder_ok();
+        ph.pending_rounds = PENDING_ROUNDS_MAX;
+        let last_parent = ph.parent_placeholder_ok();
+        ph.pending_rounds = PENDING_ROUNDS_MAX + 1;
+        let honest_placeholder = !ph.parent_placeholder_ok();
+        ok[29] = DECODE_PER_FRAME == 1 && young_parent && last_parent && honest_placeholder;
+
+        // 31. Long press (600 ms, no movement) reloads the visible tiles instead
+        //     of dropping a pin.
+        let mut lp = MapApp::new();
+        lp.set_location(515_074_000, -1_278_000);
+        lp.draw(&screen, area);
+        lp.stop_motion(); // shell touch-down
+        lp.press_ms = k::uptime_ms().saturating_sub(LONG_PRESS_MS + 50);
+        lp.press_moved = false;
+        lp.tap((cx, cy));
+        ok[30] = lp.reloads == 1 && lp.pin.is_none() && lp.zoom() == 13;
+
+        // 32. A short tap still drops a pin (and does not reload), and a drag
+        //     longer than the press means the release is not a long press.
+        let mut st = MapApp::new();
+        st.set_location(515_074_000, -1_278_000);
+        st.draw(&screen, area);
+        st.stop_motion();
+        st.press_ms = k::uptime_ms().saturating_sub(100);
+        st.tap((cx, cy));
+        let short_pin = st.pin.is_some() && st.reloads == 0;
+        let mut md = MapApp::new();
+        md.set_location(515_074_000, -1_278_000);
+        md.draw(&screen, area);
+        md.stop_motion();
+        md.press_ms = k::uptime_ms().saturating_sub(LONG_PRESS_MS + 50);
+        md.drag(40, 0);
+        md.tap((cx, cy));
+        ok[31] = short_pin && md.reloads == 0;
+
+        // 33. The OSM attribution chip is a control: tapping its painted rect
+        //     asks the shell to open the copyright page and does not drop a pin.
+        let mut ac = MapApp::new();
+        ac.set_location(515_074_000, -1_278_000);
+        ac.draw(&screen, area);
+        let ar = ac.attr_rect;
+        ac.tap((ar.0 + ar.2 / 2, ar.1 + ar.3 / 2));
+        ok[32] = ar.2 > 0 && ac.osm_opens == 1 && ac.pin.is_none();
+
         let mut passed = 0u64;
         let mut bits = 0u64;
         for (i, good) in ok.iter().enumerate() {
@@ -2814,7 +3099,7 @@ mod probe {
             }
         }
         unsafe {
-            INFO[0] = 28;
+            INFO[0] = 33;
             INFO[1] = passed;
             INFO[2] = app.zoom() as u64;
             INFO[3] = app.center().0 as u64;
@@ -2834,9 +3119,7 @@ mod probe {
             return 0;
         }
         unsafe {
-            for i in 0..6 {
-                *out.add(i) = INFO[i];
-            }
+            for i in 0..6 { *out.add(i) = INFO[i]; }
         }
         6
     }

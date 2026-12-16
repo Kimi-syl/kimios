@@ -439,6 +439,10 @@ pub fn set_page_url(url: &[u8]) {
         PAGE_URL[..n].copy_from_slice(&url[..n]);
         PAGE_LEN = n;
     }
+    // Every successful document load is a history entry. Duplicates (a
+    // reload) are dropped by `nav::push`, so this stays a navigation log
+    // rather than a page-counter.
+    crate::web::nav::push(url);
 }
 
 pub fn page_url() -> &'static [u8] {

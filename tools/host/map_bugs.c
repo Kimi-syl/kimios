@@ -25,7 +25,7 @@
 //     -lpthread -lm -static
 //   qemu-aarch64-static $HOME/harness-out/map_bugs
 //
-// Expected: `[map_bugs] checks=27 passed=27`, `HARNESS_EXIT=0`.
+// Expected: `[map_bugs] checks=33 passed=33`, `HARNESS_EXIT=0`.
 
 #include <stdio.h>
 #include <stdint.h>
@@ -71,14 +71,16 @@ void kimi_blob_free(unsigned id) { (void)id; }
 
 int main(void) {
     uint64_t bits = kimi_test_map_bugs();
-    uint64_t info[6] = {0, 0, 0, 0, 0, 0};
+    uint64_t info[6] = {0};
     kimi_test_map_bugs_info(info, 6);
     printf("[map_bugs] checks=%llu passed=%llu zoom=%llu lat=%lld lon=%lld pin_lat=%lld\n",
            (unsigned long long)info[0], (unsigned long long)info[1],
            (unsigned long long)info[2], (long long)info[3], (long long)info[4],
            (long long)info[5]);
-    printf("[map_bugs] bits=0x%llx (want 0xfffffff)\n", (unsigned long long)bits);
-    int ok = info[0] == 28 && info[1] == 28 && (bits & 0xfffffff) == 0xfffffff;
+    printf("[map_bugs] bits=0x%llx (want 0x1ffffffff)\n", (unsigned long long)bits);
+    int ok = info[0] == 33 && info[1] == 33 && (bits & 0x1ffffffff) == 0x1ffffffff;
     printf("HARNESS_EXIT=%d\n", ok ? 0 : 1);
     return ok ? 0 : 1;
 }
+
+

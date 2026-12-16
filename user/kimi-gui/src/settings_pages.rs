@@ -93,6 +93,7 @@ const BIT_ABOUT: u64 = 1 << 8;
 const BIT_RENDER: u64 = 1 << 9;
 const BIT_ABOUT_LIVE: u64 = 1 << 10;
 const BIT_ABOUT_FALLBACK: u64 = 1 << 11;
+const BIT_BRIGHTNESS_APPLY: u64 = 1 << 12;
 
 /// One network row on the Wi-Fi sheet.
 struct Net {
@@ -135,6 +136,14 @@ pub struct SettingsPages {
     status: [u8; 40],
     status_len: usize,
     status_ms: u64,
+    /// Last brightness percent pushed to the window (-1 = never pushed yet).
+    bright_last: i64,
+    /// Number of window-brightness syscalls issued (probe-visible).
+    bright_calls: u32,
+    /// Whether the platform confirmed the last window-brightness call.
+    bright_ok: bool,
+    /// Set when the Display sheet opens so the OS is re-synced to the slider.
+    bright_synced: bool,
 }
 
 impl SettingsPages {
@@ -157,6 +166,10 @@ impl SettingsPages {
             status: [0; 40],
             status_len: 0,
             status_ms: 0,
+            bright_last: -1,
+            bright_calls: 0,
+            bright_ok: false,
+            bright_synced: false,
         }
     }
 
@@ -172,6 +185,24 @@ impl SettingsPages {
     pub fn open_row(&mut self, row: usize) {
         self.page = Page::from_row(row);
         self.status_len = 0;
+        if self.page == Page::Display {
+            // Re-assert the stored value on the window when the sheet opens so
+            // the OS and the slider agree even after an external change.
+            self.bright_synced = false;
+        }
+    }
+
+    /// Push `settings.brightness` to the window if it differs from the last
+    /// value applied. Cheap no-op otherwise (the shell taps every frame-safe
+    /// path); `bright_ok` records whether the platform confirmed it.
+    pub fn apply_brightness(&mut self, settings: &Settings) {
+        let v = settings.brightness.max(0).min(100) as i64;
+        if v == self.bright_last {
+            return;
+        }
+        self.bright_last = v;
+        self.bright_calls = self.bright_calls.wrapping_add(1);
+        self.bright_ok = k::set_window_brightness(v as u8);
     }
 
     /// Close the current sheet. Returns whether one was open.
@@ -414,7 +445,11 @@ impl SettingsPages {
         }
     }
 
-    fn draw_display(&self, screen: &Screen, settings: &Settings, w: i64) {
+    fn draw_display(&mut self, screen: &Screen, settings: &mut Settings, w: i64) {
+        if !self.bright_synced {
+            self.apply_brightness(settings);
+            self.bright_synced = true;
+        }
         let mut y = CONTENT_TOP;
         self.row(screen, w, y, 0x009c74e8, Icon::Moon, "Dark mode", "Nothing palette");
         self.switch(screen, w, y, settings.dark);
@@ -485,22 +520,37 @@ impl SettingsPages {
             y += 64 + 8;
             i += 1;
         }
-        // Live storage + RAM from the sysinfo fields; zeros render as "0.0 GB".
-        let total_kb = self.sys[3];
-        let used_kb = self.sys[4];
-        let ram_total_kb = self.sys[1];
-        let ram_used_kb = self.sys[2];
-        let mut used = [0u8; 20];
-        let mut total = [0u8; 20];
-        let nu = gib_text(used_kb, &mut used);
-        let nt = gib_text(total_kb, &mut total);
-        let mut line = [0u8; 48];
-        let mut m = 0usize;
-        m = push(&mut line, m, &used[..nu]);
-        m = push(&mut line, m, b" / ");
-        m = push(&mut line, m, &total[..nt]);
+        // Live values only: when the platform reports nothing the row says
+        // `Unavailable` rather than inventing a number.
+        let mut line = [0u8; 56];
+        let n = about_storage_text(&self.sys, self.sys_ok, &mut line);
+        self.value_row(screen, w, y, "Storage", &line[..n]);
+        y += 64 + 8;
+
+        let mut line2 = [0u8; 56];
+        let n = about_ram_text(&self.sys, self.sys_ok, &mut line2);
+        self.value_row(screen, w, y, "RAM", &line2[..n]);
+        y += 64 + 8;
+
+        let mut line3 = [0u8; 56];
+        let n = about_battery_text(&self.sys, self.sys_ok, &mut line3);
+        self.value_row(screen, w, y, "Battery", &line3[..n]);
+        y += 64 + 8;
+
         self.card(screen, w, y, 64);
-        screen.text(MARGIN + 24, y + 24, "Storage", 2, theme::TEXT());
+        screen.text(MARGIN + 24, y + 24, "Build", 2, theme::TEXT());
+        let t = "2026.12.09-1";
+        let tw = Screen::text_width(t, 1);
+        screen.text(w - MARGIN - 24 - tw, y + 26, t, 1, theme::MUTED());
+        if self.bright_calls > 0 && !self.bright_ok {
+            screen.text(MARGIN + 24, y + 74, "Brightness change not applied", 1, theme::MUTED());
+        }
+    }
+
+    /// One About row: scale-2 label on the left, scale-1 muted value right-aligned.
+    fn value_row(&self, screen: &Screen, w: i64, y: i64, title: &str, value: &[u8]) {
+        self.card(screen, w, y, 64);
+        screen.text(MARGIN + 24, y + 24, title, 2, theme::TEXT());
         if let Some(t) = as_str(value) {
             let tw = Screen::text_width(t, 1);
             screen.text(w - MARGIN - 24 - tw, y + 26, t, 1, theme::MUTED());
@@ -622,6 +672,8 @@ impl SettingsPages {
             let rel = (point.0 - tx).max(0).min(tw);
             settings.brightness = (rel * 100) / tw;
             settings.save();
+            self.bright_synced = true;
+            self.apply_brightness(settings);
             return;
         }
         let fy = Self::row_y(2);
@@ -719,6 +771,77 @@ fn format_number(mut v: u64, buf: &mut [u8; 20]) -> usize {
     n
 }
 
+/// `free / total` of the storage backing `/disk`, or `Unavailable`.
+fn about_storage_text(sys: &[u64; 10], ok: bool, out: &mut [u8; 56]) -> usize {
+    if !ok || sys[3] == 0 {
+        return push(out, 0, b"Unavailable");
+    }
+    let total = sys[3];
+    let used = sys[4].min(total);
+    let mut free_t = [0u8; 20];
+    let mut total_t = [0u8; 20];
+    let nf = gib_text(total - used, &mut free_t);
+    let nt = gib_text(total, &mut total_t);
+    let mut m = 0usize;
+    m = push(out, m, &free_t[..nf]);
+    m = push(out, m, b" free / ");
+    m = push(out, m, &total_t[..nt]);
+    m
+}
+
+/// `used / total` of physical RAM, or `Unavailable`.
+fn about_ram_text(sys: &[u64; 10], ok: bool, out: &mut [u8; 56]) -> usize {
+    if !ok || sys[1] == 0 {
+        return push(out, 0, b"Unavailable");
+    }
+    let total = sys[1];
+    let used = sys[2].min(total);
+    let mut used_t = [0u8; 20];
+    let mut total_t = [0u8; 20];
+    let nu = gib_text(used, &mut used_t);
+    let nt = gib_text(total, &mut total_t);
+    let mut m = 0usize;
+    m = push(out, m, &used_t[..nu]);
+    m = push(out, m, b" / ");
+    m = push(out, m, &total_t[..nt]);
+    m
+}
+
+/// `73% · Charging`, `65% · 3 h 5 min left`, `65%`, or `Unavailable` when the
+/// platform reports no battery at all.
+fn about_battery_text(sys: &[u64; 10], ok: bool, out: &mut [u8; 56]) -> usize {
+    if !ok || sys[9] & 1 == 0 {
+        return push(out, 0, b"Unavailable");
+    }
+    let level = (sys[9] >> 8) & 0xff;
+    let charging = (sys[9] >> 16) & 1 == 1;
+    let mins = (sys[9] >> 32) & 0xffff;
+    let mut num = [0u8; 20];
+    let n = format_number(level, &mut num);
+    let mut m = push(out, 0, &num[..n]);
+    m = push(out, m, b"%");
+    if charging {
+        m = push(out, m, b" \xc2\xb7 Charging");
+    } else if mins > 0 {
+        m = push(out, m, b" \xc2\xb7 ");
+        let h = mins / 60;
+        let mm = mins % 60;
+        if h > 0 {
+            let n = format_number(h, &mut num);
+            m = push(out, m, &num[..n]);
+            m = push(out, m, b" h ");
+            let n = format_number(mm, &mut num);
+            m = push(out, m, &num[..n]);
+            m = push(out, m, b" min left");
+        } else {
+            let n = format_number(mins, &mut num);
+            m = push(out, m, &num[..n]);
+            m = push(out, m, b" min left");
+        }
+    }
+    m
+}
+
 // ---------------------------------------------------------------------------
 // Probe
 // ---------------------------------------------------------------------------
@@ -745,6 +868,9 @@ fn screen_small() -> Screen {
 /// * bit7 - the font segments do not write `settings.font`
 /// * bit8 - the About sheet paints nothing (or panics on empty sysinfo)
 /// * bit9 - one of the five seeded variants renders nothing
+/// * bit10 - About does not show a live, formatted sysinfo value
+/// * bit11 - the About `Unavailable` fallback is not neutral
+/// * bit12 - brightness is not pushed once per change (or again when Display opens)
 #[no_mangle]
 pub extern "C" fn kimi_test_settings_pages() -> u64 {
     let mut bits = 0u64;
@@ -917,6 +1043,70 @@ pub extern "C" fn kimi_test_settings_pages() -> u64 {
         }
     }
 
+    // bit10/bit11: About reads the live sysinfo values, and falls back to the
+    // neutral `Unavailable` text when the platform reports nothing.
+    {
+        let mut p = SettingsPages::new();
+        let mut s = Settings::new();
+        p.open_row(3);
+        p.poll(&mut s);
+        let mut b = [0u8; 56];
+        if p.sys_ok {
+            let n = about_storage_text(&p.sys, true, &mut b);
+            if n == 0 || &b[..n] == b"Unavailable" || as_str(&b[..n]).is_none() {
+                bits |= BIT_ABOUT_LIVE;
+            }
+            let n = about_battery_text(&p.sys, true, &mut b);
+            if n == 0 || &b[..n] == b"Unavailable" {
+                bits |= BIT_ABOUT_LIVE;
+            }
+        }
+        let n = about_storage_text(&[0u64; 10], false, &mut b);
+        if &b[..n] != b"Unavailable" {
+            bits |= BIT_ABOUT_FALLBACK;
+        }
+        let n = about_battery_text(&[0u64; 10], false, &mut b);
+        if &b[..n] != b"Unavailable" {
+            bits |= BIT_ABOUT_FALLBACK;
+        }
+    }
+
+    // bit12: the brightness slider pushes the value to the window exactly once per
+    // change, never for an unchanged value, and re-asserts it when Display opens.
+    {
+        let mut p = SettingsPages::new();
+        let mut s = Settings::new();
+        s.brightness = 40;
+        p.apply_brightness(&s);
+        let first = p.bright_calls;
+        p.apply_brightness(&s);
+        if first != 1 || p.bright_calls != 1 {
+            bits |= BIT_BRIGHTNESS_APPLY;
+        }
+        let screen = screen_small();
+        let mut q = SettingsPages::new();
+        q.open_row(2);
+        q.draw(&screen, &mut s);
+        if q.bright_calls != 1 {
+            bits |= BIT_BRIGHTNESS_APPLY;
+        }
+        q.draw(&screen, &mut s);
+        if q.bright_calls != 1 {
+            bits |= BIT_BRIGHTNESS_APPLY;
+        }
+        let by = SettingsPages::row_y(1);
+        q.tap(&mut s, (300, by + 70));
+        if q.bright_calls != 2 {
+            bits |= BIT_BRIGHTNESS_APPLY;
+        }
+        // The stored value survives a failed platform call (host has no 69).
+        let mut reload = Settings::new();
+        reload.load();
+        if reload.brightness != s.brightness {
+            bits |= BIT_BRIGHTNESS_APPLY;
+        }
+    }
+
     let _ = (FONT_SMALL, FONT_DEFAULT);
     bits
 }
@@ -951,3 +1141,34 @@ pub extern "C" fn kimi_test_settings_pages_render(out: *mut u32, cap: usize, var
     0
 }
 
+/// Write the three About values as `storage=<text>\nram=<text>\nbattery=<text>\n`
+/// into `out`. `mode` 0 uses the live sysinfo values, `mode` 1 forces the
+/// unavailable path. Returns the byte count (never panics on short buffers).
+#[no_mangle]
+pub extern "C" fn kimi_test_settings_about(out: *mut u8, cap: usize, mode: u64) -> usize {
+    if out.is_null() {
+        return 0;
+    }
+    let buf = unsafe { core::slice::from_raw_parts_mut(out, cap) };
+    let (sys, ok) = if mode == 1 {
+        ([0u64; 10], false)
+    } else {
+        match k::sysinfo() {
+            Some(s) => (s, true),
+            None => ([0u64; 10], false),
+        }
+    };
+    let mut m = 0usize;
+    let mut t = [0u8; 56];
+    m = push(buf, m, b"storage=");
+    let n = about_storage_text(&sys, ok, &mut t);
+    m = push(buf, m, &t[..n]);
+    m = push(buf, m, b"\nram=");
+    let n = about_ram_text(&sys, ok, &mut t);
+    m = push(buf, m, &t[..n]);
+    m = push(buf, m, b"\nbattery=");
+    let n = about_battery_text(&sys, ok, &mut t);
+    m = push(buf, m, &t[..n]);
+    m = push(buf, m, b"\n");
+    m
+}

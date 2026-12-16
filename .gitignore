@@ -59,3 +59,7 @@ tools/host/kimiroot/static/
 # harness scratch output
 tools/host/kimiroot/tmp/
 _scratch/
+# built guest browser renderer (regenerate with tools/host/pack-guest.sh; the
+# APK ships the packed android/assets/kimi-mb.tar.gz instead of these)
+user/kimi-gui/assets/kimi-mb-x86_64
+user/kimi-gui/assets/kimi-mb-aarch64
