@@ -232,7 +232,7 @@ fn load_frame() -> bool {
     let Some(handle) = k::open(OUT_RGBA) else {
         return false;
     };
-    let scale = k::stat(OUT_RGBA).map(|(size, _)| size).unwrap_or(0) as usize;
+    let scale = k::stat(OUT_RGBA).map(|(_, size)| size).unwrap_or(0) as usize;
     let mut ok = false;
     if scale == VIEW_W * VIEW_H * 4 {
         // SAFETY: FB is a fixed array large enough for one frame; the loop
