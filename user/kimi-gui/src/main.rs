@@ -4341,7 +4341,7 @@ fn tapped(screen: &Screen, ui: &mut Ui, point: (i64, i64), clock: [u64; 7]) {
                                     ui.settings_pages
                                         .open_row(if row == 3 { 2 } else { row });
                                 }
-                                10 => ui.settings_pages.open_row(3),
+                                11 => ui.settings_pages.open_row(3),
                                 row => toggle_settings(&mut ui.settings, row),
                             }
                         }
@@ -4934,7 +4934,7 @@ fn draw_wallpaper(screen: &Screen, y_offset: i64, dark: bool) {
 }
 
 /// Wallpaper style, from `wallpaper`: 0 deep indigo, 1 aurora, 2 dusk,
-/// 3 graphite. The light theme keeps the flat pale backdrop.
+/// 3 graphite, 4 enriched cheip. The light theme keeps the flat pale backdrop.
 ///
 /// This is runtime state rather than a constant because Settings can change it;
 /// `draw_wallpaper` reads it through `WP_STYLE` so the cached bitmap can be
@@ -6372,7 +6372,7 @@ fn settings_hit(screen: &Screen, point: (i64, i64)) -> Option<usize> {
         }
     }
     if point.0 >= 20 && point.0 < screen.width() - 20 && point.1 >= 718 && point.1 < 778 {
-        return Some(10);
+        return Some(11);
     }
     None
 }
@@ -6384,8 +6384,9 @@ fn toggle_settings(settings: &mut Settings, row: usize) {
         2 => settings.dnd = !settings.dnd,
         3 => settings.dark = !settings.dark,
         4 => settings.animations = !settings.animations,
-        6 => settings.pet = !settings.pet,
-        row => settings.wallpaper = (row.clamp(6, 6 + WALLPAPER_STYLES - 1) - 6) as u8,
+        5 => settings.pet = !settings.pet,
+        6..=10 => settings.wallpaper = (row - 6) as u8,
+        _ => return,
     }
     // Motion and wallpaper are shell preferences, not session state: write them
     // through to /disk/config.cfg so the next boot starts where the user left it.

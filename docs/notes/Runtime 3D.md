@@ -62,9 +62,10 @@ count is small and the target is 384×512. The expensive part of the pet is the
 status bar spans the screen — a compositor problem, not a 3D one.
 
 > [!note] Cheip UI polish, 2026-12-17
-> The in-progress Cheip-inspired look changes the wallpaper (a fifth flat-black
-> style), the home/lock clock typography and the accent colour, but not this
-> repaint path: the pet still blits over a full-width backdrop. See
+> The Cheip-inspired look changes the wallpaper (a fifth near-black gradient with
+> low-alpha rim glows), the home/lock clock typography and the accent colour, but
+> not this repaint path: the gradient and glows are baked once into the same
+> 1080×1920 cache, and the pet still blits over a full-width backdrop. See
 > [[KimiOS#Cheip-inspired UI polish (2026-12-17, in progress)]] and
 > [[Roadmap#Next]].
 

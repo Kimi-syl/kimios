@@ -50,9 +50,11 @@ three ways — as an Android library, as an iOS library, and as a bare-metal ker
   `#1a1a1a` surfaces, `#2a2a2a` outlines, white text, and a lime interactive
   accent (`ACCENT` / `ACCENT_DIM` / `ON_ACCENT`, plus a `DOCK` plate colour).
   `RED()` stays the brand/destructive colour; other presets keep the blue accent.
-- **Wallpaper** (`wallpaper.rs`, `settings.rs`): added a fifth flat-black style
-  ("cheip", index 4) and made it the default; Settings picker now shows five
-  styles. Existing aurora/dusk/graphite styles are retained.
+- **Wallpaper** (`wallpaper.rs`, `settings.rs`, `main.rs`): added a fifth "cheip"
+  style (index 4) and made it the default: a near-black gradient with three
+  restrained cool/lime rim glows, baked into the existing wallpaper cache. Settings
+  picker now shows five styles; its row mapping was fixed so all five swatches and
+  the Desktop pet row are selectable. Existing aurora/dusk/graphite styles remain.
 - **Lock / home clock and typography** (`main.rs`): lock clock is two stacked
   display-size lines — white hours, lime minutes — with the date below; home
   clock is large, left-aligned, directly on the backdrop (no card). Weather and

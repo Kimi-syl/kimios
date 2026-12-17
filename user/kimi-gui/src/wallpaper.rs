@@ -15,7 +15,7 @@
 //!   2 `dusk`        -- amber and rose, and the one style that follows the theme:
 //!                     pale warm sky on a light theme, embers on a dark one
 //!   3 `graphite`    -- neutral, almost monochrome, plus a faint grid
-//!   4 `cheip`       -- pure flat black; the new default, no glows or grid
+//!   4 `cheip`       -- near-black with restrained cool and lime glows; the default
 //!
 //! [`scrim`] is the darkening wash the shell puts behind status bars and text so
 //! a bright wallpaper can never cost contrast.
@@ -284,9 +284,42 @@ fn band(screen: &Screen, style: u8, y0: i64, y1: i64) {
             grid(screen, w, y0, y1, 88, 0x8c8cff, 3);
         }
         _ => {
-            // cheip: flat black, no glow, no dither. The tiles and the lime
-            // accent carry the screen; a backdrop gradient only fought them.
-            screen.fill(0, y0, w, bh, theme::BLACK());
+            // Cheip, the default: keep the black UI but give the glass some
+            // depth. A near-black vertical gradient and three very low-alpha
+            // rim glows read as light catching the screen without competing
+            // with the outlined tiles and lime accent. Glow peaks stay <=40 so
+            // the white/lime text on top keeps its contrast; everything is
+            // baked into WP_CACHE and copied once per frame.
+            let top = mix(theme::PANEL(), 0x151522, 236);
+            let bottom = mix(theme::PANEL(), 0x020205, 250);
+            screen.gradient(0, y0, w, bh, top, bottom);
+            maybe_glow(glows, screen,
+                w * 18 / 100,
+                y0 + bh * 14 / 100,
+                h * 34 / 100,
+                0x2a3150,
+                34,
+                y0,
+                y1,
+            );
+            maybe_glow(glows, screen,
+                w * 84 / 100,
+                y0 + bh * 62 / 100,
+                h * 38 / 100,
+                0x2e6a52,
+                30,
+                y0,
+                y1,
+            );
+            maybe_glow(glows, screen,
+                w * 60 / 100,
+                y0 + bh * 90 / 100,
+                h * 25 / 100,
+                0x4a3b58,
+                18,
+                y0,
+                y1,
+            );
         }
     }
 }
@@ -369,7 +402,10 @@ fn palette(style: u8) -> (u32, u32) {
             mix(theme::PANEL(), 0x24242a, 240),
             mix(theme::PANEL(), 0x08080b, 240),
         ),
-        _ => (theme::BLACK(), theme::SURFACE()),
+        _ => (
+            mix(theme::PANEL(), 0x151522, 236),
+            mix(theme::PANEL(), 0x020205, 250),
+        ),
     }
 }
 
@@ -389,7 +425,7 @@ pub fn swatch(screen: &Screen, style: u8, x: i64, y: i64, w: i64, h: i64) {
 static mut SHEET: [u32; 480 * 800] = [0; 480 * 800];
 static mut SHEET_ROW: [u8; 480 * 3] = [0; 480 * 3];
 
-const STYLE_NAMES: [&str; 5] = ["deep indigo", "aurora", "dusk", "graphite", "cheip"];
+const STYLE_NAMES: [&str; 5] = ["deep indigo", "aurora", "dusk", "graphite", "cheip (default)"];
 
 /// Render the four wallpaper styles to a binary PPM at `dst`. Returns 0 on
 /// success, 1 when the file cannot be created, 2 on a short write, 3 on a bad
