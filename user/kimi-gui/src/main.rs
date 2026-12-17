@@ -43,7 +43,7 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use draw::Screen;
 use libkimi as k;
-use crate::theme::{BLACK, SURFACE, SURFACE_HI, SURFACE_MAX, OUTLINE, TEXT, MUTED, RED, RED_DIM, GREEN};
+use crate::theme::{BLACK, SURFACE, SURFACE_HI, SURFACE_MAX, OUTLINE, TEXT, MUTED, RED, RED_DIM, GREEN, ACCENT, ON_ACCENT};
 
 /// User VA of the latency mailbox (0 = unavailable). Stages are written here so
 /// the Android frontend can read them out of shared guest RAM.
@@ -4132,6 +4132,12 @@ fn tapped(screen: &Screen, ui: &mut Ui, point: (i64, i64), clock: [u64; 7]) {
                 render(screen, ui, clock);
                 return;
             }
+            if let Some(index) = recents_close_hit(screen, ui, point) {
+                ui.remove_recent(index);
+                ui.paint_bg = true;
+                render(screen, ui, clock);
+                return;
+            }
             if let Some(index) = recents_card_at(screen, ui, point) {
                 let app = ui.recents[index];
                 open_app(screen, ui, app, clock);
@@ -4933,8 +4939,8 @@ fn draw_wallpaper(screen: &Screen, y_offset: i64, dark: bool) {
 /// This is runtime state rather than a constant because Settings can change it;
 /// `draw_wallpaper` reads it through `WP_STYLE` so the cached bitmap can be
 /// keyed on it.
-static WP_STYLE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(1);
-const WALLPAPER_STYLES: usize = 4;
+static WP_STYLE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(4);
+const WALLPAPER_STYLES: usize = 5;
 
 fn wallpaper_style() -> u8 {
     WP_STYLE.load(core::sync::atomic::Ordering::Relaxed).min(WALLPAPER_STYLES as u8 - 1)
@@ -5205,17 +5211,22 @@ fn draw_lock(screen: &Screen, clock: [u64; 7], ui: &Ui, y_offset: i64) {
     let width = screen.width();
     let center = width / 2;
 
-    let mut date = [0u8; 16];
-    format_date(clock, &mut date);
-    screen.text_centered(center, screen.sy(74) + y_offset, cstr_of(&date), 2, MUTED());
-
     let mut time = [0u8; 5];
     format_time(clock[4], clock[5], &mut time);
-    // Display typography, not the dot face: the dot atlas only holds together
-    // near one em per dot, and at lock-screen size it reads as loose beads.
-    let scale = 5;
-    let clock_width = Screen::text_width(str_of(&time), scale);
-    screen.text(center - clock_width / 2, screen.sy(112) + y_offset, str_of(&time), scale, TEXT());
+    // cheip-os lock: the clock is the page. Two stacked lines at display size,
+    // hours in white and minutes in the lime accent, with the date under them.
+    let hours = str_of(&time[..2]);
+    let minutes = str_of(&time[3..5]);
+    let scale = 8;
+    let hw = Screen::text_width(hours, scale);
+    let mw = Screen::text_width(minutes, scale);
+    let line_y = screen.sy(64) + y_offset;
+    screen.text(center - hw / 2, line_y, hours, scale, TEXT());
+    screen.text(center - mw / 2, line_y + screen.sy(92), minutes, scale, ACCENT());
+
+    let mut date = [0u8; 16];
+    format_date(clock, &mut date);
+    screen.text_centered(center, screen.sy(252) + y_offset, cstr_of(&date), 2, MUTED());
 
     // Real notifications, newest first. A hardcoded "System" card used to sit
     // here, which taught nothing and hid the ones that matter.
@@ -5232,7 +5243,7 @@ fn draw_lock(screen: &Screen, clock: [u64; 7], ui: &Ui, y_offset: i64) {
         notification_card(
             screen,
             28,
-            screen.sy(300) + y_offset + drawn as i64 * screen.sy(100),
+            screen.sy(304) + y_offset + drawn as i64 * screen.sy(100),
             app_accent(notice.app),
             icon_for(notice.app),
             notice.app.label(),
@@ -5247,15 +5258,27 @@ fn draw_lock(screen: &Screen, clock: [u64; 7], ui: &Ui, y_offset: i64) {
     crate::icons::draw(
         screen,
         crate::icons::Icon::Lock,
-        center - 44,
-        screen.sy(508) + y_offset,
-        88,
-        RED(),
+        center - 40,
+        screen.sy(520) + y_offset,
+        80,
+        ACCENT(),
     );
-    screen.text_centered(center, screen.sy(612) + y_offset, "Touch to unlock", 2, TEXT());
-    screen.text_centered(center, screen.sy(640) + y_offset, "tap, swipe up, or press enter", 1, 0x0060_606c);
+    screen.text_centered(center, screen.sy(636) + y_offset, "Touch to unlock", 2, TEXT());
+    screen.text_centered(center, screen.sy(664) + y_offset, "tap, swipe up, or press enter", 1, 0x005a_5a5a);
 
     draw_home_indicator(screen);
+}
+
+/// Draw `text` truncated to `max_w` at `scale`, on a char boundary.
+fn fit_text(text: &str, max_w: i64, scale: i64) -> &str {
+    if Screen::text_width(text, scale) <= max_w {
+        return text;
+    }
+    let mut len = text.len();
+    while len > 0 && (!text.is_char_boundary(len) || Screen::text_width(&text[..len], scale) > max_w) {
+        len -= 1;
+    }
+    &text[..len]
 }
 
 fn notification_card(
@@ -5270,12 +5293,39 @@ fn notification_card(
 ) {
     let width = screen.width() - 56;
     let height = screen.sy(92);
-    screen.round_rect(x, y, width, height, 26, SURFACE());
-    screen.circle(x + 38, y + height / 2, 16, accent);
-    crate::icons::draw(screen, icon, x + 26, y + height / 2 - 12, 24, 0x00ff_ffff);
-    screen.text(x + 68, y + height * 22 / 100, title, 2, TEXT());
-    screen.text(x + 68, y + height * 52 / 100, body, 1, MUTED());
-    screen.text(x + width - 34, y + height * 24 / 100, age, 1, 0x0060_606c);
+    // cheip-os: an outlined card, the app glyph in a tinted disc, the body in
+    // the reading size and the age tucked into the top right.
+    screen.card(x, y, width, height, 24);
+    screen.circle(x + 38, y + height / 2, 20, accent);
+    crate::icons::draw(screen, icon, x + 26, y + height / 2 - 12, 24, TEXT());
+    screen.text(x + 70, y + height * 20 / 100, title, 1, MUTED());
+    let age_x = x + width - 20 - Screen::text_width(age, 1);
+    screen.text(age_x, y + height * 20 / 100, age, 1, 0x005a_5a5a);
+    // The body is the one line that can run long; cut it at a word boundary
+    // when possible and mark the cut, rather than ending mid-word.
+    let body_w = width - 94;
+    let mut body_len = body.len();
+    while body_len > 0
+        && (!body.is_char_boundary(body_len) || Screen::text_width(&body[..body_len], 2) > body_w - 24)
+    {
+        body_len -= 1;
+    }
+    let cut = body_len < body.len();
+    if cut {
+        while body_len > 0 && !body.is_char_boundary(body_len) {
+            body_len -= 1;
+        }
+        screen.text(x + 70, y + height * 46 / 100, &body[..body_len], 2, TEXT());
+        screen.text(
+            x + 70 + Screen::text_width(&body[..body_len], 2),
+            y + height * 46 / 100,
+            "...",
+            2,
+            TEXT(),
+        );
+    } else {
+        screen.text(x + 70, y + height * 46 / 100, body, 2, TEXT());
+    }
 }
 
 fn grid_metrics(height: i64) -> (i64, i64, i64) {
@@ -5301,22 +5351,23 @@ fn draw_home(
         draw_wallpaper(screen, y_offset, ui.settings.dark);
     }
 
-    // At-a-glance / clock widget.
-    screen.round_rect(24, screen.sy(44) + y_offset, width - 48, screen.sy(82), 26, SURFACE());
+    // cheip-os home: the clock is set directly on the black backdrop, huge and
+    // left aligned — no card. The weather reading sits on the same baseline at
+    // the right edge, the only other thing the top of the page says.
     let mut time = [0u8; 5];
     format_time(clock[4], clock[5], &mut time);
-    screen.text(48, screen.sy(56) + y_offset, str_of(&time), 3, TEXT());
+    screen.text(24, screen.sy(44) + y_offset, str_of(&time), 5, TEXT());
     let mut date = [0u8; 16];
     format_date(clock, &mut date);
-    screen.text(48, screen.sy(94) + y_offset, cstr_of(&date), 1, MUTED());
+    screen.text(26, screen.sy(112) + y_offset, cstr_of(&date), 1, MUTED());
     let mut temp_buf = [0u8; 20];
     // With no reading there is nothing to say: an empty card reads better than
     // a dash and "NO DATA", which looks like a broken app.
     if let Some((temp, cond)) = apps::home_weather(&ui.apps.weather) {
         let temp_text = format_i64(temp, &mut temp_buf);
-        screen.text(width - 48 - Screen::text_width(temp_text, 3), screen.sy(60) + y_offset, temp_text, 3, TEXT());
+        screen.text(width - 24 - Screen::text_width(temp_text, 4), screen.sy(52) + y_offset, temp_text, 4, TEXT());
         // The condition sits under the temperature, right-aligned with it, and
-        // is cut down until it fits the 132 px the card leaves free.
+        // is cut down until it fits the 132 px the column leaves free.
         let mut cond_len = cond.len();
         while cond_len > 0
             && (!cond.is_char_boundary(cond_len) || Screen::text_width(&cond[..cond_len], 1) > 132)
@@ -5324,16 +5375,16 @@ fn draw_home(
             cond_len -= 1;
         }
         let cond_width = Screen::text_width(&cond[..cond_len], 1);
-        screen.text(width - 48 - cond_width, screen.sy(96) + y_offset, &cond[..cond_len], 1, MUTED());
+        screen.text(width - 24 - cond_width, screen.sy(106) + y_offset, &cond[..cond_len], 1, MUTED());
     }
 
     if !compact && ui.edit_mode && !ui.searching {
         screen.text(24, screen.sy(162) + y_offset, "Hold & drag to rearrange", 1, MUTED());
-        screen.round_rect(width - 110, screen.sy(142) + y_offset, 86, screen.sy(54), 27, RED());
-        screen.text_centered(width - 67, screen.sy(160) + y_offset, "DONE", 2, TEXT());
+        screen.round_rect(width - 110, screen.sy(142) + y_offset, 86, screen.sy(54), 27, ACCENT());
+        screen.text_centered(width - 67, screen.sy(160) + y_offset, "DONE", 2, ON_ACCENT());
     } else if !compact {
         // Search pill.
-        let pill_bg = if ui.searching { SURFACE_MAX() } else { SURFACE_HI() };
+        let pill_bg = if ui.searching { SURFACE_MAX() } else { SURFACE() };
         screen.round_rect(24, screen.sy(142) + y_offset, width - 48, screen.sy(54), 27, pill_bg);
         screen.ring(54, screen.sy(169) + y_offset, 8, 2, MUTED());
         screen.line(60, screen.sy(175) + y_offset, 66, screen.sy(181) + y_offset, 2, MUTED());
@@ -5351,24 +5402,23 @@ fn draw_home(
                     TEXT(),
                 );
             }
-            screen.round_rect(width - 100, screen.sy(148) + y_offset, 72, screen.sy(42), 21, RED());
-            screen.text_centered(width - 64, screen.sy(160) + y_offset, "GO", 2, TEXT());
+            screen.round_rect(width - 100, screen.sy(148) + y_offset, 72, screen.sy(42), 21, ACCENT());
+            screen.text_centered(width - 64, screen.sy(160) + y_offset, "GO", 2, ON_ACCENT());
         } else {
             screen.text(80, screen.sy(162) + y_offset, "Search", 2, MUTED());
         }
 
-        // Music widget.
+        // Music widget: an outlined card, like every other card in this look.
         let music_y = screen.sy(212) + y_offset;
         let (title, subtitle, playing, progress) = apps::home_music(&ui.apps.music);
-        screen.round_rect(24, music_y, width - 48, screen.sy(100), 28, SURFACE());
-        screen.round_rect(42, music_y + screen.sy(18), 64, 64, 20, SURFACE_HI());
-        screen.circle(74, music_y + screen.sy(50), 18, RED_DIM());
-        screen.circle(74, music_y + screen.sy(50), 7, RED());
+        screen.card(24, music_y, width - 48, screen.sy(100), 28);
+        screen.circle(74, music_y + screen.sy(50), 24, SURFACE());
+        screen.circle(74, music_y + screen.sy(50), 7, ACCENT());
         screen.text(122, music_y + screen.sy(20), title, 2, TEXT());
         screen.text(122, music_y + screen.sy(48), subtitle, 1, MUTED());
         draw_play(screen, width - 76, music_y + screen.sy(50), playing);
         screen.round_rect(122, music_y + screen.sy(76), width - 190, 4, 2, OUTLINE());
-        screen.round_rect(122, music_y + screen.sy(76), (width - 190) * progress / 1000, 4, 2, RED());
+        screen.round_rect(122, music_y + screen.sy(76), (width - 190) * progress / 1000, 4, 2, ACCENT());
     }
 
     // Page indicator (three pages). Drawn before the pet so the avatar reads as
@@ -5377,7 +5427,7 @@ fn draw_home(
     for page in 0..3usize {
         let dx = width / 2 - 24 + page as i64 * 24;
         if page == ui.home_page {
-            screen.round_rect(dx - 10, dots_y - 3, 20, 6, 3, RED());
+            screen.round_rect(dx - 10, dots_y - 3, 20, 6, 3, ACCENT());
         } else {
             screen.circle(dx, dots_y, 3, OUTLINE());
         }
@@ -5472,9 +5522,10 @@ fn draw_home(
 
     
 
-    // Dock.
+    // Dock: the cheip plate (#111111) holding circular tiles, a little deeper
+    // than the tiles themselves so the pill reads as a tray.
     let dock_y = height - 120 + y_offset;
-    screen.round_rect(20, dock_y, width - 40, 92, 34, SURFACE());
+    screen.round_rect(20, dock_y, width - 40, 92, 46, crate::theme::DOCK());
     for (index, slot) in ui.layout.dock.iter().enumerate() {
         if drag_from == Some(Loc::Dock(index)) {
             continue;
@@ -5575,37 +5626,33 @@ fn button_home(screen: &Screen, x: i64, y: i64, w: i64, h: i64, label: &str, bg:
     screen.text_centered(x + w / 2, y + h / 2 - 8, label, 2, fg);
 }
 
-/// Recents cards are portrait windows, two to a row, because that is the shape
-/// of the captured snapshot (120x180) and a stretched one reads as a bug.
-const RC_CARD_W: i64 = 200;
-const RC_CARD_H: i64 = 300;
-const RC_GAP_X: i64 = 16;
-const RC_GAP_Y: i64 = 14;
-const RC_TOP: i64 = 136;
-const RC_PER_PAGE: usize = 4;
+/// Recents rows, cheip-os style: a stack of outlined cards, one per app, with a
+/// dark circular tile, the name and a close mark. The old two-up grid of
+/// snapshot windows was a wall of identical black rectangles that said nothing
+/// about which app was which.
+const RC_ROW_H: i64 = 84;
+const RC_ROW_GAP: i64 = 12;
+const RC_TOP: i64 = 128;
+const RC_PER_PAGE: usize = 5;
+const RC_CLEAR_Y: i64 = 736;
 
-/// Top-left corner of recents `slot` (0..RC_PER_PAGE) in app space.
+/// Top-left corner of recents row `slot` (0..RC_PER_PAGE) in app space.
 fn rc_rect(screen: &Screen, slot: usize) -> (i64, i64) {
-    let total = 2 * RC_CARD_W + RC_GAP_X;
-    let left = (screen.width() - total) / 2;
-    let col = (slot % 2) as i64;
-    let row = (slot / 2) as i64;
-    (
-        left + col * (RC_CARD_W + RC_GAP_X),
-        RC_TOP + row * (RC_CARD_H + RC_GAP_Y),
-    )
+    (20, RC_TOP + slot as i64 * (RC_ROW_H + RC_ROW_GAP))
 }
 
 fn draw_recents(screen: &Screen, ui: &Ui, y_offset: i64) {
     screen.set_app_space(true);
     let width = screen.width();
     draw_wallpaper(screen, 0, ui.settings.dark);
-    screen.text(24, 50 + y_offset, "Recents", 3, TEXT());
-    screen.round_rect(width - 134, 50 + y_offset, 110, 40, 20, SURFACE_HI());
-    screen.text_centered(width - 79, 62 + y_offset, "Clear all", 2, TEXT());
+    screen.text(24, 44 + y_offset, "Recents", 4, TEXT());
+    let mut count_text = [0u8; 20];
+    let label = format_i64(ui.recent_count as i64, &mut count_text);
+    screen.text(26, 92 + y_offset, label, 1, MUTED());
+    screen.text(26 + Screen::text_width(label, 1) + 6, 92 + y_offset, "apps open", 1, MUTED());
     if ui.recent_count == 0 {
-        screen.text_centered(width / 2, 380 + y_offset, "No recent apps", 2, MUTED());
-        screen.text_centered(width / 2, 420 + y_offset, "Open apps from the home screen", 1, MUTED());
+        screen.text_centered(width / 2, 360 + y_offset, "No recent apps", 2, MUTED());
+        screen.text_centered(width / 2, 400 + y_offset, "Open apps from the home screen", 1, MUTED());
     }
     for slot in 0..RC_PER_PAGE {
         let index = ui.recents_scroll + slot;
@@ -5615,18 +5662,29 @@ fn draw_recents(screen: &Screen, ui: &Ui, y_offset: i64) {
         let app = ui.recents[index];
         let (x, y) = rc_rect(screen, slot);
         let y = y + y_offset;
-        // The label sits above the window, the way a task switcher titles a
-        // card, so the snapshot keeps the whole card face for itself.
-        draw_app_icon(screen, app, x + 12, y - 20, 24, false);
-        screen.text(x + 30, y - 30, app.label(), 2, TEXT());
-        screen.round_rect(x, y, RC_CARD_W, RC_CARD_H, 22, SURFACE());
-        if !recents_thumb::draw_card(screen, app, x, y, RC_CARD_W, RC_CARD_H) {
-            draw_app_icon(screen, app, x + RC_CARD_W / 2, y + RC_CARD_H / 2, 64, false);
-        }
+        screen.card(x, y, width - 40, RC_ROW_H, 24);
+        screen.circle(x + 44, y + RC_ROW_H / 2, 26, SURFACE());
+        draw_glyph(screen, app, x + 44, y + RC_ROW_H / 2, 28, TEXT());
+        screen.text(x + 86, y + 20, app.label(), 2, TEXT());
+        screen.text(x + 86, y + 48, "Tap to resume", 1, 0x005a_5a5a);
+        // The close mark: two strokes, not a font glyph, so it is identical in
+        // every theme.
+        let cx = x + width - 40 - 24;
+        let cy = y + RC_ROW_H / 2;
+        screen.circle(cx, cy, 16, SURFACE());
+        screen.line(cx - 5, cy - 5, cx + 5, cy + 5, 2, MUTED());
+        screen.line(cx + 5, cy - 5, cx - 5, cy + 5, 2, MUTED());
+    }
+    if ui.recent_count > 0 {
+        // Clear all: the white circle at the foot of the list, cheip's one
+        // bright object on an otherwise black page.
+        screen.circle(width / 2, RC_CLEAR_Y + y_offset, 28, TEXT());
+        screen.line(width / 2 - 9, RC_CLEAR_Y + y_offset - 9, width / 2 + 9, RC_CLEAR_Y + y_offset + 9, 3, BLACK());
+        screen.line(width / 2 + 9, RC_CLEAR_Y + y_offset - 9, width / 2 - 9, RC_CLEAR_Y + y_offset + 9, 3, BLACK());
     }
     if ui.recent_count > RC_PER_PAGE {
-        button_home(screen, 16, 748 + y_offset, 60, 30, "up", SURFACE_HI(), MUTED());
-        button_home(screen, width - 76, 748 + y_offset, 60, 30, "dn", SURFACE_HI(), MUTED());
+        button_home(screen, 16, 744 + y_offset, 60, 30, "up", SURFACE_HI(), MUTED());
+        button_home(screen, width - 76, 744 + y_offset, 60, 30, "dn", SURFACE_HI(), MUTED());
     }
     draw_home_indicator(screen);
 }
@@ -5658,75 +5716,14 @@ fn app_accent(app: AppKind) -> u32 {
     }
 }
 
-/// Mix `color` toward white by `percent` (0..=100), for the lit top of a tile.
-fn lighten(color: u32, percent: u32) -> u32 {
-    let p = if percent > 100 { 100 } else { percent };
-    let mut out = 0u32;
-    for shift in [16u32, 8, 0] {
-        let channel = (color >> shift) & 0xff;
-        let lifted = channel + (255 - channel) * p / 100;
-        out |= (lifted.min(255)) << shift;
-    }
-    out
-}
-
-/// Integer square root for the icon corner insets (radius stays under 64).
-fn isqrt_small(v: i64) -> i64 {
-    let mut r = 0i64;
-    while (r + 1) * (r + 1) <= v {
-        r += 1;
-    }
-    r
-}
-
-fn draw_app_icon(screen: &Screen, app: AppKind, cx: i64, cy: i64, size: i64, pressed: bool) {    let base = app_accent(app);
-    let x = cx - size / 2;
-    let y = cy - size / 2;
-    let radius = size / 4;
-    // Soft contact shadow: the grid sits on the wallpaper, not on a card.
-    screen.round_rect_blend(x, y + 3, size, size, radius, 0x0000_0000, 90);
-    // Lit-from-above shading painted *inside* the silhouette: every row is
-    // inset by the same corner maths round_rect uses, so the gradient can never
-    // spill past a rounded corner the way a rectangular band did (that spill is
-    // what made each tile look like it had a folded tab at the top).
-    let lit = size * 62 / 100;
-    for row in 0..size {
-        let dy = if row < radius {
-            radius - row
-        } else if row >= size - radius {
-            row - (size - radius - 1)
-        } else {
-            0
-        };
-        let inset = if dy > 0 {
-            radius - isqrt_small((radius * radius - dy * dy).max(0))
-        } else {
-            0
-        };
-        // Ramp the sheen in over the first few rows instead of peaking on the
-        // very top row: at small tile sizes the corner arcs jump inwards by
-        // several pixels per row, and a maximum-brightness strip up there read
-        // as a stepped notch rather than a light source.
-        let ramp = (lit * 15 / 100).max(1);
-        let lift = if row < ramp {
-            18 * row / ramp
-        } else if row < lit {
-            18 - 18 * (row - ramp) / (lit - ramp).max(1)
-        } else {
-            0
-        };
-        screen.fill(
-            x + inset,
-            y + row,
-            (size - inset * 2).max(1),
-            1,
-            lighten(base, lift as u32),
-        );
-    }
-    if pressed {
-        screen.round_rect_blend(x, y, size, size, radius, 0x0000_0000, 60);
-    }
-    draw_glyph(screen, app, cx, cy, size, 0x00ff_ffff);
+fn draw_app_icon(screen: &Screen, app: AppKind, cx: i64, cy: i64, size: i64, pressed: bool) {
+    // cheip-os: a dark circular tile with a white line glyph. The per-app
+    // colours are gone — on a pure black home the circle is the shape and the
+    // glyph is the identity; pressed deepens the tile and dims the glyph.
+    let _ = app_accent(app);
+    let radius = size / 2;
+    screen.circle(cx, cy, radius, if pressed { SURFACE_MAX() } else { SURFACE() });
+    draw_glyph(screen, app, cx, cy, size * 52 / 100, if pressed { MUTED() } else { TEXT() });
 }
 
 /// One icon per app, from the shared 24x24 set, so the home grid, a title
@@ -5846,7 +5843,7 @@ fn draw_app(
         AppKind::Pet => draw_pet_app(screen, ui, x),
         _ => apps::draw(screen, &mut ui.apps, app, clock, osk),
     }
-    screen.round_rect(x + 16, 46, 40, 38, 19, SURFACE_HI());
+    screen.circle(x + 36, 65, 20, SURFACE());
     draw_back(screen, x + 36, 65);
     screen.text(x + 68, 52, app.label(), 3, TEXT());
     if osk {
@@ -5886,7 +5883,7 @@ fn draw_calculator(screen: &Screen, ui: &Ui, x_offset: i64) {
             }
             let (bx, by, bw, bh) = calculator_button(x, row, column);
             let (bw, color, text_color) = if label == "=" {
-                (bw * 2 + 10, RED(), TEXT())
+                (bw * 2 + 10, ACCENT(), ON_ACCENT())
             } else if label == "AC" {
                 (bw, SURFACE_MAX(), RED())
             } else {
@@ -6040,7 +6037,7 @@ fn draw_settings(screen: &Screen, ui: &mut Ui, x_offset: i64) {
     ];
     for (index, (label, subtitle, value, accent, glyph, light)) in rows.iter().enumerate() {
         let y = 126 + index as i64 * 90;
-        screen.round_rect(x + 20, y, width - 40, 80, 28, SURFACE());
+        screen.card(x + 20, y, width - 40, 80, 28);
         settings_disc(screen, x + 58, y + 40, *accent, *glyph, if *light { 0x0000_0000 } else { crate::theme::TEXT() });
         screen.text(x + 88, y + 20, label, 2, TEXT());
         screen.text(x + 88, y + 48, subtitle, 1, MUTED());
@@ -6048,7 +6045,7 @@ fn draw_settings(screen: &Screen, ui: &mut Ui, x_offset: i64) {
     }
 
     screen.text(x + 24, 404, "APPEARANCE", 1, MUTED());
-    screen.round_rect(x + 20, 422, width - 40, 228, 28, SURFACE());
+    screen.card(x + 20, 422, width - 40, 228, 28);
     settings_disc(screen, x + 58, 456, 0x009c_74e8, Icon::Moon, crate::theme::TEXT());
     screen.text(x + 88, 438, "Display", 2, TEXT());
     screen.text(x + 88, 466, "Dark mode, brightness, font", 1, MUTED());
@@ -6064,10 +6061,10 @@ fn draw_settings(screen: &Screen, ui: &mut Ui, x_offset: i64) {
     screen.text(x + 88, 606, "Your 3D model on the home screen", 1, MUTED());
     draw_switch(screen, x + width - 92, 580, settings.pet);
 
-    screen.round_rect(x + 20, 658, width - 40, 56, 28, SURFACE());
+    screen.card(x + 20, 658, width - 40, 56, 28);
     screen.text(x + 44, 672, "Wallpaper", 2, TEXT());
     screen.text(x + 44, 696, "Tap a style", 1, MUTED());
-    for index in 0..4usize {
+    for index in 0..WALLPAPER_STYLES {
         let sx = wallpaper_swatch_x(x, width, index);
         // The tile shows the style itself, not a flat approximation of it.
         crate::wallpaper::swatch(screen, index as u8, sx, 672, 28, 28);
@@ -6078,15 +6075,17 @@ fn draw_settings(screen: &Screen, ui: &mut Ui, x_offset: i64) {
 
     // About device: the one row of the list that opens a page instead of
     // flipping a switch.
-    screen.round_rect(x + 20, 722, width - 40, 52, 26, SURFACE());
+    screen.card(x + 20, 722, width - 40, 52, 26);
     screen.text(x + 44, 728, "About device", 2, TEXT());
     screen.text(x + 44, 750, "Model, build, storage", 1, MUTED());
 }
 
-/// Tinted disc with a glyph inside, the leading badge every Settings row uses.
+/// Dark disc with a white glyph inside, the leading badge every Settings row
+/// uses. One tile colour for every row: the glyph, not a tint, is the identity.
 fn settings_disc(screen: &Screen, cx: i64, cy: i64, tint: u32, glyph: crate::icons::Icon, fg: u32) {
-    screen.circle(cx, cy, 18, tint);
-    crate::icons::draw(screen, glyph, cx - 11, cy - 11, 22, fg);
+    let _ = (tint, fg);
+    screen.circle(cx, cy, 20, SURFACE());
+    crate::icons::draw(screen, glyph, cx - 11, cy - 11, 22, TEXT());
 }
 
 /// Left edge of wallpaper swatch `index` on the Settings screen.
@@ -6336,10 +6335,12 @@ fn pet_app_hit(ui: &mut Ui, point: (i64, i64)) {
 }
 
 fn draw_switch(screen: &Screen, x: i64, y: i64, on: bool) {
-    let track = if on { crate::theme::ACCENT_DIM() } else { SURFACE_MAX() };
+    // cheip-os: the switch is a pill that fills lime when on and a black knob
+    // when it is, so the state is the fill and not a tint.
+    let track = if on { crate::theme::ACCENT() } else { SURFACE_MAX() };
     screen.round_rect(x, y, 52, 32, 16, track);
     let knob = if on { x + 38 } else { x + 14 };
-    screen.circle(knob, y + 16, 11, if on { 0x00ff_ffff } else { MUTED() });
+    screen.circle(knob, y + 16, 11, if on { crate::theme::ON_ACCENT() } else { MUTED() });
 }
 
 fn settings_hit(screen: &Screen, point: (i64, i64)) -> Option<usize> {
@@ -6383,8 +6384,8 @@ fn toggle_settings(settings: &mut Settings, row: usize) {
         2 => settings.dnd = !settings.dnd,
         3 => settings.dark = !settings.dark,
         4 => settings.animations = !settings.animations,
-            5 => settings.pet = !settings.pet,
-        row => settings.wallpaper = (row.clamp(6, 9) - 6) as u8,
+        6 => settings.pet = !settings.pet,
+        row => settings.wallpaper = (row.clamp(6, 6 + WALLPAPER_STYLES - 1) - 6) as u8,
     }
     // Motion and wallpaper are shell preferences, not session state: write them
     // through to /disk/config.cfg so the next boot starts where the user left it.
@@ -6422,7 +6423,7 @@ fn draw_shade(screen: &Screen, ui: &Ui, clock: [u64; 7], y_offset: i64) {
         width,
         sheet_bottom - y_offset + 80,
         40,
-        0x000a_0a0f,
+        BLACK(),
     );
 
     screen.round_rect(width / 2 - 20, y_offset + 12, 40, 4, 2, 0x0050_505a);
@@ -6450,20 +6451,24 @@ fn draw_shade(screen: &Screen, ui: &Ui, clock: [u64; 7], y_offset: i64) {
             2 => ("Do Not Disturb", if enabled { "On" } else { "Off" }),
             _ => ("Torch", if enabled { "On" } else { "Off" }),
         };
-        let card = if enabled { crate::theme::ACCENT_DIM() } else { SURFACE_HI() };
-        screen.round_rect(x, y, 208, 96, 30, card);
-        shade_glyph(screen, index, x + 26, y + 30, enabled);
-        screen.text(x + 22, y + 56, title, 1, TEXT());
-        let subtitle_x = x + 208 - 14 - Screen::text_width(subtitle, 1);
-        screen.text(subtitle_x, y + 56, subtitle, 1, MUTED());
+        // cheip-os: an outlined card with a round toggle at its left; the tile
+        // fills with the accent when the toggle is on and the glyph flips to
+        // black, so the state is readable from across the room.
+        screen.card(x, y, 208, 64, 32);
+        let on_color = crate::theme::ON_ACCENT();
+        screen.circle(x + 38, y + 32, 24, if enabled { crate::theme::ACCENT() } else { SURFACE() });
+        shade_glyph(screen, index, x + 38, y + 32, if enabled { on_color } else { TEXT() });
+        screen.text(x + 74, y + 14, title, 2, TEXT());
+        screen.text(x + 74, y + 42, subtitle, 1, MUTED());
     }
 
     // Brightness slider.
     screen.text(24, y_offset + 300, "BRIGHTNESS", 1, MUTED());
-    screen.round_rect(24, y_offset + 322, width - 48, 22, 11, SURFACE_HI());
+    screen.round_rect(24, y_offset + 322, width - 48, 22, 11, SURFACE());
     let fill = (width - 48) * ui.settings.brightness / 100;
     screen.round_rect(24, y_offset + 322, fill, 22, 11, crate::theme::ACCENT());
-    screen.circle(24 + fill, y_offset + 333, 14, 0x00ff_ffff);
+    screen.circle(24 + fill, y_offset + 333, 14, TEXT());
+    screen.circle(24 + fill, y_offset + 333, 10, BLACK());
 
     screen.text(24, y_offset + 366, "NOTIFICATIONS", 1, MUTED());
     if ui.notice_count > 0 {
@@ -6506,44 +6511,28 @@ fn draw_shade(screen: &Screen, ui: &Ui, clock: [u64; 7], y_offset: i64) {
     screen.circle(width - 42, y_offset + 40, 3, TEXT());
 }
 
-fn shade_glyph(screen: &Screen, index: usize, x: i64, y: i64, enabled: bool) {
-    let color = if enabled { TEXT() } else { MUTED() };
+fn shade_glyph(screen: &Screen, index: usize, cx: i64, cy: i64, color: u32) {
     match index {
-        0 => {
-            let base = y + 8;
-            for radius in [20i64, 14, 8] {
-                let mut previous: Option<(i64, i64)> = None;
-                for step in -10..=10i64 {
-                    let index = ((step * 6 / 6 + 60) % 60) as usize;
-                    let point = (
-                        x + CLOCK_X[index] * radius / 1024,
-                        base + CLOCK_Y[index] * radius / 1024,
-                    );
-                    if let Some(previous) = previous {
-                        screen.line(previous.0, previous.1, point.0, point.1, 2, color);
-                    }
-                    previous = Some(point);
-                }
-            }
-            screen.circle(x, base, 2, color);
-        }
-        1 => {
-            screen.line(x - 2, y - 16, x - 2, y + 2, 2, color);
-            screen.line(x + 8, y - 16, x - 2, y - 16, 2, color);
-            screen.line(x + 8, y - 16, x + 8, y - 8, 2, color);
-            screen.line(x + 8, y - 8, x - 2, y - 8, 2, color);
-            screen.line(x + 8, y - 8, x + 10, y - 4, 2, color);
-            screen.line(x + 10, y - 4, x + 10, y + 2, 2, color);
-            screen.line(x + 10, y + 2, x - 2, y + 2, 2, color);
-        }
-        2 => {
-            screen.circle(x, y - 2, 12, color);
-            screen.circle(x + 7, y - 6, 12, 0x000a0a0f);
-        }
+        0 => crate::icons::draw(screen, crate::icons::Icon::Wifi, cx - 12, cy - 12, 24, color),
+        1 => crate::icons::draw(screen, crate::icons::Icon::Bluetooth, cx - 12, cy - 12, 24, color),
+        2 => crate::icons::draw(screen, crate::icons::Icon::Dnd, cx - 12, cy - 12, 24, color),
+        // Torch: a lit bulb with eight rays, drawn here because the shared set
+        // has no torch metaphor.
         _ => {
-            screen.circle(x, y - 6, 10, color);
-            screen.fill(x - 5, y - 2, 10, 16, color);
-            screen.line(x - 8, y + 14, x + 8, y + 14, 2, color);
+            screen.circle(cx, cy, 6, color);
+            for ray in 0..8 {
+                let (dx, dy) = match ray {
+                    0 => (0, -1),
+                    1 => (1, -1),
+                    2 => (1, 0),
+                    3 => (1, 1),
+                    4 => (0, 1),
+                    5 => (-1, 1),
+                    6 => (-1, 0),
+                    _ => (-1, -1),
+                };
+                screen.line(cx + dx * 10, cy + dy * 10, cx + dx * 15, cy + dy * 15, 2, color);
+            }
         }
     }
 }
@@ -6554,7 +6543,7 @@ fn shade_toggle_hit(point: (i64, i64)) -> Option<usize> {
         let row = index / 2;
         let x = 24 + column as i64 * 220;
         let y = 72 + row as i64 * 108;
-        if point.0 >= x && point.0 < x + 208 && point.1 >= y && point.1 < y + 96 {
+        if point.0 >= x && point.0 < x + 208 && point.1 >= y && point.1 < y + 64 {
             return Some(index);
         }
     }
@@ -6691,9 +6680,28 @@ fn recents_card_at(screen: &Screen, ui: &Ui, point: (i64, i64)) -> Option<usize>
         }
         let (x, y) = rc_rect(screen, slot);
         if point.0 >= x
-            && point.0 <= x + RC_CARD_W
-            && point.1 >= y - 34
-            && point.1 <= y + RC_CARD_H
+            && point.0 <= screen.width() - 20
+            && point.1 >= y
+            && point.1 <= y + RC_ROW_H
+        {
+            return Some(index);
+        }
+    }
+    None
+}
+
+/// The per-row close mark, which sits in the right-hand 48 px of the row.
+fn recents_close_hit(screen: &Screen, ui: &Ui, point: (i64, i64)) -> Option<usize> {
+    for slot in 0..RC_PER_PAGE {
+        let index = ui.recents_scroll + slot;
+        if index >= ui.recent_count {
+            break;
+        }
+        let (_, y) = rc_rect(screen, slot);
+        if point.0 >= screen.width() - 96
+            && point.0 <= screen.width() - 20
+            && point.1 >= y
+            && point.1 <= y + RC_ROW_H
         {
             return Some(index);
         }
@@ -6702,11 +6710,10 @@ fn recents_card_at(screen: &Screen, ui: &Ui, point: (i64, i64)) -> Option<usize>
 }
 
 fn recents_clear_hit(screen: &Screen, point: (i64, i64)) -> bool {
-    let width = screen.width();
-    point.0 >= width - 134
-        && point.0 <= width - 24
-        && point.1 >= screen.sy(50)
-        && point.1 <= screen.sy(90)
+    let cx = screen.width() / 2;
+    let dx = point.0 - cx;
+    let dy = point.1 - RC_CLEAR_Y;
+    dx * dx + dy * dy <= 44 * 44
 }
 
 fn recents_scroll_hit(screen: &Screen, point: (i64, i64)) -> Option<i64> {

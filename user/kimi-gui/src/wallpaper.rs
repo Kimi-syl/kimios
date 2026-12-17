@@ -15,6 +15,7 @@
 //!   2 `dusk`        -- amber and rose, and the one style that follows the theme:
 //!                     pale warm sky on a light theme, embers on a dark one
 //!   3 `graphite`    -- neutral, almost monochrome, plus a faint grid
+//!   4 `cheip`       -- pure flat black; the new default, no glows or grid
 //!
 //! [`scrim`] is the darkening wash the shell puts behind status bars and text so
 //! a bright wallpaper can never cost contrast.
@@ -149,7 +150,7 @@ fn band(screen: &Screen, style: u8, y0: i64, y1: i64) {
         return;
     }
     let bh = y1 - y0;
-    match style % 4 {
+    match style % 5 {
         0 => {
             let top = mix(theme::PANEL(), 0x2e3070, 205);
             let bottom = mix(theme::PANEL(), 0x04040a, 245);
@@ -258,7 +259,7 @@ fn band(screen: &Screen, style: u8, y0: i64, y1: i64) {
                 );
             }
         }
-        _ => {
+        3 => {
             let top = mix(theme::PANEL(), 0x24242a, 240);
             let bottom = mix(theme::PANEL(), 0x08080b, 240);
             screen.gradient(0, y0, w, bh, top, bottom);
@@ -282,10 +283,15 @@ fn band(screen: &Screen, style: u8, y0: i64, y1: i64) {
             );
             grid(screen, w, y0, y1, 88, 0x8c8cff, 3);
         }
+        _ => {
+            // cheip: flat black, no glow, no dither. The tiles and the lime
+            // accent carry the screen; a backdrop gradient only fought them.
+            screen.fill(0, y0, w, bh, theme::BLACK());
+        }
     }
 }
 
-/// Paint the whole backdrop. `style` is taken modulo 4, so callers can pass a
+/// Paint the whole backdrop. `style` is taken modulo 5, so callers can pass a
 /// rota counter without clamping.
 pub fn draw(screen: &Screen, style: u8) {
     band(screen, style, 0, screen.height());
@@ -335,7 +341,7 @@ pub fn scrim(screen: &Screen, y: i64, h: i64, strength: u8) {
 /// The two ends of a style's vertical gradient, without the glows. Kept next to
 /// `band` so the Settings picker and the real wallpaper can never drift apart.
 fn palette(style: u8) -> (u32, u32) {
-    match style % 4 {
+    match style % 5 {
         0 => (
             mix(theme::PANEL(), 0x2e3070, 205),
             mix(theme::PANEL(), 0x04040a, 245),
@@ -359,10 +365,11 @@ fn palette(style: u8) -> (u32, u32) {
                 )
             }
         }
-        _ => (
+        3 => (
             mix(theme::PANEL(), 0x24242a, 240),
             mix(theme::PANEL(), 0x08080b, 240),
         ),
+        _ => (theme::BLACK(), theme::SURFACE()),
     }
 }
 
@@ -382,7 +389,7 @@ pub fn swatch(screen: &Screen, style: u8, x: i64, y: i64, w: i64, h: i64) {
 static mut SHEET: [u32; 480 * 800] = [0; 480 * 800];
 static mut SHEET_ROW: [u8; 480 * 3] = [0; 480 * 3];
 
-const STYLE_NAMES: [&str; 4] = ["deep indigo", "aurora", "dusk", "graphite"];
+const STYLE_NAMES: [&str; 5] = ["deep indigo", "aurora", "dusk", "graphite", "cheip"];
 
 /// Render the four wallpaper styles to a binary PPM at `dst`. Returns 0 on
 /// success, 1 when the file cannot be created, 2 on a short write, 3 on a bad
@@ -438,27 +445,27 @@ pub extern "C" fn kimi_test_wallpapers(dst: u64) -> u64 {
 fn draw_sheet(screen: &Screen) {
     screen.fill(0, 0, 480, 800, theme::BLACK());
     screen.text(18, 10, "KIMIOS WALLPAPERS", 1, theme::TEXT());
-    // Five bands: the four styles on the active (dark) theme, then dusk again on
+    // Six bands: the five styles on the active (dark) theme, then dusk again on
     // the light theme, since that combination is the one it has to survive.
     let mut s = 0i64;
-    while s < 5 {
-        let y = 26 + s * 152;
-        let light = s == 4;
+    while s < 6 {
+        let y = 26 + s * 128;
+        let light = s == 5;
         let saved = theme::active_theme();
         if light {
-            theme::apply_theme(1);
+            theme::apply_theme(2);
         }
-        band(screen, if light { 2 } else { s as u8 }, y, y + 146);
+        band(screen, if light { 2 } else { s as u8 }, y, y + 122);
         theme::apply_theme(saved);
-        screen.fill(0, y + 145, 480, 1, theme::OUTLINE());
+        screen.fill(0, y + 121, 480, 1, theme::OUTLINE());
         if light {
             screen.text(16, y + 6, "dusk / light theme", 1, theme::TEXT());
         } else {
             screen.text(16, y + 6, STYLE_NAMES[s as usize], 1, theme::TEXT());
         }
-        scrim(screen, y + 110, 34, 190);
-        screen.text(16, y + 118, "12:41", 1, theme::TEXT());
-        screen.text(300, y + 118, "battery 82%", 1, theme::MUTED());
+        scrim(screen, y + 90, 30, 190);
+        screen.text(16, y + 96, "12:41", 1, theme::TEXT());
+        screen.text(300, y + 96, "battery 82%", 1, theme::MUTED());
         s += 1;
     }
 }

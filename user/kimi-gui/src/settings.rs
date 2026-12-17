@@ -59,7 +59,7 @@ impl Settings {
             animations: true,
             pet: true,
             pet3d: true,
-            wallpaper: 1,
+            wallpaper: 4,
             font: FONT_DEFAULT,
             wifi_name: [0; WIFI_NAME_MAX],
             wifi_name_len: 0,

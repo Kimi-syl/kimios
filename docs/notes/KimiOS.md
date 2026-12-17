@@ -38,6 +38,40 @@ three ways — as an Android library, as an iOS library, and as a bare-metal ker
 - **Runtime 3D** renders on device and in a host harness; arbitrary `.vrm` files
   load, with one known gap (multi-skin models).
 
+## Cheip-inspired UI polish (2026-12-17, in progress)
+
+> [!info] Status
+> Implemented and host-verified on 2026-12-17; awaiting on-device visual review.
+> Direction chosen from the user's repos — primarily
+> [cheip-os](https://github.com/cheipstudio-cmyk/cheip-os). Builds on the earlier
+> fullscreen/font/typography direction in the GUI.
+
+- **Palette / tokens** (`theme.rs`): new default "Cheip" theme — pure black,
+  `#1a1a1a` surfaces, `#2a2a2a` outlines, white text, and a lime interactive
+  accent (`ACCENT` / `ACCENT_DIM` / `ON_ACCENT`, plus a `DOCK` plate colour).
+  `RED()` stays the brand/destructive colour; other presets keep the blue accent.
+- **Wallpaper** (`wallpaper.rs`, `settings.rs`): added a fifth flat-black style
+  ("cheip", index 4) and made it the default; Settings picker now shows five
+  styles. Existing aurora/dusk/graphite styles are retained.
+- **Lock / home clock and typography** (`main.rs`): lock clock is two stacked
+  display-size lines — white hours, lime minutes — with the date below; home
+  clock is large, left-aligned, directly on the backdrop (no card). Weather and
+  notification cards use a tighter reading hierarchy with truncation.
+- **Outlined cards** (`draw.rs`, `main.rs`): new `Screen::card` / `card_fill`
+  helpers draw a 1 px `OUTLINE()` border with an inset fill; applied to
+  notifications, the home music widget, Settings rows, quick-settings tiles and
+  recents rows.
+- **App accent consistency** (`apps.rs`, `main.rs`): active buttons, switches,
+  progress bars and selection pills across Music, Notes, AI, Browser, Plugins,
+  Market, Calculator and Settings now use the lime accent; app tiles are dark
+  circles with white line glyphs instead of individually coloured slabs.
+- **Shell layout**: recents is a stack of outlined rows with per-row close marks
+  and a centred clear-all circle; quick settings and the dock use the new
+  outlined/plate language.
+
+See [[Roadmap#Next]] for the tracking item and [[Runtime 3D#Honest performance note]]
+for the wallpaper-repaint cost this look still carries.
+
 ## Open questions
 
 - [ ] iOS on-device verification (needs hardware)

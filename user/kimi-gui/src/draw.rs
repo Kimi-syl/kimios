@@ -710,6 +710,21 @@ impl Screen {
         }
     }
 
+    /// Outlined card, cheip-os style: a 1 px `OUTLINE()` border with the fill
+    /// inset inside it. The fill defaults to the theme's black so a card reads
+    /// as an outline on the backdrop rather than as a lighter slab.
+    pub fn card(&self, x: i64, y: i64, width: i64, height: i64, radius: i64) {
+        self.card_fill(x, y, width, height, radius, crate::theme::BLACK());
+    }
+
+    /// Outlined card with an explicit fill (a raised row, a selected tile).
+    pub fn card_fill(&self, x: i64, y: i64, width: i64, height: i64, radius: i64, fill: u32) {
+        self.round_rect(x, y, width, height, radius, crate::theme::OUTLINE());
+        if width > 2 && height > 2 {
+            self.round_rect(x + 1, y + 1, width - 2, height - 2, (radius - 1).max(0), fill);
+        }
+    }
+
     pub fn round_rect_blend(
         &self,
         x: i64,

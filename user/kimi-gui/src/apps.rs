@@ -3,7 +3,7 @@ use crate::AppKind;
 use core::sync::atomic::Ordering;
 use libkimi as k;
 use crate::icons::Icon;
-use crate::theme::{BLACK, SURFACE, SURFACE_HI, SURFACE_MAX, OUTLINE, TEXT, MUTED, RED, RED_DIM, GREEN};
+use crate::theme::{BLACK, SURFACE, SURFACE_HI, SURFACE_MAX, OUTLINE, TEXT, MUTED, RED, RED_DIM, GREEN, ACCENT, ACCENT_DIM, ON_ACCENT};
 
 
 pub struct Music {
@@ -1591,7 +1591,7 @@ impl Plugins {
             TYPE_APP => {
                 self.set_status("Running...");
                 screen.reset_dirty();
-                screen.text(170, 156, "Running...", 1, RED());
+                screen.text(170, 156, "Running...", 1, ACCENT());
                 if let Some(d) = screen.dirty_rect() {
                     k::fb_present(d[0] as u64, d[1] as u64, d[2] as u64, d[3] as u64);
                 }
@@ -1997,7 +1997,7 @@ fn av_row(screen: &Screen, y: i64, name: &str, sub: &str, sub_color: u32, thumb:
 fn av_controls(screen: &Screen, y: i64, more: bool, count_text: &str) {
     button(screen, 20, y, 72, 36, "Up", SURFACE_HI(), TEXT());
     if more {
-        button(screen, 104, y, 104, 36, "More", RED_DIM(), TEXT());
+        button(screen, 104, y, 104, 36, "More", ACCENT_DIM(), TEXT());
     }
     button(screen, 220, y, 72, 36, "Down", SURFACE_HI(), TEXT());
     let w = Screen::text_width(count_text, 1);
@@ -2900,7 +2900,7 @@ fn draw_oc(screen: &Screen, oc: &crate::opencode::Oc, osk: bool) {
                      ("Local", crate::opencode::MODE_LOCAL, 150, 120),
                      ("Cloud", crate::opencode::MODE_CLOUD, 280, 176)];
         for (label, m, x, w) in modes {
-            screen.round_rect(x, 150, w, 36, 18, if oc.mode == m { RED_DIM() } else { SURFACE_HI() });
+            screen.round_rect(x, 150, w, 36, 18, if oc.mode == m { ACCENT_DIM() } else { SURFACE_HI() });
             screen.text_centered(x + w / 2, 160, label, 2, TEXT());
         }
         if oc.mode == crate::opencode::MODE_CLOUD {
@@ -2917,7 +2917,7 @@ fn draw_oc(screen: &Screen, oc: &crate::opencode::Oc, osk: bool) {
             for c in &mut kbuf[..kl] { *c = b'*'; }
             screen.text(28, 276, if oc.key_len > 0 { slice_str(&kbuf[..kl]) } else { "tap to type" }, 1, TEXT());
             button(screen, 20, 306, 200, 34, "Fetch models", SURFACE_HI(), TEXT());
-            button(screen, 240, 306, 200, 34, "Save & use", RED(), TEXT());
+            button(screen, 240, 306, 200, 34, "Save & use", ACCENT(), ON_ACCENT());
             let st = slice_str(&oc.status[..oc.status_len]);
             let sl = st.len().min(50);
             screen.text(20, 350, &st[..sl], 1, GREEN());
@@ -2936,17 +2936,17 @@ fn draw_oc(screen: &Screen, oc: &crate::opencode::Oc, osk: bool) {
     let sl = st.len().min(40);
     screen.text(20, 132, &st[..sl], 1, GREEN());
     if oc.ready {
-        screen.text(width - 76, 132, "Web UI", 1, RED());
+        screen.text(width - 76, 132, "Web UI", 1, ACCENT());
     }
     let (l0, bg0) = if !oc.installed {
-        ("Install", RED())
+        ("Install", ACCENT())
     } else if oc.started {
-        ("Stop", RED_DIM())
+        ("Stop", ACCENT_DIM())
     } else {
-        ("Start", RED())
+        ("Start", ACCENT())
     };
-    button(screen, 12, 150, 104, 36, l0, bg0, TEXT());
-    button(screen, 124, 150, 104, 36, "Model", if oc.picker { RED_DIM() } else { SURFACE_HI() }, TEXT());
+    button(screen, 12, 150, 104, 36, l0, bg0, ON_ACCENT());
+    button(screen, 124, 150, 104, 36, "Model", if oc.picker { ACCENT_DIM() } else { SURFACE_HI() }, TEXT());
     button(screen, 236, 150, 104, 36, "Setup", SURFACE_HI(), TEXT());
     button(screen, 348, 150, 108, 36, "Clear", SURFACE_HI(), TEXT());
 
@@ -2965,7 +2965,7 @@ fn draw_oc(screen: &Screen, oc: &crate::opencode::Oc, osk: bool) {
         } else {
             (bar_w, "extracting + libs")
         };
-        screen.round_rect(bx, by, fill.clamp(0, bar_w), 20, 10, RED());
+        screen.round_rect(bx, by, fill.clamp(0, bar_w), 20, 10, ACCENT());
         let mut line = [0u8; 48];
         let mut ln = 0usize;
         if oc.dltotal > 0 && oc.stage == 1 {
@@ -2988,7 +2988,7 @@ fn draw_oc(screen: &Screen, oc: &crate::opencode::Oc, osk: bool) {
         }
         for i in 0..n {
             let y = 196 + i as i64 * 40;
-            screen.round_rect(20, y, width - 40, 36, 12, if i == oc.sel_model { RED_DIM() } else { SURFACE_HI() });
+            screen.round_rect(20, y, width - 40, 36, 12, if i == oc.sel_model { ACCENT_DIM() } else { SURFACE_HI() });
             let e = oc.models[i];
             let nm = e.name_str();
             let nl = nm.len().min(30);
@@ -3900,9 +3900,9 @@ fn draw_music(screen: &Screen, music: &Music) {
     screen.fill(0, 93, width, screen.height() - 93, BLACK());
     button(screen, 236, 104, 110, 40, "IMPORT", SURFACE_HI(), TEXT());
     button(screen, 352, 104, 104, 40, "Rescan", SURFACE_HI(), MUTED());
-    screen.gradient(40, 160, 160, 120, 0x0030_2028, RED_DIM());
+    screen.gradient(40, 160, 160, 120, 0x0030_2028, ACCENT_DIM());
     screen.circle(120, 220, 46, 0x0010_0c10);
-    screen.ring(120, 220, 46, 2, RED());
+    screen.ring(120, 220, 46, 2, ACCENT());
     let (pos, dur, playing) = match k::audio_query() {
         Some(q) => (q[0], q[1], q[2] != 0),
         None => (music.pos_ms, music.dur_ms, music.playing),
@@ -3925,7 +3925,7 @@ fn draw_music(screen: &Screen, music: &Music) {
     } else {
         0
     };
-    screen.round_rect(40, 380, (width - 80) * progress / 1000, 8, 4, RED());
+    screen.round_rect(40, 380, (width - 80) * progress / 1000, 8, 4, ACCENT());
     let mut time = [0u8; 12];
     let left = format_ms(pos, &mut time);
     screen.text(40, 400, left, 1, MUTED());
@@ -3960,20 +3960,21 @@ fn draw_music(screen: &Screen, music: &Music) {
         let shown = name.len().min(34);
         screen.text(40, y + 15, &name[..shown], 2, if active { TEXT() } else { MUTED() });
         if active {
-            screen.circle(width - 46, y + 23, 6, RED());
+            screen.circle(width - 46, y + 23, 6, ACCENT());
         }
     }
 }
 
 fn draw_play_button(screen: &Screen, cx: i64, cy: i64, playing: bool) {
-    screen.circle(cx, cy, 38, RED());
+    screen.circle(cx, cy, 38, ACCENT());
+    let ink = ON_ACCENT();
     if playing {
-        screen.fill(cx - 10, cy - 13, 6, 26, TEXT());
-        screen.fill(cx + 4, cy - 13, 6, 26, TEXT());
+        screen.fill(cx - 10, cy - 13, 6, 26, ink);
+        screen.fill(cx + 4, cy - 13, 6, 26, ink);
     } else {
-        screen.line(cx - 8, cy - 14, cx - 8, cy + 14, 4, TEXT());
-        screen.line(cx - 8, cy - 14, cx + 14, cy, 4, TEXT());
-        screen.line(cx - 8, cy + 14, cx + 14, cy, 4, TEXT());
+        screen.line(cx - 8, cy - 14, cx - 8, cy + 14, 4, ink);
+        screen.line(cx - 8, cy - 14, cx + 14, cy, 4, ink);
+        screen.line(cx - 8, cy + 14, cx + 14, cy, 4, ink);
     }
 }
 
@@ -3989,7 +3990,7 @@ fn draw_notes(screen: &Screen, notes: &mut Notes, _osk: bool) {
         screen.fill(0, 93, width, 36, SURFACE());
         // The editor owns the strip while writing: SAVE flushes and returns,
         // DEL removes the note, both reachable above the on-screen keyboard.
-        button(screen, width - 88, 97, 72, 30, "SAVE", RED(), TEXT());
+        button(screen, width - 88, 97, 72, 30, "SAVE", ACCENT(), ON_ACCENT());
         button(screen, width - 168, 97, 72, 30, "DEL", SURFACE_HI(), RED());
     } else {
         let count = notes.count();
@@ -4183,7 +4184,7 @@ fn draw_ai(screen: &Screen, ai: &crate::ai::Ai, osk: bool) {
     let sl = st.len().min(46);
     screen.text(20, 132, &st[..sl], 1, GREEN());
     let start_label = if ai.server_started { "Stop" } else { "Start" };
-    button(screen, 20, 150, 120, 36, start_label, if ai.server_started { RED_DIM() } else { RED() }, TEXT());
+    button(screen, 20, 150, 120, 36, start_label, if ai.server_started { ACCENT_DIM() } else { ACCENT() }, if ai.server_started { TEXT() } else { ON_ACCENT() });
     button(screen, 160, 150, 120, 36, "Clear", SURFACE_HI(), TEXT());
     button(screen, 300, 150, 156, 36, "Model", SURFACE_HI(), TEXT());
     let max_y = if osk { 420 } else { 640 };
@@ -4665,7 +4666,7 @@ fn draw_browser(screen: &Screen, browser: &mut Browser, osk: bool) {
         let seg = 72i64;
         let t = ((k::uptime_ms() / 9) % (span as u64 * 2)) as i64;
         let off = if t > span { span * 2 - t } else { t };
-        screen.round_rect(URL_X + 40 + off, URL_Y + URL_H - 4, seg, 3, 2, RED());
+        screen.round_rect(URL_X + 40 + off, URL_Y + URL_H - 4, seg, 3, 2, ACCENT());
     }
 
     // --- page -------------------------------------------------------------
@@ -4827,8 +4828,8 @@ fn draw_browser(screen: &Screen, browser: &mut Browser, osk: bool) {
             let mut buf = [0u8; 20];
             let count = unsigned(browser.tab_count as u64, &mut buf);
             let cx = bar_button_x(BAR_TABS as i64);
-            screen.round_rect(cx + 6, BAR_CY - 18, 20, 14, 7, RED());
-            screen.text_centered(cx + 16, BAR_CY - 15, count, 1, TEXT());
+            screen.round_rect(cx + 6, BAR_CY - 18, 20, 14, 7, ACCENT());
+            screen.text_centered(cx + 16, BAR_CY - 15, count, 1, ON_ACCENT());
         }
     }
 
@@ -4860,7 +4861,7 @@ fn draw_browser(screen: &Screen, browser: &mut Browser, osk: bool) {
             } else {
                 let active = i == browser.tab_at;
                 if active {
-                    screen.round_rect(x, y, TAB_CARD_W, TAB_CARD_H, 14, RED_DIM());
+                    screen.round_rect(x, y, TAB_CARD_W, TAB_CARD_H, 14, ACCENT_DIM());
                     screen.round_rect(x + 2, y + 2, TAB_CARD_W - 4, TAB_CARD_H - 4, 12, SURFACE_HI());
                 } else {
                     screen.round_rect(x, y, TAB_CARD_W, TAB_CARD_H, 14, SURFACE());
@@ -4948,7 +4949,7 @@ fn draw_apk(screen: &Screen, apk: &ApkApp) {
         screen.text(225, 206, slice_str(&num_buf(info.target_sdk)), 1, TEXT());
 
         let mut y = 238i64;
-        screen.text(20, y, "PERMISSIONS", 1, RED());
+        screen.text(20, y, "PERMISSIONS", 1, ACCENT());
         y += 20;
         for i in 0..info.permission_count {
             if y > 560 {
@@ -4960,7 +4961,7 @@ fn draw_apk(screen: &Screen, apk: &ApkApp) {
             y += 17;
         }
         y += 8;
-        screen.text(20, y, "ACTIVITIES", 1, RED());
+        screen.text(20, y, "ACTIVITIES", 1, ACCENT());
         y += 20;
         for i in 0..info.activity_count {
             if y > 640 {
@@ -4970,7 +4971,7 @@ fn draw_apk(screen: &Screen, apk: &ApkApp) {
             y += 17;
         }
         if info.has_dex {
-            screen.text(20, 664, "DEX", 1, RED());
+            screen.text(20, 664, "DEX", 1, ACCENT());
             screen.text(60, 664, "classes", 1, MUTED());
             screen.text(115, 664, slice_str(&num_buf(info.dex_classes)), 1, TEXT());
             screen.text(150, 664, "methods", 1, MUTED());
@@ -5026,7 +5027,7 @@ fn draw_dvm(screen: &Screen, dvm: &DvmApp) {
 
     if let Some(index) = dvm.selected {
         screen.text(20, 104, slice_str(&dvm.names[index][..dvm.name_lens[index]]), 2, TEXT());
-        screen.text(20, 140, "OUTPUT", 1, RED());
+        screen.text(20, 140, "OUTPUT", 1, ACCENT());
         let mut y = 162i64;
         for line in dvm.output[..dvm.out_len].split(|&b| b == b'\n') {
             if y > 660 {
@@ -5167,7 +5168,7 @@ fn draw_monitor(screen: &Screen, m: &mut Monitor) {
         screen.text(40, 252, "Memory", 1, MUTED());
         let mut mem = [0u8; 24];
         screen.text(150, 252, kb_text(p.ram_kb, &mut mem), 2, TEXT());
-        monitor_bar(screen, 40, 288, width - 80, 12, (p.ram_kb * 1000 / m.info[1].max(1)) as i64, RED());
+        monitor_bar(screen, 40, 288, width - 80, 12, (p.ram_kb * 1000 / m.info[1].max(1)) as i64, ACCENT());
         screen.text(40, 316, "CPU", 1, MUTED());
         let mut cpu = [0u8; 24];
         let mut used = 0;
@@ -5203,13 +5204,13 @@ fn draw_monitor(screen: &Screen, m: &mut Monitor) {
     push_str(&mut line, &mut used, format_tenths(m.info[0] as i64, &mut buf).as_bytes());
     push_str(&mut line, &mut used, b"%");
     screen.text(width - 36 - Screen::text_width(slice_str(&line[..used]), 2), 112, slice_str(&line[..used]), 2, TEXT());
-    monitor_bar(screen, 36, 142, 240, 12, cpu_permille, RED());
+    monitor_bar(screen, 36, 142, 240, 12, cpu_permille, ACCENT());
     let hist_x = 300i64;
     let hist_w = 144i64;
     for i in 0..m.hist_len {
         let x = hist_x + (i as i64 * hist_w) / 48;
         let h = (m.cpu_hist[i] as i64 * 30 / 100).max(1);
-        screen.fill(x, 172 - h, 2, h, RED_DIM());
+        screen.fill(x, 172 - h, 2, h, ACCENT_DIM());
     }
     screen.text(36, 164, "load history", 1, MUTED());
 
@@ -5401,12 +5402,12 @@ fn draw_plugins(screen: &Screen, plugins: &Plugins) {
             let shown = base.len().min(26);
             screen.text(40, y + 12, &base[..shown], 2, TEXT());
             screen.text(40, y + 38, "plugin package", 1, MUTED());
-            button(screen, 330, y + 7, 110, 40, "Install", RED(), TEXT());
+            button(screen, 330, y + 7, 110, 40, "Install", ACCENT(), ON_ACCENT());
         }
         return;
     }
 
-    button(screen, 20, 104, 100, 40, "Import", RED_DIM(), TEXT());
+    button(screen, 20, 104, 100, 40, "Import", ACCENT_DIM(), TEXT());
     button(screen, 128, 104, 120, 40, "Services", SURFACE_HI(), MUTED());
     button(screen, 356, 104, 100, 40, "Refresh", SURFACE_HI(), MUTED());
     let port = kplugin::api_port();
@@ -5449,7 +5450,7 @@ fn draw_plugins(screen: &Screen, plugins: &Plugins) {
         push_str(&mut sub, &mut sn, plugin_type_badge(info.ptype).as_bytes());
         screen.text(40, y + 38, slice_str(&sub[..sn]), 1, MUTED());
         let on = info.enabled;
-        screen.round_rect(width - 104, y + 15, 64, 24, 12, if on { RED_DIM() } else { SURFACE_MAX() });
+        screen.round_rect(width - 104, y + 15, 64, 24, 12, if on { ACCENT_DIM() } else { SURFACE_MAX() });
         screen.text_centered(width - 72, y + 19, if on { "ON" } else { "OFF" }, 1, if on { TEXT() } else { MUTED() });
     }
 
@@ -5458,11 +5459,11 @@ fn draw_plugins(screen: &Screen, plugins: &Plugins) {
         let toggle_label = if info.enabled { "Disable" } else { "Enable" };
         button(screen, 20, PLG_ACTION_Y, 130, 44, toggle_label, SURFACE_HI(), TEXT());
         let (mid_label, mid_bg) = match info.ptype {
-            TYPE_APP => ("Run", RED()),
-            TYPE_UI => ("Apply", RED()),
+            TYPE_APP => ("Run", ACCENT()),
+            TYPE_UI => ("Apply", ACCENT()),
             _ => ("Start", SURFACE_HI()),
         };
-        button(screen, 160, PLG_ACTION_Y, 130, 44, mid_label, mid_bg, TEXT());
+        button(screen, 160, PLG_ACTION_Y, 130, 44, mid_label, mid_bg, ON_ACCENT());
         let del_label = if plugins.confirm_uninstall { "SURE?" } else { "Uninstall" };
         let del_bg = if plugins.confirm_uninstall { RED() } else { RED_DIM() };
         button(screen, 300, PLG_ACTION_Y, 140, 44, del_label, del_bg, TEXT());
@@ -6106,7 +6107,7 @@ impl Market {
     fn show_progress(screen: &Screen, text: &str) {
         screen.reset_dirty();
         screen.fill(0, 93, screen.width(), screen.height() - 93, BLACK());
-        screen.text_centered(screen.width() / 2, 340, text, 2, RED());
+        screen.text_centered(screen.width() / 2, 340, text, 2, ACCENT());
         if let Some(d) = screen.dirty_rect() {
             k::fb_present(d[0] as u64, d[1] as u64, d[2] as u64, d[3] as u64);
         }
@@ -6811,7 +6812,7 @@ fn draw_market(screen: &Screen, m: &mut Market, osk: bool) {
     for t in 0..4 {
         let (x, w) = rects[t];
         let active = m.tab == t;
-        screen.round_rect(x, 100, w, 42, 21, if active { RED_DIM() } else { SURFACE() });
+        screen.round_rect(x, 100, w, 42, 21, if active { ACCENT_DIM() } else { SURFACE() });
         screen.text_centered(x + w / 2, 110, tabs[t], 2, if active { TEXT() } else { MUTED() });
     }
 
@@ -6830,7 +6831,7 @@ fn draw_market(screen: &Screen, m: &mut Market, osk: bool) {
         push_str(&mut pill, &mut pn, src_label.as_bytes());
         push_str(&mut pill, &mut pn, b" v");
         button(screen, 320, 150, 136, 36, slice_str(&pill[..pn]),
-            if m.dd_open { RED_DIM() } else { SURFACE_HI() }, TEXT());
+            if m.dd_open { ACCENT_DIM() } else { SURFACE_HI() }, TEXT());
     } else {
         let status_shown = m.status_len.min(32);
         screen.text(24, 162, slice_str(&m.status[..status_shown]), 1, MUTED());
@@ -6857,10 +6858,10 @@ fn draw_market(screen: &Screen, m: &mut Market, osk: bool) {
                 2,
                 if m.av_search_len > 0 { TEXT() } else { MUTED() },
             );
-            button(screen, 252, 150, 96, 36, "Hub", RED_DIM(), TEXT());
+            button(screen, 252, 150, 96, 36, "Hub", ACCENT_DIM(), TEXT());
             button(screen, 356, 150, 96, 36, "Refresh", SURFACE_HI(), TEXT());
         } else {
-            button(screen, 200, 150, 120, 36, "Import", RED_DIM(), TEXT());
+            button(screen, 200, 150, 120, 36, "Import", ACCENT_DIM(), TEXT());
             button(screen, 330, 150, 126, 36, "Refresh", SURFACE_HI(), TEXT());
         }
     }
@@ -6908,7 +6909,7 @@ fn draw_market(screen: &Screen, m: &mut Market, osk: bool) {
         screen.round_rect(20, 196, 440, 40, 12, SURFACE());
         screen.text(28, 206, slice_str(&head_buf[..hn]), 1, head_color);
         if !action.is_empty() {
-            let fill = if signed { SURFACE_HI() } else { RED_DIM() };
+            let fill = if signed { SURFACE_HI() } else { ACCENT_DIM() };
             button(screen, 338, 200, 110, 32, action, fill, TEXT());
         }
         if dl_active {
@@ -6918,7 +6919,7 @@ fn draw_market(screen: &Screen, m: &mut Market, osk: bool) {
                 let w = 440 * pct.min(100) as i64 / 100;
                 screen.round_rect(20, 231, 440, 4, 2, SURFACE_HI());
                 if w > 0 {
-                    screen.round_rect(20, 231, w, 4, 2, RED());
+                    screen.round_rect(20, 231, w, 4, 2, ACCENT());
                 }
             }
         }
@@ -7007,7 +7008,7 @@ fn draw_market(screen: &Screen, m: &mut Market, osk: bool) {
                 }
                 txt[n] = b'%';
                 n += 1;
-                screen.text(24, 744, slice_str(&txt[..n]), 1, RED());
+                screen.text(24, 744, slice_str(&txt[..n]), 1, ACCENT());
             }
         }
 
@@ -7132,7 +7133,7 @@ fn draw_market(screen: &Screen, m: &mut Market, osk: bool) {
             }
             screen.text(40, y + 66, slice_str(&tg[..tn]), 1, OUTLINE());
             let (label, bg, fg) = if r.installed {
-                ("Open", RED(), TEXT())
+                ("Open", ACCENT(), ON_ACCENT())
             } else {
                 ("Install", SURFACE_HI(), TEXT())
             };
@@ -7149,7 +7150,7 @@ fn draw_market(screen: &Screen, m: &mut Market, osk: bool) {
             for i in 0..4 {
                 let y = 150 + i as i64 * 40;
                 screen.round_rect(300, y, 160, 38, 12,
-                    if m.src == i as u8 { RED_DIM() } else { SURFACE_MAX() });
+                    if m.src == i as u8 { ACCENT_DIM() } else { SURFACE_MAX() });
                 screen.text(312, y + 11, opts[i], 1, TEXT());
             }
         }
@@ -7179,14 +7180,14 @@ fn draw_market(screen: &Screen, m: &mut Market, osk: bool) {
 
             let active = item_active(&it);
             let (label, bg, fg) = if it.source == 2 {
-                if it.installed { ("Installed", SURFACE_HI(), MUTED()) } else { ("Import", RED(), TEXT()) }
+                if it.installed { ("Installed", SURFACE_HI(), MUTED()) } else { ("Import", ACCENT_DIM(), TEXT()) }
             } else if it.source == 3 {
                 let on = it.index < m.plugin_count && m.plugins[it.index].enabled;
-                if on { ("On", RED_DIM(), GREEN()) } else { ("Off", SURFACE_HI(), MUTED()) }
+                if on { ("On", ACCENT_DIM(), GREEN()) } else { ("Off", SURFACE_HI(), MUTED()) }
             } else if active {
                 ("Active", SURFACE_MAX(), GREEN())
             } else if it.installed || it.source == 0 {
-                ("Apply", RED(), TEXT())
+                ("Apply", ACCENT(), ON_ACCENT())
             } else {
                 ("Install", SURFACE_HI(), TEXT())
             };

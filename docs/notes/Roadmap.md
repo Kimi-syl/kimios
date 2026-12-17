@@ -30,6 +30,11 @@ up: "[[KimiOS]]"
    not the 3D. See [[Runtime 3D#Honest performance note]].
 4. **Draco / meshopt geometry, JPEG textures** ??real coverage gaps in the loader.
 5. **iOS on-device verification** ??needs hardware.
+6. [ ] **Cheip-inspired UI polish round** — lime accent token set in `theme.rs`,
+   flat-black wallpaper, big lock/home clock typography, outlined
+   notification/music cards, app accent consistency. *Implemented and verified
+   with the host harnesses on 2026-12-17; awaiting on-device visual review.*
+   See [[KimiOS#Cheip-inspired UI polish (2026-12-17, in progress)]].
 
 ## Blocked
 

@@ -61,6 +61,13 @@ count is small and the target is 384×512. The expensive part of the pet is the
 **full-width wallpaper `memcpy`** that a dirty-rect pass cannot avoid while the
 status bar spans the screen — a compositor problem, not a 3D one.
 
+> [!note] Cheip UI polish, 2026-12-17
+> The in-progress Cheip-inspired look changes the wallpaper (a fifth flat-black
+> style), the home/lock clock typography and the accent colour, but not this
+> repaint path: the pet still blits over a full-width backdrop. See
+> [[KimiOS#Cheip-inspired UI polish (2026-12-17, in progress)]] and
+> [[Roadmap#Next]].
+
 > [!warning] Memory headroom is a constraint, not a detail
 > Arenas are static, so the image can collide with the user stack. After the 3D
 > work the image ends near `0x61bd_0000` against a stack at `0x6200_0000` —

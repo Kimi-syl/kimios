@@ -4,7 +4,9 @@
 //! They are now read from a global atomic palette (`BLACK()`, `SURFACE()`,
 //! `TEXT()`, `RED()`, …) so a theme can be applied at runtime — from the
 //! Marketplace app or Settings — and persisted to `/disk/config.cfg`. The
-//! default theme reproduces the original Nothing-OS dark look exactly.
+//! default theme is the Cheip-inspired look: pure black, thin outlines and a
+//! lime interactive accent. The original Nothing-OS dark palette remains
+//! available as a preset.
 
 #![allow(non_snake_case)]
 
@@ -25,25 +27,38 @@ struct Pal {
     accent_dim: AtomicU32,
     green: AtomicU32,
     panel: AtomicU32,
+    /// Interactive accent (switches, selection, active indicators). The
+    /// cheip-os palette makes this the lime that carries every "on" state.
+    primary: AtomicU32,
+    /// One step darker than `primary`, for tracks and pressed states.
+    primary_dim: AtomicU32,
+    /// Label colour on top of a `primary` fill.
+    on_primary: AtomicU32,
+    /// Dock plate: one step darker than the icon tiles it holds.
+    dock: AtomicU32,
 }
 
 static P: Pal = Pal {
     black: AtomicU32::new(0x0000_0000),
-    surface: AtomicU32::new(0x0014_1419),
-    surface_hi: AtomicU32::new(0x001e_1e25),
-    surface_max: AtomicU32::new(0x0027_272f),
-    outline: AtomicU32::new(0x0035_3540),
-    text: AtomicU32::new(0x00f2_f2f6),
-    muted: AtomicU32::new(0x0093_93a0),
-    accent: AtomicU32::new(0x00e0_352b),
-    accent_dim: AtomicU32::new(0x005c_1a16),
-    green: AtomicU32::new(0x0060_d18a),
-    panel: AtomicU32::new(0x000a_0a0f),
+    surface: AtomicU32::new(0x001a_1a1a),
+    surface_hi: AtomicU32::new(0x0024_2424),
+    surface_max: AtomicU32::new(0x002a_2a2a),
+    outline: AtomicU32::new(0x002a_2a2a),
+    text: AtomicU32::new(0x00ff_ffff),
+    muted: AtomicU32::new(0x009a_9a9a),
+    accent: AtomicU32::new(0x00ff_453a),
+    accent_dim: AtomicU32::new(0x004a_1512),
+    green: AtomicU32::new(0x00c6_ff3d),
+    panel: AtomicU32::new(0x0000_0000),
+    primary: AtomicU32::new(0x00c6_ff3d),
+    primary_dim: AtomicU32::new(0x002a_3a0e),
+    on_primary: AtomicU32::new(0x0000_0000),
+    dock: AtomicU32::new(0x0011_1111),
 };
 
 static THEME: AtomicUsize = AtomicUsize::new(0);
 static FONT: AtomicUsize = AtomicUsize::new(0);
-        static PET_SIZE: AtomicUsize = AtomicUsize::new(100);
+static PET_SIZE: AtomicUsize = AtomicUsize::new(100);
 static CUSTOM: AtomicUsize = AtomicUsize::new(0);
 static mut CUSTOM_NAME: [u8; 24] = [0; 24];
 static mut CUSTOM_NAME_LEN: usize = 0;
@@ -59,13 +74,18 @@ pub fn RED() -> u32 { P.accent.load(Ordering::Relaxed) }
 pub fn RED_DIM() -> u32 { P.accent_dim.load(Ordering::Relaxed) }
 pub fn GREEN() -> u32 { P.green.load(Ordering::Relaxed) }
 
-/// Interactive accent: switches, selection rings, active indicators. Blue on
-/// purpose - RED() stays the brand and destructive colour, so a column of "on"
-/// switches must not read as a column of warnings.
-pub fn ACCENT() -> u32 { 0x004f_8dff }
+/// Interactive accent: switches, selection rings, active indicators. RED()
+/// stays the brand and destructive colour, so a column of "on" switches must
+/// not read as a column of warnings.
+pub fn ACCENT() -> u32 { P.primary.load(Ordering::Relaxed) }
 
 /// Track colour under an on switch, one step darker than ACCENT().
-pub fn ACCENT_DIM() -> u32 { 0x0023_4c8f }
+pub fn ACCENT_DIM() -> u32 { P.primary_dim.load(Ordering::Relaxed) }
+
+/// Label colour drawn on top of an ACCENT() fill.
+pub fn ON_ACCENT() -> u32 { P.on_primary.load(Ordering::Relaxed) }
+/// Dock plate colour: darker than the tiles it holds (cheip #111111).
+pub fn DOCK() -> u32 { P.dock.load(Ordering::Relaxed) }
 pub fn PANEL() -> u32 { P.panel.load(Ordering::Relaxed) }
 
 /// A built-in theme preset (also the layout used by downloadable theme files).
@@ -85,14 +105,26 @@ pub struct ThemeDef {
 }
 
 pub static THEMES: &[ThemeDef] = &[
-    ThemeDef { name: "Nothing Dark", black: 0x00000000, surface: 0x141419, surface_hi: 0x1e1e25, surface_max: 0x27272f, outline: 0x353540, text: 0xf2f2f6, muted: 0x9393a0, accent: 0xe0352b, accent_dim: 0x5c1a16, green: 0x60d18a, panel: 0x0a0a0f },
+    // cheip-os: pure black, #1a1a1a tiles, 1 px #2a2a2a outlines and a lime
+    // accent. Kept at index 0 so it is the out-of-the-box look.
+    ThemeDef { name: "Cheip", black: 0x000000, surface: 0x1a1a1a, surface_hi: 0x242424, surface_max: 0x2a2a2a, outline: 0x2a2a2a, text: 0xffffff, muted: 0x9a9a9a, accent: 0xff453a, accent_dim: 0x4a1512, green: 0xc6ff3d, panel: 0x000000 },
     ThemeDef { name: "Graphite Light", black: 0xfafafa, surface: 0xf0f0f4, surface_hi: 0xe4e4ea, surface_max: 0xd6d6de, outline: 0xbcbcc8, text: 0x16161c, muted: 0x5e5e6a, accent: 0xe0352b, accent_dim: 0xf3cfcb, green: 0x1f8a4c, panel: 0xe8e8ee },
     ThemeDef { name: "Ocean", black: 0x0a1018, surface: 0x101c28, surface_hi: 0x182838, surface_max: 0x203448, outline: 0x2e4458, text: 0xeef4fa, muted: 0x8aa0b4, accent: 0x2b8fe0, accent_dim: 0x143a5c, green: 0x35c1a0, panel: 0x081018 },
     ThemeDef { name: "Forest", black: 0x0a120a, surface: 0x121e12, surface_hi: 0x1a2a1a, surface_max: 0x223622, outline: 0x304830, text: 0xeef6ee, muted: 0x8aa88a, accent: 0x46b060, accent_dim: 0x1c4024, green: 0x7ad08a, panel: 0x081008 },
     ThemeDef { name: "Sunset", black: 0x140e08, surface: 0x201610, surface_hi: 0x2c2018, surface_max: 0x382a20, outline: 0x4c3a2c, text: 0xfaf2ea, muted: 0xb49a86, accent: 0xe07b2b, accent_dim: 0x5c3414, green: 0xd0a035, panel: 0x100a06 },
     ThemeDef { name: "Lavender", black: 0x100e18, surface: 0x181428, surface_hi: 0x221c38, surface_max: 0x2c2448, outline: 0x3e3458, text: 0xf2eefa, muted: 0xa094b4, accent: 0x9b6de0, accent_dim: 0x3a285c, green: 0x6d9be0, panel: 0x0c0a14 },
     ThemeDef { name: "Mono", black: 0x080808, surface: 0x121212, surface_hi: 0x1c1c1c, surface_max: 0x262626, outline: 0x3a3a3a, text: 0xf0f0f0, muted: 0x8a8a8a, accent: 0xf0f0f0, accent_dim: 0x404040, green: 0xc0c0c0, panel: 0x0a0a0a },
+    ThemeDef { name: "Nothing Dark", black: 0x00000000, surface: 0x141419, surface_hi: 0x1e1e25, surface_max: 0x27272f, outline: 0x353540, text: 0xf2f2f6, muted: 0x9393a0, accent: 0xe0352b, accent_dim: 0x5c1a16, green: 0x60d18a, panel: 0x0a0a0f },
 ];
+
+/// Interactive accent for a preset: lime for Cheip, blue everywhere else.
+fn preset_primary(i: usize) -> (u32, u32, u32) {
+    if i == 0 {
+        (0x00c6_ff3d, 0x002a_3a0e, 0x0000_0000)
+    } else {
+        (0x004f_8dff, 0x0023_4c8f, 0x00ff_ffff)
+    }
+}
 
 pub fn theme_count() -> usize { THEMES.len() }
 pub fn theme_name(i: usize) -> &'static str { THEMES[i].name }
@@ -111,6 +143,11 @@ pub fn apply_theme(i: usize) {
     P.accent_dim.store(t.accent_dim, Ordering::Relaxed);
     P.green.store(t.green, Ordering::Relaxed);
     P.panel.store(t.panel, Ordering::Relaxed);
+    let (primary, primary_dim, on_primary) = preset_primary(i.min(THEMES.len() - 1));
+    P.primary.store(primary, Ordering::Relaxed);
+    P.primary_dim.store(primary_dim, Ordering::Relaxed);
+    P.on_primary.store(on_primary, Ordering::Relaxed);
+    P.dock.store(if i.min(THEMES.len() - 1) == 0 { 0x0011_1111 } else { t.surface }, Ordering::Relaxed);
     THEME.store(i, Ordering::Relaxed);
     CUSTOM.store(0, Ordering::Relaxed);
 }
@@ -134,6 +171,10 @@ pub fn apply_custom(v: &[u32; 11], name: &str) {
     P.accent_dim.store(v[8], Ordering::Relaxed);
     P.green.store(v[9], Ordering::Relaxed);
     P.panel.store(v[10], Ordering::Relaxed);
+    P.primary.store(0x004f_8dff, Ordering::Relaxed);
+    P.primary_dim.store(0x0023_4c8f, Ordering::Relaxed);
+    P.on_primary.store(0x00ff_ffff, Ordering::Relaxed);
+    P.dock.store(v[1], Ordering::Relaxed);
     unsafe {
         let nb = name.as_bytes();
         CUSTOM_NAME_LEN = nb.len().min(CUSTOM_NAME.len());
@@ -252,9 +293,9 @@ pub fn ui_font() -> &'static Font {
 const CFG: &str = "/disk/config.cfg";
 const CUSTOM_CFG: &str = "/disk/theme_custom.cfg";
 
-/// Home/lock wallpaper style (0..=3), persisted next to the theme so a chosen
-/// wallpaper survives a reboot. Defaults to the aurora gradient.
-pub static WALLPAPER: AtomicU8 = AtomicU8::new(1);
+/// Home/lock wallpaper style (0..=4), persisted next to the theme so a chosen
+/// wallpaper survives a reboot. Defaults to the cheip flat black.
+pub static WALLPAPER: AtomicU8 = AtomicU8::new(4);
 
 /// Whether scene changes animate. Persisted for the same reason.
 pub static ANIMATIONS: AtomicBool = AtomicBool::new(true);
@@ -264,7 +305,7 @@ pub fn wallpaper() -> u8 {
 }
 
 pub fn set_wallpaper(style: u8) {
-    WALLPAPER.store(style.min(3), Ordering::Relaxed);
+    WALLPAPER.store(style.min(4), Ordering::Relaxed);
 }
 
 pub fn animations() -> bool {
@@ -347,7 +388,7 @@ fn put_dec(buf: &mut [u8], n: usize, mut v: usize) -> usize {
 pub fn load() {
     let Some((_, size)) = k::stat(CFG) else { return };
     let Some(h) = k::open(CFG) else { return };
-    let mut buf = [0u8; 64];
+    let mut buf = [0u8; 128];
     let want = (size as usize).min(buf.len());
     let n = k::read_file(h, 0, &mut buf[..want]);
     k::close(h);
@@ -362,6 +403,12 @@ pub fn load() {
     if let Some(f) = field(data, b"font=") { apply_font(f); }
     if let Some(s) = field(data, b"petsize=") {
         PET_SIZE.store(s.clamp(MIN_PET_SIZE, MAX_PET_SIZE), Ordering::Relaxed);
+    }
+    if let Some(w) = field(data, b"wallpaper=") {
+        WALLPAPER.store(w.min(4) as u8, Ordering::Relaxed);
+    }
+    if let Some(a) = field(data, b"animations=") {
+        ANIMATIONS.store(a != 0, Ordering::Relaxed);
     }
 }
 
