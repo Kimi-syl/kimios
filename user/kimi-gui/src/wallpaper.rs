@@ -15,7 +15,7 @@
 //!   2 `dusk`        -- amber and rose, and the one style that follows the theme:
 //!                     pale warm sky on a light theme, embers on a dark one
 //!   3 `graphite`    -- neutral, almost monochrome, plus a faint grid
-//!   4 `cheip`       -- near-black with restrained cool and lime glows; the default
+//!   4 `cheip`       -- indigo night sky: cool/lime glows and sparse stars; default
 //!
 //! [`scrim`] is the darkening wash the shell puts behind status bars and text so
 //! a bright wallpaper can never cost contrast.
@@ -118,6 +118,31 @@ fn maybe_glow(on: bool, screen: &Screen, cx: i64, cy: i64, r: i64, color: u32, p
         glow(screen, cx, cy, r, color, peak, y0, y1);
     }
 }
+/// Sparse deterministic stars for the cheip night sky. A cheap integer hash
+/// turns a coarse lattice into a repeatable scattering of 2-px dots; they are
+/// low-alpha and cool-white so they read as depth, not noise. Only ~5% of the
+/// lattice points light up, so the field stays quiet behind the clock.
+fn cheip_stars(screen: &Screen, w: i64, y0: i64, y1: i64) {
+    const STEP: i64 = 64;
+    let mut y = y0 + STEP / 2;
+    while y < y1 - 40 {
+        let mut x = STEP / 2;
+        while x < w {
+            let mut h = (x as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                ^ (y as u64).wrapping_mul(0x85eb_ca6b_c2b2_9ab3);
+            h ^= h >> 33;
+            h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+            h ^= h >> 33;
+            if h & 0xff < 12 {
+                let alpha = 24 + ((h >> 8) & 0x1f) as u32;
+                screen.fill_blend(x, y, 2, 2, 0xdfe6ff, alpha);
+            }
+            x += STEP;
+        }
+        y += STEP;
+    }
+}
+
 /// Faint grid inside a band, used by the graphite style.
 fn grid(screen: &Screen, w: i64, y0: i64, y1: i64, step: i64, color: u32, alpha: u32) {
     let mut x = step;
@@ -284,42 +309,46 @@ fn band(screen: &Screen, style: u8, y0: i64, y1: i64) {
             grid(screen, w, y0, y1, 88, 0x8c8cff, 3);
         }
         _ => {
-            // Cheip, the default: keep the black UI but give the glass some
-            // depth. A near-black vertical gradient and three very low-alpha
-            // rim glows read as light catching the screen without competing
-            // with the outlined tiles and lime accent. Glow peaks stay <=40 so
-            // the white/lime text on top keeps its contrast; everything is
-            // baked into WP_CACHE and copied once per frame.
-            let top = mix(theme::PANEL(), 0x151522, 236);
-            let bottom = mix(theme::PANEL(), 0x020205, 250);
+            // Cheip, the default: a designed night sky rather than flat black.
+            // A cool indigo gradient runs from a lighter top into deep near-black
+            // at the bottom; three larger glows (blue, lime, violet) and a sparse
+            // star field give the backdrop visible structure. Everything is
+            // baked once into the existing WP_CACHE. The glows stay off the
+            // upper-centre clock zone and use saturated-but-low-alpha colours so
+            // white/lime text on top keeps its contrast.
+            let top = mix(theme::PANEL(), 0x2b2c46, 205);
+            let bottom = mix(theme::PANEL(), 0x08080e, 238);
             screen.gradient(0, y0, w, bh, top, bottom);
             maybe_glow(glows, screen,
-                w * 18 / 100,
-                y0 + bh * 14 / 100,
-                h * 34 / 100,
-                0x2a3150,
-                34,
+                w * 16 / 100,
+                y0 + bh * 22 / 100,
+                h * 55 / 100,
+                0x3a4a9e,
+                78,
                 y0,
                 y1,
             );
             maybe_glow(glows, screen,
-                w * 84 / 100,
-                y0 + bh * 62 / 100,
-                h * 38 / 100,
-                0x2e6a52,
-                30,
+                w * 88 / 100,
+                y0 + bh * 66 / 100,
+                h * 58 / 100,
+                0x2e7a58,
+                66,
                 y0,
                 y1,
             );
             maybe_glow(glows, screen,
-                w * 60 / 100,
-                y0 + bh * 90 / 100,
-                h * 25 / 100,
-                0x4a3b58,
-                18,
+                w * 54 / 100,
+                y0 + bh * 92 / 100,
+                h * 42 / 100,
+                0x624a86,
+                50,
                 y0,
                 y1,
             );
+            if glows {
+                cheip_stars(screen, w, y0, y1);
+            }
         }
     }
 }
@@ -403,8 +432,8 @@ fn palette(style: u8) -> (u32, u32) {
             mix(theme::PANEL(), 0x08080b, 240),
         ),
         _ => (
-            mix(theme::PANEL(), 0x151522, 236),
-            mix(theme::PANEL(), 0x020205, 250),
+            mix(theme::PANEL(), 0x2b2c46, 205),
+            mix(theme::PANEL(), 0x08080e, 238),
         ),
     }
 }

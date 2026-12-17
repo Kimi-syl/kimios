@@ -4934,7 +4934,7 @@ fn draw_wallpaper(screen: &Screen, y_offset: i64, dark: bool) {
 }
 
 /// Wallpaper style, from `wallpaper`: 0 deep indigo, 1 aurora, 2 dusk,
-/// 3 graphite, 4 enriched cheip. The light theme keeps the flat pale backdrop.
+/// 3 graphite, 4 cheip night sky. The light theme keeps the flat pale backdrop.
 ///
 /// This is runtime state rather than a constant because Settings can change it;
 /// `draw_wallpaper` reads it through `WP_STYLE` so the cached bitmap can be

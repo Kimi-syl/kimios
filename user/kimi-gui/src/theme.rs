@@ -294,7 +294,7 @@ const CFG: &str = "/disk/config.cfg";
 const CUSTOM_CFG: &str = "/disk/theme_custom.cfg";
 
 /// Home/lock wallpaper style (0..=4), persisted next to the theme so a chosen
-/// wallpaper survives a reboot. Defaults to the enriched cheip backdrop.
+/// wallpaper survives a reboot. Defaults to the cheip indigo night sky.
 pub static WALLPAPER: AtomicU8 = AtomicU8::new(4);
 
 /// Whether scene changes animate. Persisted for the same reason.
