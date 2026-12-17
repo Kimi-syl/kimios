@@ -37,6 +37,7 @@ fn appkind_from_u64(v: u64) -> Option<AppKind> {
         9 => AppKind::Terminal, 10 => AppKind::Browser, 11 => AppKind::Apk,
         12 => AppKind::Dvm, 13 => AppKind::Market, 14 => AppKind::Monitor,
         15 => AppKind::Plugins, 16 => AppKind::AiStudio, 17 => AppKind::OpenCode,
+        18 => AppKind::Pet,
         _ => return None,
     })
 }
@@ -96,6 +97,7 @@ enum AppKind {
     Plugins,
     AiStudio,
     OpenCode,
+    Pet,
 }
 
 impl AppKind {
@@ -123,6 +125,7 @@ impl AppKind {
             15 => AppKind::Plugins,
             16 => AppKind::AiStudio,
             17 => AppKind::OpenCode,
+            18 => AppKind::Pet,
             _ => return None,
         })
     }
@@ -165,7 +168,7 @@ impl Folder {
 #[derive(Clone, Copy)]
 struct Layout {
     grid: [Slot; 9],
-    grid2: [Slot; 6],
+    grid2: [Slot; 8],
     dock: [Slot; 4],
     folders: [Folder; 4],
     folder_count: usize,
@@ -192,6 +195,8 @@ impl Layout {
                 Slot::App(AppKind::Market),
                 Slot::App(AppKind::Monitor),
                 Slot::App(AppKind::Plugins),
+                Slot::App(AppKind::Pet),
+                Slot::Empty,
             ],
             dock: [
                 Slot::App(AppKind::Terminal),
@@ -703,6 +708,11 @@ struct Ui {
     pet: pet::Pet,
     last_pet_ms: u64,
     pet_activity: usize,
+    /// Feedback for the Pet app: 0 none, 1 imported, 2 removed, 3 failed.
+    pet_msg: u8,
+    /// True while waiting for the file picker to copy a pack in.
+    pet_pending: bool,
+    pet_poll_ms: u64,
 }
 
 impl Ui {
@@ -741,6 +751,9 @@ impl Ui {
             pet: pet::Pet::load_default(),
             last_pet_ms: 0,
             pet_activity: 0,
+            pet_msg: 0,
+            pet_pending: false,
+            pet_poll_ms: 0,
         }
     }
 
@@ -803,6 +816,9 @@ fn gui_run() -> ! {
         let now = k::uptime_ms();
 
         ui.loop_count += 1;
+        if poll_pet_import(&mut ui, now) {
+            dirty = true;
+        }
         let req = REQUEST_APP.swap(0, Ordering::Relaxed);
         if req > 0 {
             if let Some(kind) = appkind_from_u64(req - 1) {
@@ -1910,8 +1926,12 @@ fn tapped(screen: &Screen, ui: &mut Ui, point: (i64, i64), clock: [u64; 7]) {
                 return;
             }
             if ui.settings.pet && ui.pet.valid {
-                let px = screen.width() - 46;
-                let py = screen.height() - 128;
+                let (px, py) = ui.pet.clamped_anchor(
+                    screen,
+                    screen.width() - 46,
+                    screen.height() - 128,
+                    crate::theme::pet_size() as i64,
+                );
                 if ui.pet.hit(px, py, point.0, point.1) {
                     ui.pet.tap(k::uptime_ms(), point.0 < px);
                     ui.paint_bg = true;
@@ -1992,6 +2012,7 @@ fn tapped(screen: &Screen, ui: &mut Ui, point: (i64, i64), clock: [u64; 7]) {
                         toggle_settings(&mut ui.settings, row);
                     }
                 }
+                AppKind::Pet => pet_app_hit(ui, app_point),
                 _ => apps::tap(screen, &mut ui.apps, app, app_point, osk_now, clock),
             }
             if apps::text_focused(&ui.apps, app)
@@ -2799,7 +2820,13 @@ fn draw_home(
     }
 
     if ui.settings.pet && ui.pet.valid && ui.folder_view.is_none() {
-        ui.pet.draw(screen, width - 46, height - 128 + y_offset);
+        let (ax, ay) = ui.pet.clamped_anchor(
+            screen,
+            width - 46,
+            height - 128 + y_offset,
+            crate::theme::pet_size() as i64,
+        );
+        ui.pet.draw(screen, ax, ay);
     }
     draw_home_indicator(screen);
 }
@@ -3090,6 +3117,13 @@ fn draw_glyph(screen: &Screen, app: AppKind, cx: i64, cy: i64, size: i64, color:
             screen.circle(cx + s / 3, cy + s / 12, s / 8, color);
             screen.circle(cx - s / 3, cy + s / 12, s / 8, SURFACE_HI());
         }
+        AppKind::Pet => {
+            // Little whale: rounded body, fin, eye.
+            screen.round_rect(cx - s / 3, cy - s / 5, s * 2 / 3, s / 2, s / 4, color);
+            screen.circle(cx - s / 3, cy + s / 14, s / 7, color);
+            screen.circle(cx + s / 8, cy - s / 22, s / 12, SURFACE_HI());
+            screen.fill(cx + s / 4, cy + s / 6, s / 5, s / 14, color);
+        }
         AppKind::AiStudio => {
             screen.round_rect(cx - s / 3, cy - s / 3, s * 2 / 3, s / 2, s / 8, color);
             screen.fill(cx - s / 8, cy + s / 6, s / 6, s / 8, color);
@@ -3180,6 +3214,7 @@ fn draw_app(
         AppKind::Calculator => draw_calculator(screen, ui, x),
         AppKind::Clock => draw_clock_app(screen, clock, x),
         AppKind::Settings => draw_settings(screen, &ui.settings, x),
+        AppKind::Pet => draw_pet_app(screen, ui, x),
         _ => apps::draw(screen, &mut ui.apps, app, clock, osk),
     }
     if osk {
@@ -3370,6 +3405,158 @@ fn draw_settings(screen: &Screen, settings: &Settings, x_offset: i64) {
     screen.round_rect(x + 20, 740, width - 40, 56, 28, SURFACE());
     screen.text(x + 44, 756, "About KimiOS", 2, TEXT());
     screen.text(x + 44, 780, "ARM64 - Material 3 / Nothing", 1, MUTED());
+}
+
+/// Pet manager: show/hide the pet, preview its state, and install or remove an
+/// imported sprite pack from `/disk/import/pet`.
+/// Text split into two pieces drawn as one centred run (e.g. `100` + `%`).
+fn draw_centered_pair(screen: &Screen, cx: i64, y: i64, a: &str, b: &str, color: u32) {
+    let aw = Screen::text_width(a, 1);
+    let bw = Screen::text_width(b, 1);
+    let x0 = cx - (aw + bw) / 2;
+    screen.text(x0, y, a, 1, color);
+    screen.text(x0 + aw, y, b, 1, color);
+}
+
+// Pet app control rectangles in app-space logical pixels: (x, y, w, h).
+// Shared by the painter and the hit-test so a button can never be drawn in one
+// place and tapped in another.
+const PET_TOGGLE_RECT: (i64, i64, i64, i64) = (20, 276, 440, 76);
+const PET_MINUS_RECT: (i64, i64, i64, i64) = (244, 424, 56, 48);
+const PET_PLUS_RECT: (i64, i64, i64, i64) = (384, 424, 56, 48);
+const PET_IMPORT_RECT: (i64, i64, i64, i64) = (20, 540, 440, 56);
+const PET_REMOVE_RECT: (i64, i64, i64, i64) = (20, 608, 440, 52);
+
+fn rect_hit(r: (i64, i64, i64, i64), p: (i64, i64)) -> bool {
+    p.0 >= r.0 && p.0 < r.0 + r.2 && p.1 >= r.1 && p.1 < r.1 + r.3
+}
+
+/// Poll the asynchronous file-picker import. Called every loop iteration, not
+/// just while the Pet app is open, so a picked pack installs even if the user
+/// navigates away while the host copies the files in. Returns true when UI
+/// state changed and a repaint is needed.
+fn poll_pet_import(ui: &mut Ui, now: u64) -> bool {
+    if !ui.pet_pending || now.saturating_sub(ui.pet_poll_ms) < 400 {
+        return false;
+    }
+    ui.pet_poll_ms = now;
+    match pet::Pet::install_from("/disk/import/pet") {
+        pet::InstallResult::Ok => {
+            ui.pet = pet::Pet::load_default();
+            ui.settings.pet = true;
+            ui.pet_msg = 1;
+            ui.pet_pending = false;
+            true
+        }
+        pet::InstallResult::Invalid => {
+            ui.pet_msg = 3;
+            ui.pet_pending = false;
+            true
+        }
+        pet::InstallResult::NoFiles => false,
+    }
+}
+
+fn draw_pet_app(screen: &Screen, ui: &Ui, x_offset: i64) {
+    let x = x_offset;
+    let width = screen.width();
+    screen.fill(x, 93, width, screen.height() - 93, BLACK());
+
+    // Preview + identity card.
+    screen.round_rect(x + 20, 110, width - 40, 150, 28, SURFACE());
+    screen.text(x + 44, 128, "Desktop pet", 2, TEXT());
+    screen.text(x + 44, 166, ui.pet.state_name(), 1, TEXT());
+    screen.text(x + 44, 190, ui.pet.source_name(), 1, MUTED());
+    screen.text(x + 44, 222, "Tap it on Home to play", 1, MUTED());
+    if ui.pet.valid {
+        // Cap the preview so a large pet cannot spill out of the card; the real
+        // size is what Home shows.
+        let cap = (crate::theme::pet_size() as i64).min(140);
+        ui.pet.draw_scaled(screen, x + width - 100, 126, cap);
+    }
+
+    // Show on Home.
+    let (tx, ty, tw, th) = PET_TOGGLE_RECT;
+    screen.round_rect(x + tx, ty, tw, th, 28, SURFACE());
+    screen.text(x + 44, ty + 18, "Show on Home", 2, TEXT());
+    screen.text(x + 44, ty + 50, "Draws the pet over the launcher", 1, MUTED());
+    draw_switch(screen, x + width - 108, ty + 22, ui.settings.pet);
+
+    // Size stepper: - [n%] +. The old S/M/L presets are gone: the stepper covers
+    // the whole 50-800% range, so separate preset buttons only duplicated it.
+    screen.round_rect(x + 20, 368, width - 40, 104, 28, SURFACE());
+    screen.text(x + 44, 386, "Size", 2, TEXT());
+    screen.text(x + 44, 416, "Pet scale on Home", 1, MUTED());
+    let (mx, my, mw, mh) = PET_MINUS_RECT;
+    let (px, py, pw, ph) = PET_PLUS_RECT;
+    pet_pill(screen, x + mx, my, mw, mh, "-", SURFACE_HI(), TEXT());
+    pet_pill(screen, x + px, py, pw, ph, "+", SURFACE_HI(), TEXT());
+    let mut num = [0u8; 20];
+    let label = format_i64(crate::theme::pet_size() as i64, &mut num);
+    draw_centered_pair(screen, x + width - 166, my + 16, label, "%", TEXT());
+
+    // Pet pack: one import button, one remove button. Picking files installs
+    // them automatically, so the old separate "Install" button was redundant.
+    let (ix, iy, iw, ih) = PET_IMPORT_RECT;
+    let (rx, ry, rw, rh) = PET_REMOVE_RECT;
+    pet_pill(screen, x + ix, iy, iw, ih, "Import a pet pack", RED(), TEXT());
+    pet_pill(screen, x + rx, ry, rw, rh, "Remove pack", SURFACE_HI(), TEXT());
+
+    // A single status line, used for progress and feedback instead of the old
+    // overlapping stack of hints and messages.
+    let sx = x + ix;
+    let installed = pet::Pet::pack_present();
+    if ui.pet_pending {
+        screen.text(sx, 684, "Waiting for the picked files…", 1, MUTED());
+    } else {
+        match ui.pet_msg {
+            1 => screen.text(sx, 684, "Pack imported", 1, GREEN()),
+            2 => screen.text(sx, 684, "Pack removed", 1, GREEN()),
+            3 => screen.text(sx, 684, "Import failed - check the pack files", 1, RED()),
+            _ if installed => screen.text(sx, 684, "Imported pack active", 1, MUTED()),
+            _ => screen.text(sx, 684, "Using the built-in whale", 1, MUTED()),
+        }
+    }
+    screen.text(sx, 714, "Pick a .json + .png pair from your device.", 1, MUTED());
+}
+
+fn pet_pill(screen: &Screen, x: i64, y: i64, w: i64, h: i64, label: &str, fill: u32, fg: u32) {
+    screen.round_rect(x, y, w, h, h / 2, fill);
+    let tw = Screen::text_width(label, 1);
+    screen.text(x + (w - tw) / 2, y + h / 2 - 6, label, 1, fg);
+}
+
+fn pet_app_hit(ui: &mut Ui, point: (i64, i64)) {
+    if rect_hit(PET_TOGGLE_RECT, point) {
+        ui.settings.pet = !ui.settings.pet;
+        return;
+    }
+    if rect_hit(PET_MINUS_RECT, point) {
+        crate::theme::set_pet_size(crate::theme::pet_size_step(false));
+        return;
+    }
+    if rect_hit(PET_PLUS_RECT, point) {
+        crate::theme::set_pet_size(crate::theme::pet_size_step(true));
+        return;
+    }
+    if rect_hit(PET_REMOVE_RECT, point) {
+        if pet::Pet::uninstall() {
+            ui.pet = pet::Pet::load_default();
+            ui.pet_msg = 2;
+        } else {
+            ui.pet_msg = 3;
+        }
+        return;
+    }
+    if rect_hit(PET_IMPORT_RECT, point) {
+        ui.pet_msg = 0;
+        if k::import_file("/disk/import/pet") {
+            ui.pet_pending = true;
+            ui.pet_poll_ms = 0;
+        } else {
+            ui.pet_msg = 3;
+        }
+    }
 }
 
 fn draw_switch(screen: &Screen, x: i64, y: i64, on: bool) {
@@ -3738,6 +3925,7 @@ impl AppKind {
             AppKind::Plugins => "Plugins",
             AppKind::AiStudio => "AI Studio",
             AppKind::OpenCode => "OpenCode",
+            AppKind::Pet => "Pet",
         }
     }
 }
