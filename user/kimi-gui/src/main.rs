@@ -983,6 +983,9 @@ fn gui_run() -> ! {
         let now = k::uptime_ms();
 
         ui.loop_count += 1;
+        if poll_pet_imports(&mut ui, now) {
+            dirty = true;
+        }
         let req = REQUEST_APP.swap(0, Ordering::Relaxed);
         if req > 0 {
             if let Some(kind) = appkind_from_u64(req - 1) {
@@ -6104,134 +6107,142 @@ fn draw_centered_pair(screen: &Screen, cx: i64, y: i64, a: &str, b: &str, color:
     screen.text(x0 + aw, y, b, 1, color);
 }
 
-fn draw_pet_app(screen: &Screen, ui: &mut Ui, x_offset: i64) {
-    // After the user picks files the host copies them in asynchronously, so poll
-    // until both halves are present and then install without another tap.
-    if ui.pet3d_busy {
-        let now = k::uptime_ms();
-        if now.saturating_sub(ui.pet3d_poll_ms) >= 400 {
-            ui.pet3d_poll_ms = now;
-            if pet3d::install_model_from("/disk/pet/import") {
-                ui.pet3d_busy = false;
+// Pet app control rectangles in app-space logical pixels: (x, y, w, h).
+// Shared by the painter and the hit-test so a button can never be drawn in one
+// place and tapped in another.
+const PET_TOGGLE_RECT: (i64, i64, i64, i64) = (20, 276, 440, 76);
+const PET_MINUS_RECT: (i64, i64, i64, i64) = (244, 424, 56, 48);
+const PET_PLUS_RECT: (i64, i64, i64, i64) = (384, 424, 56, 48);
+const PET_IMPORT_RECT: (i64, i64, i64, i64) = (20, 486, 440, 54);
+const PET_REMOVE_RECT: (i64, i64, i64, i64) = (20, 550, 212, 48);
+const PET_MODEL_PICK_RECT: (i64, i64, i64, i64) = (244, 550, 216, 48);
+const PET_MODEL_PREV_RECT: (i64, i64, i64, i64) = (300, 614, 56, 34);
+const PET_MODEL_NEXT_RECT: (i64, i64, i64, i64) = (364, 614, 56, 34);
+
+fn pet_rect_hit(r: (i64, i64, i64, i64), p: (i64, i64)) -> bool {
+    p.0 >= r.0 && p.0 < r.0 + r.2 && p.1 >= r.1 && p.1 < r.1 + r.3
+}
+
+/// Poll the two asynchronous file-picker imports (sprite pack and 3D model).
+/// Called every main-loop iteration, not just while the Pet app is open, so a
+/// picked pack or model installs even if the user navigates away while the host
+/// copies files in. Returns true when UI state changed and a repaint is needed.
+fn poll_pet_imports(ui: &mut Ui, now: u64) -> bool {
+    let mut changed = false;
+    if ui.pet3d_busy && now.saturating_sub(ui.pet3d_poll_ms) >= 400 {
+        ui.pet3d_poll_ms = now;
+        if pet3d::install_model_from("/disk/pet/import") {
+            ui.pet3d_busy = false;
+            ui.pet_msg = 1;
+            push_notice(ui, AppKind::Pet, "New 3D model installed as the avatar");
+            changed = true;
+        }
+    }
+    if ui.pet_pending && now.saturating_sub(ui.pet_poll_ms) >= 400 {
+        ui.pet_poll_ms = now;
+        match pet::Pet::install_from("/disk/import/pet") {
+            pet::InstallResult::Ok => {
+                ui.pet = pet::Pet::load_default();
+                ui.settings.pet = true;
                 ui.pet_msg = 1;
-                push_notice(ui, AppKind::Pet, "New 3D model installed as the avatar");
+                ui.pet_pending = false;
+                changed = true;
             }
+            pet::InstallResult::Invalid => {
+                ui.pet_msg = 3;
+                ui.pet_pending = false;
+                changed = true;
+            }
+            pet::InstallResult::NoFiles => {}
         }
     }
-    if ui.pet_pending {
-        let now = k::uptime_ms();
-        if now.saturating_sub(ui.pet_poll_ms) >= 400 {
-            ui.pet_poll_ms = now;
-            match pet::Pet::install_from("/disk/import/pet") {
-                pet::InstallResult::Ok => {
-                    ui.pet = pet::Pet::load_default();
-                    ui.settings.pet = true;
-                    ui.pet_msg = 1;
-                    ui.pet_pending = false;
-                }
-                pet::InstallResult::Invalid => {
-                    ui.pet_msg = 3;
-                    ui.pet_pending = false;
-                }
-                pet::InstallResult::NoFiles => {}
-            }
-        }
-    }
+    changed
+}
+
+fn draw_pet_app(screen: &Screen, ui: &Ui, x_offset: i64) {
     let x = x_offset;
     let width = screen.width();
     screen.fill(x, 93, width, screen.height() - 93, BLACK());
 
-    // Preview card.
-    screen.round_rect(x + 20, 118, width - 40, 150, 28, SURFACE());
-    screen.text(x + 44, 136, "Desktop pet", 2, TEXT());
-    screen.text(x + 44, 174, "Tap the pet on Home to play", 1, MUTED());
+    // Preview + identity card.
+    screen.round_rect(x + 20, 110, width - 40, 150, 28, SURFACE());
+    screen.text(x + 44, 128, "Desktop pet", 2, TEXT());
+    screen.text(x + 44, 166, ui.pet.state_name(), 1, TEXT());
+    screen.text(x + 44, 190, ui.pet.source_name(), 1, MUTED());
+    screen.text(x + 44, 222, "Tap it on Home to play", 1, MUTED());
     if ui.pet.valid {
-        // Cap the preview so a very large pet cannot spill out of the card; the
-        // real size is what Home shows.
-        let cap = (crate::theme::pet_size() as i64).min(200);
-        ui.pet.draw_scaled(screen, x + width - 116, 226, cap);
+        // Cap the preview so a large pet cannot spill out of the card; the real
+        // size is what Home shows.
+        let cap = (crate::theme::pet_size() as i64).min(140);
+        ui.pet.draw_scaled(screen, x + width - 100, 126, cap);
     }
-    let lx = x + 44;
-    let state_label = "State:";
-    screen.text(lx, 212, state_label, 1, MUTED());
-    screen.text(lx + Screen::text_width(state_label, 1) + 8, 212, ui.pet.state_name(), 1, TEXT());
-    let source_label = "Source:";
-    screen.text(lx, 238, source_label, 1, MUTED());
-    screen.text(lx + Screen::text_width(source_label, 1) + 8, 238, ui.pet.source_name(), 1, TEXT());
 
-    // Show-on-Home toggle.
-    screen.round_rect(x + 20, 288, width - 40, 84, 28, SURFACE());
-    screen.text(x + 44, 306, "Show on Home", 2, TEXT());
-    screen.text(x + 44, 338, "Draws the pet over the launcher", 1, MUTED());
-    draw_switch(screen, x + width - 108, 312, ui.settings.pet);
+    // Show on Home.
+    let (tx, ty, tw, th) = PET_TOGGLE_RECT;
+    screen.round_rect(x + tx, ty, tw, th, 28, SURFACE());
+    screen.text(x + 44, ty + 18, "Show on Home", 2, TEXT());
+    screen.text(x + 44, ty + 50, "Draws the pet over the launcher", 1, MUTED());
+    draw_switch(screen, x + width - 108, ty + 22, ui.settings.pet);
 
-    // Size stepper: - [100%] +
-    screen.round_rect(x + 20, 392, width - 40, 84, 28, SURFACE());
-    screen.text(x + 44, 410, "Size", 2, TEXT());
-    screen.text(x + 44, 442, "Pet scale on Home", 1, MUTED());
-    pet_pill(screen, x + width - 236, 408, 56, 48, "-", SURFACE_HI(), TEXT());
-    pet_pill(screen, x + width - 96, 408, 56, 48, "+", SURFACE_HI(), TEXT());
+    // Size stepper: - [n%] +. The old S/M/L presets are gone: the stepper covers
+    // the whole 50-800% range, so separate preset buttons only duplicated it.
+    screen.round_rect(x + 20, 368, width - 40, 104, 28, SURFACE());
+    screen.text(x + 44, 386, "Size", 2, TEXT());
+    screen.text(x + 44, 416, "Pet scale on Home", 1, MUTED());
+    let (mx, my, mw, mh) = PET_MINUS_RECT;
+    let (px, py, pw, ph) = PET_PLUS_RECT;
+    pet_pill(screen, x + mx, my, mw, mh, "-", SURFACE_HI(), TEXT());
+    pet_pill(screen, x + px, py, pw, ph, "+", SURFACE_HI(), TEXT());
     let mut num = [0u8; 20];
     let label = format_i64(crate::theme::pet_size() as i64, &mut num);
-    draw_centered_pair(screen, x + width - 166, 424, label, "%", TEXT());
+    draw_centered_pair(screen, x + width - 166, my + 16, label, "%", TEXT());
 
-    // Presets: jump straight to small / medium / large.
-    pet_pill(screen, x + 20, 492, 130, 48, "S", SURFACE_HI(), TEXT());
-    pet_pill(screen, x + 175, 492, 130, 48, "M", SURFACE_HI(), TEXT());
-    pet_pill(screen, x + 330, 492, 130, 48, "L", SURFACE_HI(), TEXT());
+    // Sprite pack: one import button (picking auto-installs), one remove button.
+    let (ix, iy, iw, ih) = PET_IMPORT_RECT;
+    let (rx, ry, rw, rh) = PET_REMOVE_RECT;
+    pet_pill(screen, x + ix, iy, iw, ih, "Import a pet pack", RED(), TEXT());
+    pet_pill(screen, x + rx, ry, rw, rh, "Remove pack", SURFACE_HI(), TEXT());
 
-    // Actions: pick files straight from the device, or re-install what is already there.
-    pet_pill(screen, x + 20, 560, 270, 52, "Pick pack files", RED(), TEXT());
-    pet_pill(screen, x + 302, 560, 158, 52, "Install", SURFACE_HI(), TEXT());
-    pet_pill(screen, x + 20, 622, 190, 46, "Remove pack", SURFACE_HI(), TEXT());
+    // 3D model: pick a .glb/.vrm, and cycle through installed models.
+    let (mpx, mpy, mpw, mph) = PET_MODEL_PICK_RECT;
     pet_pill(
-        screen,
-        x + 220,
-        622,
-        240,
-        46,
+        screen, x + mpx, mpy, mpw, mph,
         if ui.pet3d_busy { "Picking..." } else { "Pick 3D model" },
-        RED_DIM(),
-        TEXT(),
+        RED_DIM(), TEXT(),
     );
-    // Model picker: cycles through the installed library.
-    {
-        let mut name = [0u8; 96];
-        let n = pet3d::active_name(&mut name);
-        let label = if n > 0 {
-            core::str::from_utf8(&name[..n]).unwrap_or("Default")
-        } else {
-            "Default (built-in)"
-        };
-        screen.text(x + 24, 712, "Model", 1, MUTED());
-        screen.text(x + 88, 712, label, 1, TEXT());
-        pet_pill(screen, x + 300, 704, 56, 34, "<", SURFACE_HI(), TEXT());
-        pet_pill(screen, x + 364, 704, 56, 34, ">", SURFACE_HI(), TEXT());
-    }
-    let installed = pet::Pet::pack_present();
-    screen.text(
-        x + 44,
-        764,
-        if installed { "Imported pack installed" } else { "Using the built-in whale" },
-        1,
-        MUTED(),
-    );
+    let (prx, pry, prw, prh) = PET_MODEL_PREV_RECT;
+    let (pnx, pny, pnw, pnh) = PET_MODEL_NEXT_RECT;
+    pet_pill(screen, x + prx, pry, prw, prh, "<", SURFACE_HI(), TEXT());
+    pet_pill(screen, x + pnx, pny, pnw, pnh, ">", SURFACE_HI(), TEXT());
+    let mut name = [0u8; 96];
+    let n = pet3d::active_name(&mut name);
+    let model = if n > 0 {
+        core::str::from_utf8(&name[..n]).unwrap_or("Default")
+    } else {
+        "Default (built-in)"
+    };
+    screen.text(x + 24, pny + 8, "Model:", 1, MUTED());
+    screen.text(x + 96, pny + 8, model, 1, TEXT());
 
-
-    match ui.pet_msg {
-        1 => {
-            screen.text(x + 44, 762, "Pack imported", 1, GREEN());
+    // A single status line, used for progress and feedback instead of the old
+    // overlapping stack of hints and messages.
+    let sx = x + ix;
+    if ui.pet_pending || ui.pet3d_busy {
+        screen.text(sx, 680, "Waiting for the picked files...", 1, MUTED());
+    } else {
+        match ui.pet_msg {
+            1 => { screen.text(sx, 680, "Imported", 1, GREEN()); }
+            2 => { screen.text(sx, 680, "Pack removed", 1, GREEN()); }
+            3 => { screen.text(sx, 680, "Import failed - check the files", 1, RED()); }
+            _ => {
+                let installed = pet::Pet::pack_present();
+                let _ = screen.text(
+                    sx, 680,
+                    if installed { "Imported pack active" } else { "Using the built-in whale" },
+                    1, MUTED(),
+                );
+            }
         }
-        2 => {
-            screen.text(x + 44, 762, "Pack removed", 1, GREEN());
-        }
-        3 => {
-            screen.text(x + 44, 762, "Import failed - check the pack files", 1, RED());
-        }
-        _ => {}
-    }
-    if ui.pet_pending {
-        screen.text(x + 44, 762, "Waiting for the picked files...", 1, MUTED());
     }
 }
 
@@ -6242,94 +6253,55 @@ fn pet_pill(screen: &Screen, x: i64, y: i64, w: i64, h: i64, label: &str, fill: 
 }
 
 fn pet_app_hit(ui: &mut Ui, point: (i64, i64)) {
-    let (px, py) = point;
-    if py >= 288 && py < 372 && px >= 340 && px < 462 {
+    if pet_rect_hit(PET_TOGGLE_RECT, point) {
         ui.settings.pet = !ui.settings.pet;
         return;
     }
-    // Size stepper.
-    if py >= 408 && py < 456 {
-        if px >= 244 && px < 300 {
-            crate::theme::set_pet_size(crate::theme::pet_size_step(false));
-            return;
-        }
-        if px >= 384 && px < 440 {
-            crate::theme::set_pet_size(crate::theme::pet_size_step(true));
-            return;
-        }
+    if pet_rect_hit(PET_MINUS_RECT, point) {
+        crate::theme::set_pet_size(crate::theme::pet_size_step(false));
+        return;
     }
-    // Presets: S / M / L.
-    if py >= 492 && py < 540 {
-        if px >= 20 && px < 150 {
-            crate::theme::set_pet_size(100);
-            return;
-        }
-        if px >= 175 && px < 305 {
-            crate::theme::set_pet_size(300);
-            return;
-        }
-        if px >= 330 && px < 460 {
-            crate::theme::set_pet_size(crate::theme::MAX_PET_SIZE);
-            return;
-        }
+    if pet_rect_hit(PET_PLUS_RECT, point) {
+        crate::theme::set_pet_size(crate::theme::pet_size_step(true));
+        return;
     }
-    if py < 560 || py >= 612 {
-        if py >= 622 && py < 668 {
-            if px >= 20 && px < 210 {
-                if pet::Pet::uninstall() {
-                    ui.pet = pet::Pet::load_default();
-                    ui.pet_msg = 2;
-                } else {
-                    ui.pet_msg = 3;
-                }
-                return;
-            }
-            if px >= 220 && px < 460 {
-                // Pick a .glb/.vrm from anywhere on the device.
-                ui.pet_msg = 0;
-                k::mkdir("/disk/pet/import");
-                if k::import_file("/disk/pet/import") {
-                    ui.pet3d_busy = true;
-                    ui.pet3d_poll_ms = 0;
-                } else {
-                    ui.pet_msg = 3;
-                }
-                return;
-            }
-        }
-        if py >= 704 && py < 740 {
-            // Model picker: cycle through the installed library.
-            if px >= 300 && px < 356 {
-                let mut name = [0u8; 96];
-                pet3d::cycle_active(-1, &mut name);
-                return;
-            }
-            if px >= 364 && px < 420 {
-                let mut name = [0u8; 96];
-                pet3d::cycle_active(1, &mut name);
-                return;
-            }
+    if pet_rect_hit(PET_REMOVE_RECT, point) {
+        if pet::Pet::uninstall() {
+            ui.pet = pet::Pet::load_default();
+            ui.pet_msg = 2;
+        } else {
+            ui.pet_msg = 3;
         }
         return;
     }
-    if px >= 20 && px < 290 {
-        // Let the user choose the files from anywhere on the device.
+    if pet_rect_hit(PET_MODEL_PREV_RECT, point) {
+        let mut name = [0u8; 96];
+        pet3d::cycle_active(-1, &mut name);
+        return;
+    }
+    if pet_rect_hit(PET_MODEL_NEXT_RECT, point) {
+        let mut name = [0u8; 96];
+        pet3d::cycle_active(1, &mut name);
+        return;
+    }
+    if pet_rect_hit(PET_MODEL_PICK_RECT, point) {
+        ui.pet_msg = 0;
+        k::mkdir("/disk/pet/import");
+        if k::import_file("/disk/pet/import") {
+            ui.pet3d_busy = true;
+            ui.pet3d_poll_ms = 0;
+        } else {
+            ui.pet_msg = 3;
+        }
+        return;
+    }
+    if pet_rect_hit(PET_IMPORT_RECT, point) {
         ui.pet_msg = 0;
         if k::import_file("/disk/import/pet") {
             ui.pet_pending = true;
             ui.pet_poll_ms = 0;
         } else {
             ui.pet_msg = 3;
-        }
-    } else if px >= 302 && px < 460 {
-        match pet::Pet::install_from("/disk/import/pet") {
-            pet::InstallResult::Ok => {
-                ui.pet = pet::Pet::load_default();
-                ui.settings.pet = true;
-                ui.pet_msg = 1;
-            }
-            pet::InstallResult::NoFiles => ui.pet_msg = 0,
-            pet::InstallResult::Invalid => ui.pet_msg = 3,
         }
     }
 }
