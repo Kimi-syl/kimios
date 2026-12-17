@@ -1,0 +1,15 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>SVG fill-rule check</title>
+<style>
+body { background:#fff; color:#000; font:14px sans-serif; margin:8px; }
+img { width:240px; height:140px; border:1px solid #ccc; }
+.cap { font-size:12px; color:#555; margin:2px 0 8px 0; }
+</style></head>
+<body>
+<h3>fill-rule: nonzero vs evenodd</h3>
+<img src="Pics/rule.svg" width="240" height="140" alt="">
+<p class="cap">Two identical concentric-arc subpaths per shape. Left: nonzero
+(BLUE, inner disc stays filled, ~2827 px). Right: evenodd (GREEN, inner disc is
+a hole, ~2121 px). Bottom: fill-rule on a group that inherits to its path
+(PURPLE, hole).</p>
+</body></html>

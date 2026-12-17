@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 140" width="240" height="140">
+  <!-- Two concentric circles per shape, drawn with the same winding direction,
+       so nonzero keeps the inner disc filled and evenodd punches it out. -->
+  <path fill="#2860c8" fill-rule="nonzero"
+        d="M70,32 a30,30 0 1,0 0.001,0 z M70,47 a15,15 0 1,0 0.001,0 z"/>
+  <path fill="#1f7a3a" fill-rule="evenodd"
+        d="M170,32 a30,30 0 1,0 0.001,0 z M170,47 a15,15 0 1,0 0.001,0 z"/>
+  <!-- fill-rule on a group, inherited by its path -->
+  <g fill-rule="evenodd" fill="#7a3fbf">
+    <path d="M70,96 a22,22 0 1,0 0.001,0 z M70,107 a11,11 0 1,0 0.001,0 z"/>
+  </g>
+</svg>

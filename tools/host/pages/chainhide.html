@@ -1,0 +1,17 @@
+<!doctype html>
+<html><head><title>chain hide</title><style>
+body{margin:8px;font-size:12px;color:#111;background:#fff}
+#one .a .b p{display:none}
+#one .a .b .keep{display:block}
+#two .x .y span{color:#cc0000}
+#two .x .y b{display:none}
+</style></head><body>
+<div id="one"><div class="a"><div class="b">
+<p>HIDDENA four compound hide</p>
+<p class="keep">KEEPA four compound keeps</p>
+</div></div></div>
+<div id="two"><div class="x"><div class="y">
+<span>REDD four compound colour</span> <b>HIDDENB four compound bold</b>
+</div></div></div>
+<p>VISIBLE tail paragraph</p>
+</body></html>

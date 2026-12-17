@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html>
+<head>
+<style>
+  body { margin: 0; font: 16px sans-serif; }
+  .g { background: #ddd; }
+  /* (a) rule only inside a media query */
+  @media (min-width: 800px) {
+    .media { display: grid; grid-template-columns: 100px 1fr; gap: 4px; }
+  }
+  /* (b) !important on the var() declaration */
+  .imp { display: grid; gap: 4px; grid-template-columns: 60px 1fr !important; }
+  /* (c) two-level custom property chain */
+  .chain { display: grid; grid-template-columns: var(--a); gap: 4px; }
+  :root { --b: 140px 1fr; --a: var(--b); }
+</style>
+</head>
+<body>
+<div class="media"><div class="g">m one</div><div class="g">m two</div></div>
+<div class="imp"><div class="g">i one</div><div class="g">i two</div></div>
+<div class="chain"><div class="g">c one</div><div class="g">c two</div></div>
+</body>
+</html>

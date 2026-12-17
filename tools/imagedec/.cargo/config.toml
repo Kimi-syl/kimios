@@ -1,0 +1,5 @@
+# The KimiOS repo root sets `build.target = "aarch64-unknown-none"`, which the
+# shipped kimi-gui crate needs. This harness is an ordinary host-side std
+# binary that only shares the decoder source, so pin it to the host triple.
+[build]
+target = "x86_64-pc-windows-gnu"

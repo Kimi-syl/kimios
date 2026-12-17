@@ -1,0 +1,16 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>SVG nested groups and viewBox</title>
+<style>
+body { background:#fff; color:#000; font:14px sans-serif; margin:8px; }
+.row { display:flex; align-items:center; margin:8px 0; }
+.row span { width:150px; }
+img { border:1px solid #ccc; }
+.box { border:1px dashed #999; padding:0; }
+</style></head>
+<body>
+<h3>nested &lt;g&gt; inheritance and transforms</h3>
+<div class="row"><span>nested (320x200)</span><img src="Pics/nested.svg" width="320" height="200" alt=""></div>
+<h3>viewBox fitting into a non-square box (preserveAspectRatio default, then none)</h3>
+<div class="row"><span>viewBox meet</span><img src="Pics/nested.svg" width="200" height="200" alt=""></div>
+<div class="row"><span>viewBox into 320x120</span><img src="Pics/nested.svg" width="320" height="120" alt=""></div>
+</body></html>

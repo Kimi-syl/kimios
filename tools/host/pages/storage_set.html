@@ -1,0 +1,13 @@
+<!doctype html>
+<html><head><title>storage set</title></head>
+<body>
+<p id="o">none</p>
+<script>
+localStorage.setItem('k', 'hello');
+localStorage.setItem('esc', 'a\nb\tc');
+sessionStorage.setItem('s', 'sess');
+sessionStorage.setItem('k', 'session-hello');
+document.getElementById('o').textContent = 'set ' + localStorage.getItem('k');
+location.reload();
+</script>
+</body></html>

@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100" width="200" height="100">
+  <!-- inner-element percentages resolve against the viewBox (200x100) -->
+  <rect x="0" y="0" width="50%" height="50%" fill="#c02040"/>
+  <rect x="50%" y="50%" width="50%" height="50%" fill="#2040c0"/>
+  <circle cx="50%" cy="50%" r="10%" fill="#20a040"/>
+  <ellipse cx="75%" cy="25%" rx="10%" ry="20%" fill="#a06020"/>
+  <line x1="0%" y1="100%" x2="100%" y2="100%" stroke="#802080" stroke-width="4"/>
+  <text x="50%" y="90%" font-size="12" text-anchor="middle" fill="#333333">50%</text>
+</svg>

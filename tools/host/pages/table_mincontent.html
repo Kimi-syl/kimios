@@ -1,0 +1,30 @@
+<!doctype html>
+<html>
+<head>
+<style>
+table { border-collapse: collapse; width: 100%; }
+th.g { text-align: right; white-space: nowrap; padding: 2px 4px;
+       background: #ccccff; border: 1px solid #8888aa; }
+td.l { width: 100%; padding: 0; border: 1px solid #8888aa; }
+td.l div { padding: 0 4px; }
+td.w { width: 100%; padding: 0; border: 1px solid #aa8888; }
+.narrow { width: 200px; }
+td.p { width: 50%; border: 1px solid #88aa88; }
+</style>
+</head>
+<body>
+<p>Wide table: the th holds a nowrap label, the td asks for 100%.</p>
+<table>
+<tr><th class="g">computing</th><td class="l"><div>algebra algorithms artificial intelligence computer science</div></td></tr>
+<tr><th class="g">Natural science</th><td class="l"><div>physics chemistry biology astronomy</div></td></tr>
+</table>
+<p>Narrow table: same cells in 200px, the whole label must stay one line.</p>
+<table class="narrow">
+<tr><th class="g">Natural science</th><td class="l"><div>physics</div></td></tr>
+</table>
+<p>Two percentage columns must still split evenly.</p>
+<table>
+<tr><td class="p">left half</td><td class="p">right half</td></tr>
+</table>
+</body>
+</html>

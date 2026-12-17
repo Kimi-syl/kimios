@@ -1,0 +1,1702 @@
+<!DOCTYPE html>
+<html lang="en"  class="daringfireball-net">
+<head>
+	<meta charset="UTF-8" />
+	<title>Daring Fireball</title>
+
+	<link rel="apple-touch-icon-precomposed" href="/graphics/apple-touch-icon.png" />
+	<link rel="shortcut icon" href="/graphics/favicon.ico?v=005" />
+	<link rel="mask-icon" href="/graphics/dfstar.svg" color="#4a525a">
+	<link rel="stylesheet" type="text/css" media="screen"  href="/css/fireball_screen.css?v1.2026-08-25" />
+	<link rel="stylesheet" type="text/css" media="screen"  href="/css/ie_sucks.php" />
+	<link rel="stylesheet" type="text/css" media="print"   href="/css/fireball_print.css?v01" />
+	<link rel="alternate"  type="application/atom+xml"     href="/feeds/main" />
+	<link rel="alternate"  type="application/json"         href="/feeds/json" />
+	<link rel="me"                                         href="https://mastodon.social/@gruber" />
+	<link rel="me"                                         href="https://mastodon.social/@daringfireball" />
+	<script src="/js/js-global/FancyZoom.js"></script>
+	<script src="/js/js-global/FancyZoomHTML.js"></script>
+
+	<!-- Open Graph bullshit, for home page: -->
+	<meta property="og:title"       content="Daring Fireball, by John Gruber" />
+	<meta property="og:type"        content="website" />
+	<meta property="og:url"         content="https://daringfireball.net/" />
+	<meta property="og:image"       content="https://daringfireball.net/graphics/df-wide-card.png" />
+	<meta property="og:site_name"   content="Daring Fireball" />
+	<meta property="og:description" content="Commentary on Apple, technology, design, politics, and more." />
+</head>
+<body  class="daringfireball-net"  onload="setupZoom()">
+<div id="Box">
+
+<div id="Banner">
+<a href="/" title="Daring Fireball: Home"><img src="/graphics/logos/" alt="Daring Fireball" height="56" /></a>
+</div>
+<div id="Sidebar">
+<p>By <strong>John&nbsp;Gruber</strong></p>
+
+<ul><!--&#9733;-->
+<li><a href="/archive/" title="Previous articles.">Archive</a></li><li><script>
+// <![CDATA[
+function ReadCookie(name) {
+	var nameEQ = name + "=";
+	var ca = document.cookie.split(';');
+	for(var i=0; i < ca.length; i++) {
+		var c = ca[i];
+		while (c.charAt(0)==' ') c = c.substring(1, c.length);
+		if (c.indexOf(nameEQ) == 0) return c.substring(nameEQ.length, c.length);
+	}
+	return null;
+}
+var display_linked_list = ReadCookie('displayLinkedList');
+var li_linked = '<a href="/linked/" title="The Linked List.">Linked List<\/a>';
+if (display_linked_list == "hide") {
+	// Linked List is off on home page, so show it in menu:
+	document.write(li_linked + "<\/li>\n<li>");
+}
+else {
+	// Default to not putting separate LL item in sidebar:
+}
+// ]]>
+</script></li>
+<li><a href="/thetalkshow/" title="America’s favorite 3-star podcast.">The Talk Show</a></li>
+<li><a href="https://dithering.fm/" title="Two episodes per week, 15 minutes per episode. Not a minute less, not a minute more.">Dithering</a></li>
+<li><a href="/projects/" title="Software projects, including SmartyPants and Markdown.">Projects</a></li>
+<li><a href="/contact/" title="How to send email or feedback regarding Daring Fireball.">Contact</a></li>
+<li><a href="/colophon/" title="About this site and the tools used to produce it.">Colophon</a></li>
+<li><a href="/feeds/">Feeds / Social</a></li>
+<!-- 
+<li><a href="https://twitter.com/daringfireball">Twitter</a></li>
+ -->
+<li><a href="/feeds/sponsors/">Sponsorship</a></li>
+</ul>
+
+<div id="SidebarMartini">
+<a href="http://www.workos.com/atlas?utm_source=daringfireball&utm_medium=newsletter&utm_campaign=q42026">
+	<img alt="WorkOS" src="/martini/images/workos.png" height="90">
+</a>
+<p><a href="http://www.workos.com/atlas?utm_source=daringfireball&utm_medium=newsletter&utm_campaign=q42026">WorkOS</a>: Internal Apps, Protected From Day One</p>
+</div>
+
+</div> <!-- Sidebar -->
+
+<div id="Main">
+
+<dl class="linkedlist">
+<dt>
+<a href="http://www.workos.com/atlas?utm_source=daringfireball&amp;utm_medium=newsletter&amp;utm_campaign=q42026">WorkOS: Internal Apps, Protected From Day&#160;One</a>&nbsp;<a class="permalink" title="Permanent link to ‘WorkOS: Internal Apps, Protected From Day One’" href="https://daringfireball.net/linked/2026/12/06/workos-internal-apps">&#9733;</a>
+</dt>
+<dd>
+<p>My thanks to WorkOS for sponsoring DF this past week. Anyone can vibe-code an internal app now. But how is it protected? That’s what WorkOS solved with Atlas: company sign-in and access controls baked into every app from the first deployment, so you never rebuild auth app-by-app.</p>
+
+<p>It extends to every connection, API, and integration. Admins approve which tools your apps can reach, and builders use them without putting an API key in the app. Keys live in one place, so there’s no per-app key rotation and no permissions to manage across your fleet.</p>
+
+<p><a href="http://www.workos.com/atlas?utm_source=daringfireball&amp;utm_medium=newsletter&amp;utm_campaign=q42026">Get access and find out more today</a>.</p>
+
+</dd>
+
+
+<dt>
+<a href="https://www.apple.com/newsroom/2026/12/apple-reveals-the-winners-of-the-2026-app-store-awards/">Winners of the 2026 App Store Awards — Including Not Boring Camera as iPhone App of the Year</a>&nbsp;<a class="permalink" title="Permanent link to ‘Winners of the 2026 App Store Awards — Including Not Boring Camera as iPhone App of the Year’" href="https://daringfireball.net/linked/2026/12/06/winners-of-the-2026-app-store-awards">&#9733;</a>
+</dt>
+<dd>
+<p>Apple Newsroom:</p>
+
+<blockquote>
+  <p>The 2026 App Store Award winners reflect the breadth and quality
+of what’s offered on the App Store, showing the remarkable range
+of what developers are building across Apple platforms. <em>(Not
+Boring) Camera</em> helps iPhone users unlock their most creative
+techniques through colorful design and delightful effects. With
+Siri AI, it’s even easier to capture images, switch cameras, set
+timers, and more. <em>Mockup</em> empowers everyone to design the app or
+website of their dreams on iPad, and with expanded Siri
+integration, creating a new sketch or searching for a project is
+seamless. <em>Things 3</em> makes to-do lists more manageable on Mac with
+its elegant task manager, helping users stay organized. <em>Museas</em>
+on Apple Vision Pro whisks users to immersive spatial galleries,
+allowing them to experience the world’s greatest works of art from
+their own homes. <em>Bevel</em> excels on Apple Watch, translating health
+metrics into an actionable road map. <em>Letterboxd</em> turns the
+process of discovering great films into a shared passion by
+bringing the insights of millions of movie lovers to Apple TV.</p>
+</blockquote>
+
+<p>What a delightful list of winners. Things is far from new — <a href="https://culturedcode.com/things/support/articles/1100684/">their Mac release notes</a> start with version 0.8a gaining compatibility with Mac OS X 10.5 Leopard. But Things remains fresh. It presents you with a “Things way” of organizing tasks but also very much follows the “Macintosh way”. It’s also an exemplar of cross-Apple-platform indie development. It doesn’t feel like a Mac app with an iPhone companion, or an iPhone app with a Mac companion. It feels like a great Mac app and great iOS app (with versions for VisionOS, iPadOS, and WatchOS too) that work naturally and seamlessly together.</p>
+
+<p>Letterboxd is a great pick for tvOS. It’s been reported that The New York Times <a href="https://deadline.com/2026/11/new-york-times-company-exclusive-talks-letterboxd-1237215118/">might soon buy Letterboxd for $300+ million</a>. If so, that success is well-deserved, and I suspect the Times will be a good long-term steward for the platform. The thing that makes Letterboxd great is that it’s <em>from</em> people who love movies, <em>for</em> people who love movies. That’s what Letterboxd was when it started, and it’s never once wavered from that. Where better to use it than on the platform where you watch movies?</p>
+
+<p>But my favorite pick on this list is Not Boring’s !Camera. I love this app, and <a href="https://daringfireball.net/2025/10/not_boring_camera_and_adobe_project_indigo">wrote about it at length last October</a>. I’ve shot close to 2,000 photos with !Camera. <a href="https://glass.photo/gruber/2g6TmoioQomJyqCeEtdETQ">Here’s one from just this weekend</a>. My only serious complaint about the app is that I’m never quite sure what to call it — “Not Boring Camera”, “!Camera”, “(Not Boring) Camera”?. But whatever you want to call it, it’s simultaneously very fun and quite serious as a camera. There should be more apps like <a href="https://www.notboring.software/">Not Boring’s suite</a> — original, fresh, distinctive, but very serious about what they actually do.</p>
+
+</dd>
+
+
+</dl>
+
+<h2 class="dateline">Saturday,  5 December 2026</h2>
+<dl class="linkedlist">
+<dt>
+<a href="https://9to5mac.com/2026/11/02/openai-is-retiring-chatgpt-classic-app-will-soon-combine-chat-and-work-tabs-in-new-app/">OpenAI Is Retiring the ChatGPT Classic App at the End of January, and I Haven’t Found an Even Vaguely Satisfying Replacement</a>&nbsp;<a class="permalink" title="Permanent link to ‘OpenAI Is Retiring the ChatGPT Classic App at the End of January, and I Haven’t Found an Even Vaguely Satisfying Replacement’" href="https://daringfireball.net/linked/2026/12/05/chatgpt-classic-looking-for-replacement">&#9733;</a>
+</dt>
+<dd>
+<p>Marcus Mendes, a month ago, at 9to5Mac:</p>
+
+<blockquote>
+  <p>And as much as it felt like the writing had been on the wall for
+its demise, now we have a date. According to a new message
+displayed to users when they open ChatGPT Classic, the app will
+officially be retired on January 30, 2027. The banner reads:</p>
+
+<blockquote>
+  <p>“This app will retire on January 30, 2027. Get the latest
+features in the new ChatGPT app. Your full chat history comes
+with you, so you can pick up where you left off.”</p>
+</blockquote>
+
+<p>Clicking on the banner leads users to the <a href="https://chatgpt.com/download/">ChatGPT downloads
+page</a>, where they can download the latest version of the
+desktop app.</p>
+</blockquote>
+
+<p>I’ve been living with this for a month and it’s just terrible. It’s bad enough that they only gave us three final months with their excellent native Mac app, but they decided to leave a stinky <a href="https://daringfireball.net/2026/05/what_is_a_dickover">dickover</a> turd on the carpet for those three months. Not only does ChatGPT Classic’s dickover banner obstruct your chats each time you launch the app, but even if you leave it running, the dickover reappears each day. The only way to dismiss it is to click it and open the dumb ChatGPT download web page. And you more or less have to dismiss it because you can’t read the content at the top of the chat until you do. If anyone knows a way to disable this dickover in the ChatGPT Classic app for the remaining eight weeks that it continues to function, <a href="https://daringfireball.net/contact/">let me know</a>.</p>
+
+<p>I’m more interested in what other ChatGPT Classic users are moving to. The obvious answer is the new ChatGPT “super app”. I just took another look at it and:</p>
+
+<ul>
+<li><p>I don’t see the feature I most want, which is ChatGPT Classic’s <a href="https://help.openai.com/en/articles/10119604-work-with-apps-on-macos">“Work With Apps” feature</a> that allows it to attach to an open document or window in apps like BBEdit, Nova, Terminal, and Apple Notes. It’s so easy. Like, if you’re currently in one of those apps, and you Command-Tab to ChatGPT Classic, the text input field (a.k.a. <a href="https://daringfireball.net/linked/2026/11/25/the-life-of-a-composer">the “Composer”</a>) shows a helpful little “Work with \&lt;<em>AppName</em>> Tab”. Or you can attach the current chat to any of those apps that you have installed via the button in the text chat field. It’s way better than pasting in text or attaching a file, because the “Work With Apps” connection stays live as you make changes. As far as I can tell this feature isn’t available in the new ChatGPT “super app”, and <a href="https://help.openai.com/en/articles/10119604-work-with-apps-on-macos">ChatGPT’s own documentation</a> describes it as “available in ChatGPT Classic for macOS, version 1.2025.057 or later”.</p></li>
+<li><p>The features that <em>are</em> present in the new ChatGPT app confuse me.</p></li>
+</ul>
+
+<p>I have a short list of third-party apps to look at, but I’d be curious to hear from anyone out there who was in a similar predicament as me: liked (likes) ChatGPT Classic, doesn’t like the new ChatGPT, and found something satisfactory to replace ChatGPT Classic.</p>
+
+</dd>
+
+
+</dl>
+
+<h2 class="dateline">Friday,  4 December 2026</h2>
+<dl class="linkedlist">
+<dt>
+<a href="https://x.com/Acyn/status/2128521225047790006">Jensen Huang’s Week Before Congress Went Terribly</a>&nbsp;<a class="permalink" title="Permanent link to ‘Jensen Huang’s Week Before Congress Went Terribly’" href="https://daringfireball.net/linked/2026/12/04/huang-testimony">&#9733;</a>
+</dt>
+<dd>
+<p>I’m linking here to a 76-second clip of Huang testifying before the Senate Banking Committee yesterday. From <a href="https://www.techpolicy.press/transcript-of-nvidia-ceo-jensen-huangs-testimony-before-the-senate-banking-committee/">the transcript</a>:</p>
+
+<blockquote>
+  <p><strong>Sen. Mark Warner (D-VA):</strong> I think you’re probably aware of this
+in your many conversations with the president. I still remember
+one of the times you were on TV and he called you directly on TV
+live. You must have been aware that the president and his family,
+his son, Secretary Lutnick, and I believe parts of his family were
+all major believers in your company and investors in your company.</p>
+
+<p><strong>Jensen Huang:</strong> I did not, sir.</p>
+
+<p><strong>Sen. Warner:</strong> Through all of these conversations with the
+president, the president never acknowledged that, “Gosh, Jensen,
+I believe so much in you. I’m investing with you. I believe in
+your company. I put my own capital behind you.” He never
+mentioned that?</p>
+
+<p><strong>Huang:</strong> Not one time, sir.</p>
+
+<p><strong>Sen. Warner:</strong> Did Secretary Lutnick or any of his family ever
+mention that they were investing with you?</p>
+
+<p><strong>Huang:</strong> Never, sir.</p>
+
+<p><strong>Sen. Warner:</strong> So when we saw a remarkable recovery in the stock
+market when you reinstated, you had no idea that there would be a
+possible personal gain to senior administration officials?</p>
+
+<p><strong>Huang:</strong> No, sir.</p>
+</blockquote>
+
+<p>The idea that Jensen Huang was unaware that President Trump and Commerce Secretary Howard Lutnick had large holdings in Nvidia simply beggars belief. No one can believe this. It’s like saying he was unaware that the president enjoys food from McDonald’s — when he’s the CEO of McDonald’s. It’s <a href="https://www.washingtonpost.com/business/2026/11/16/trumps-stake-nvidia-grew-much-62-million-before-scandal-broke-out/">not a secret</a> — it’s right there <a href="https://www.whitehouse.gov/wp-content/uploads/2026/06/President-Donald-J.-Trump-2025-Annual-Report.pdf">on the president’s financial disclosure forms</a>. (In Lutnick’s case, it’s hundreds of millions of dollars worth of shares owned by Cantor Fitzgerald, the firm he formerly controlled before passing control to his two sons — hence Warner’s allusion to family.) Trump’s unprecedented stock trading while serving as president, including his taking a large stake in Nvidia in particular, <a href="https://www.washingtonpost.com/technology/2025/08/15/trump-stocks-nvidia-apple/">was national news over a year before</a> this scandal erupted. It’s certainly true that no CEO is aware, or ought to be, about every single investor in their company. But when it’s the president of the United States — <a href="https://x.com/benitoz/status/2099572926865715548">whom you take phone calls from live on stage</a> — you fucking know, and everyone knows you know.</p>
+
+<p>I’m not predicting Huang is going to get charged with perjury, but I’m not going to predict <a href="https://x.com/joshtpm/status/2128532901893419117">that he won’t</a>, either.</p>
+
+<p>Here we are on Friday evening, after markets closed, and lo: Nvidia — until recently the largest market cap company in the world — <a href="https://www.nytimes.com/live/2026/12/04/us/jensen-huang-nvidia-trump">has missed the filing deadline for its quarterly earnings</a>, citing <a href="https://www.sec.gov/Archives/edgar/data/1045810/000104581026000095/q3fy27nt10-q.htm">“material weakness”</a> in the leadership of the company.</p>
+
+</dd>
+
+
+</dl>
+
+<h2 class="dateline">Thursday,  3 December 2026</h2>
+<dl class="linkedlist">
+<dt>
+<a href="https://www.anthropic.com/news/joint-statement-post-quantum-cryptography">Joint Statement on Transition to Post-Quantum Cryptography</a>&nbsp;<a class="permalink" title="Permanent link to ‘Joint Statement on Transition to Post-Quantum Cryptography’" href="https://daringfireball.net/linked/2026/12/03/joint-statement-on-transition-to-post-quantum-cryptography">&#9733;</a>
+</dt>
+<dd>
+<p>A joint statement from Amazon, Anthropic, Apple, Cloudflare, Google, Microsoft, OpenAI, and Oracle:</p>
+
+<blockquote>
+  <p>We strongly support the <a href="https://www.cisa.gov/news-events/news/joint-statement-recent-advances-cryptographic-and-cybersecurity-capabilities">guidance issued</a> by the U.S.
+government urging organizations to move to the algorithms in the
+National Institute of Standards and Technology (NIST) Post-Quantum
+Cryptography (PQC) standards and to accelerate the migration as
+soon as possible. We are working to support organizations and
+governments in implementing this change across the internet.</p>
+</blockquote>
+
+<p>The National Security Agency: “<a href="https://media.defense.gov/2026/Dec/01/2004039413/-1/-1/0/CSA_Immediate_Actions_Push_Toward_PQC.PDF">Immediate Actions to Push Toward Post-Quantum</a>”.</p>
+
+<p><a href="https://words.filippo.io/nsa-advisory/">Filippo Valsorda</a>:</p>
+
+<blockquote>
+  <p>Frustratingly, the implications are somewhat hard to interpret,
+especially without background on what the NSA’s standing
+recommendations are.</p>
+
+<p>In this (hastily drafted, sorry) post I will try to help decipher
+them, because the message is pretty clear reading between the
+lines, and it is important and urgent. The audience is mostly
+other cryptography engineers or security practitioners. For
+everyone else: as usual, make sure you can update things.</p>
+</blockquote>
+
+<p><a href="https://www.techmeme.com/261202/p51#a261202p51">Techmeme’s roundup</a>.</p>
+
+</dd>
+
+
+</dl>
+
+<h2 class="dateline">Wednesday,  2 December 2026</h2>
+<dl class="linkedlist">
+<dt>
+<a href="https://www.pbs.org/newshour/politics/read-nvidia-ceo-jensen-huangs-full-prepared-statement-for-closed-door-session-with-lawmakers">Jensen Huang’s Full Prepared Statement for Closed-Door Session With Lawmakers</a>&nbsp;<a class="permalink" title="Permanent link to ‘Jensen Huang’s Full Prepared Statement for Closed-Door Session With Lawmakers’" href="https://daringfireball.net/linked/2026/12/02/huang-statement">&#9733;</a>
+</dt>
+<dd>
+<p>Jensen Huang, 900 words in to his 1,200-word statement:</p>
+
+<blockquote>
+  <p>I also recognize that this hearing concerns not only our policy
+views, but questions about NVIDIA’s conduct and my own. Let me
+address the concerns about possible chip diversion by Megaspeed
+and my relationship with Alice Huang. It is my belief that:</p>
+
+<ul>
+<li>NVIDIA has complied with all applicable export control and
+national security laws;</li>
+<li>NVIDIA has not sold restricted chips to any customer it believed
+was diverting or would divert chips to China;</li>
+<li>Megaspeed did not divert chips to China, to the best of my
+knowledge; and</li>
+<li>I do not believe that I ever provided sensitive or confidential
+information about NVIDIA or anything else to Alice Huang.</li>
+</ul>
+
+<p>During my interactions with Alice Huang, I did not believe she was
+a Chinese intelligence asset or a spy, and I never received what
+is known as a defensive intelligence briefing about her from the
+U.S. government.</p>
+</blockquote>
+
+<p>I’m dubious about points 2 and 3, but I hope it’s true.</p>
+
+<p>But it’s really weird and unusual that Huang never received such a briefing.</p>
+
+</dd>
+
+
+<dt>
+<a href="https://foreignaffairs.house.gov/news/press-releases/top-five-takeaways-from-jensen-huang-s-transcribed-interview-with-the-house-foreign-affairs-committee">Top Five Takeaways From Jensen Huang’s Transcribed Interview With the House Foreign Affairs Committee</a>&nbsp;<a class="permalink" title="Permanent link to ‘Top Five Takeaways From Jensen Huang’s Transcribed Interview With the House Foreign Affairs Committee’" href="https://daringfireball.net/linked/2026/12/02/huang-testimony-foreign-affairs-committee">&#9733;</a>
+</dt>
+<dd>
+<p>Press release from the House Committee on Foreign Affairs (which, until January, remains <a href="https://foreignaffairs.house.gov/about/chairman-brian-mast">under Republican control</a>):</p>
+
+<blockquote>
+  <p><em>1. Jensen Huang Could Not Recall Key Details About the Business
+He Built and Currently Runs:</em> Mr. Huang has had 27 days to prepare
+for this transcribed interview. Yet he told two Congressional
+committees that he did not recall or know the following basic
+facts: how many AI chips NVIDIA sold to Megaspeed, whether
+Megaspeed had any subsidiaries, what due diligence on Megaspeed or
+Alice Huang that NVIDIA undertook, why NVIDIA stopped selling
+chips to Megaspeed, and how much revenue NVIDIA derived from sales
+to Megaspeed. He said that he thought before that Megaspeed had
+“good operations.”</p>
+
+<p><em>2. Does Not Recall if He Violated Terms of His Security
+Clearance:</em> Mr. Huang does not recall if he has an active security
+clearance but stated he has had one at various points. He did not
+recall if he disclosed his extramarital affairs that occurred
+while he held a security clearance to the United States
+government, as required by the terms of such a clearance. He did
+not recall if he received training pursuant to his security
+clearance, a standard step in receiving one. He did not recall
+what level or kind of security clearance he held.</p>
+
+<p>At least once, Alice Huang had unmonitored access to his devices
+in China, including a smartphone and PC, which held sensitive
+nonpublic NVIDIA business information. Huang testified that he was
+in “sporadic” communication with Alice Huang between late 2023
+until finally stopping a few months ago. Mr. Huang stated he does
+not know Kang Wei, Alice Huang’s alleged husband.</p>
+
+<p><em>3. Not Qualified to Make National Security Judgements for USA:</em>
+Mr. Huang stated he was not aware that Chinese intelligence was
+interested in his technology. He was not aware of public FBI
+warnings regarding Chinese spying. Mr. Huang repeatedly described
+how he was not familiar with the national security or military
+uses of his technology, including by NVIDIA customers, and that he
+would defer to the U.S. government on those issues. He stated he
+was not aware that the Chinese military used NVIDIA chips.</p>
+</blockquote>
+
+<p>Based on this summary I’d say yesterday did not go well for Huang. The whole “<em>Geez I don’t know/don’t recall</em>” schtick doesn’t exactly jibe with everything we’ve been told about Huang and Nvidia — that the company is <a href="https://stratechery.com/2026/obituaries/">designed as a veritable exoskeleton</a> around him, that he has 60 direct reports, and he’s singularly capable of running the whole thing. None of the above seems credible. This is like Gordon Ramsay testifying that he doesn’t know how to make a cheeseburger and hasn’t even heard of such a dish.</p>
+
+</dd>
+
+
+<dt>
+<a href="https://deadline.com/2026/12/christopher-nolan-michael-caine-tribute-1237237204/">Christopher Nolan on Michael Caine</a>&nbsp;<a class="permalink" title="Permanent link to ‘Christopher Nolan on Michael Caine’" href="https://daringfireball.net/linked/2026/12/02/nolan-caine">&#9733;</a>
+</dt>
+<dd>
+<p>Deadline:</p>
+
+<blockquote>
+  <p>“‘How lucky were we to work with Michael Caine?’ A simple question
+from Emma that brought tears as only the right word can,” Nolan
+said today with a reference to his spouse and producing partner
+Emma Thomas.</p>
+
+<p>“Everything about knowing and working with Michael was drenched in
+luck — his extraordinary blend of charisma and empathy that
+connected him to the whole world defied analysis and was best left
+unexamined in the shadow of terms like magic or luck,” the
+director added in his thoughtful praise of his fellow Brit.</p>
+
+<p>Nolan noted: “But to work with Michael for twenty years was to see
+firsthand how much work went into being that lucky- always first
+to set, absolutely ready.”</p>
+
+<p>Already a legend of cinema by the time he first collaborated with
+Nolan on 2005’s <em>Batman Begins</em>, Caine went on to star in seven
+more of the director’s films.</p>
+
+<p>As well as three appearances as Alfred Pennyworth in <em>Begins</em>,
+2008’s <em>The Dark Knight</em> and 2012’s <em>The Dark Knight Rises</em>, Caine
+was in Nolan’s 2006 picture <em>The Prestige</em>, 2010’s <em>Inception</em>,
+2014’s <em>Intersteller,</em> 2017’s <em>Dunkirk</em> and 2020’s <em>Tenet</em>. Though
+Nolan wanted the East End-born Caine to be in <em>Oppenheimer</em>, the
+actor sat out the 2023 Oscar winner.</p>
+</blockquote>
+
+<p>Just his work with Nolan alone would make for a fine film career — and he was 72 years old already when they shot <em>Batman Begins</em>.</p>
+
+</dd>
+
+
+</dl>
+
+<h2 class="dateline">Tuesday,  1 December 2026</h2>
+<dl class="linkedlist">
+<dt>
+<a href="https://www.nytimes.com/2026/12/01/movies/michael-caine-dead.html?unlocked_article_code=1.UlE.m8Ww.5zzFQOu4zsMl">Michael Caine Dies at&#160;93</a>&nbsp;<a class="permalink" title="Permanent link to ‘Michael Caine Dies at 93’" href="https://daringfireball.net/linked/2026/12/01/michael-caine-rip">&#9733;</a>
+</dt>
+<dd>
+<p>Robert Berkvist, writing for The New York Times (gift link):</p>
+
+<blockquote>
+  <p>Michael Caine, who rose from postwar poverty to dryly underplay
+his way into becoming one of the most successful British actors of
+his time, making well over 100 films and appearing as the playboy
+title character in “Alfie,” a philandering husband in “Hannah and
+Her Sisters” and Bruce Wayne’s manservant, Alfred, in three Batman
+movies, died on Tuesday at his home in London. He was 93.</p>
+</blockquote>
+
+<p>I’d have gone with “butler”, not “manservant”, but that’s as fine a short summary of an incredible movie career as you can get. <em>Hannah and Her Sisters</em> is a really good Woody Allen movie and Caine is so good as a bastard in it. (It’s also a classic Thanksgiving movie.)</p>
+
+<blockquote>
+  <p>He made his performances look effortless by working hard before
+the cameras rolled and then doing his best to inhabit his role
+without histrionics. The critic Roger Ebert <a href="https://www.rogerebert.com/reviews/the-quiet-american-2003">wrote</a> that Mr.
+Caine’s late-career performance as a jaded journalist in “The
+Quiet American” (2002) seemed to “descend perfectly formed.”</p>
+
+<p>“There is no artifice in it, no unneeded energy, no tricks, no
+effort,” Mr. Ebert added. “It is there.”</p>
+
+<p>Mr. Caine once said, “To me the difficulty and joy of movie acting
+is to do something really small, and get an effect with that.” On
+another occasion, he said, “In a great movie performance, you
+can’t see what’s going on.”</p>
+</blockquote>
+
+<p>So many great movies in his career. He’s one of those actors where just his presence in a movie — any movie — would make me want to see it.</p>
+
+<p>Anyway, <a href="https://daringfireball.net/linked/2026/12/01/warren-buffett-rip">not a good day</a> for nonagenarians who were wonderfully productive until the very end.</p>
+
+</dd>
+
+
+<dt>
+<a href="https://www.cnbc.com/2026/12/01/warren-buffett-dies-at-age-96.html?taid=6b0f5221c5a9b0000128f166">Warren Buffett Dies at&#160;96</a>&nbsp;<a class="permalink" title="Permanent link to ‘Warren Buffett Dies at 96’" href="https://daringfireball.net/linked/2026/12/01/warren-buffett-rip">&#9733;</a>
+</dt>
+<dd>
+<p>CNBC:</p>
+
+<blockquote>
+  <p>Warren Buffett, the lovable tycoon and philanthropist who became
+one of the world’s richest and most respected investors, has died.
+He was 96. His death was announced by Berkshire Hathaway. [...]</p>
+
+<p>Buffett generated a nearly 20% compounded annual return in six
+decades leading Berkshire, almost double the S&amp;P 500. In August
+2024, Berkshire became the first nontechnology company to top a $1
+trillion market capitalization. It closed Tuesday worth $1.2
+trillion.</p>
+</blockquote>
+
+<p>Buffett was inarguably the best investor of all time, and his philosophy was simple and pure. Find good companies, with good products and services, run by good people, and either invest in them, or, if he could, buy the whole company. He was also a terrific writer. He wrote <a href="https://www.berkshirehathaway.com/reports.html">Berkshire’s annual reports</a>, and they were always worth reading regardless of whether you owned a single share of their stock.</p>
+
+<p>Buffet remained CEO until last year, when he was 95.</p>
+
+<p>Greg Abel, Buffett’s chosen successor as Berkshire CEO, <a href="https://www.berkshirehathaway.com/dec0126.pdf">wrote a fine remembrance</a> posted on Berkshire’s <a href="https://www.berkshirehathaway.com/">perfect website</a>:</p>
+
+<blockquote>
+  <p>History will record Warren as the greatest investor of all time.
+Those who knew him, in person or through his letters, will
+remember something rarer: a man who never stopped learning and
+teaching. His was a distinctly American story.</p>
+</blockquote>
+
+</dd>
+
+
+<dt>
+<a href="https://www.nytimes.com/2026/11/28/world/europe/fifa-peace-prize-trump-infantino.html?unlocked_article_code=1.UlE.j7uV.aiwHvpLuHlgo">Crooked FIFA May Scrap the Absurd Peace Prize It Gave to Crooked Trump</a>&nbsp;<a class="permalink" title="Permanent link to ‘Crooked FIFA May Scrap the Absurd Peace Prize It Gave to Crooked Trump’" href="https://daringfireball.net/linked/2026/12/01/fifa-peace-prize-crooked">&#9733;</a>
+</dt>
+<dd>
+<p>Tariq Panja, reporting for The New York Times (gift link):</p>
+
+<blockquote>
+  <p>Last December, Gianni Infantino, the president of FIFA, handed
+President Trump the global soccer body’s inaugural peace prize.
+Mr. Trump may be the last to receive the award.</p>
+
+<p>FIFA recently <a href="https://www.nytimes.com/athletic/7695724/2026/10/16/fifa-peace-prize-scrapped-donald-trump/">assigned a committee</a> to review why the prize was
+created and whether it should even exist. The soccer body is
+leaning toward canceling or rebranding the award, according to
+three senior soccer officials, who spoke on the condition of
+anonymity to describe internal deliberations.</p>
+
+<p>The push to rethink the prize reflects broad concern over the
+close ties between Mr. Infantino and Mr. Trump, as well as
+questions about who would accept any subsequent prize, two of the
+senior soccer officials said.</p>
+</blockquote>
+
+<p>Funny enough, David Pierce and I talked about this absurdity <a href="https://daringfireball.net/thetalkshow/2026/11/30/ep-458">on The Talk Show yesterday</a>, but neither of us had yet seen this news that FIFA was already walking away from it. The whole thing reeked from the start as a one-off lark to fellate Trump’s ego and rub some salve on the open wound of his bizarre obsession with winning a Nobel Peace Prize.</p>
+
+<p>The best part is that within a month of receiving the FIFA “peace prize”, the U.S. <a href="https://www.chathamhouse.org/2026/01/us-capture-president-nicolas-maduro-and-attacks-venezuela-have-no-justification">invaded Venezuela and kidnapped their president</a>; eight weeks after that, the U.S. launched the ongoing (<a href="https://www.brennancenter.org/our-work/analysis-opinion/trumps-iran-strikes-are-unconstitutional">seemingly unconstitutional</a>; <a href="https://www.reuters.com/world/us/most-americans-want-new-democratic-congress-end-trumps-iran-war-reutersipsos-2026-11-10/">undeniably unpopular</a>) war with Iran. </p>
+
+</dd>
+
+
+<dt>
+<a href="https://www.youtube.com/watch?v=2TFjTjwoOdc">Can Apple TV 4K + 4 HomePods Replace a Real Soundbar?</a>&nbsp;<a class="permalink" title="Permanent link to ‘Can Apple TV 4K + 4 HomePods Replace a Real Soundbar?’" href="https://daringfireball.net/linked/2026/12/01/homepod-home-theater-surround-sound">&#9733;</a>
+</dt>
+<dd>
+<p>20-minute YouTube review and competitive comparison from Caleb Denison:</p>
+
+<blockquote>
+  <p>Can an Apple HomePod surround sound system actually replace a
+traditional soundbar? We test a four-speaker Apple HomePod home
+theater setup — pairing two full-size HomePods with two HomePod
+minis and an Apple TV 4K — to evaluate setup quirks, bass
+performance, Spatial Audio, and Whole Home Audio. Find out how
+this $1,000–$1,300 wireless system stacks up against top soundbars
+and stereo speakers like the Samsung Q990F, Sonos Beam, JBL Bar
+1300XMK2, and Klipsch The Fives II, and whether it’s the right
+upgrade for Apple ecosystem fans.</p>
+</blockquote>
+
+<p>If I lived alone, I’d get a system with floor-rattling bass. But that means I’d have big prominent speakers — at least a subwoofer on the floor. But I don’t live alone. So the ideal setup for my living room is a balance between good loud clear sound and zoning-commission-approved aesthetics. We had our living room renovated at the end of 2019 and I knew <a href="https://www.lg.com/us/tvs/lg-OLED77C9PUB-oled-4k-tv">exactly which TV</a> I wanted, but I was unsure what to buy for audio. But since I already owned a few HomePods and was all-in on Apple TV 4K, I figured I’d try a HomePod stereo pair first. If I wasn’t satisfied with the sound, I’d figure out a Plan B. I never moved to Plan B — a pair of HomePods ticked all the boxes: rich clear sound, good enough bass, loud enough to fill our large-ish high-ceilinged living room with volume to spare, and aesthetically innocuous. (The zoning commission chose white.) One thing I was concerned about was the “center channel”. I hate not being able to clearly hear the dialogue in a movie or TV show, and I was worried about using a left/right pair of HomePods to create a virtual center. To my ears, HomePods do a fantastic job at this. Sometimes I fantasize about a system with a proper subwoofer, but I <em>never</em> find myself wishing I had a system with an actual center speaker. The only money I’ve spent since then was to replace those HomePod 1’s with new HomePod 2’s after they came out in 2023, I <em>think</em> the HomePod 2’s sound better; I <em>know</em> that they’re more reliable.</p>
+
+<p>Reliability has been my only gripe with this system in the seven years we’ve been living with it. Especially with the HomePod 1’s, one or the other of the two HomePods would occasionally just forget it was part of the stereo pair. Sometimes I could fix this just by unplugging/replugging the HomePod. (They have no power buttons, which is an irritating choice on Apple’s part. If you design a device without a power button, it’s on you to achieve a degree of reliability such that the user should <em>almost never</em> need to power-cycle it. That’s not true for HomePods — they occasionally do need to be power-cycled, and thus should have power buttons.) Other times, though, it took a whole bunch of random stabbing at options in the iOS Home app and/or in the Apple TV Settings app to get the HomePods re-paired.</p>
+
+<p>That was a serious problem with the HomePod 1’s. Since upgrading to HomePod 2’s, I can’t say I’ve <em>never</em> had to unplug one or both of them to get them working properly, but it’s much more infrequent, and I don’t think it’s ever required more than simple power-cycling. The whole thing is now very close to the canonical ideal of “it just works”.</p>
+
+<p>So, ever since October’s <a href="https://www.apple.com/newsroom/2026/10/apple-announces-the-next-generation-of-homepod-mini/">announcement of the HomePod Mini 2</a>, I’ve been on the fence about getting a pair of those to add to our living room for surround sound. Denison’s enthusiastic review has me thinking I should do it (after running it past the zoning commission).</p>
+
+</dd>
+
+
+</dl>
+
+<h2 class="dateline">Monday, 30 November 2026</h2>
+<dl class="linkedlist">
+<dt>
+<a href="https://daringfireball.net/thetalkshow/2026/11/30/ep-458">The Talk Show: ‘Lick Fewer Things’</a>&nbsp;<a class="permalink" title="Permanent link to ‘The Talk Show: ‘Lick Fewer Things’’" href="https://daringfireball.net/linked/2026/11/30/the-talk-show-458">&#9733;</a>
+</dt>
+<dd>
+<p>David Pierce joins the show to discuss whether X marks the spot, or is just a stain on the social media carpet. Also: the ongoing soap opera at Nvidia.</p>
+
+<p><audio
+    src = "https://traffic.libsyn.com/secure/daringfireball/thetalkshow-458-david-pierce.mp3"
+    controls
+    preload = "none"
+/></p>
+
+<p><em>Sponsored by:</em></p>
+
+<ul>
+<li><a href="https://uncommongoods.com/talkshow">Uncommon Goods</a>: Out of the ordinary gifts, great for the holidays. Save 15% off your next purchase with this link.</li>
+</ul>
+
+</dd>
+
+
+<dt>
+<a href="https://www.macstories.net/stories/a-closer-look-at-claudes-mac-apps/">A Closer Look at Claude’s Mac ‘Apps’</a>&nbsp;<a class="permalink" title="Permanent link to ‘A Closer Look at Claude’s Mac ‘Apps’’" href="https://daringfireball.net/linked/2026/11/30/a-closer-look-at-claudes-mac-apps">&#9733;</a>
+</dt>
+<dd>
+<p>Federico Viticci, writing at MacStories:</p>
+
+<blockquote>
+  <p>Now, the way Anthropic made this happen can be debated, but I
+think the system is based on some clever engineering and savvy
+lock-in strategy. First, for these apps to work, you need the main
+Claude app to be installed and logged in with your account. These
+apps require the main Claude process to be running because every
+action they perform is actually handled by the Claude app behind
+the scenes, including permissions such as Full Disk Access. [...]</p>
+
+<p>Crucially, these are <em>not</em> native apps created with Swift or
+SwiftUI: they’re HTML apps, wrapped inside an Electron shim, which
+is entirely managed by Claude’s Chromium process for Electron.
+It’s somewhat reminiscent of Raycast’s <a href="https://www.glaze.app/">Glaze</a> product,
+which uses Vite/React web apps, rendered inside Apple’s
+<a href="https://developer.apple.com/documentation/webkit/wkwebview">WKWebView</a>, wrapped in a custom Swift shell. (Glaze also
+added the ability to <a href="https://www.glaze.app/changelog/0-13-0-0">integrate native Swift modules</a> into
+their apps; I expect Anthropic to add this too.) [...]</p>
+
+<p>Liquid Glass is faked with CSS (incredible), everything is
+designed in HTML (not a surprise, given how much Claude <em>loves</em>
+<a href="https://simonwillison.net/2026/May/8/unreasonable-effectiveness-of-html/">pretty HTML artifacts</a>), and all code routes through Electron
+via the main Claude app.</p>
+</blockquote>
+
+<p>I don’t mind the fact that they’re shims that depend on the full Claude app being installed and running. What I don’t like is faking the look of native apps. If they want these apps to look native, they should generate small native Mac apps. If they want to generate small web apps, they should look like web apps, like Claude itself. Be honest.</p>
+
+<p>Anyway, the whole thing is a splendid write-up from Viticci. I was very curious about this feature when it dropped last week, and this one article pretty much answered all of my questions about it.</p>
+
+</dd>
+
+
+</dl>
+
+<h2 class="dateline">Sunday, 29 November 2026</h2>
+<dl class="linkedlist">
+<dt>
+<a href="https://www.finalist.works/iphone-duo-planner/?utm_source=df-nov-2026">Finalist</a>&nbsp;<a class="permalink" title="Permanent link to ‘Finalist’" href="https://daringfireball.net/linked/2026/11/29/finalist">&#9733;</a>
+</dt>
+<dd>
+<p>My thanks to Finalist for sponsoring last week at Daring Fireball. Finalist is a remarkable, ambitious, and novel app for iPhone, iPad, and the Mac from indie developer Slaven Radic. It’s always been an app inspired by paper planners, and now, with the iPhone Duo, there’s a perfect iPhone for that metaphor. With Finalist, you can customize each Duo pose:</p>
+
+<ul>
+<li>Closed: agenda with outstanding habits. </li>
+<li>Opened: timeline on the left and the tasks on the right, drag across to pencil in your day. </li>
+<li>Propped like a laptop: keep an eye on time left before your next task, with your agenda below.</li>
+</ul>
+
+<p>Finalist is as flexible as your iPhone Duo, with Markdown notes that work in Obsidian, planner swimlanes, Journal, Pencil sketches, Reminders, and Lists. Apple highlighted Finalist for its list of “<a href="https://apps.apple.com/us/story/id6820646846">Great Apps on iPhone Duo</a>”. And it works great on <em>any</em> iPhone — as well as iPad, Mac, and Apple Watch.</p>
+
+<p>I wrote quite a bit about Finalist when it first sponsored DF last December — <a href="https://daringfireball.net/linked/2025/12/21/finalist">you should read that post</a>. I’ve been using Finalist ever since. It was a really good app a year ago, and it’s added a slew of great features since then.</p>
+
+</dd>
+
+
+<dt>
+<a href="https://ladybird.org/posts/alpha/">Ladybird Is Now in Alpha</a>&nbsp;<a class="permalink" title="Permanent link to ‘Ladybird Is Now in Alpha’" href="https://daringfireball.net/linked/2026/11/29/ladybird-alpha">&#9733;</a>
+</dt>
+<dd>
+<p>Andreas Kling:</p>
+
+<blockquote>
+  <p>Hello friends! Ladybird is now in alpha. You can <a href="https://ladybird.org/download/">download it</a> for
+macOS and Linux.</p>
+
+<p>I’ve been looking forward to writing this post for a long
+time. :^)</p>
+
+<p>Ladybird is a browser with a new engine. The engine is our own,
+built from the ground up, and not a fork. The browser around it is
+modest, but functional.</p>
+
+<p>This is an alpha, so some websites won’t work, and it will crash
+sometimes. When that happens, tell us! You can report a broken
+site from inside the browser. After a crash, you can read the
+crash report and decide whether to send it. Our <a href="https://ladybird.org/privacy/">privacy policy</a>
+has the details.</p>
+</blockquote>
+
+<p>From the project’s <a href="https://ladybird.org/#faq">FAQ</a>:</p>
+
+<blockquote>
+  <p>The focus of the Ladybird project is to build a new browser engine
+from the ground up. We don’t use code from Blink, WebKit, Gecko,
+or any other browser engine.</p>
+</blockquote>
+
+<p>I took it for a quick spin around the block. It’s fast, and the sites I tried all rendered seemingly perfectly. It also seems efficient. An all-new-from-scratch web rendering engine — including the JavaScript and WebAssembly engines — is, to say the least, a mind-boggling undertaking. There really are only three modern web engines: Mozilla’s Gecko, Apple’s WebKit, and Google’s Blink — and <a href="https://blog.chromium.org/2013/04/blink-rendering-engine-for-chromium.html">Blink was forked from WebKit in 2013</a>. And <a href="https://marc.info/?l=kfm-devel&amp;m=104197092318639&amp;w=2">WebKit itself was forked from the KDE project’s KHTML in 2003</a>. I think it’s fair to say that Ladybird is the first new-from-scratch rendering engine since the 1990s. Impressive. I’m very glad the project exists and is proceeding apace.</p>
+
+<p>As a practical matter, though, I can’t say it’s all that appealing. The browser chrome looks like a Chromium browser (tabs have close buttons on the right, gross; the Settings and About “windows” are rendered as HTML in browser tabs; etc.). Drag-and-drop doesn’t seem to work.</p>
+
+<p>But it’s a good thing for the web to have another implementation, especially from a project that isn’t led by companies like Apple and Google. Ladybird is genuinely independent.</p>
+
+</dd>
+
+
+</dl>
+
+<h2 class="dateline">Friday, 27 November 2026</h2>
+<dl class="linkedlist">
+<dt>
+<a href="https://www.ft.com/content/af599e07-d44c-4068-ab84-6ee3c85551d4?syn-25a6b1a6=1">OpenAI Countersues Apple for Stealing Trade Secrets</a>&nbsp;<a class="permalink" title="Permanent link to ‘OpenAI Countersues Apple for Stealing Trade Secrets’" href="https://daringfireball.net/linked/2026/11/27/openai-countersues-apple">&#9733;</a>
+</dt>
+<dd>
+<p>Tim Bradshaw and Michael Acton, reporting for the Financial Times:</p>
+
+<blockquote>
+  <p>“Apple set quite a trap for employees,” the complaint said.
+“Bright young minds thought they would work in Cupertino. Instead
+they were joining Hotel California: you can check out any time you
+like, but you can never leave.”</p>
+
+<p>Apple said: “OpenAI’s counterclaims are a transparent attempt to
+distract from the substance of Apple’s lawsuit, in which OpenAI
+has already been ordered to stop using Apple’s confidential
+information.”</p>
+</blockquote>
+
+<p>So much has happened this year that this lawsuit — which is only in the earliest stages — feels like old news.</p>
+
+</dd>
+
+
+<dt>
+<a href="https://www.bloomberg.com/news/articles/2026-11-27/nvidia-blackwell-chips-turn-up-at-china-site-tied-to-alice-huang?accessToken=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzb3VyY2UiOiJTdWJzY3JpYmVyR2lmdGVkQXJ0aWNsZSIsImlhdCI6MTc5NTc4ODgyMywiZXhwIjoxNzk2MzkzNjIzLCJhcnRpY2xlSWQiOiJUUDFVMFJUOU5KTFMwMCIsImJjb25uZWN0SWQiOiI3QTcxRTEyQjY2RTM0RkI3ODlCQTA5NEZBQzVGMkE0OSJ9.tcyYBUyKr7A_4Qyf4S69z95uT1ZiyuOyOOZi73bhQ7Q&amp;leadSource=article-gifting">Serial Numbers in Chinese Filings Reveal That Nvidia’s Restricted Blackwell Chips Were Installed at a Shanghai Datacenter Linked to Alice Huang and Megaspeed</a>&nbsp;<a class="permalink" title="Permanent link to ‘Serial Numbers in Chinese Filings Reveal That Nvidia’s Restricted Blackwell Chips Were Installed at a Shanghai Datacenter Linked to Alice Huang and Megaspeed’" href="https://daringfireball.net/linked/2026/11/27/nvidia-shanghai-alice-huang">&#9733;</a>
+</dt>
+<dd>
+<p>Andy Lin, Mackenzie Hawkins, and Kari Soo Lindberg, reporting for Bloomberg:<sup>*</sup></p>
+
+<blockquote>
+  <p>A pair of Chinese firms installed Nvidia Corp.’s powerful
+Blackwell semiconductors in a Shanghai data center linked to Alice
+Huang, the woman at the heart of a controversy surrounding the US
+chipmaker.</p>
+
+<p>The gear installed at the Yangtze River Delta Project included a
+GB300 NVL72 rack, among Nvidia’s most powerful products, according
+to a serial number specified in documents submitted to Chinese
+regulators in November. Shanghai Shuoyao offered the hardware as
+collateral to obtain a 96 million yuan ($14 million) loan from
+Shanghai Innovation Bank, according to filings from the lender
+that were reviewed by Bloomberg News.</p>
+
+<p>A second firm, Shanghai Kezhan, controlled by a Tokyo-based
+parent, described a GB200 server — which also relies on Blackwell
+chips — at the facility. That description was provided in
+documents when it obtained a 90 million yuan loan in late 2025
+from a finance-leasing firm wholly owned by a local Shanghai
+government agency. [...]</p>
+
+<p>The submissions reveal for the first time that Nvidia’s Blackwell
+processors found their way into a Chinese data center that has
+ties to Alice Huang and Megaspeed. These processors were until
+recently Nvidia’s most powerful data center products, and they’ve
+always been illegal to ship to China without a US license.</p>
+</blockquote>
+
+<p>Maybe — just hear me out — the Nvidia board should have waited until its own “<a href="https://nvidianews.nvidia.com/news/statement-from-nvidia-board-of-directors">independent investigation</a>” had finished before they made any hasty decisions.</p>
+
+<p><small>* <a href="https://daringfireball.net/linked/2021/02/12/bloomberg-big-con">Let’s not forget</a>.</small></p>
+
+</dd>
+
+
+</dl>
+
+<hr class="ookiaks" />
+
+
+<div class="article">
+<h1><a href="https://daringfireball.net/2026/11/obvious_affordances_are_due_for_a_comeback" title="Permanent link to ‘Obvious Affordances Are Due for a Comeback’">Obvious Affordances Are Due for a Comeback</a></h1>
+<h6 class="dateline">Thursday, 26 November 2026</h6>
+
+<p><a href="https://daringfireball.net/linked/2026/11/25/the-life-of-a-composer">Speaking of</a> Marcin Wichary, like me, he’s a big user of Apple Notes. Unlike me, he’s such a big user of Notes that he (somehow) <a href="https://unsung.aresluna.org/technical-details/">uses Notes as the CMS</a> for the whole Unsung blog. <a href="https://unsung.aresluna.org/if-a-feature-falls-in-a-forest-pt-2/">In a post this week</a>, he wrote about how Notes — like file systems and most other notes apps — keeps two dates for each note: created and modified. You can sort your list of notes in Notes by either date; the default is by modification date, which Notes calls “edited”. Conveniently, Notes will remember your sorting preference on a per-folder basis. So if you have a folder of notes that you use as a journal, you can sort that folder by date created, without affecting the sort order for your other folders. (Notes only remembers each folder’s sort-by order per device, so if you use multiple devices, you’ll need to change the sort-by setting for a given folder on each device.)</p>
+
+<p>In the editing view for a single note, however, Notes only shows one date, the modified/edited date, like so:</p>
+
+<blockquote>
+  <p>November 26, 2026 at 1:00 pm</p>
+</blockquote>
+
+<p><a href="https://unsung.aresluna.org/if-a-feature-falls-in-a-forest-pt-2/">Wichary writes</a>:</p>
+
+<blockquote>
+  <p>This can feel frustrating. You know the data is there, you see it
+in the left pane, part of the software recognizes and supports it,
+but there seems to be no way to summon it in a place you want. I
+looked through the context (right click) menus, and through the
+main menu. I couldn’t find anything, and I assumed that
+possibility just wasn’t there.</p>
+
+<p>Then recently, years on, I accidentally clicked on the timestamp,
+and this happened:</p>
+
+<p>[<em>Screen capture movie omitted.</em>]</p>
+
+<p>That click was what I needed all along. Clicking alternates
+between “created” and “edited” timestamps. It even puts a little
+prefix not just before the other date, but before both.</p>
+
+<p>Yet… there is really no way to know this functionality is there.</p>
+</blockquote>
+
+<p>Clicking the timestamp to toggle between the edited and created dates is a cool hidden feature. But as Wichary notes, why is it hidden?</p>
+
+<blockquote>
+  <p>I don’t necessarily mean that Notes had to do something like what
+Finder or Bear do, and expose that data all the time — that kind
+of stuff can feel heavy. But I think it’s important to make sure
+all actions have their entry points <em>somewhere</em> where you can
+discover them. Maybe it’s the main menu, maybe it’s the
+right-click menu. I’m a fan of <a href="https://unsung.aresluna.org/an-unexpected-command-palette/">command palettes</a> in part
+because that’s where more esoteric options can go without
+overloading other surfaces.</p>
+</blockquote>
+
+<p>On the Mac, there probably ought to be an item in the View menu for this. But that wouldn’t help on iOS, which has no menu bar. The basic problem is that the timestamp at the top of every note is clickable, but it doesn’t look clickable. If clicking on something does something, that thing should look clickable. Just what “looking clickable” means is open for debate, but ought to be part of the standard visual language for the platform. It could look like a raised button. It could look like a recessed well. You could keep it flat and just draw a faint button shape behind the text. You could design something exuberantly fun, like making it look and animate like a train station <a href="https://www.vestaboard.com/">split-flap display</a>. You could be lazy and just underline the text — underlining, although gross, would at least be <em>something</em>. Things that are inert should look inert; things that are clickable should look clickable.<sup id="fnr1-2026-11-26"><a href="#fn1-2026-11-26">1</a></sup></p>
+
+<p>This gets to the heart of the problem with Apple’s too-minimal UI language — and the rest of the industry mindlessly following Apple’s lead. There’s a wonderful rule of thumb <a href="https://quoteinvestigator.com/2011/05/13/einstein-simple/">oft attributed to Albert Einstein</a>: <em>Everything should be made as simple as possible, but not simpler.</em> </p>
+
+<p>When clickable UI elements do not look clickable, they’ve been made too simple.</p>
+
+<h2>One More Thing</h2>
+
+<p>I long ago noticed, somehow, that the timestamps atop notes in Notes<sup id="fnr2-2026-11-26"><a href="#fn2-2026-11-26">2</a></sup> are clickable, to toggle between edited and created dates. But Wichary’s post brought to my attention a detail that I consider a violation of good design. When you first display a note, the timestamp at the top looks like this:</p>
+
+<blockquote>
+  <p>November 26, 2026 at 1:00 pm</p>
+</blockquote>
+
+<p>That’s the edited date (which I really want to call “modified”) — but it doesn’t say so. It just shows the date. When you click it, it changes to:</p>
+
+<blockquote>
+  <p>Created: October 31, 2026 at 4:30 pm</p>
+</blockquote>
+
+<p>Click again and you get:</p>
+
+<blockquote>
+  <p>Edited: November 26, 2026 at 1:00 pm</p>
+</blockquote>
+
+<p>If you continue clicking, it keeps toggling between the timestamps with the “Created:” and “Edited:” prefix labels. The design violation I’m flagging is that the initial state doesn’t have a label, <em>and there’s no way to get back to the initial unlabeled timestamp</em>. If repeatedly clicking something cycles through multiple states, you should wind up exactly where you started. With these timestamps in Notes, the only way to get back to where you started — a timestamp with no label — is to close the note and reopen it. That’s clearly wrong.</p>
+
+<p>This is a foul, not a bug. It’s a deliberate design decision. And I think we can presume how Apple arrived at this design. The solution I’d like to see is for the date to always be labeled — “Edited:” or “Created:”. Then clicking would just toggle between the two states. With two clicks, you’d be right back where you started. I think always showing these labels would also offer a gentle hint that you can click to change which date is shown. That’s not enough to fully suggest clickability, but it’d be better than nothing, which is what we have now. I’m guessing that the “simpler than possible” minimalist cohort at Apple complained that showing the “Edited:” label from the start is ugly clutter. So, we wound up with this unsatisfying compromise: no label at the start, but toggling between “Created:” and “Edited:” <em>after</em> you click on the timestamp.</p>
+
+<p>Needless clutter ought to be omitted. Some elements are reasonably made optional. But when an item in an app has two timestamps associated with it, labeling which date is which isn’t clutter. Clarity is good. Eliminating ambiguity is good. Liking the way something looks should never come at the expense of conveying an understanding of how it works, or making it harder to use. If you’re not excited by the challenge of designing a presentation for the Notes timestamp that both looks good <em>and</em> suggests that it’s a clickable toggle, you are not a UI designer. You’re a graphic designer.</p>
+
+<p><a href="https://venomousporridge.com/post/53373498588/look-and-feel">Dan Wineman wrote a good post on visual affordances</a> back in 2013, just days after Apple unveiled iOS 7’s great flattening, which I’ll <a href="https://daringfireball.net/linked/2013/06/25/look-comma-and-feel">quote from again</a>:</p>
+
+<blockquote>
+  <p>That’s what affordances do. They operate on the boundary between
+sight and touch. You see a thing, often from a distance, and its
+affordances give you enough information to simulate, in your mind,
+the sensation of manipulating it. Unconsciously, you configure
+your fine motor system in advance, so that by the time you get to
+the door handle, your hand is already forming the right shape to
+grasp it and pull the door open. [...]</p>
+
+<p>Affordances are the baby to skeuomorphism’s bathwater. When they
+engage our instincts just right, they create an emotional bond,
+and the unfamiliar becomes inviting. Without them, it’s just
+pictures under glass. It makes no difference how flat, how deep,
+how minimal, or how ornate the look-and-feel is if it can’t show
+us, when we look, how to feel.</p>
+</blockquote>
+
+<p>This is the way back to the future. We don’t need to invent these designs. We just need to embrace again what we already know.&nbsp;<a class="permalink" title="Permanent link to ‘Obvious Affordances Are Due for a Comeback’" href="https://daringfireball.net/2026/11/obvious_affordances_are_due_for_a_comeback">&#9733;</a></p>
+
+<div class="footnotes">
+<hr />
+<ol>
+
+<li id="fn1-2026-11-26">
+<p>And things that could be clickable, but are disabled because of the current state of one or more conditions, should look clickable-but-disabled. Temporarily disabled is different from permanently inert, and that difference can and should be conveyed visually.&nbsp;<a href="#fnr1-2026-11-26"  class="footnoteBackLink"  title="Jump back to footnote 1 in the text.">&#x21A9;&#xFE0E;︎</a></p>
+</li>
+
+<li id="fn2-2026-11-26">
+<p>I also noticed, long ago, that when the app is named Notes it’s often awkward to talk about notes in the app. Same for Reminders’ reminders, Files’ files, and, most ungainly of all, Shortcuts’ shortcuts. It’s like <a href="https://www.youtube.com/watch?v=sYOUFGfK4bU">Abbott and Costello’s “Who’s on First”</a> bit but less funny. <em>What do you use for notes?</em> Notes. <em>That’s what I’m asking, where do you write them?</em> Notes. <em>Do you even keep notes?</em> Absolutely. <em>Where?</em> Notes. <em>Not what, where?</em> Notes. <em>I’ll kill you.</em></p>
+<p>That said, my original idea for the name of what became <a href="https://daringfireball.net/linked/2013/06/06/vesper">Vesper</a> was “What”, with slogans like, “<span class="caps">You use <em>What</em> for your notes? Yes.</span>” I still have the domain whatapp.net (which points nowhere). I had the idea before WhatsApp existed; by the time we started working on Vesper at the end of 2012, though, <a href="https://en.wikipedia.org/wiki/WhatsApp">WhatsApp did exist</a>, so the name What was out the door. That was probably for the best.&nbsp;<a href="#fnr2-2026-11-26"  class="footnoteBackLink"  title="Jump back to footnote 2 in the text.">&#x21A9;&#xFE0E;</a></p>
+</li>
+
+</ol>
+</div>
+
+</div> <!-- article -->
+
+<hr class="ookiaks" />
+
+
+<h2 class="dateline">Wednesday, 25 November 2026</h2>
+<dl class="linkedlist">
+<dt>
+<a href="https://electrek.co/2026/11/24/trump-protected-elon-musk-first-term-tough-incident/">Electrek Speculates on Trump’s Claim He ‘Protected’ Elon Musk After a ‘Very Tough Incident’ During His First Term</a>&nbsp;<a class="permalink" title="Permanent link to ‘Electrek Speculates on Trump’s Claim He ‘Protected’ Elon Musk After a ‘Very Tough Incident’ During His First Term’" href="https://daringfireball.net/linked/2026/11/25/electrek-trump-musk-protection">&#9733;</a>
+</dt>
+<dd>
+<p>Fred Lambert, writing for Electrek:</p>
+
+<blockquote>
+  <p>On August 7, 2018, Musk tweeted that he was “considering taking
+Tesla private at $420. Funding secured.” It wasn’t. Saudi
+Arabia’s Public Investment Fund had shown interest, but no deal
+or price had been agreed, and the take-private plan was dead
+within three weeks.</p>
+
+<p>The SEC sued Musk for securities fraud on September 27, 2018. The
+agency didn’t only ask for a fine. It asked the court to bar Musk
+from serving as an officer or director of any public company. That
+would have meant no more Elon at Tesla, which lines up with “you
+wouldn’t have Elon if it wasn’t for me” better than anything else
+on this list.</p>
+
+<p>And then it went away fast. Two days later, the SEC announced a
+settlement: Musk stayed CEO, gave up the chairman title for three
+years, and he and Tesla each paid $20 million, $40 million in
+total. Tesla added two independent directors and agreed to have a
+lawyer pre-approve Musk’s material tweets, but the SEC never fully
+enforced it. Musk didn’t admit or deny anything.</p>
+
+<p>The SEC was run at the time by Jay Clayton, a Trump appointee.</p>
+</blockquote>
+
+<p>I’ll bet that’s <a href="https://daringfireball.net/linked/2026/11/25/trump-musk-protected">what Trump was referring to</a>. Like most of Trump’s corrupt acts, it happened right in the open.</p>
+
+</dd>
+
+
+<dt>
+<a href="https://1password.com/blog/update-on-nov-2026-security-incident">1Password’s Backend Systems Were Compromised, Revealing Only Customer Account Metadata</a>&nbsp;<a class="permalink" title="Permanent link to ‘1Password’s Backend Systems Were Compromised, Revealing Only Customer Account Metadata’" href="https://daringfireball.net/linked/2026/11/25/1password-hacked">&#9733;</a>
+</dt>
+<dd>
+<p>1Password:</p>
+
+<blockquote>
+  <ul>
+<li><p>An attacker gained access to some of our backend systems and
+copied a limited amount of customer account information from a
+subset of our customers, including the names and email addresses
+that customers use to sign into 1Password.</p></li>
+<li><p><em>Your vault data, the items in them, and the keys that protect
+them are safe and were not affected.</em> 1Password does not have
+access to your password or secret keys.</p></li>
+<li><p>We implemented containment measures, restored clean versions of
+the affected service, and have triggered a rotation of internal
+credentials.</p></li>
+<li><p>You do not need to update anything in your 1Password account.</p></li>
+<li><p>We recommend being cautious of phishing attempts in the form of
+unexpected emails about 1Password, such as invitations or
+account recovery requests that you did not initiate.</p></li>
+<li><p>1Password apps and services are working normally.</p></li>
+</ul>
+</blockquote>
+
+<p>It seems like they dealt with this perfectly. By design, the sensitive data customers store with 1Password <em>can’t</em> be accessed without the secret keys that only customers possess. This is why end-to-end encryption is essential.</p>
+
+<p><strong>See Also:</strong> <a href="https://www.todoist.com/help/todoist/get-started/security-incident-in-november-2026-cG0EIACNU">Todoist was hacked yesterday</a>, and for a small segment of their users, <a href="https://www.reddit.com/r/todoist/comments/1y4nm78/security_incident_in_november_2026/">sensitive data <em>was</em> compromised</a>.</p>
+
+</dd>
+
+
+<dt>
+<a href="https://www.cnbc.com/2026/11/24/trump-jensen-huang-nvidia.html">‘Trump Wanted Jensen Huang Back. Now, the President Is Alone in Washington’</a>&nbsp;<a class="permalink" title="Permanent link to ‘‘Trump Wanted Jensen Huang Back. Now, the President Is Alone in Washington’’" href="https://daringfireball.net/linked/2026/11/25/trump-alone">&#9733;</a>
+</dt>
+<dd>
+<p>CNBC:</p>
+
+<blockquote>
+  <p>But Trump’s jubilation stands in stark contrast to the reaction
+from even his staunchest allies on Capitol Hill, who recoiled
+after the reinstatement and vowed to continue their investigations
+into Huang — whose relationship with a potential Chinese
+intelligence asset they fear may have jeopardized U.S. national
+security.</p>
+
+<p>“The risk remains that there could be information that a Chinese
+spy knows about a key individual in the supply chain, and that’s
+not worth the risk,” Sen. Kevin Cramer, R-N.D., said Tuesday on
+CNBC’s “Squawk Box.” “We might even have to put a babysitter on
+Jensen Huang for crying out loud ... just to make sure that he
+doesn’t do something that’s going to risk the United States.”</p>
+</blockquote>
+
+<p>What’s conspicuous isn’t merely that <em>some</em> congressional Republicans are denouncing Trump’s actions on behalf of Huang (whether on <a href="https://www.theatlantic.com/ideas/2026/11/trump-huang-national-security-risk/689547/">the specific national security issues</a> related to Nvidia and China, or <a href="https://daringfireball.net/linked/2026/11/24/nvidia-and-trumps-state-capitalism">the general abandonment</a> of the pre-Trump bedrock Republican principle of laissez-faire capitalism) — it’s that none, seemingly, are defending it. <a href="https://www.washingtonsun.com/congress/nvidia-jensen-huang-reinstatement-questioning">Here’s a report from The Washington Sun</a> (formerly NOTUS) on Monday quoting a host of Republicans expressing some degree of opposition to Trump’s actions.</p>
+
+<p><a href="https://talkingpointsmemo.com/edblog/day-two-isnt-looking-great-for-trump-or-nvidia/sharetoken/8799ef26-4251-47da-809c-f7bdfcc55e4d">Josh Marshall at TPM</a> (gift link):</p>
+
+<blockquote>
+  <p>Over the last 24 hours various Silicon Valley types have been
+thumping their chests over Jensen Huang’s return, lecturing
+Democrats about Huang’s irreplaceability and so forth. But the
+reality is that none of this has anything to do with Democrats.
+Trump’s move yesterday is <a href="https://x.com/davidshor/status/2125254888905224579">wildly unpopular</a>, and the tech
+oligarchs are probably the most unpopular powerful and
+non-imprisoned people in the country today. For anyone who has
+their eyes open, Trump is not only unpopular but rapidly losing
+power, even among fellow Republicans, in a way that would have
+been unimaginable even a few months ago when numerous Senate
+Republicans came out publicly yesterday attacking Trump’s effort
+to shield Huang in the ongoing chip-smuggling and spy
+investigation. They’re all clustering together as their power ebbs
+and isolation grows.</p>
+</blockquote>
+
+<p>The stock market <a href="https://www.techmeme.com/261125/p24#a261125p24">seems to have lost much of its enthusiasm</a> for this intervention as well.</p>
+
+</dd>
+
+
+<dt>
+<a href="https://composer.pablostanley.com/#1">‘The Life of a Composer’</a>&nbsp;<a class="permalink" title="Permanent link to ‘‘The Life of a Composer’’" href="https://daringfireball.net/linked/2026/11/25/the-life-of-a-composer">&#9733;</a>
+</dt>
+<dd>
+<p><a href="https://unsung.aresluna.org/ive-spent-years-on-it-years-on-a-box/">Via Marcin Wichary</a>, who writes:</p>
+
+<blockquote>
+  <p>Designer Pablo Stanley created <a href="https://composer.pablostanley.com/">a really fun interactive
+exploration</a> of what it takes to create a seemingly simple
+“composer” (industry’s jargon for a more sophisticated input field
+or things like it). [...]</p>
+
+<p>Also, I am burying the lede: it’s a really enjoyable and
+well-crafted experience — don’t miss the sound and <em>music!</em> — and this unique way of talking about interface details could be
+inspiring in and of itself.</p>
+
+<p>You can also watch the entire thing <a href="https://www.youtube.com/watch?v=8q0pwh98qmU">as a video</a> with Stanley
+narrating, but I personally liked the interactive version more.</p>
+</blockquote>
+
+<p>At first I enjoyed this a lot. I got maybe a quarter of the way through it before I thought it was too long — and then poked around and figured out that I wasn’t even halfway done with it yet. At first, yes, it brings to life just how many details a designer might have to think about. But after a bit it’s just interminable neuroticism.  I drew this conclusion before I looked up <a href="https://www.linkedin.com/in/pablostanley1/">where Stanley works</a>, which I would have won a bet on. I wound up skipping over half of it, which makes this a rare exception — I almost never link to anything on DF which I skipped through.</p>
+
+<p>At the point where I began wondering if this whole thing was a prank of some sort, all I could think was: this is why platforms need a HIG; why the HIG needs to be thorough, thoughtful, and good; and why designers ought to follow the platform’s HIG. It takes humility to defer to a standard platform reference, and humility is what is lacking in much of modern UI design in general, and Stanley’s interactive essay in particular.</p>
+
+<p>And is it really industry jargon to call these “composers”? It’s a text box. It needs some buttons. It ought to look good. Its functionality ought to be obvious. It shouldn’t be needlessly distracting. Get to work. Build that. Move on. If you call these “composers” you might be in a segment of the industry where the life of a <em>designer</em> is so abstract and proudly navel-gazing that you don’t just lose the forest for the trees, but you lose the trees for endless rumination about the texture of bark. Real designers stay focused on helping users get through a delightful forest.</p>
+
+</dd>
+
+
+<dt>
+<a href="https://www.wsj.com/politics/policy/trump-says-he-protects-brilliant-ceos-like-elon-musk-and-jensen-huang-b977cfda?st=7ctVgP">20 Percent He Has Other Problems, Which This Margin Is Too Narrow to Contain</a>&nbsp;<a class="permalink" title="Permanent link to ‘20 Percent He Has Other Problems, Which This Margin Is Too Narrow to Contain’" href="https://daringfireball.net/linked/2026/11/25/trump-musk-protected">&#9733;</a>
+</dt>
+<dd>
+<p>Damian Paletta, writing for The Wall Street Journal (gift link):</p>
+
+<blockquote>
+  <p>Trump disclosed in a <a href="https://www.youtube.com/live/-KzsKuC1AUs">Monday CNBC interview</a> that he had
+“protected” Elon Musk in his first term, though he didn’t
+detail how.</p>
+
+<p>“I protected Elon in my first term, very big. Elon was protected.
+I talk about it, and I’m proud of Elon. I love Elon. I think he’s
+great. You know, 80% super genius, 20% he has other problems, but I
+tell him that. But Elon I protected. You wouldn’t have an Elon if
+it wasn’t for me, and with that certain incident that took place,
+which was, you know, a tough incident.”</p>
+
+<p>Trump didn’t go into more detail, but he did say “we have to
+protect our brilliant people because we don’t have enough.”</p>
+</blockquote>
+
+<p>As Trump <a href="https://daringfireball.net/search/dementia+trump">spirals into dementia</a> and he loses whatever modicum of inhibition he started with, we’ll hear more and more nuggets like this. Is there really even a secret Musk scandal here? Probably not — this is probably just Trump being Trump, summoning his <a href="https://daringfireball.net/linked/2016/05/13/trump-john-miller">inner “John Barron” hype man</a>. But it sure is a crazy thing to just drop on CNBC about one of your own major political allies.</p>
+
+</dd>
+
+
+</dl>
+
+<h2 class="dateline">Tuesday, 24 November 2026</h2>
+<dl class="linkedlist">
+<dt>
+<a href="https://www.engadget.com/2325828/new-leaks-reveal-the-iphone-18e-will-have-a-redesigned-camera-plateau/">Engadget Scoop Claims iPhone 18e Will Have a Camera Plateau</a>&nbsp;<a class="permalink" title="Permanent link to ‘Engadget Scoop Claims iPhone 18e Will Have a Camera Plateau’" href="https://daringfireball.net/linked/2026/11/24/engadget-iphone-18e-bump">&#9733;</a>
+</dt>
+<dd>
+<p>Filipe Espósito, reporting for Engadget (after <a href="https://daringfireball.net/search/Filipe+Espósito">a long stint</a> writing for 9to5Mac):</p>
+
+<blockquote>
+  <p>The current iPhone 17e doesn’t have a camera bump — instead, the
+lens has a small protrusion and sits flush against the back of the
+phone, with the microphone and LED flash also embedded in cutouts
+directly in the rear glass. But according to CAD images seen by
+Engadget, Apple appears to be considering changing that with the
+iPhone 18e. The renders show an almost square camera bump
+measuring about 28 mm by 35 mm that houses the single rear camera,
+the LED flash and the rear microphone. It’s somewhat similar to
+the camera module on the M5 iPad Pro (which you can see in the
+image below).</p>
+</blockquote>
+
+<p>The lens-only protrusion is one of the nicest things about the 16e and 17e — which <a href="https://daringfireball.net/2026/03/the_iphone_17e">still take excellent photos</a>. But the bump comes for all iPhone models eventually.</p>
+
+</dd>
+
+
+<dt>
+<a href="https://www.theguardian.com/technology/2026/nov/24/donald-trump-nvidia-stock-jensen-huang-stock-market">Trump Made Up to $15M on Nvidia Stock After Huang’s Return</a>&nbsp;<a class="permalink" title="Permanent link to ‘Trump Made Up to $15M on Nvidia Stock After Huang’s Return’" href="https://daringfireball.net/linked/2026/11/24/trump-nvidia-stock">&#9733;</a>
+</dt>
+<dd>
+<p>The Guardian:</p>
+
+<blockquote>
+  <p>Donald Trump made up to $15m (£11.5m) on his holdings of Nvidia
+stock after the US chipmaker’s share price soared on the surprise
+return of Jensen Huang as chief executive. [...] The US
+president’s financial disclosures to the Office of Government
+Ethics indicate he might have owned as many as 370,000 shares in
+Nvidia as of 30 September, the latest available data, in news
+first reported by the Financial Times.</p>
+
+<p>Nvidia’s shares rocketed by 31.5% on Monday, adding about $950bn
+to the company’s value.</p>
+</blockquote>
+
+<p>This whole preposterous saga would reek to high hell even if Donald Trump didn’t own a share of stock in any public company. It’s <a href="https://www.theatlantic.com/ideas/2026/11/trump-huang-national-security-risk/689547/?gift=aQyUJR7AIw1mJWdQ6Ed6yMZXlDJkV7MdRh9tXNaeAe4&amp;">a national security farce</a> and a full-throated embrace of “<a href="https://daringfireball.net/linked/2026/11/24/nvidia-and-trumps-state-capitalism">state capitalism</a>” (per the well-known socialist sympathizers on the WSJ Editorial Board). But given that Trump <em>does</em> own stock in Nvidia, the corruption is prima facie. Who could possibly argue that this is <em>not</em> corrupt? The only possible defense is that everyone is corrupt and if everyone is corrupt, it’s OK when it’s your guy doing it.</p>
+
+<p>This, after “corruption” was <a href="https://www.cnbc.com/2026/10/23/corruption-midterm-election-cnbc-poll-trump.html">the top issue on U.S. voters’ minds</a> in this month’s election — an election in which Trump’s Republican Party took a historical drubbing. Huang’s reinstatement was obviously popular with a certain segment of investors and with <a href="https://x.com/gruber/status/2124214714825572861">the AI-mania wing of the tech industry</a>, but this whole abjectly corrupt affair is wildly unpopular with the electorate at large.</p>
+
+</dd>
+
+
+<dt>
+<a href="https://www.wsj.com/opinion/nvidia-jensen-huang-donald-trump-130e644c">Nvidia and Trump’s State Capitalism</a>&nbsp;<a class="permalink" title="Permanent link to ‘Nvidia and Trump’s State Capitalism’" href="https://daringfireball.net/linked/2026/11/24/nvidia-and-trumps-state-capitalism">&#9733;</a>
+</dt>
+<dd>
+<p>The Wall Street Journal Editorial Board:</p>
+
+<blockquote>
+  <p>That doesn’t eliminate the heavy cost that Mr. Trump’s
+intervention will exact on the rule of law and national security.
+Mr. Trump is signaling that export controls are notional, and
+national security is subordinate to his political wishes. Recall
+how in 2025 he refused to follow a law passed by bipartisan
+majorities of Congress that banned TikTok based on
+national-security concerns.</p>
+
+<p>We’re beginning to understand why Mr. Trump so admires Xi Jinping.
+He likes the way China’s Communist Party boss can give orders to
+private companies and ignore the law when it suits his purposes.</p>
+</blockquote>
+
+<p>I seldom agree with the WSJ Editorial Board, but on this one I’ll co-sign every word.</p>
+
+</dd>
+
+
+<dt>
+<a href="https://nypost.com/2026/11/23/us-news/trump-suggests-jensen-huang-could-have-moved-to-china-if-not-reinstated-as-nvidia-ceo-sex-sells-fellas/">Patriotism, Trump-Style</a>&nbsp;<a class="permalink" title="Permanent link to ‘Patriotism, Trump-Style’" href="https://daringfireball.net/linked/2026/11/24/patriotism-trump-style">&#9733;</a>
+</dt>
+<dd>
+<p>Steven Nelson, writing for The New York Post:</p>
+
+<blockquote>
+  <p>President Trump claimed Monday that Nvidia CEO Jensen Huang could
+have become a leader in China’s artificial intelligence industry
+if he hadn’t been reinstated to the US firm — telling CNBC in a
+phone interview that the 63-year-old has “got a little blood
+there” despite being born in Taiwan.</p>
+
+<p>“If we didn’t do this, I could see China coming in and saying to
+Jensen, ‘Hey, how would you like to come to China?’ — He’s got
+a little [Chinese] blood in him. He’s got a little blood there — ‘How would you like to come to China and head up Huawei?’”
+Trump told CNBC in a phone interview, during which he called
+Huang, 63, a “national treasure” despite his affair with an
+alleged Chinese spy.</p>
+
+<p>“If Jensen was angry enough, if he was treated badly, maybe he
+could do that.”</p>
+</blockquote>
+
+<p>This was during Trump’s <a href="https://www.cnbc.com/2026/11/23/trump-nvidia-jensen-huang.html">50-minute phoner on CNBC</a>. <a href="https://daringfireball.net/linked/2026/11/23/nvidia-board-reinstates-jensen-huang">As I noted</a> yesterday, on his Truth Social blog, <a href="https://truthsocial.com/@realDonaldTrump/posts/117666141823845971">Trump wrote</a>:</p>
+
+<blockquote>
+  <p>On a personal note, I have gotten to know Jensen, and he is a
+Great Patriot and National Treasure.</p>
+</blockquote>
+
+<p>Think about how perverse Trump’s worldview is that he simultaneously declares that Jensen Huang is a “Great Patriot and National Treasure” <em>and</em> that Huang would be justified in moving to China to help the United States’ geopolitical archrival in the AI arms race “if he was treated badly”.</p>
+
+</dd>
+
+
+<dt>
+<a href="https://www.theatlantic.com/technology/2026/11/ai-hostage-economy-nvidia-huang/689552/?gift=aQyUJR7AIw1mJWdQ6Ed6yMQrokNaYAmgr0aVusAzQCY&amp;">‘The Economy Is a Hostage Situation’</a>&nbsp;<a class="permalink" title="Permanent link to ‘‘The Economy Is a Hostage Situation’’" href="https://daringfireball.net/linked/2026/11/24/warzel-nvidia-economy">&#9733;</a>
+</dt>
+<dd>
+<p>Charlie Warzel, writing for The Atlantic (gift link):</p>
+
+<blockquote>
+  <p>The rationale for this rally is that Huang is the central figure
+of the AI boom — that Nvidia, which powers the AI economy and
+props it up with the company’s investments, is basically an
+exoskeleton around Huang. With him, AI progress and U.S. tech
+leadership can continue apace; without him, the music stops,
+investor confidence falters, and the AI bubble pops. On November
+9, I <a href="https://www.theatlantic.com/technology/2026/11/jensen-huang-chinese-spy/689357/">wrote</a> that, in the eyes of Silicon Valley and Trump,
+Huang was too big to fail. For 11 days — the window between
+Huang’s departure and his return — it looked like I was wrong and
+the shameless era of <em>lol nothing matters</em> in American politics
+and technology was winding down. Nope!</p>
+
+<p>The professed logic of those calling for Huang’s return was
+<a href="https://www.theatlantic.com/technology/2026/11/silicon-valley-model-collapse/689505/">nonsensical</a>. The venture capitalists and shareholders
+argued that American dominance in the AI race against China
+depended on Huang’s ability to do whatever he pleased. This
+impunity included allowing Nvidia leeway to potentially skirt U.S.
+export controls and get chips into China, and sleeping with an
+alleged Chinese intelligence asset. You might be forgiven for
+missing the genius of the argument.</p>
+</blockquote>
+
+<p>The other side of this coin is that Huang’s personal dishonesty — not just to his family but <a href="https://daringfireball.net/linked/2026/11/08/huang-betrayed-nvidia">to the entire Nvidia company</a> (which, I guess, <a href="https://www.businessinsider.com/madison-huang-growing-influence-at-nvidia-jensen-daughter-2026-11">includes his family</a>) — and disregard for U.S. national security policy <em>do not matter</em>. It’s one thing to believe (as I do) that a romantic indiscretion shouldn’t necessarily be cause for firing. It’s another thing entirely to argue that integrity doesn’t matter.</p>
+
+<p>Even just putting aside the fact that Donald Trump is singularly responsible — in an objectively unprecedented way — for Nvidia’s board reinstating Huang, the whole thing is part and parcel with Trumpism itself. Should a single extramarital affair rule someone out from elected office? No. But does a <a href="https://daringfireball.net/linked/2020/09/06/trump-cohen-the-act">lifetime of lecherous behavior</a>, an entire <a href="https://www.nickiswift.com/913028/the-real-reason-marla-maples-and-donald-trump-divorced/">string</a> of <a href="https://www.snopes.com/fact-check/was-donald-trump-accused-of-sexual-assault-prior-to-the-2016-election/">failed</a> marriages, and a <a href="https://www.wsj.com/us-news/law/trump-jeffrey-epstein-letter-birthday-book-analysis-0bbeeaf6?st=i3v3VX">documented long-term friendship with the world’s most infamous pedophile</a> suggest a man might be fundamentally unfit for leadership? </p>
+
+</dd>
+
+
+<dt>
+<a href="https://www.wsj.com/business/nvidia-jensen-huang-white-house-9ad03961?st=HzeUyV">I Told You to Bet the Over</a>&nbsp;<a class="permalink" title="Permanent link to ‘I Told You to Bet the Over’" href="https://daringfireball.net/linked/2026/11/24/bet-the-over-huang">&#9733;</a>
+</dt>
+<dd>
+<p>The Wall Street Journal, “The Frantic White House Push to Get Jensen Huang Back” (gift link):</p>
+
+<blockquote>
+  <p>What followed were a frantic 48 hours in which the president, the
+vice president and other top administration officials relayed
+Blanche’s assurances to board members as they rushed to rescue a
+leader Trump hadn’t even heard of when he began his second term.</p>
+
+<p>“The response from the market has been very positive,” Trump said
+in an interview with The Wall Street Journal Monday evening. “That
+really shows the decision was right.” Nvidia stock notched the
+largest one-day market cap gain on record for a U.S. company.</p>
+</blockquote>
+
+<p>If the entire stock market and U.S. economy is held together by investor faith in Jensen Huang, it’s a bubble and it will burst.</p>
+
+<blockquote>
+  <p>On Sunday afternoon, the board met for a marathon session
+and spent hours talking to Huang, people familiar with the
+matter said.</p>
+
+<p>Huang disclosed to the board additional affairs beyond the two
+that had been widely reported, but he was contrite about his
+behavior, people with knowledge of the discussion said.</p>
+
+<p>After conversations with Huang about the importance of candor and
+honesty, the board ultimately decided that having him return was
+the best path, the people said.</p>
+</blockquote>
+
+<p>Yours truly, back on November 12, after Reuters found Huang’s third girlfriend (an executive assistant at Nvidia):</p>
+
+<blockquote>
+  <p>What’s the over-under at? If it’s 4.5, I’ll take the over.</p>
+</blockquote>
+
+<p>“Additional affairs beyond the two that had been widely reported” takes us to at least 4, but sounds like more than that.</p>
+
+</dd>
+
+
+<dt>
+<a href="https://www.instagram.com/p/DcUk0WjBwVI/">Restoring a 1982 ‘Star Wars’ Poster From Japan</a>&nbsp;<a class="permalink" title="Permanent link to ‘Restoring a 1982 ‘Star Wars’ Poster From Japan’" href="https://daringfireball.net/linked/2026/11/24/star-wars-poster-restoration">&#9733;</a>
+</dt>
+<dd>
+<p><a href="https://daringfireball.net/linked/2026/11/24/sacks-pool-boy-calacanis">Speaking of</a> Nilay Patel, he sent me this video with the comment “Some of the most Gruber shit I’ve ever seen.”</p>
+
+<p>It’s good to have friends who get you.</p>
+
+</dd>
+
+
+<dt>
+<a href="https://www.threads.com/@meidastouch/post/DgGKhbTAka5">Enron Employees Give Kenneth Lay a Standing Ovation Upon His Return as CEO in 2001</a>&nbsp;<a class="permalink" title="Permanent link to ‘Enron Employees Give Kenneth Lay a Standing Ovation Upon His Return as CEO in 2001’" href="https://daringfireball.net/linked/2026/11/24/enron-ovation-1991">&#9733;</a>
+</dt>
+<dd>
+<p>The big difference from <a href="https://daringfireball.net/linked/2026/11/23/huang-returns-to-work">the scene at Nvidia</a> (“Jenron”) yesterday is the quality of the video. Here’s <a href="https://wallhop.io/https://www.washingtonpost.com/archive/politics/2002/07/29/dream-job-turns-into-a-nightmare/2f38914f-b2ae-4cc6-8840-6252f95b2732/">the Enron backstory</a> if you’ve forgotten it or are too young to remember it.</p>
+
+</dd>
+
+
+<dt>
+<a href="https://www.threads.com/@karaswisher/post/DgGBe_XI147">David Sacks’s Pool Boy Is Cocky</a>&nbsp;<a class="permalink" title="Permanent link to ‘David Sacks’s Pool Boy Is Cocky’" href="https://daringfireball.net/linked/2026/11/24/sacks-pool-boy-calacanis">&#9733;</a>
+</dt>
+<dd>
+<p>Kara Swisher, linking to a clip of Jason Calacanis almost getting kicked off a panel on MS NOW:</p>
+
+<blockquote>
+  <p>Jason Calacanis has been an unctuous toady and billionaire
+fellator for so long that it’s hard to imagine him being
+anything else.</p>
+</blockquote>
+
+<p>Nilay Patel was on the same panel, and <a href="https://www.threads.com/share/GwptUUpP6">here’s a smart clip of him handing Calacanis his bootlicking hat</a>. Calacanis’s central argument is — no exaggeration — that the fate not just of democracy but humanity itself rests on Jensen Huang remaining in charge at Nvidia. That’s an argument that is taken as gospel in the AI-pilled wing of X, but that looks absurd when made on national television in the face of reasoned pushback. How this guy doesn’t get punched in the face once or twice a week I don’t know.</p>
+
+</dd>
+
+
+<dt>
+<a href="https://www.newyorker.com/magazine/2026/11/30/scott-bessent-profile">Jason Zengerle Profiles Treasury Secretary Scott Bessent for The New Yorker</a>&nbsp;<a class="permalink" title="Permanent link to ‘Jason Zengerle Profiles Treasury Secretary Scott Bessent for The New Yorker’" href="https://daringfireball.net/linked/2026/11/24/zengerle-bessent">&#9733;</a>
+</dt>
+<dd>
+<p>Bessent comes across as a far more interesting man than I gave him credit for:</p>
+
+<blockquote>
+  <p>But, in the past two years, Bessent has become one of the most
+consequential figures in the Trump Administration. A former White
+House official called him “the smartest person in the
+Administration, by far.” Jason Miller, a longtime Trump adviser,
+said, of the Treasury Secretary, “There’s no other person whose
+name comes up more often for V.P. in ’28.” Steve Bannon, Trump’s
+former chief strategist, went further: “If Scott Bessent wanted
+it, I think he could be the Republican nominee in 2028.”</p>
+</blockquote>
+
+<p>Let’s take that with a grain of salt. A year ago <a href="https://www.foxnews.com/media/trump-going-run-third-term-steve-bannon-tells-bill-maher">Bannon was spouting off</a> that it was a sure thing Trump was going to run for — and win — a third term in 2028. Bannon’s a fucking nut.</p>
+
+<p>But it’s hard not to see Bessent as the most likable man in a despicable administration:</p>
+
+<blockquote>
+  <p>Even members of the Trump Administration have been subject to
+Bessent’s wrath. In the early days of Trump’s second term, when
+Musk and the Department of Government Efficiency were taking a
+chainsaw to the federal bureaucracy, Musk installed as acting
+I.R.S. commissioner a senior official who had publicly accused the
+Biden Administration of slow-walking an investigation into Hunter
+Biden’s taxes. Bessent confronted Musk about the move in the Oval
+Office. The two exchanged “fuck you”s before the argument spilled
+out into the hallway, where, according to Maggie Haberman and
+Jonathan Swan, in their book “<a href="https://www.simonandschuster.com/books/Regime-Change/Maggie-Haberman/9781668067246">Regime Change</a>,” Bessent taunted Musk
+about his unrealized expectations for doge. “Elon, are the savings
+two trillion?” Bessent prodded. “One trillion? A hundred billion?”
+In response, Musk threw a shoulder into Bessent’s torso.</p>
+
+<p>A few months later, during a dinner for top Administration
+officials at Executive Branch, an exclusive Georgetown club
+co-founded by Donald Trump, Jr., Bessent objected to the presence
+of Bill Pulte, the Federal Housing Finance Agency director, who,
+Bessent had heard, was bad-mouthing him to the President. “Why the
+fuck are you talking to the President about me? Fuck you,” Bessent
+reportedly told Pulte. “I’m gonna punch you in your fucking face.”
+(Later, during testimony before the Senate Finance Committee,
+Bessent partially disputed this report, saying, “I actually said I
+was going to kick his ass.”)</p>
+</blockquote>
+
+</dd>
+
+
+</dl>
+
+<h2 class="dateline">Monday, 23 November 2026</h2>
+<dl class="linkedlist">
+<dt>
+<a href="https://www.businessinsider.com/jensen-huang-returns-to-nvidia-hq-im-terribly-sorry-2026-11">Jensen Huang Returns to Work</a>&nbsp;<a class="permalink" title="Permanent link to ‘Jensen Huang Returns to Work’" href="https://daringfireball.net/linked/2026/11/23/huang-returns-to-work">&#9733;</a>
+</dt>
+<dd>
+<p>Geoff Weiss, reporting for Business Insider:</p>
+
+<blockquote>
+  <p>Nvidia employees gathered at headquarters to mark the moment,
+chanting “Jensen! Jensen!” as he arrived back at the office,
+according to a person familiar with the scene. The crowd was so
+packed that employees jostled for a glimpse. Rather than his
+signature black leather jacket, the source said he appeared to be
+wearing a navy cotton coat.</p>
+
+<p>Huang put his hand on his heart several times and said, “This is
+my first day at work,” according to a video of the scene. “I’m
+terribly sorry for putting all of you through all of this.”</p>
+
+<p>“I’m gonna be a better CEO the second time around,” he said,
+according to another person in attendance.</p>
+</blockquote>
+
+<p>Gavin Baker, on X, <a href="https://x.com/GavinSBaker/status/2124940234932596890">has video and photos of Huang</a> addressing hundreds of cheering employees.</p>
+
+<p>Huang went on to promise that he’ll now engage in sexual affairs with only one supplier or employee at a time.</p>
+
+</dd>
+
+
+<dt>
+<a href="https://truthsocial.com/@realDonaldTrump/posts/117666713950631493">Donald Trump on Jensen Huang’s Reinstatement at Nvidia</a>&nbsp;<a class="permalink" title="Permanent link to ‘Donald Trump on Jensen Huang’s Reinstatement at Nvidia’" href="https://daringfireball.net/linked/2026/11/23/trump-huang">&#9733;</a>
+</dt>
+<dd>
+<p>The President of the United States, on his blog, at 11:30am today:</p>
+
+<p><img
+    width = 450
+    src = "https://daringfireball.net/misc/2026/11/trump-huang-truth-social.jpeg"
+    alt = "AI generated image of Jensen Huang, holding a red bra, in place of Trump after the Butler PA assassination attempt in 2024."
+></p>
+
+<p>He posted this after spending 50 minutes <a href="https://www.cnbc.com/2026/11/23/trump-nvidia-jensen-huang.html">on a phone interview with CNBC</a> in which he took credit for “the deal” to reinstate Huang.</p>
+
+<p>I must say, it does capture the moment.</p>
+
+</dd>
+
+
+<dt>
+<a href="https://www.semafor.com/article/11/23/2026/jensen-huang-reinstated-as-nvidia-ceo">Semafor: ‘Hours Before Huang’s Reinstatement, Trump Called Nvidia’s Board to Argue for His Return’</a>&nbsp;<a class="permalink" title="Permanent link to ‘Semafor: ‘Hours Before Huang’s Reinstatement, Trump Called Nvidia’s Board to Argue for His Return’’" href="https://daringfireball.net/linked/2026/11/23/semafor-trump-call-to-board">&#9733;</a>
+</dt>
+<dd>
+<p>Rohan Goswami and Shelby Talcott, reporting for Semafor this morning:</p>
+
+<blockquote>
+  <p>US President Donald Trump had dialed into Nvidia’s board meeting
+to argue for Jensen Huang’s return, hours before the company
+reinstated the ousted CEO, according to people familiar with the
+matter. [...]</p>
+
+<p>“President Trump was totally involved and this is a great decision
+by the NVIDIA board. We have to protect our geniuses,” White House
+communications director Steven Cheung said.</p>
+</blockquote>
+
+<p>I remember when Republicans were the party that thought <a href="https://www.reaganfoundation.org/ronald-reagan/quotes/a-big-businessman-is-what-a-small-businessman-would-be">the government should stay out of business matters</a>. If you wouldn’t support (say) President Gavin Newsom or Jon Ossoff calling into a Sunday night emergency board meeting to put his thumb on the scale of a hiring decision, you can only support Trump doing it if you’re an avowed hypocrite. (Which, admittedly, is part of the admission requirements for MAGA.)</p>
+
+<blockquote>
+  <p>“The Board believes Jensen is the right person to lead Nvidia, and
+that his reinstatement is in the best interests of our
+stockholders, employees, partners and customers,” Harvey Jones,
+who was elevated at the time of Huang’s Nov. 12 ouster to board
+chairman, said in a statement.</p>
+</blockquote>
+
+<p>Harvey Jones, six days ago, <a href="https://www.wsj.com/livecoverage/stock-market-today-dow-sp-500-nasdaq-11-23-2026/card/-nvidia-s-about-face-in-quotes-b7LjOxp6dwQpVZ3D9BAu?mod=Searchresults&amp;pos=4&amp;page=1">on Nvidia’s earnings call</a>:</p>
+
+<blockquote>
+  <p>“The Nvidia board unanimously accepted his resignation and does
+not intend to reinstate Jensen as CEO.”</p>
+</blockquote>
+
+<p>Somebody help Harvey Jones find his pants.</p>
+
+</dd>
+
+
+<dt>
+<a href="https://stratechery.com/2026/obituaries/">Government Regulation and Demand</a>&nbsp;<a class="permalink" title="Permanent link to ‘Government Regulation and Demand’" href="https://daringfireball.net/linked/2026/11/23/government-regulation-and-demand">&#9733;</a>
+</dt>
+<dd>
+<p>Last week <a href="https://daringfireball.net/linked/2026/11/16/ben-thompson-on-nvidia">I linked to a column</a> from Ben Thompson on Nvidia and Jensen Huang. A week later that whole situation has changed. But there was another bit in the same column I’ve been thinking about. Thompson wrote about the argument that it’s good for the U.S. to keep China hooked on chips from a U.S. company like Nvidia:</p>
+
+<blockquote>
+  <p>Specifically, the Chinese government can only control the supply
+side, by spending money and making top-down imperatives; building
+an ecosystem, however, whether that be for AI specifically, or
+semiconductors broadly, requires demand as well. Progress in
+models and systems and chips depends on a feedback loop between
+the user and the developer, or the customer and the manufacturer.
+The demand side, however, is much more short-term oriented than
+the Chinese government might prefer. The model companies’ concern
+is the other model companies: that means if they are distilling,
+we must distill too. If they are using Nvidia chips, then we must
+too. This matters up and down the stack, just as it has always
+mattered in technology, which really is different in this regard
+from almost every other industry.</p>
+
+<p>A useful analogy is to consider the Internet. Why is it that
+country after country can profess a desire to have an indigenous
+alternative to the American tech giants, yet miserably fail in
+every attempt to generate it? It’s because the tech giants are
+only a click away! In this regard, China’s Great Firewall was one
+of the most brilliant geostrategic moves ever: by virtue of
+cutting off access to the American tech companies, China created
+the demand that pulled China’s own tech giants into existence. You
+need demand, not just desire.</p>
+
+<p>This is why China itself is currently banning the import of
+Nvidia’s two-generations-behind H20 chips, after the Trump
+administration foolishly banned their import, only to reverse
+themselves while bragging about the reason to do so — i.e. keep
+China addicted to Nvidia. China is replaying the Great Firewall
+playbook: force its internal demand to use its much worse
+alternatives, because that is the only way those alternatives
+become better. And, in the long run, those alternatives, and the
+entire ecosystem that supports them, will flood the world.</p>
+</blockquote>
+
+<p>This rings true. If the EU (to cite one very conspicuous example) wants to see indigenous alternatives to platforms like Facebook, Google search, and iOS, they should ban those platforms, like China does with foreign-controlled platforms it doesn’t like. But instead, what the EU is doing is punishing its own citizens by allowing those platforms to operate in the EU while forcing them to cripple their own features to comply with EU regulations. The EU strategy (such that it is) means that the EU gets no homegrown alternatives (because the existing platforms remain available, which extinguishes the demand to create alternatives), while foisting upon EU citizens worse versions of those platforms, because they’re saddled with EU-specific restrictions and missing features.</p>
+
+</dd>
+
+
+<dt>
+<a href="https://www.usatoday.com/story/opinion/columnist/2026/11/19/musk-maga-trump-republicans-billionaires/92855121007/">Elon Musk Claims to Be Unfamiliar With MAGA</a>&nbsp;<a class="permalink" title="Permanent link to ‘Elon Musk Claims to Be Unfamiliar With MAGA’" href="https://daringfireball.net/linked/2026/11/23/musk-maga">&#9733;</a>
+</dt>
+<dd>
+<p>Rex Huppke, writing at USA Today:</p>
+
+<blockquote>
+  <p>As the latest <a href="https://www.yahoo.com/news/politics/articles/alex-karp-says-hes-lifelong-164931875.html">rich schmuck trying to pivot away from President
+Donald Trump</a> and the electorally walloped GOP, <a href="https://www.nytimes.com/live/2026/11/18/business/dealbook-summit-news/ccd083d1-8b8c-5e99-aace-3b15ce3240a0?smid=url-share">Musk said</a>:
+“I’m not sure what MAGA means, but if that means sort of blind
+adherence to a set of policies by the Republican Party, then I
+certainly don’t have that.”</p>
+
+<p>What are you talking about, you strange man? My dude <a href="https://www.wsj.com/style/fashion/elon-musk-dark-maga-hat-cap-gothic-trump-81e963cf">paraded
+around in a MAGA hat</a>, <a href="https://www.youtube.com/watch?v=sLiB1LUC4Fs">spoke at Trump rallies</a> and <a href="https://www.cbsnews.com/news/elon-musk-not-maga-midterm-spending-trump/">in 2024
+declared</a>, “I’m not just MAGA, I’m dark MAGA.” (That apparently
+counts as “cool” among the “lonely rich men who desperately want
+people to think they’re clever” crowd.)</p>
+</blockquote>
+
+<p><a href="https://www.bbc.com/news/articles/cm9q8j2z3gg8o">BBC News</a>:</p>
+
+<blockquote>
+  <p>Elon Musk said on Wednesday that he felt “pretty foolish” about
+the record sum he spent on the US midterm elections, following
+sweeping Republican defeats. The Tesla and SpaceX chief executive
+was the election’s top individual donor, giving $446m (£339m) to
+support President Donald Trump’s party, particularly in Texas
+where many of Musk’s firms are based.</p>
+</blockquote>
+
+<p>This is what I mean about typical executives <a href="https://daringfireball.net/2026/11/the_50-yard_line">tending not to stray more than a few steps from the political 50-yard line</a>. Musk’s all the way down in the end zone.</p>
+
+<p><em>This guy</em> is trying to say he’s not MAGA?</p>
+
+<p><img
+    width = 450
+    src = "https://daringfireball.net/misc/2026/11/elon-musk-maga-hat.jpeg"
+    alt = "Elon Musk, beaming with joy, wearing an oversized MAGA hat in the Oval Office."
+></p>
+
+</dd>
+
+
+<dt>
+<a href="https://nvidianews.nvidia.com/news/nvidia-board-reinstates-jensen-huang-as-president-ceo-and-board-director">Nvidia Board Reinstates Jensen Huang</a>&nbsp;<a class="permalink" title="Permanent link to ‘Nvidia Board Reinstates Jensen Huang’" href="https://daringfireball.net/linked/2026/11/23/nvidia-board-reinstates-jensen-huang">&#9733;</a>
+</dt>
+<dd>
+<p>Nvidia Newsroom:</p>
+
+<blockquote>
+  <p>Nvidia today announced that effective immediately, Jensen Huang
+has been reinstated as President and Chief Executive Officer and
+as a member of the Board. The Board of Directors voted unanimously
+to reinstate Mr. Huang following a series of discussions and
+meetings with Mr. Huang, after which the Board was satisfied with
+respect to Mr. Huang’s candor and ability to lead Nvidia. In the
+process of reaching its decision, the Board received input from
+senior levels of the United States government, and based on that
+input, the Board is confident that Mr. Huang’s reinstatement poses
+no national security risk.</p>
+</blockquote>
+
+<p>Well, the tech side <a href="https://x.com/paulg/status/2124041291046785484">was right</a> and the political side (<a href="https://daringfireball.net/linked/2026/11/18/huang-tweets">including me</a>) was wrong. Perhaps because the AI/VC cadre had a better read on the Trump administration’s remaining political capital and their willingness to use it on this. <a href="https://truthsocial.com/@realDonaldTrump/posts/117666141823845971">President Trump, on his blog</a>:</p>
+
+<blockquote>
+  <p>On a personal note, I have gotten to know Jensen, and he is a
+Great Patriot and National Treasure. Separately, NVIDIA should
+continue its thorough internal investigation of the Company’s
+compliance with U.S. export controls in order to ensure that it is
+fulfilling its legal obligations and Patriotic Duty to protect
+U.S. National Security.</p>
+</blockquote>
+
+<p>I’m sure, under Huang’s chairmanship, they’ll get right on that.</p>
+
+<p>This, after The New York Times reported over the weekend that Alice Huang, was, in fact, <a href="https://www.nytimes.com/2026/11/22/us/politics/alice-huang-china-spy-agency-nvidia.html?unlocked_article_code=1.SlE.LDJ6.p16AqcRzsCyw">in regular contact with an official of China’s MSS</a> for over a year, up through this fall.</p>
+
+</dd>
+
+
+</dl>
+
+<h2 class="dateline">Sunday, 22 November 2026</h2>
+<dl class="linkedlist">
+<dt>
+<a href="https://semantical.com/?utm_campaign=df-2026-12">Ivy</a>&nbsp;<a class="permalink" title="Permanent link to ‘Ivy’" href="https://daringfireball.net/linked/2026/11/22/ivy">&#9733;</a>
+</dt>
+<dd>
+<p>My thanks to Semantical for sponsoring DF last week to promote Ivy, the to-do list that ends. Typical to-do lists run forever. Ivy runs for one day. The concept is delightfully simple, but very effective. Each morning you make of list of things to do today, adding new items or pulling from a list of “ideas”. At the end of the day, whatever was left undone from your list goes back into the pool of ideas. Tomorrow starts empty.</p>
+
+<p>The concept and the app’s name are inspired by the “<a href="https://duckduckgo.com/?q=ivy+lee+method">Ivy Lee Method</a>”, a simple 100-year-old productivity system based on the idea of making a <em>short</em> prioritized list each day. You can add as many ideas as you want, and you can access your list of ideas at any time by just pulling down on the screen. Ivy never forgets anything, but the <em>current</em> list of tasks in front of you is never overwhelming. Start your day and your list of tasks for today is available as a Live Activity. Other features include focus sessions, Screen Time shields, and a daily journal.</p>
+
+<p><a href="https://apps.apple.com/app/apple-store/id6747921058?pt=1363339&amp;ct=Daring-Fireball-Post&amp;mt=8">Ivy is currently on iPhone</a> (optimized for Duo, naturally), with a native Mac app in the works. It is truly native — SwiftUI, UIKit, and Metal — and integrates with both Reminders and Calendar. It’s just a beautiful app — one of those apps that’s worth trying just to feel it.</p>
+
+</dd>
+
+
+</dl>
+
+<hr class="ookiaks" />
+
+
+<div class="article">
+<h1><a href="https://daringfireball.net/2026/11/a_week_with_the_new_privacy_controls_in_macos_273" title="Permanent link to ‘A Week With the New Privacy Controls in MacOS 27.3 Beta 2’">A Week With the New Privacy Controls in MacOS 27.3 Beta&#160;2</a></h1>
+<h6 class="dateline">Saturday, 21 November 2026</h6>
+
+<p>On Monday, when the second betas of the v27.3 OSes came out, <a href="https://daringfireball.net/linked/2026/11/16/macos-27-full-disk-access">I posted about Apple adding the new privacy controls</a> they had <a href="https://daringfireball.net/2026/10/apple_full_disk_access">promised a month prior</a>, in the wake of Meta’s Muse app <a href="https://daringfireball.net/linked/2026/09/22/aten-muse">surprising some users</a> with what information it had access to (e.g., incoming iMessages) after being granted Full Disk Access — which authorization some users just clicked right through. I also posted a link to Apple’s <a href="https://daringfireball.net/linked/2026/11/16/apple-support-full-disk-access">corresponding new support documents</a>. My initial take on Monday: </p>
+
+<blockquote>
+  <p>I’m installing it now, but from what I’ve seen so far, these
+changes not only alleviate my concerns that Apple might
+over-tighten the screws, I actually think they add clarity and
+give users <em>more</em>, not less, control over their Macs.</p>
+</blockquote>
+
+<p>After a week, I’m willing to call it: this overhaul of these settings and permissions is a win. I really like the way that, for apps asking for Full Disk Access, users can now grant access to a list of folders instead. That’s what I mean about these new settings giving users <em>more</em> control.</p>
+
+<p>Are these new dialog boxes “scarier”? Yes, and the point is, they should be. You should be slightly jolted into attention when an app prompts for any of these permissions. The question is whether they are unnecessarily scary. I would say no, not at all. The descriptions are fair and accurate. Is it unnecessarily scary to show you thumbnails of your personal photos before permitting Full Disk Access that would grant an application unfettered access to your personal photos? No! It’s a bit of a jolt to see them, but that’s just reducing the abstraction. The words “full disk access” feel different than actually <em>seeing</em> a snapshot of what full disk access entails.</p>
+
+<p>Might this discourage some Mac users from granting Full Disk Access to AI agent apps? Yes. And it should! Users who actually understand the stakes will not be dissuaded by these new permissions — when granting them is what they know they want to do. Additionally, I think these new dialog boxes represent very good UI design. <a href="https://www.macrumors.com/2026/11/16/macos-27-3-full-desk-access/">They look like a new modern take on MacOS “system chrome” design</a> — not skinny iPhone-sized alerts.</p>
+
+<p>My only gripe about the new stuff is the prominent menu bar indicator that now appears when one app is controlling another. You can’t turn it off (except via an undocumented hidden <code>defaults</code> setting), and it’s distracting on most Macs, and <em>extra</em> distracting on the new MacBook Pros with PROLED displays because on those Macs, it appears in the Dynamic Island! <a href="https://www.threads.com/@chancehmiller/post/Df0aHZQoIVJ">Chance Miller, on Threads</a> (with screenshots):</p>
+
+<blockquote>
+  <p>Most of the changes in macOS 27.3 are reasonable, but this Live
+Activity thing for system access has got to go. It’s way too
+aggressive.</p>
+
+<p>It takes over the Dynamic Island on the new MacBook Pro!</p>
+</blockquote>
+
+<p>As I write this article on a new MacBook Pro review unit, I have 8 of these indicators in my Dynamic Island: <a href="https://daringfireball.net/linked/2024/06/18/scroll-reverser">Scroll Reverser</a>, <a href="https://www.keyboardmaestro.com/main/">Keyboard Maestro Engine</a>, <a href="https://daringfireball.net/2026/03/hazeover">HazeOver</a>, <a href="https://daringfireball.net/linked/2024/05/06/hackett-logitech-mouse-driver">SteerMouse Manager</a>, <a href="https://daringfireball.net/linked/2024/10/09/moom-4-app-store">Moom</a>, <a href="https://chest.boringbar.app/">Chest</a> (a promising new utility for managing menu bar icons), <a href="https://developer.apple.com/library/archive/documentation/LanguagesUtilities/Conceptual/MacAutomationScriptingGuide/HowMacScriptingWorks.html">System Events</a>, and a new text snippet expansion utility I’m beta testing.</p>
+
+<p>Every one of these apps is running all of the time for me. This indicator being on, all the time, for every one of them isn’t helping me notice unusual activity. If anything, if Apple doesn’t rethink this idea, it’s going to make me <em>miss</em> the indication if an app is taking advantage of access permissions in an unwanted or unexpected way.</p>
+
+<p>Zac Hall, Miller’s colleague at 9to5Mac, published an article on Tuesday <a href="https://9to5mac.com/2026/11/17/how-to-hide-the-new-macos-27-3-menu-bar-indicator/">showing the command-line <code>defaults</code> incantation to disable this</a>. That’s better than not being able to disable it at all, but I expect Apple to revisit this based on feedback. It seems like a well-intentioned feature that was designed by people who didn’t realize how many always-on utilities “control other apps”.&nbsp;<a class="permalink" title="Permanent link to ‘A Week With the New Privacy Controls in MacOS 27.3 Beta 2’" href="https://daringfireball.net/2026/11/a_week_with_the_new_privacy_controls_in_macos_273">&#9733;</a></p>
+
+</div> <!-- article -->
+
+<hr class="ookiaks" />
+
+
+<div class="article">
+<h1><a href="https://daringfireball.net/2026/11/mccormack_retires_from_apple" title="Permanent link to ‘Jon McCormack Retires From Apple’">Jon McCormack Retires From Apple</a></h1>
+<h6 class="dateline">Thursday, 19 November 2026</h6>
+
+<p>Mark Gurman, <a href="https://www.bloomberg.com/news/articles/2026-11-19/apple-s-iphone-camera-and-photos-software-chief-jon-mccormack-leaves-company?accessToken=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzb3VyY2UiOiJTdWJzY3JpYmVyR2lmdGVkQXJ0aWNsZSIsImlhdCI6MTc5NTEwOTM1MSwiZXhwIjoxNzk1NzE0MTUxLCJhcnRpY2xlSWQiOiJUT1IzMlJUOU5KTTUwMCIsImJjb25uZWN0SWQiOiJDNEVEQ0FFMUZBMDU0MEJFQTI0QTlGMjExQzFFOTA4MCJ9.aeSQbn794aHs3B5ecmfYGppiDoPtcY_FXRHn7Hbe76Y">reporting for Bloomberg today</a> (gift link):</p>
+
+<blockquote>
+  <p>Jon McCormack retired at the end of October after more than eight
+years at the company, according to people with knowledge of the
+matter. He oversaw the Camera and Photos apps and the underlying
+technology that determines how users capture, view and edit their
+pictures and video.</p>
+
+<p>Apple hasn’t named a new vice president to take over McCormack’s
+exact role. Instead, his former deputies are assuming his
+responsibilities under another executive, said the people, who
+asked not to be identified while discussing internal moves. An
+Apple spokesperson declined to comment.</p>
+
+<p>His work included the redesigned selfie camera introduced with the
+iPhone 17 lineup last year.</p>
+</blockquote>
+
+<p>I’ve met McCormack a few times. He frequently led media briefings for new iPhone camera features. He was always thoughtful, insightful, and fair. Like, sometimes his demonstrations would involve comparisons between photos of the same subjects and scenes captured on iPhones and ones captured with flagship Android phones. The photos were <em>all</em> good. It was never “<em>Here are some beautiful images captured on iPhones and some dogshit ones from a Samsung and OnePlus</em>”. The differences were often subtle. He’d even make the case for why someone might prefer the Android ones. But he could explain why Apple — and he personally — preferred the ones from the iPhone. Not just how the iPhone camera captures and processes images, but why. He also knew when to let the images speak for themselves.</p>
+
+<p>McCormack was deeply informed at a technical level. He reported directly to Craig Federighi and that level of engineering acumen showed. I can’t recall any question being too technical for him to have a ready answer. One of the best iPhone camera innovations in recent years is the redesigned <a href="https://support.apple.com/guide/iphone/take-a-selfie-iph1b88429a6/ios">Center Stage selfie camera</a> introduced with the iPhone 17 (and Air) lineup last year. The square sensor is hardware, and McCormack was a software VP, but the feature exemplifies the way hardware and software are developed in tandem at Apple. McCormack was <a href="https://www.businessworld.in/article/exclusive-jon-mccormack-on-how-apple-reinvented-the-selfie-for-the-iphone-17-575523">the public face for that feature</a> — and internally, pushed to make it happen. That square sensor is bigger, which means (a) it’s more expensive; and (b) it takes up more space internally. Both of those require winning hard-fought arguments inside Apple in order to ship. The bottom line is that it helps iPhone users take better photos of themselves — and <a href="https://www.instagram.com/helloapple/reel/Daiat9bNtiF/">according to McCormack himself</a>, over 1 billion selfies are taken with iPhones <em>every day</em>. The influence Apple’s Camera team has on the daily lives of <em>billions</em> of people is significant; McCormack understood that.</p>
+
+<p>But what really struck me about McCormack, right from the start, is that he is clearly a serious photographer himself. That’s perhaps understating it. He recently published a book of his own nature and travel photography: <em><a href="https://jonmccormack.com/book/">Patterns: Art of the Natural World</a></em>. He <a href="https://www.linkedin.com/in/chenpamela/">discussed the book in an hour-long interview</a> with his Apple colleague Pamela Chen, whose <a href="https://www.linkedin.com/in/chenpamela/">job title</a> is one of the coolest I’ve ever heard: Chief Aesthetics Scientist. (Chen, unsurprisingly, is also <a href="https://www.instagram.com/chenpamela/">a talented photographer</a>.)</p>
+
+<p>Gurman:</p>
+
+<blockquote>
+  <p>His departure comes at a time when Apple is navigating a
+fundamental shift in photography. Competitors such as Alphabet
+Inc.’s Google and Samsung Electronics Co. have increasingly
+embraced generative AI features that allow users to make
+substantial changes to images. That has blurred the distinction
+between capturing a real moment and creating an artificial one.</p>
+</blockquote>
+
+<p>Two years ago <a href="https://www.theverge.com/24247538/apple-iphone-16-pro-review">in his iPhone 16 Pro review</a>, returning to his repeated theme of “What is a photo?”, Nilay Patel quoted, at length, the answer he got from McCormack. I, in turn, <a href="https://daringfireball.net/linked/2024/09/23/nilay-patel-iphone-16-pro-review">quoted Patel quoting McCormack</a>, and added:</p>
+
+<blockquote>
+  <p>McCormack’s response is genuinely thoughtful, and resonates deeply
+with my own personal take. But it’s worth noting that Apple is the
+<em>conservative</em> company when it comes to generative AI and
+photography — and yet they’re still shipping Clean Up. I’m not
+complaining about Clean Up’s existence. I’ve already used it
+personally. I’m just saying that even Apple’s stance involves
+significant use of generative AI.</p>
+</blockquote>
+
+<p>This year, Apple added <a href="https://support.apple.com/guide/iphone/clean-up-extend-and-reframe-photos-xy0grrlxue5w/ios">“extend” and “reframe”</a> alongside Clean Up. I don’t love either of those features simply because I don’t like how they change the meaning of “What is a photo?”, but I don’t <em>hate</em> them either. We can’t put the generative AI genie back in the bottle. Apple, still, is the conservative company in the generative AI phone photography space.</p>
+
+<p>Jon McCormack had a knack for shepherding good new features <em>into</em> the Camera app. But also, based on conversations I’ve had with multiple people who worked with him at Apple, McCormack was <em>great</em> at keeping stupid ideas <em>out</em> of the Camera app. Good new features that ship get more recognition than stupid new features that never ship — but the latter, I would argue, is the rarer and more important management skill. It’s far more important to keep stupid ideas out of any app than it is to add good new features. McCormack was the protector of the Camera app. Under his leadership, it remains focused on the craft and art of photography.</p>
+
+<p>Lastly, everyone I know who worked with him loves the guy. McCormack was the perfect guy for an essential job, and he leaves big shoes to fill.&nbsp;<a class="permalink" title="Permanent link to ‘Jon McCormack Retires From Apple’" href="https://daringfireball.net/2026/11/mccormack_retires_from_apple">&#9733;</a></p>
+
+</div> <!-- article -->
+
+<hr class="ookiaks" />
+
+
+<div id="Footer">
+<form id="SiteSearch" action="https://daringfireball.net/search" method="get" style="margin-bottom: 2.5em;">
+<div>
+<input name="q" type="text" value="" style="margin-right: 8px; width: 66%;" />
+<input type="submit" value="Search" />
+</div>
+</form>
+
+<p class="smallprint">
+<a href="/preferences/" title="Customize the font size and presentation options for this web site.">Display Preferences</a>
+<br /><br />
+Copyright &copy; 2002–2026 The Daring Fireball Company LLC.
+</p>
+</div>
+
+
+<!-- Google Analytics -->
+
+<!-- 
+<script type="text/javascript">
+  var _gaq = _gaq || [];
+  _gaq.push(['_setAccount', 'UA-593949-1']);
+  _gaq.push (['_gat._anonymizeIp']);
+  _gaq.push(['_trackPageview']);
+  (function() {
+	var ga = document.createElement('script'); ga.type = 'text/javascript'; ga.async = true;
+	ga.src = ('https:' == document.location.protocol ? 'https://ssl' : 'http://www') + '.google-analytics.com/ga.js';
+	var s = document.getElementsByTagName('script')[0]; s.parentNode.insertBefore(ga, s);
+  })();
+</script>
+ -->
+
+<!-- Asynchronously load Mint -->
+<!-- No, screw mint
+<script type="text/javascript">
+(function () {
+	var ma = document.createElement('script');
+	ma.type = 'text/javascript';
+	ma.src = '/mint/?js';
+	ma.async = true;
+	var s = document.getElementsByTagName('script')[0];
+	s.parentNode.insertBefore(ma, s);
+})();
+</script>
+-->
+</div> <!-- Main -->
+
+</div> <!-- Box -->
+<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a665b5bf1c74dc87',t:'MTc5NjY2OTM2Mw=='};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a665b5bf1c74dc87',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script></body>
+</html>
+<!-- 0.0082 seconds -->
+

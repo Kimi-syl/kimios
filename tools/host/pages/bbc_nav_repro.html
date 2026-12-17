@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html><head><title>bbc nav repro</title><style>
+body { margin: 8px; font: 13px/1.4 sans-serif; color: #111; background: #fff; }
+nav { background: #f4f4f4; padding: 4px; }
+.bMdVsj { list-style: none; display: flex; margin: 0; padding: 0; }
+.bMdVsj li { margin-right: 12px; }
+.bMdVsj a { color: #00ee; text-decoration: none; }
+@media screen and (max-width: 1007px) {
+  .hZiVmC { border-bottom: none; display: none; }
+  .bMdVsj { display: none; }
+}
+@media screen and (min-width: 1008px) {
+  .hZiVmC { display: block; }
+}
+</style></head><body>
+<nav id="main-navigation-container"><div class="hZiVmC"><ul class="bMdVsj">
+<li><div><a href="/">Home</a></div></li>
+<li><div><a href="/news">News</a></div></li>
+<li><div><a href="/sport">Sport</a></div></li>
+</ul></div></nav>
+<p>Narrow viewport: the desktop nav is expected to be hidden by the site CSS (mobile layout).</p>
+</body></html>

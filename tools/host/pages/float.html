@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html>
+<head>
+<title>float</title>
+<style>
+body { margin: 0; font-size: 16px; }
+p { margin: 6px 0; }
+.box { float: right; width: 120px; height: 90px; margin: 0 0 6px 8px; background: #ddd; border: 1px solid #888; }
+.left { float: left; width: 100px; height: 60px; margin: 0 8px 6px 0; background: #eef; border: 1px solid #88a; }
+.clear { clear: both; }
+.cap { color: #555; font-size: 12px; }
+.clampbox { float: left; width: 140px; max-height: 48px; overflow: hidden; margin: 0 8px 4px 0; background: #fdd; border: 1px solid #c88; }
+.sq { float: right; width: 120px; height: 120px; margin: 0 0 6px 8px; background: #cdf; border: 1px solid #88a; }
+.painted { background: #f4f1ea; border: 1px solid #888; padding: 6px; margin: 6px 0; }
+</style>
+</head>
+<body>
+<p class="cap">A right-floated 120x90 box, then three paragraphs that must wrap beside it.</p>
+<div class="box">float box</div>
+<p>This paragraph starts beside the floated box, so its first lines are shortened on the right side and text wraps around the 120 pixel box. When the float is passed, the text goes back to the full column width, which is what makes an infobox readable.</p>
+<p>Second paragraph in the same block flow. It must keep the narrowed measure while the float's bottom is still below the current line, and recover the full width after that.</p>
+<p>Third paragraph after the float has been passed entirely, so this one is full width again and should reach the right edge of the page.</p>
+<p class="cap">Now a left float 100x60 with one short paragraph beside it.</p>
+<div class="left">left</div>
+<p>Text beside a left float is shortened on the left side instead, and the following paragraphs resume at the left edge once the float ends.</p>
+<div class="clear"></div>
+<p class="cap">After a clear:both div the flow must be below both floats.</p>
+<p class="cap">A left float clamped by max-height (48 px) must reserve only its clamped height.</p>
+<div class="clampbox">clamped float text that needs more than three lines to overflow the forty-eight pixel maximum height and be clipped.</div>
+<p>This paragraph must wrap beside the float only for the first forty-eight pixels of height and then return to the full column width instead of being pushed down by the unclipped content height of the floated box.</p>
+<p class="cap">A painted block (background + border) that follows a 120x120 float keeps its own box beside the float instead of painting over it.</p>
+<div class="sq"></div>
+<div class="painted"><p>This painted block starts while the square float is still active, so its background box is narrowed to the space beside the float and its text uses that narrower measure.</p></div>
+<p>Full width again after the painted block and the float have been passed.</p>
+<p class="cap">End.</p>
+</body>
+</html>

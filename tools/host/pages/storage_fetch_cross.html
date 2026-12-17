@@ -1,0 +1,15 @@
+<!doctype html>
+<html><head><title>cookie cross origin</title></head>
+<body>
+<p id="o">none</p>
+<script>
+document.cookie = 'c=9; Max-Age=3600';
+fetch('https://other.test/api.json').then(function (r) {
+    return r.text();
+}).then(function (t) {
+    document.getElementById('o').textContent = 'unexpected';
+}, function (e) {
+    document.getElementById('o').textContent = 'blocked';
+});
+</script>
+</body></html>

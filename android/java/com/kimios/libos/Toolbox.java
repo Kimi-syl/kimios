@@ -38,6 +38,72 @@ public final class Toolbox {
         }
     }
 
+    /**
+     * Guest browser renderer (`kimi-mb`), shipped as assets/kimi-mb.tar.gz.
+     *
+     * It is a static Linux binary built from the vendored MiniBrowser, not a
+     * shell feature: it renders a page to one RGBA frame off the UI thread and
+     * exits, so it is unpacked into the Alpine sysroot like any other guest
+     * program (mode 0755, because this one really is exec'd).
+     */
+    public static void ensureGuest(Context ctx) {
+        File root = new File(ctx.getFilesDir(), "disk/alpine/root");
+        File marker = new File(ctx.getFilesDir(), "disk/.kimi-mb.v1");
+        // The marker records the asset this install was unpacked from. A new APK
+        // can ship a newer renderer, and the old marker must not keep the stale
+        // binary: compare the asset's length+CRC and unpack again when it moved.
+        String want = null;
+        try {
+            want = assetStamp(ctx, "kimi-mb.tar.gz");
+        } catch (Throwable t) {
+            android.util.Log.i("KimiOS", "guest asset stamp failed: " + t);
+        }
+        String have = null;
+        try {
+            if (marker.exists()) {
+                java.io.FileInputStream mi = new java.io.FileInputStream(marker);
+                byte[] mb = new byte[64];
+                int mn = mi.read(mb);
+                mi.close();
+                if (mn > 0) have = new String(mb, 0, mn, "UTF-8").trim();
+            }
+        } catch (Throwable t) {}
+        if (want != null && want.equals(have)) return;
+        try {
+            InputStream raw = ctx.getAssets().open("kimi-mb.tar.gz");
+            GZIPInputStream gz = new GZIPInputStream(raw);
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] buf = new byte[65536];
+            int r;
+            while ((r = gz.read(buf)) > 0) bos.write(buf, 0, r);
+            gz.close();
+            root.mkdirs();
+            extractTar(bos.toByteArray(), root);
+            marker.getParentFile().mkdirs();
+            if (want != null) {
+                java.io.FileOutputStream mo = new java.io.FileOutputStream(marker);
+                mo.write(want.getBytes("UTF-8"));
+                mo.close();
+            } else if (!marker.createNewFile() && !marker.exists()) {
+                android.util.Log.i("KimiOS", "guest marker create failed");
+            }
+            android.util.Log.i("KimiOS", "guest renderer extracted " + want);
+        } catch (Throwable t) {
+            android.util.Log.i("KimiOS", "guest extract failed: " + t);
+        }
+    }
+
+    /** Length and CRC32 of an APK asset, as a short version string. */
+    private static String assetStamp(Context ctx, String name) throws Exception {
+        InputStream in = ctx.getAssets().open(name);
+        java.util.zip.CRC32 crc = new java.util.zip.CRC32();
+        byte[] buf = new byte[65536];
+        long total = 0;
+        int r;
+        while ((r = in.read(buf)) > 0) { crc.update(buf, 0, r); total += r; }
+        in.close();
+        return total + ":" + crc.getValue();
+    }
     private static void extractTar(byte[] t, File root) throws Exception {
         int off = 0;
         while (off + 512 <= t.length) {

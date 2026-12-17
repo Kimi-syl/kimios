@@ -1,0 +1,25 @@
+<!doctype html>
+<html><head>
+<meta name="viewport" content="width=480">
+<title>grid: fr tracks with a gap</title>
+<style>
+  body { margin: 0; background: #ffffff; }
+  .grid {
+    display: grid;
+    grid-template-columns: 1fr 2fr;
+    gap: 12px;
+  }
+  .cell { height: 50px; }
+  #a { background: #cc2222; }
+  #b { background: #2255cc; }
+  #c { background: #229933; }
+  #d { background: #dd9922; }
+</style>
+</head><body>
+<div id="g" class="grid">
+  <div id="a" class="cell"></div>
+  <div id="b" class="cell"></div>
+  <div id="c" class="cell"></div>
+  <div id="d" class="cell"></div>
+</div>
+</body></html>

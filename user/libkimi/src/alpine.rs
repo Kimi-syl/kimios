@@ -20,7 +20,20 @@ const REPO: &str = "/disk/alpine/repo.cfg";
 const SYSROOT: &str = "/disk/alpine/root";
 const TMP: &str = "/disk/alpine/pkg.apk";
 const DEFAULT_ROOT: &str = "http://dl-cdn.alpinelinux.org/alpine/latest-stable";
+
+/// Alpine repository architecture token.
+///
+/// The guest binaries we can execute must match the host ABI (see
+/// `kimi_elf.c`), so apkg downloads the package set of the host build:
+/// arm64 devices use `aarch64`, the x86_64 emulator build uses `x86_64`
+/// (Alpine's name for 64-bit x86).  Keeping this tied to the Rust target
+/// means a cross-built APK installs packages its own loader can run.
+#[cfg(target_arch = "aarch64")]
 const ARCH: &str = "aarch64";
+#[cfg(target_arch = "x86_64")]
+const ARCH: &str = "x86_64";
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+compile_error!("apkg supports only aarch64 and x86_64 host builds");
 
 // ---------------------------------------------------------------------------
 // Streaming input
@@ -97,6 +110,7 @@ impl<R: Reader> SBits<R> {
         self.bitbuf = 0;
         self.bitcnt = 0;
     }
+    fn eof(&self) -> bool { self.eof }
 }
 
 fn decode<R: Reader>(br: &mut SBits<R>, h: &Huffman) -> u16 {
@@ -275,6 +289,48 @@ fn inflate_stream<R: Reader, S: Sink>(br: &mut SBits<R>, sink: &mut S) -> bool {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Raw gzip file helper (used by the VRoid Hub model download: the CDN serves
+// a gzip-wrapped GLB, which must be streamed out without a 16 MB buffer).
+// ---------------------------------------------------------------------------
+
+struct FileSink {
+    handle: u64,
+    offset: usize,
+    written: usize,
+    failed: bool,
+}
+impl Sink for FileSink {
+    fn emit(&mut self, data: &[u8]) {
+        let mut rest = data;
+        while !rest.is_empty() {
+            let n = k::write_file(self.handle, self.offset, rest);
+            if n == 0 || n > rest.len() { self.failed = true; return; }
+            self.offset += n;
+            self.written += n;
+            rest = &rest[n..];
+        }
+    }
+}
+
+/// Gunzip `src` (a file under /disk) into `dst` (also under /disk), streaming.
+/// Returns the number of decompressed bytes, or None on any failure (the
+/// partial destination is removed). Uses the same inflater as Alpine packages,
+/// so multi-member gzip is handled and peak RAM stays at the 32 KiB window.
+pub fn gunzip_file_len(src: &str, dst: &str) -> Option<usize> {
+    if src == dst { return None; }
+    let rh = k::open(src)?;
+    let Some(wh) = k::create(dst) else { k::close(rh); return None; };
+    let mut br = SBits::new(FileReader { handle: rh, offset: 0 });
+    let sink = FileSink { handle: wh, offset: 0, written: 0, failed: false };
+    let res = gunzip_all(&mut br, sink);
+    k::close(rh);
+    match res {
+        Some(s) if !s.failed && s.written > 0 => { k::close(wh); Some(s.written) }
+        _ => { k::close(wh); let _ = k::unlink(dst); None }
+    }
+}
+
 /// Skip a gzip member header (RFC 1952), leaving the reader at the DEFLATE data.
 fn gzip_header<R: Reader>(br: &mut SBits<R>) -> bool {
     if br.bits(8) != 0x1f || br.bits(8) != 0x8b {
@@ -297,13 +353,24 @@ fn gzip_header_rest<R: Reader>(br: &mut SBits<R>) -> bool {
         let xlen = br.bits(8) | (br.bits(8) << 8);
         for _ in 0..xlen {
             br.bits(8);
+            if br.eof() { return false; }
         }
     }
+    // Optional strings are NUL-terminated; cap them so a truncated header
+    // cannot spin forever inside SBits::bits(), which returns 0 at EOF.
     if flg & 8 != 0 {
-        while br.bits(8) != 0 {}
+        let mut n = 0;
+        while br.bits(8) != 0 {
+            n += 1;
+            if n >= 4096 || br.eof() { return false; }
+        }
     }
     if flg & 16 != 0 {
-        while br.bits(8) != 0 {}
+        let mut n = 0;
+        while br.bits(8) != 0 {
+            n += 1;
+            if n >= 4096 || br.eof() { return false; }
+        }
     }
     if flg & 2 != 0 {
         br.bits(8);

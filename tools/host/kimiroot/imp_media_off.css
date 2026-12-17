@@ -1,0 +1,4 @@
+/* Only applied when the importing sheet's media condition matches (never at
+ * the host's 440 px width). */
+.mediaoff { color: #ff0000; }
+.mediaon { color: #0000ff; }

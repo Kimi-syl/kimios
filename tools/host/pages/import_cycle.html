@@ -1,0 +1,23 @@
+<!doctype html>
+<html><head>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>import</title>
+<style>
+/* The engine splices @import in <style> synchronously, so the host dom probe
+   (which does not pump the async <link> queue) can still see the imports. */
+@import url("file:///disk/imp_cycle_a.css");
+/* Depth chain starts at the page so depth 4 is reached and depth 5 is not. */
+@import url("file:///disk/imp_depth1.css");
+/* Same specificity as the imported .base rule; being later it must win. */
+.base { color: #0000ff; }
+</style>
+</head>
+<body>
+<p id="base" class="base">base</p>
+<p id="deep" class="deep">deep</p>
+<p id="lvl" class="lvl">lvl</p>
+<p id="mediaoff" class="mediaoff">mediaoff</p>
+<p id="mediaon" class="mediaon">mediaon</p>
+<p id="d4" class="d4">depth four</p>
+<p id="d5" class="d5">depth five</p>
+</body></html>

@@ -1,0 +1,37 @@
+<!doctype html>
+<html><head><style>
+body { margin: 0; font-size: 16px; }
+.page { display: grid; grid-template-areas: "banner banner" "side main"; gap: 6px; }
+.banner { grid-area: banner; background: #dde6f5; }
+.side { grid-area: side; background: #f3e0d0; width: 100px; }
+.main { grid-area: main; background: #e8f5e0; }
+.lines { display: grid; grid-template-columns: 60px 1fr 60px; gap: 4px; }
+.lines .two { grid-column: 2 / 4; background: #ffe9a8; }
+.named { display: grid; grid-template-areas: "left right"; gap: 4px; }
+.named .r { grid-area: right; background: #ffd0d0; }
+.fallback { display: grid; grid-template-columns: var(--undefined-tracks); gap: 4px; }
+.zerotracks { display: grid; grid-template-columns: 0 0; gap: 4px; }
+.fb { background: #d0e8ff; }
+</style></head><body>
+<div class="page">
+  <div class="banner">banner row</div>
+  <div class="side">side</div>
+  <div class="main">main column text that is long enough to wrap inside its track</div>
+</div>
+<div class="lines">
+  <div class="one">one</div>
+  <div class="two">two spans the last two tracks</div>
+</div>
+<div class="named">
+  <div class="l">left cell</div>
+  <div class="r">right cell</div>
+</div>
+<div class="fallback">
+  <div class="fb">fallback one</div>
+  <div class="fb">fallback two</div>
+</div>
+<div class="zerotracks">
+  <div class="fb">zero one</div>
+  <div class="fb">zero two</div>
+</div>
+</body></html>

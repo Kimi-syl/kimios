@@ -11,6 +11,12 @@ use crate::theme::{SURFACE_HI, SURFACE_MAX, OUTLINE, TEXT, MUTED, RED, RED_DIM, 
 /// Top of the keyboard panel in app-space coordinates.
 pub const TOP: i64 = 452;
 
+/// Bottom of the keyboard panel in app-space coordinates, exclusive.
+///
+/// Below this is the gesture bar, which stays usable while the keyboard is up
+/// so the user can still swipe an app away instead of being trapped in it.
+pub const BOTTOM: i64 = 770;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Key {
     /// Linux keycode, dispatched with the current shift state.

@@ -1,0 +1,8 @@
+# Obsidian per-device UI state and caches
+.obsidian/workspace.json
+.obsidian/workspace-mobile.json
+.obsidian/cache
+.trash/
+
+# obsidian-git rewrites its own timestamps every run
+.obsidian/plugins/obsidian-git/data.json

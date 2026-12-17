@@ -1,0 +1,56 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>css modern</title>
+<style>
+body { margin: 8px; font-size: 16px; color: #111111; }
+
+/* @supports: true, false, negated and combined conditions. */
+@supports (display: grid) {
+  #sup1 { background-color: #112233; }
+}
+@supports (color: color-mix(in srgb, red, blue)) {
+  #sup2 { background-color: #ff0000; }
+}
+@supports not (display: flex) {
+  #sup3 { color: #00ff00; }
+}
+@supports (display: flex) and (display: grid) {
+  #sup4 { color: #123456; }
+}
+@supports (display: grid) or (unknown-prop: 1px) {
+  #sup5 { color: #654321; }
+}
+
+/* Functional pseudo-classes with selector lists. */
+p { color: #0000ff; }
+:is(.leaf, span) { color: #00aa00; }
+:is(#is1) { color: #aa0000; }
+:where(.w) { color: #ff00ff; }
+p:not(.bad, .worse) { background-color: #eeeeee; }
+
+/* Math functions, including a custom property inside calc(). */
+.calc1 { width: calc(10px + 5px); }
+.calc2 { width: calc(2 * 10px); }
+.calc3 { width: calc(100px / 4); }
+.min1 { width: min(30px, 20px); }
+.max1 { width: max(5px, 12px); }
+.clamp1 { width: clamp(10px, 40px, 30px); }
+.var1 { --m: 4px; width: calc(20px + var(--m)); }
+</style></head>
+<body>
+<h2 id="is1">is target</h2>
+<p id="leaf" class="leaf w">leaf</p>
+<p id="badp" class="bad">bad</p>
+<div id="sup1">sup1</div>
+<div id="sup2">sup2</div>
+<div id="sup3">sup3</div>
+<div id="sup4">sup4</div>
+<div id="sup5">sup5</div>
+<div id="calc1" class="calc1">c1</div>
+<div id="calc2" class="calc2">c2</div>
+<div id="calc3" class="calc3">c3</div>
+<div id="min1" class="min1">m1</div>
+<div id="max1" class="max1">m2</div>
+<div id="clamp1" class="clamp1">m3</div>
+<div id="var1" class="var1">m4</div>
+<button id="btn" onclick="document.getElementById('oc').textContent = 'clicked';"><span id="oc">need click</span></button>
+</body></html>

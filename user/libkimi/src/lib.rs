@@ -98,6 +98,10 @@ pub const EV_REL: u16 = 2;
 pub const EV_ABS: u16 = 3;
 pub const ABS_X: u16 = 0;
 pub const ABS_Y: u16 = 1;
+/// Multi-touch: the second finger's position, and the finger count.
+pub const ABS_MT_X: u16 = 0x35;
+pub const ABS_MT_Y: u16 = 0x36;
+pub const ABS_MT_SLOT: u16 = 0x2f;
 pub const BTN_LEFT: u16 = 0x110;
 pub const BTN_TOUCH: u16 = 0x14a;
 
@@ -596,6 +600,43 @@ pub fn linux_run(bin: &str, arg: &str, out: &mut [u8]) -> Option<(u64, usize)> {
     }
 }
 
+/// Request block for SYS_WIN32_RUN (run a Windows PE32+ image natively).
+#[repr(C)]
+pub struct Win32RunReq {
+    pub exe_ptr: u64,
+    pub exe_len: u64,
+    pub args_ptr: u64,
+    pub args_len: u64,
+    pub out_ptr: u64,
+    pub out_len: u64,
+    pub code: u64,
+}
+
+/// Run a Windows PE32+ executable with the built-in kernel32/msvcrt layer.
+///
+/// `exe` is a `/disk/...` path (or a sysroot-relative name), `args` is a
+/// Windows-style command line fragment and `out_file` is a `/disk/...` file
+/// that receives the guest's combined stdout/stderr. Returns the guest exit
+/// code, a negative shim error code on a loader failure, or None where the
+/// host has no Win32 layer (bare metal).
+pub fn win32_run(exe: &str, args: &str, out_file: &str) -> Option<i64> {
+    let mut req = Win32RunReq {
+        exe_ptr: exe.as_ptr() as u64,
+        exe_len: exe.len() as u64,
+        args_ptr: args.as_ptr() as u64,
+        args_len: args.len() as u64,
+        out_ptr: out_file.as_ptr() as u64,
+        out_len: out_file.len() as u64,
+        code: 0,
+    };
+    let r = syscall3(SYS_WIN32_RUN, &mut req as *mut _ as u64, 0, 0);
+    if r == ERROR {
+        None
+    } else {
+        Some(req.code as i64)
+    }
+}
+
 /// High-level URL fetch (libOS host): GET `url` (HTTP or HTTPS) and write the
 /// response body to the `/disk/...` file `dest`. Returns bytes written, or None
 /// if the host cannot fetch (bare metal falls back to raw-socket HTTP). This is
@@ -626,7 +667,114 @@ pub fn fetch_async(url: &str, dest: &str) -> bool {
 
 /// `[done, total, state]` for the async fetch (state: 0 idle,1 run,2 done,3 err).
 pub fn fetch_progress(out: &mut [u64; 3]) -> bool {
-    syscall3(SYS_FETCH_PROGRESS, out.as_mut_ptr() as u64, 0, 0) != ERROR
+    fetch_progress_slot(0, out)
+}
+
+/// `[done, total, state]` for one parallel async fetch slot (0..=3).
+pub fn fetch_progress_slot(slot: u64, out: &mut [u64; 3]) -> bool {
+    syscall3(SYS_FETCH_PROGRESS_SLOT, out.as_mut_ptr() as u64, slot, 0) != ERROR
+}
+
+/// Async HTTP(S) GET with a `Cookie` request header and a response-header
+/// capture file. `hdrs_out` (a `/disk/...` path, or "" for none) receives
+/// `STATUS <code>` plus every response header, which is how the browser keeps
+/// a cookie jar for pages it navigated to.
+pub fn fetch_async_ex(url: &str, dest: &str, cookie: &str, hdrs_out: &str) -> bool {
+    fetch_async_slot(url, dest, cookie, hdrs_out, 0)
+}
+
+/// Async HTTP(S) GET into one of the parallel download slots (0..=3). Each
+/// slot has its own destination file and progress triple, so several images
+/// can be in flight at once. Same cookie/header-capture semantics as
+/// `fetch_async_ex`.
+pub fn fetch_async_slot(url: &str, dest: &str, cookie: &str, hdrs_out: &str, slot: u64) -> bool {
+    fetch_async_slot_h(url, dest, cookie, hdrs_out, "", slot)
+}
+
+/// Async HTTP(S) GET with an extra request-header file. `req_hdrs` is a
+/// `/disk/...` path holding up to eight `Name: value` lines; the host forwards
+/// only its own whitelist of safe headers (`Content-Type`, `Accept`,
+/// `Accept-Language`, `Authorization`, `X-Requested-With`, `Cache-Control`),
+/// and only on the first hop. An empty string means "no extra headers".
+pub fn fetch_async_slot_h(
+    url: &str,
+    dest: &str,
+    cookie: &str,
+    hdrs_out: &str,
+    req_hdrs: &str,
+    slot: u64,
+) -> bool {
+    #[repr(C)]
+    struct Req {
+        up: u64, ul: u64,
+        dp: u64, dl: u64,
+        cp: u64, cl: u64,
+        hp: u64, hl: u64,
+        slot: u64,
+        rp: u64, rl: u64,
+    }
+    let req = Req {
+        up: url.as_ptr() as u64, ul: url.len() as u64,
+        dp: dest.as_ptr() as u64, dl: dest.len() as u64,
+        cp: cookie.as_ptr() as u64, cl: cookie.len() as u64,
+        hp: hdrs_out.as_ptr() as u64, hl: hdrs_out.len() as u64,
+        slot,
+        rp: req_hdrs.as_ptr() as u64, rl: req_hdrs.len() as u64,
+    };
+    syscall3(SYS_FETCH_ASYNC_SLOT, &req as *const _ as u64, 0, 0) != ERROR
+}
+
+/// Async HTTP(S) POST into one of the parallel download slots. `body` is UTF-8
+/// text (form or JSON); `ctype` defaults to `application/x-www-form-urlencoded`
+/// on the host when empty. Progress and the response-header capture work
+/// exactly like `fetch_async_slot`, so the caller polls the same slot triple.
+pub fn fetch_async_post_slot(
+    url: &str,
+    dest: &str,
+    body: &str,
+    ctype: &str,
+    cookie: &str,
+    hdrs_out: &str,
+    slot: u64,
+) -> bool {
+    fetch_async_post_slot_h(url, dest, body, ctype, cookie, hdrs_out, "", slot)
+}
+
+/// Async HTTP(S) POST with an extra request-header file (see
+/// `fetch_async_slot_h`). `Content-Type` travels as `ctype`; putting it in the
+/// header file as well is harmless because the host does not duplicate it.
+pub fn fetch_async_post_slot_h(
+    url: &str,
+    dest: &str,
+    body: &str,
+    ctype: &str,
+    cookie: &str,
+    hdrs_out: &str,
+    req_hdrs: &str,
+    slot: u64,
+) -> bool {
+    #[repr(C)]
+    struct Req {
+        up: u64, ul: u64,
+        dp: u64, dl: u64,
+        bp: u64, bl: u64,
+        tp: u64, tl: u64,
+        cp: u64, cl: u64,
+        hp: u64, hl: u64,
+        slot: u64,
+        rp: u64, rl: u64,
+    }
+    let req = Req {
+        up: url.as_ptr() as u64, ul: url.len() as u64,
+        dp: dest.as_ptr() as u64, dl: dest.len() as u64,
+        bp: body.as_ptr() as u64, bl: body.len() as u64,
+        tp: ctype.as_ptr() as u64, tl: ctype.len() as u64,
+        cp: cookie.as_ptr() as u64, cl: cookie.len() as u64,
+        hp: hdrs_out.as_ptr() as u64, hl: hdrs_out.len() as u64,
+        slot,
+        rp: req_hdrs.as_ptr() as u64, rl: req_hdrs.len() as u64,
+    };
+    syscall3(SYS_FETCH_ASYNC_POST, &req as *const _ as u64, 0, 0) != ERROR
 }
 
 /// Authenticated HTTPS GET of `url` -> `/disk/...` dest with a Bearer token.
@@ -642,6 +790,127 @@ pub fn fetch_auth(url: &str, dest: &str, key: &str) -> Option<u64> {
         kp: key.as_ptr() as u64, kl: key.len() as u64,
     };
     let r = syscall3(SYS_FETCH_AUTH, &req as *const _ as u64, 0, 0);
+    if r == ERROR { None } else { Some(r) }
+}
+
+/// GET `url` -> `/disk/...` dest, adding one request header (`name: value`).
+///
+/// Needed by APIs that require a custom header, e.g. VRoid Hub's mandatory
+/// `X-Api-Version`. Returns bytes written, or None. Host-only.
+pub fn fetch_hdr(url: &str, dest: &str, name: &str, value: &str) -> Option<u64> {
+    #[repr(C)]
+    struct Req {
+        up: u64, ul: u64,
+        dp: u64, dl: u64,
+        np: u64, nl: u64,
+        vp: u64, vl: u64,
+    }
+    let req = Req {
+        up: url.as_ptr() as u64, ul: url.len() as u64,
+        dp: dest.as_ptr() as u64, dl: dest.len() as u64,
+        np: name.as_ptr() as u64, nl: name.len() as u64,
+        vp: value.as_ptr() as u64, vl: value.len() as u64,
+    };
+    let r = syscall3(SYS_FETCH_HDR, &req as *const _ as u64, 0, 0);
+    if r == ERROR { None } else { Some(r) }
+}
+
+/// POST `body` to `url`, writing the response to `/disk/...` dest.
+///
+/// `content_type` defaults to `application/x-www-form-urlencoded` when empty,
+/// which is what an OAuth token endpoint expects. `name`/`value` add one extra
+/// request header (empty name = none). Returns bytes written, or None.
+///
+/// On a non-2xx status the response body is still written to `dest` so the
+/// caller can read the server's error JSON, but this returns None so the
+/// failure cannot be mistaken for success. Host-only.
+pub fn fetch_post(
+    url: &str,
+    dest: &str,
+    body: &str,
+    content_type: &str,
+    name: &str,
+    value: &str,
+) -> Option<u64> {
+    #[repr(C)]
+    struct Req {
+        up: u64, ul: u64,
+        dp: u64, dl: u64,
+        bp: u64, bl: u64,
+        cp: u64, cl: u64,
+        np: u64, nl: u64,
+        vp: u64, vl: u64,
+    }
+    let req = Req {
+        up: url.as_ptr() as u64, ul: url.len() as u64,
+        dp: dest.as_ptr() as u64, dl: dest.len() as u64,
+        bp: body.as_ptr() as u64, bl: body.len() as u64,
+        cp: content_type.as_ptr() as u64, cl: content_type.len() as u64,
+        np: name.as_ptr() as u64, nl: name.len() as u64,
+        vp: value.as_ptr() as u64, vl: value.len() as u64,
+    };
+    let r = syscall3(SYS_FETCH_POST, &req as *const _ as u64, 0, 0);
+    if r == ERROR { None } else { Some(r) }
+}
+
+/// General HTTP(S) request used by the VRoid Hub license flow.
+///
+/// `method` is `GET`, `POST` or `DELETE`; `body` is only meaningful for POST.
+/// Up to four `(name, value)` request headers may be supplied — the license
+/// POST needs `Authorization`, `X-Api-Version` **and** `Content-Type` at once,
+/// which the single-header `fetch_hdr`/`fetch_post` helpers cannot express.
+///
+/// `follow=false` is mandatory when fetching a presigned redirect: the bearer
+/// token must never be forwarded to the CDN. When `headers_out` names a
+/// `/disk/...` path, the response status and headers (notably `Location`) are
+/// written there as `STATUS <code>\n` followed by `Name: value\n` lines — even
+/// for non-2xx replies, which is the only way to see a 302.
+///
+/// Returns bytes written on 2xx, None otherwise. Host-only.
+pub fn fetch_ex(
+    method: &str,
+    url: &str,
+    dest: &str,
+    body: &str,
+    headers: &[(&str, &str)],
+    follow: bool,
+    headers_out: &str,
+) -> Option<u64> {
+    let mut n = [0u64; 4];
+    let mut v = [0u64; 4];
+    let mut nl = [0u64; 4];
+    let mut vl = [0u64; 4];
+    for (i, (name, value)) in headers.iter().take(4).enumerate() {
+        if name.is_empty() { continue; }
+        n[i] = name.as_ptr() as u64; nl[i] = name.len() as u64;
+        v[i] = value.as_ptr() as u64; vl[i] = value.len() as u64;
+    }
+    #[repr(C)]
+    struct Req {
+        mp: u64, ml: u64,
+        up: u64, ul: u64,
+        dp: u64, dl: u64,
+        bp: u64, bl: u64,
+        n0p: u64, n0l: u64, v0p: u64, v0l: u64,
+        n1p: u64, n1l: u64, v1p: u64, v1l: u64,
+        n2p: u64, n2l: u64, v2p: u64, v2l: u64,
+        n3p: u64, n3l: u64, v3p: u64, v3l: u64,
+        follow: u64,
+        hp: u64, hl: u64,
+    }
+    let req = Req {
+        mp: method.as_ptr() as u64, ml: method.len() as u64,
+        up: url.as_ptr() as u64, ul: url.len() as u64,
+        dp: dest.as_ptr() as u64, dl: dest.len() as u64,
+        bp: body.as_ptr() as u64, bl: body.len() as u64,
+        n0p: n[0], n0l: nl[0], v0p: v[0], v0l: vl[0],
+        n1p: n[1], n1l: nl[1], v1p: v[1], v1l: vl[1],
+        n2p: n[2], n2l: nl[2], v2p: v[2], v2l: vl[2],
+        n3p: n[3], n3l: nl[3], v3p: v[3], v3l: vl[3],
+        follow: if follow { 1 } else { 0 },
+        hp: headers_out.as_ptr() as u64, hl: headers_out.len() as u64,
+    };
+    let r = syscall3(SYS_FETCH_EX, &req as *const _ as u64, 0, 0);
     if r == ERROR { None } else { Some(r) }
 }
 
@@ -724,6 +993,9 @@ pub fn web_resume() -> bool { syscall3(SYS_WEB, 14, 0, 0) == 0 }
 
 /// System monitor (P2). Host-only real stats from /proc + statvfs.
 pub const SYS_SYSINFO: u64 = 49;
+/// Apply a 0..100 brightness to the current window (SYS_SET_WINDOW_BRIGHTNESS).
+/// Backed by Java `KimiBridge.nativeSetWindowBrightness` -> Window.setAttributes.
+pub const SYS_SET_WINDOW_BRIGHTNESS: u64 = 69;
 pub const SYS_PROCLIST: u64 = 50;
 pub const SYS_RUN_PATH: u64 = 51;
 pub const SYS_COPY: u64 = 52;
@@ -735,6 +1007,22 @@ pub const SYS_FETCH_ASYNC: u64 = 57;
 pub const SYS_FETCH_PROGRESS: u64 = 58;
 pub const SYS_FETCH_AUTH: u64 = 59;
 pub const SYS_UI_READ: u64 = 60;
+/// GET a URL to a file with one extra request header (name, value).
+pub const SYS_FETCH_HDR: u64 = 61;
+/// POST a form body to a URL with one extra request header (name, value).
+pub const SYS_FETCH_POST: u64 = 62;
+/// General-purpose HTTP(S) request with up to four headers, a method, and
+/// optional redirect following (used by the VRoid Hub license flow).
+pub const SYS_FETCH_EX: u64 = 63;
+pub const SYS_WIN32_RUN: u64 = 64;
+/// Async GET with a cookie header and response-header capture. Host-only.
+pub const SYS_FETCH_ASYNC_EX: u64 = 65;
+/// Same request plus a download slot index; lets several fetches overlap.
+pub const SYS_FETCH_ASYNC_SLOT: u64 = 66;
+/// Progress triple for one download slot (arg1 = slot).
+pub const SYS_FETCH_PROGRESS_SLOT: u64 = 67;
+/// Async POST into a download slot: `fetch(url, {method:"POST", body})`.
+pub const SYS_FETCH_ASYNC_POST: u64 = 68;
 
 /// Instant UI-element snapshot from the host accessibility layer (Android
 /// AccessibilityService). Writes a text snapshot into `out`; returns the byte
@@ -745,10 +1033,74 @@ pub fn ui_read(out: &mut [u8]) -> Option<usize> {
 }
 
 /// `[cpu_pct_x10, ram_total_kb, ram_used_kb, storage_total_kb, storage_used_kb,
-/// uptime_s, proc_count, battery_pct, battery_charging, reserved]`.
+/// uptime_s, proc_count, battery_pct, battery_charging, battery_block]`.
+///
+/// `battery_block` packs the battery/ETA state so a missing battery never
+/// reads as 0 %: `bit0` = a battery is reported, `bits 8..15` = level 0..100,
+/// `bit16` = charging, `bits 32..47` = rough minutes to empty (0 = unknown,
+/// only meaningful while discharging).
 pub fn sysinfo() -> Option<[u64; 10]> {
     let mut f = [0u64; 10];
     if syscall3(SYS_SYSINFO, f.as_mut_ptr() as u64, 0, 0) == ERROR { None } else { Some(f) }
+}
+
+/// Battery level percent (0..100), or `None` when the platform does not
+/// report one. Prefer this over `sysinfo()[7]`, which cannot distinguish an
+/// absent battery from a real 0 %.
+pub fn battery_level() -> Option<u8> {
+    let f = sysinfo()?;
+    if f[9] & 1 == 0 { None } else { Some(((f[9] >> 8) & 0xff) as u8) }
+}
+
+/// `Some(true)` while charging, `Some(false)` while on battery, `None` when
+/// the platform does not report a battery state.
+pub fn charging() -> Option<bool> {
+    let f = sysinfo()?;
+    if f[9] & 1 == 0 { None } else { Some((f[9] >> 16) & 1 == 1) }
+}
+
+/// Rough minutes until empty, when discharging and the platform can estimate
+/// it. `None` while charging, when the battery is absent, or when the estimate
+/// is unknown.
+pub fn battery_time_left_min() -> Option<u64> {
+    let f = sysinfo()?;
+    if f[9] & 1 == 0 || (f[9] >> 16) & 1 == 1 {
+        return None;
+    }
+    let m = (f[9] >> 32) & 0xffff;
+    if m == 0 { None } else { Some(m) }
+}
+
+/// `(total_kb, used_kb)` of the storage that holds `/disk`, or `None` when the
+/// platform cannot stat it (the host harness can also force this).
+pub fn storage_kb() -> Option<(u64, u64)> {
+    let f = sysinfo()?;
+    if f[3] == 0 { None } else { Some((f[3], f[4])) }
+}
+
+/// Free storage in KiB (`total - used`), or `None` like [`storage_kb`].
+pub fn storage_free_kb() -> Option<u64> {
+    match storage_kb() {
+        Some((total, used)) => Some(total.saturating_sub(used)),
+        None => None,
+    }
+}
+
+/// `(total_kb, used_kb)` of physical RAM, or `None` when unknown.
+pub fn ram_kb() -> Option<(u64, u64)> {
+    let f = sysinfo()?;
+    if f[1] == 0 { None } else { Some((f[1], f[2])) }
+}
+
+/// Apply a 0..100 brightness to the current window (the activity's window, not
+/// the system setting; no WRITE_SETTINGS permission needed). Returns `true`
+/// only when the platform confirmed it: the Java side posts to the UI thread
+/// and reports 0 on failure, so a guest can tell "not applied" from "applied".
+/// 0 maps to the darkest non-system value (0.01) so "0" never means "follow
+/// the system".
+pub fn set_window_brightness(percent: u8) -> bool {
+    let v = if percent > 100 { 100 } else { percent };
+    syscall3(SYS_SET_WINDOW_BRIGHTNESS, v as u64, 0, 0) != ERROR
 }
 
 /// Process list: `out` holds N records of 8 u64 each:

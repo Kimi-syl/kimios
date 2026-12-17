@@ -145,6 +145,8 @@ pub fn exec(input: &[u8]) {
         k::print("  kplugin <sub>  plugins (list/run/enable/disable/uninstall/import-alpine/import-py/catalog)\n");
         k::print("  dvm <file.dex> run a DEX file on the mini-Dalvik VM\n");
         k::print("  apk <file.apk> inspect an APK\n");
+        k::print("  alpine <bin> [args]  run an Alpine sysroot binary (node/python/busybox)\n");
+        k::print("  win32 <app.exe> [args]  run a Windows program (kernel32/msvcrt layer)\n");
         k::print("  gfxbench       run the display-path benchmark\n");
         k::print("  exec <file>    replace the shell with an ELF or PE\n");
         k::print("  exit           halt the machine\n");
@@ -291,7 +293,12 @@ pub fn exec(input: &[u8]) {
         k::print_u64(k::uptime_ms() / 1000);
         k::print(" seconds\n");
     } else if command == &b"uname"[..] {
-        k::print("KimiOS 0.1 aarch64 bare metal\n");
+        // The shell runs on both the arm64 device and the x86_64 emulator.
+        k::print(if cfg!(target_arch = "x86_64") {
+            "KimiOS 0.1 x86_64 bare metal\n"
+        } else {
+            "KimiOS 0.1 aarch64 bare metal\n"
+        });
     } else if command == &b"sleep"[..] {
         let Some(ms) = parse_u64(argument) else {
             k::print("usage: sleep <ms>\n");
@@ -789,6 +796,21 @@ pub fn exec(input: &[u8]) {
         }
         let arg = core::str::from_utf8(trim(rest)).unwrap_or("");
         linux_guest(bin, arg);
+    } else if command == &b"win32"[..] || command == &b"wine"[..] {
+        let (bin_word, rest) = split_word(argument);
+        let mut path_buffer = [0u8; 200];
+        let Some(exe) = win32_path(bin_word, &mut path_buffer) else {
+            k::print("usage: win32 <program.exe> [args]   e.g. win32 /disk/apps/hello.exe\n");
+            return;
+        };
+        win32_guest(exe, core::str::from_utf8(trim(rest)).unwrap_or(""));
+    } else if is_exe_name(command) {
+        // `hello.exe alpha beta` - a bare Windows program name.
+        let mut path_buffer = [0u8; 200];
+        match win32_path(command, &mut path_buffer) {
+            Some(exe) => win32_guest(exe, core::str::from_utf8(trim(argument)).unwrap_or("")),
+            None => k::print("win32: bad program path\n"),
+        }
     } else {
         let mut bin_buffer = [0u8; 160];
         if !command.contains(&b'/') {
@@ -968,4 +990,91 @@ fn linux_guest(bin: &str, arg: &str) {
         }
         None => k::print("linux guests need the Android libOS host (apkg install first)\n"),
     }
+}
+
+/// Where `win32_guest` collects the guest's console output.
+const WIN32_OUT: &str = "/disk/tmp/win32_out.txt";
+
+/// Run a Windows PE32+ image with the built-in Win32 layer and print its output.
+fn win32_guest(exe: &str, arg: &str) {
+    let _ = k::mkdir("/disk/tmp");
+    let _ = k::unlink(WIN32_OUT);
+    let code = match k::win32_run(exe, arg, WIN32_OUT) {
+        Some(code) => code,
+        None => {
+            k::print("windows guests need the Android libOS host\n");
+            return;
+        }
+    };
+    if let Some(handle) = k::open(WIN32_OUT) {
+        let mut chunk = [0u8; 1024];
+        let mut offset = 0;
+        let mut last = 0u8;
+        loop {
+            let count = k::read_file(handle, offset, &mut chunk);
+            if count == 0 {
+                break;
+            }
+            k::print_bytes(&chunk[..count]);
+            last = chunk[count - 1];
+            offset += count;
+        }
+        k::close(handle);
+        if offset > 0 && last != b'\n' {
+            k::print("\n");
+        }
+    }
+    if code < 0 {
+        // Negative values are KIMI_W32_ERR_* loader/shim codes, not exit status.
+        k::print("[win32 error ");
+        k::print_u64((-code) as u64);
+        k::print("]\n");
+    } else {
+        k::print("[exit ");
+        k::print_u64(code as u64);
+        k::print("]\n");
+    }
+}
+
+/// Map a command word to a `/disk/...` path for the Win32 runner. Absolute
+/// paths are used as given; bare names are looked up in `/disk/apps`,
+/// `/disk` and the guest sysroot `usr/bin` in that order.
+fn win32_path<'a>(word: &[u8], buffer: &'a mut [u8; 200]) -> Option<&'a str> {
+    let name = core::str::from_utf8(word).ok()?;
+    if name.is_empty() {
+        return None;
+    }
+    if name.starts_with('/') {
+        if name.len() > buffer.len() {
+            return None;
+        }
+        buffer[..name.len()].copy_from_slice(name.as_bytes());
+        return core::str::from_utf8(&buffer[..name.len()]).ok();
+    }
+    for prefix in [
+        &b"/disk/apps/"[..],
+        b"/disk/",
+        b"/disk/alpine/root/usr/bin/",
+    ] {
+        let total = prefix.len() + name.len();
+        if total > buffer.len() {
+            continue;
+        }
+        buffer[..prefix.len()].copy_from_slice(prefix);
+        buffer[prefix.len()..total].copy_from_slice(name.as_bytes());
+        let exists = match core::str::from_utf8(&buffer[..total]) {
+            Ok(candidate) => k::stat(candidate).is_some(),
+            Err(_) => false,
+        };
+        if exists {
+            return core::str::from_utf8(&buffer[..total]).ok();
+        }
+    }
+    None
+}
+
+/// True when a command word names a Windows executable.
+fn is_exe_name(word: &[u8]) -> bool {
+    let n = word.len();
+    n > 4 && word[n - 4..].eq_ignore_ascii_case(b".exe")
 }

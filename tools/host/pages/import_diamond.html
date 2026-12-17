@@ -1,0 +1,16 @@
+<!doctype html>
+<html><head>
+<title>diamond</title>
+<style>
+/* Diamond import: a2 and b2 both import shared.css.  The global visited set
+   expands shared.css once, at a2's position; mid.css then overrides .dup and is
+   later, so it must win (color #222222).  Without dedupe, b2's shared.css would
+   re-apply #111111 after mid.css. */
+@import url("file:///disk/imp_src_a2.css");
+@import url("file:///disk/imp_src_mid.css");
+@import url("file:///disk/imp_src_b2.css");
+</style>
+</head>
+<body>
+<p id="dup" class="dup">dup</p>
+</body></html>

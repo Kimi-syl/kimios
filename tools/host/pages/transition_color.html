@@ -1,0 +1,27 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<meta name="viewport" content="width=440, initial-scale=1">
+<title>transition colour/opacity/transform fixture</title>
+<style>
+body{margin:0;background:#ffffff}
+.box{width:100px;height:40px;margin:0 0 10px 0}
+/* A: background-colour transition, red -> blue. */
+#a{background-color:#ff0000;transition:background-color 2000ms linear}
+#a.on{background-color:#0000ff}
+/* B: the control box; no transition, so a flip is instant. */
+#b{background-color:#ff0000}
+#b.on{background-color:#0000ff}
+/* C: opacity over the white page, 1 -> 0.2. */
+#c{background-color:#333333;opacity:1;transition:opacity 2000ms linear}
+#c.on{opacity:0.2}
+/* D: paint-only transform, 60x30 green box sliding right. */
+#d{width:60px;height:30px;background-color:#00c000;transition:transform 2000ms linear}
+#d.on{transform:translate(100px,0)}
+#next{width:100px;height:20px;background-color:#888888}
+</style></head><body>
+<div class="box" id="a"></div>
+<div class="box" id="b"></div>
+<div class="box" id="c"></div>
+<div id="d"></div>
+<div id="next"></div>
+</body></html>

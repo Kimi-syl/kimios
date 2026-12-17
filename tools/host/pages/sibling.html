@@ -1,0 +1,18 @@
+<!doctype html>
+<html><head><style>
+body { font-size: 16px; margin: 8px; background: #ffffff; color: #202122; }
+.c1 span + span { display: none; }
+.c2 span+span { display: none; }
+.c3 span:last-child { display: none; }
+.c4 span ~ span { color: #cc0000; }
+.chip { display: inline-block; border: 1px solid #999; padding: 2px 6px; margin: 4px; background: #eaf3ff; }
+.icons span + span { position: absolute !important; clip: rect(1px, 1px, 1px, 1px); width: 1px; height: 1px; margin: -1px; border: 0; padding: 0; overflow: hidden; }
+.icons span { display: inline-block; width: 10px; height: 10px; background: #333; }
+</style></head>
+<body>
+<p>c1: <span class="chip"><span>A1</span><span>HIDDEN</span></span></p>
+<p>c2: <span class="chip c2"><span>A2</span><span>HIDDEN</span></span></p>
+<p>c3: <span class="chip c3"><span>A3</span><span>HIDDEN</span></span></p>
+<p>c4: <span class="c4"><span>X</span><span>RED</span></span></p>
+<p>icons: <span class="icons"><span></span><span>Language</span></span></p>
+</body></html>

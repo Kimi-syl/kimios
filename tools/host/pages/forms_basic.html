@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html>
+<head>
+<title>Forms basic</title>
+<style>
+body { margin: 12px; background: #f3f3f3; color: #16181c; font-size: 15px }
+h2 { font-size: 18px; margin: 0 0 8px 0 }
+p { margin: 6px 0 }
+label { display: block; margin: 8px 0 2px 0; font-size: 13px; color: #555 }
+input, textarea, select { font-size: 14px }
+form { margin-bottom: 10px }
+</style>
+</head>
+<body>
+<h2>Form controls</h2>
+<form action="/disk/form_ok.html" method="get">
+  <label>Search</label>
+  <input type="search" name="q" placeholder="Search the web">
+  <label>Email</label>
+  <input type="email" name="email" value="kimi@example.com">
+  <label>Password</label>
+  <input type="password" name="pw" value="secret">
+  <label>Number</label>
+  <input type="number" name="n" value="42">
+  <p><input type="checkbox" name="remember" checked> Remember me</p>
+  <p><input type="radio" name="plan" value="free" checked> Free
+     <input type="radio" name="plan" value="pro"> Pro
+     <input type="radio" name="plan" value="max"> Max</p>
+  <label>Country</label>
+  <select name="country">
+    <option value="de">Germany</option>
+    <option value="jp" selected>Japan</option>
+    <option value="ke">Kenya</option>
+    <option value="br">Brazil</option>
+  </select>
+  <label>Notes</label>
+  <textarea name="notes" rows="4" cols="30">first line
+second line
+third line</textarea>
+  <p><input type="submit" value="Sign in"> <button type="button">Plain</button></p>
+</form>
+</body>
+</html>

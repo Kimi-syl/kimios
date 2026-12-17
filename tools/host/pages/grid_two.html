@@ -1,0 +1,28 @@
+<!doctype html>
+<html><head>
+<meta name="viewport" content="width=480">
+<title>grid: fixed columns and rows</title>
+<style>
+  body { margin: 0; background: #ffffff; }
+  .grid {
+    display: grid;
+    grid-template-columns: 140px 200px;
+    grid-template-rows: 40px 70px;
+    gap: 10px;
+  }
+  .cell { height: 30px; }
+  #a { background: #cc2222; }
+  #b { background: #2255cc; }
+  #c { background: #229933; }
+  #d { background: #dd9922; }
+  #after { height: 10px; background: #000000; }
+</style>
+</head><body>
+<div id="g" class="grid">
+  <div id="a" class="cell"></div>
+  <div id="b" class="cell"></div>
+  <div id="c" class="cell"></div>
+  <div id="d" class="cell"></div>
+</div>
+<div id="after"></div>
+</body></html>

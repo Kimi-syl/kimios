@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><title>dom attributes</title></head>
+<body>
+<ul id="nl">
+  <li class="step" data-state="done">a</li>
+  <li class="step skip" data-state="todo" aria-expanded="false">b</li>
+  <li class="step" data-state="done">c</li>
+</ul>
+<div id="wrap" data-kind="w">
+  <div class="mid">
+    <a id="deep" href="#">deep</a>
+  </div>
+</div>
+<div id="ds" data-x="1" data-tall-value="z" title="hint" role="note"></div>
+<div id="out"></div>
+<script>
+function say(s) {
+  var o = document.getElementById('out');
+  o.textContent = o.textContent + '|' + s;
+}
+say('attrs=' + document.querySelectorAll('[data-state]').length);
+say('state=' + document.querySelectorAll('[data-state="done"]').length);
+say('pfx=' + document.querySelectorAll('[data-state^="to"]').length);
+say('aria=' + document.querySelectorAll('[aria-expanded="false"]').length);
+say('nth=' + document.querySelector('#nl li:nth-child(2)').textContent);
+say('odd=' + document.querySelectorAll('#nl li:nth-child(odd)').length);
+say('first=' + document.querySelector('#nl li:first-child').textContent);
+say('last=' + document.querySelector('#nl li:last-child').textContent);
+say('not=' + document.querySelectorAll('#nl li:not(.skip)').length);
+var ds = document.getElementById('ds');
+say('dx=' + ds.dataset.x);
+say('camel=' + ds.dataset.tallValue);
+ds.dataset.y = '2';
+say('dy=' + ds.getAttribute('data-y'));
+say('has1=' + ds.hasAttribute('data-x'));
+say('has2=' + ds.hasAttribute('data-nope'));
+var names = ds.getAttributeNames();
+say('names=' + names.length);
+var deep = document.getElementById('deep');
+say('match=' + deep.matches('#wrap a'));
+say('close=' + deep.closest('div[data-kind]').id);
+say('close2=' + deep.closest('.mid').className);
+</script>
+</body>
+</html>

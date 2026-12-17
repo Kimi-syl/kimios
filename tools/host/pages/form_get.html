@@ -1,0 +1,19 @@
+<!doctype html>
+<html>
+<head><title>form get</title></head>
+<body>
+  <h1>GET form</h1>
+  <form id="f" action="/search" method="get">
+    <input type="text" name="q" value="hello world">
+    <input type="hidden" name="lang" value="en">
+    <input type="checkbox" name="remember" value="yes" checked>
+    <input type="checkbox" name="extra" value="no">
+    <select name="size">
+      <option value="10">10</option>
+      <option value="20" selected>20</option>
+    </select>
+    <textarea name="notes">note</textarea>
+    <input type="submit" id="go" name="go" value="Go">
+  </form>
+</body>
+</html>

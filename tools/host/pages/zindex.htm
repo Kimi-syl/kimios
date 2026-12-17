@@ -1,0 +1,20 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>z-index paint order</title>
+<style>
+body{margin:10px;font-size:16px;background:#ffffff}
+.scene{position:relative;height:220px;width:300px;background:#f4f4f4}
+.neg{position:absolute;left:20px;top:20px;width:140px;height:140px;background:#c02020;z-index:-1}
+.auto{position:absolute;left:40px;top:40px;width:140px;height:140px;background:#c8c800}
+.one{position:absolute;left:70px;top:70px;width:120px;height:120px;background:#20a020;z-index:1}
+.two{position:absolute;left:100px;top:100px;width:120px;height:120px;background:#2020c0;z-index:2}
+.flow{background:#dddddd;padding:4px}
+</style></head>
+<body>
+<div class="scene">
+  <div class="neg">neg</div>
+  <div class="auto">auto</div>
+  <div class="two">two</div>
+  <div class="one">one</div>
+</div>
+<p class="flow">flow text painted below the positioned boxes</p>
+</body></html>

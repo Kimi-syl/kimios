@@ -1,0 +1,17 @@
+/* Loaded through <link rel=stylesheet>: exercises the external-sheet path. */
+body { margin: 12px; background: #fbfaf7; color: #202124; font-size: 16px; }
+header.site { background: #14314f; color: #ffffff; padding: 8px; display: block; }
+header.site a { color: #ffd166; }
+.tag { color: #9fd3ff; font-size: 12px; }
+h1 { color: #14314f; font-size: 24px; }
+.lead { line-height: 24px; }
+.card { background: #ffffff; border: 1px solid #d7d2c8; padding: 10px; margin: 12px 0; }
+.card h2 { color: #7a4b00; font-size: 18px; }
+ul.links { padding-left: 0; }
+ul.links li { list-style-type: square; }
+.foot { color: #6b6b6b; font-size: 12px; }
+
+@media screen and (max-width: 600px) {
+  .card { border: 2px solid #c0392b; }
+  h1 { font-size: 26px; }
+}

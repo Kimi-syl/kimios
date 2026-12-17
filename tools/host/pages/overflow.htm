@@ -1,0 +1,22 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>overflow clipping</title>
+<style>
+body{margin:10px;font-size:16px;background:#ffffff}
+.teaser{width:220px;max-height:72px;overflow:hidden;background:#f0f0f0;border:1px solid #999}
+.teaser p{margin:0;padding:0;line-height:24px}
+.card{width:200px;height:90px;overflow:hidden;border:2px solid #333333;border-radius:12px;margin-top:14px}
+.big{width:400px;height:200px;background:#f08080}
+.clipbox{width:200px;overflow:hidden;white-space:nowrap;background:#e8e8ff;margin-top:14px}
+.rounded{width:120px;height:120px;overflow:hidden;border-radius:60px;background:#bfe0b0;margin-top:14px}
+</style></head>
+<body>
+<div class="teaser">
+  <p>line one of the teaser</p>
+  <p>line two of the teaser</p>
+  <p>line three must be clipped</p>
+  <p>line four must be clipped</p>
+</div>
+<div class="card"><div class="big">big child overflows the card</div></div>
+<div class="clipbox">This long nowrap text must not paint past 200px</div>
+<div class="rounded">round</div>
+</body></html>

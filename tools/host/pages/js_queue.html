@@ -1,0 +1,23 @@
+<!doctype html>
+<html><head><title>queued requests</title></head>
+<body>
+<h2 id="a">pending</h2>
+<script>
+var got = [];
+function note(s) {
+    got.push(s);
+    if (got.length === 2) {
+        document.getElementById('a').textContent = 'both ' + got.join('/');
+    }
+}
+var x = new XMLHttpRequest();
+x.open('POST', 'https://example.test/api.json');
+x.setRequestHeader('Accept', 'application/json');
+x.onload = function () { note('x' + x.status); };
+x.onerror = function () { note('xerr'); };
+x.send('queued=1');
+fetch('https://example.test/api.json').then(function (r) {
+    note('f' + r.status);
+}, function () { note('ferr'); });
+</script>
+</body></html>

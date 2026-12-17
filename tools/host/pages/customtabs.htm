@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html><head><meta name="viewport" content="width=device-width">
+<style>
+body { margin:0; padding:0; background:#ffffff; color:#202122; font-family:sans-serif; }
+.article { padding:12px; }
+h1 { font-size:24px; margin:0 0 12px 0; }
+p { font-size:16px; line-height:1.6; margin:0 0 12px 0; }
+.tabs { position:fixed; bottom:0; left:0; right:0; height:48px; background:#101418; color:#ffffff; }
+.tabs a { display:inline-block; padding:14px 12px; color:#ffffff; }
+.tabs .spacer { display:inline-block; width:24px; }
+.topbar { position:fixed; top:0; left:0; right:0; height:32px; background:#1b2a41; color:#ffffff; }
+.topbar span { display:inline-block; padding:8px 10px; }
+</style></head>
+<body>
+<div class="topbar"><span>Fixed top bar</span></div>
+<div class="article">
+<h1>Custom tabs</h1>
+<p>Paragraph one sits behind the fixed tab bar when the page is scrolled to the bottom. It is long enough to push the content past the viewport so the stacking order matters.</p>
+<p>Paragraph two keeps the page tall. The fixed bar must paint above this text and must not be pushed by it.</p>
+<p>Paragraph three. Paragraph four. Paragraph five. Paragraph six. Paragraph seven. Paragraph eight.</p>
+<p>Paragraph nine. Paragraph ten. Paragraph eleven. Paragraph twelve. Paragraph thirteen.</p>
+</div>
+<div class="tabs"><a href="#">Read</a><a href="#">Edit</a><a href="#">History</a><span class="spacer"></span><a href="#">More</a></div>
+</body></html>

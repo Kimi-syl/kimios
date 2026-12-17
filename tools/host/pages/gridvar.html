@@ -1,0 +1,12 @@
+<!doctype html>
+<html><head><title>grid var</title><style>
+body{margin:0;padding:0;background:#ffffff;font:12px sans-serif}
+:root{--cols:120px 1fr}
+.g{display:grid;grid-template-columns:var(--cols);gap:4px;background:#eeeeee;margin:10px;border:1px solid #333333}
+.lit{display:grid;grid-template-columns:minmax(0,1fr) 12rem;gap:0;background:#eeeeee;margin:10px;border:1px solid #333333}
+.s{background:#dd99aa;height:40px}
+.m{background:#99ccdd;height:40px}
+</style></head><body>
+<div class="g"><div class="s">SIDE</div><div class="m">MAIN</div></div>
+<div class="lit"><div class="m">MAIN2</div><div class="s">SIDE2</div></div>
+</body></html>

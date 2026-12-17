@@ -1,0 +1,3 @@
+/* Applied only when the importing sheet's media condition matches (the host
+ * page is 440 px wide, so this one does). */
+.mediaon { color: #00cc00; }

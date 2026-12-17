@@ -1,0 +1,11 @@
+<!DOCTYPE html>
+<html><head><title>inline grid</title><style>
+body { margin: 8px; font: 12px sans-serif; color: #111; background: #fff; }
+.wrap { border: 1px solid #999; padding: 4px; }
+.ig { display: inline-grid; grid-template-columns: 60px 60px; gap: 4px; background: #eef; }
+.ig span { background: #3366cc; color: #fff; height: 20px; }
+.fl { float: left; width: 100px; height: 30px; background: #cc6633; color: #fff; }
+</style></head><body>
+<div class="wrap">text before <span class="ig"><span>a</span><span>b</span><span>c</span></span> text after</div>
+<div class="fl" style="float:none">block after float</div>
+</body></html>

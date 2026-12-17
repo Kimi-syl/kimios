@@ -1,0 +1,7 @@
+LIBRARY ws2_32.dll
+EXPORTS
+bind @2 NONAME
+closesocket @3 NONAME
+socket @23 NONAME
+WSAStartup @115 NONAME
+WSACleanup @116 NONAME

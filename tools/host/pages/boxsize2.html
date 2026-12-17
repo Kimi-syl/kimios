@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html><head><style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{margin:8px;font-size:14px;line-height:1.4;background:#fff}
+.maxh{max-height:120px;background:#eee;border:1px solid #888}
+.fl{float:left;width:80px;height:200px;background:#9cf}
+.bfc{overflow:hidden;background:#eef;border:1px solid #88a}
+.minh{min-height:120px;background:#fee;border:1px solid #c99}
+.small{float:left;width:80px;height:20px;background:#fc9}
+.clear{clear:both}
+table{border-collapse:collapse;width:400px}
+td{border:1px solid #888;padding:2px;vertical-align:top}
+td.mid{vertical-align:middle}
+td.bot{vertical-align:bottom}
+.tall{height:120px;background:#efe}
+</style></head><body>
+<div class="maxh"><div class="fl">f</div></div>
+<p>after maxh</p>
+<div class="bfc"><div class="fl">f</div></div>
+<p>after bfc</p>
+<div class="minh"><div class="small">s</div></div>
+<p>after minh</p>
+<table>
+<tr><td class="mid">mid-one-line</td><td class="bot">bot-one-line</td><td class="tall">tall<br>three<br>lines</td></tr>
+<tr><td class="mid">m2</td><td class="bot">b2</td><td class="tall">t2</td></tr>
+</table>
+</body></html>

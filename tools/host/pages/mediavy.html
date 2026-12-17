@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang=en><head><meta charset=utf-8><title>Viewport units and media</title>
+<style>
+html,body{margin:0;padding:0;background:#ffffff;font-family:serif}
+.w{width:50vw;height:6vh;background:#2266cc}
+.min{width:40vw;height:5vmin;background:#cc2266}
+.max{width:30vw;height:5vmax;background:#22aa55}
+.minband,.maxband,.wideband,.smlband{height:12px;background:#dddddd}
+@media (max-width:500px){ .minband{background:#ffcc00} }
+@media (min-width:600px){ .maxband{background:#00ccff} }
+@media (min-width:200px){ .smlband{background:#9933cc} }
+@media (min-width:1000px){ .wideband{background:#ff6600} }
+p{margin:0;padding:4px;font-size:16px}
+</style></head>
+<body>
+<div class=w></div>
+<div class=min></div>
+<div class=max></div>
+<div class=minband></div>
+<div class=maxband></div>
+<div class=smlband></div>
+<div class=wideband></div>
+<p>viewport media probe</p>
+</body></html>
