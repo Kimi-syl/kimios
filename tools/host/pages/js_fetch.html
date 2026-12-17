@@ -1,0 +1,22 @@
+<!doctype html>
+<html><head><title>fetch</title></head>
+<body>
+<h2 id="t">before</h2>
+<p id="o">none</p>
+<p id="m">pending</p>
+<script>
+fetch('api.json').then(function (r) {
+    return r.json();
+}).then(function (d) {
+    document.getElementById('t').textContent = 'items ' + d.count;
+    document.getElementById('o').textContent = d.items[0].name + '/' + d.items[1].name;
+});
+fetch('absent.json').then(function (r) {
+    return r.text();
+}).then(function (v) {
+    document.getElementById('m').textContent = 'unexpected';
+}, function (e) {
+    document.getElementById('m').textContent = 'rejected';
+});
+</script>
+</body></html>

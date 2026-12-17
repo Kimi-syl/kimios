@@ -1,0 +1,31 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>interactive</title>
+<style>
+body { margin: 8px; font-size: 16px; color: #111111; }
+a { color: #0033aa; }
+a:hover { color: #00aa00; }
+a:active { color: #ff0000; }
+input { border: 1px solid #999999; background: #ffffff; }
+input:focus { background: #ffff00; }
+input#q:focus { background: #ffff00; }
+form:focus-within { background: #ddeeff; }
+.menu > li { background: #eeeeee; }
+.menu li + li { background: #dddddd; }
+.list li:nth-child(odd) { color: #cc0000; }
+.list li:nth-child(2n) { color: #0000cc; }
+.list li:first-child { font-size: 20px; }
+.list li:last-child { font-size: 10px; }
+p:not(.keep) { color: #777777; }
+:is(h1, h2) { color: #330066; }
+input[type="checkbox"] { background: #00ff00; }
+input[name="q"] { background: #ffeeaa; }
+</style></head>
+<body>
+<h2 id="ishead">Is heading</h2>
+<p id="plain">not keep</p>
+<p class="keep" id="keep">keep</p>
+<ul class="menu" id="menu"><li id="m1">one</li><li id="m2">two</li></ul>
+<ul class="list" id="list"><li id="l1">a</li><li id="l2">b</li><li id="l3">c</li></ul>
+<a id="link" href="#target">link text</a>
+<form id="form"><input id="q" name="q" type="text"><input id="cb" type="checkbox"></form>
+</body></html>

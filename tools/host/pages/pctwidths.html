@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html>
+<head>
+<title>percentage widths</title>
+<style>
+body { margin: 0; font-size: 16px; }
+.a { width: 66%; background: #eef; }
+.b { width: 50%; margin-left: 25%; background: #fee; }
+.c { max-width: 26em; background: #efe; }
+.d { width: 300px; max-width: 40%; background: #ffe; }
+p { margin: 4px 0; }
+</style>
+</head>
+<body>
+<div class="a"><p>sixty six percent column, text wraps inside it</p></div>
+<div class="b"><p>half width centred by a 25% margin</p></div>
+<div class="c"><p>26em max width column (416 px at 16 px font)</p></div>
+<div class="d"><p>300px capped at 40% of 440 = 176 px</p></div>
+</body>
+</html>

@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>SVG rendering</title>
+<style>
+body { margin: 0; background: #ffffff; color: #202122; font-size: 14px; }
+.bar { height: 40px; background: #eaecf0; padding: 8px; }
+.bar img { vertical-align: middle; }
+.icon { display: inline-block; width: 20px; height: 20px; background-color: #3366cc;
+        -webkit-mask-image: url("static/images/menu.svg"); mask-image: url("static/images/menu.svg"); }
+.icon-search { background-color: #d73333;
+        -webkit-mask-image: url("static/images/search.svg"); mask-image: url("static/images/search.svg"); }
+.data { display: inline-block; width: 20px; height: 20px; background-color: #14866d;
+        mask-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><path d='M2 4h16v12H2z'/></svg>"); }
+.row { margin: 12px 8px; }
+.labels span { margin-right: 18px; }
+.logo { margin: 8px; }
+</style>
+</head>
+<body>
+<div class="bar">
+  <img src="static/images/menu.svg" width="20" height="20" alt="Menu">
+  <img src="static/images/wordmark.svg" width="120" height="18" alt="Wordmark">
+  <img src="static/images/search.svg" width="20" height="20" alt="Search">
+  <span class="icon"></span>
+  <span class="icon icon-search"></span>
+  <span class="data"></span>
+</div>
+<div class="row"><img class="logo" src="static/images/wordmark.svg" width="240" height="36" alt="Big wordmark"></div>
+<div class="row labels"><span>Language</span><span>Watch</span><span>Edit</span></div>
+<div class="row"><img src="static/images/menu.svg" width="64" height="64" alt="Big menu"></div>
+<div class="row"><img src="static/images/search.svg" width="48" height="48" alt="Big search"></div>
+</body>
+</html>

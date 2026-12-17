@@ -1,0 +1,15 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<meta name="viewport" content="width=440, initial-scale=1">
+<title>transition retarget fixture</title>
+<style>
+body{margin:0;background:#ffffff}
+/* One transition, two targets: a class flip mid-flight must continue from the
+   colour currently on screen instead of restarting at red. */
+#a{width:120px;height:40px;background-color:#ff0000;
+   transition:background-color 2000ms linear}
+#a.one{background-color:#0000ff}
+#a.two{background-color:#00ff00}
+</style></head><body>
+<div id="a"></div>
+</body></html>

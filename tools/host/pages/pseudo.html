@@ -1,0 +1,26 @@
+<!doctype html>
+<html><head><title>Generated content and flex</title>
+<style>
+body{font:14px sans-serif;color:#222;background:#fff;margin:8px}
+.icon::before{content:"";display:inline-block;width:12px;height:12px;background:#cc3333;margin-right:6px}
+.star::before{content:"* ";color:#cc6600}
+.href::after{content:attr(href);color:#666666}
+.none::before{content:none;display:block;width:30px;height:30px;background:#333333}
+.nocontent::after{background:#0000ff;width:8px;height:8px}
+.flex{display:flex;justify-content:space-between;background:#eeeeee;padding:4px}
+.flex div{width:40px;height:16px;background:#3366cc}
+.g1{flex-grow:1}
+.g0{flex-shrink:0}
+.basis{flex:1 0 60px;background:#33aa66}
+</style></head>
+<body>
+<h3>Generated</h3>
+<p><span class="icon"></span>icon before text</p>
+<p><span class="star">starred</span> plain</p>
+<p><a class="href" href="/x/y">link</a></p>
+<p><span class="none">no pseudo box here</span></p>
+<p><span class="nocontent">no content here</span></p>
+<h3>Flex</h3>
+<div class="flex"><div></div><div></div><div></div></div>
+<div class="flex"><div class="g1"></div><div class="basis"></div></div>
+</body></html>

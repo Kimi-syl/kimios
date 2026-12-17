@@ -1,0 +1,17 @@
+<!doctype html>
+<html>
+<head>
+<title>var probe</title>
+<style>
+:root { --ink: #c00000; --big: 28px; }
+html { color-scheme: light; }
+body { color: var(--ink); font-size: var(--big); background: #f0f0f0; }
+p { color: var(--ink, #00aa00); }
+.p2 { color: var(--missing, #0000aa); }
+</style>
+</head>
+<body>
+<p>root var red</p>
+<p class="p2">fallback blue</p>
+</body>
+</html>

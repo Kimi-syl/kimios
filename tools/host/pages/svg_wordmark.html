@@ -1,0 +1,40 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>svg wordmark</title>
+<style>
+  body{margin:0;font-family:sans-serif;background:#fff}
+  .bar{display:flex;align-items:center;gap:8px;padding:10px 12px;background:#f8f9fa;border-bottom:1px solid #a2a9b1}
+  .bar .brand{display:flex;align-items:center;gap:8px}
+  .icon{display:inline-block;width:20px;height:20px;background-color:#202122;
+             -webkit-mask-image:url(static/images/icons/menu.svg);
+             mask-image:url(static/images/icons/menu.svg)}
+  .search{display:inline-block;width:20px;height:20px;background-color:#3366cc;
+               -webkit-mask-image:url(static/images/icons/search.svg);
+               mask-image:url(static/images/icons/search.svg)}
+  .bar .grow{flex:1}
+  .row{padding:10px 12px;background:#fff}
+  .row .icon,.row .search{vertical-align:middle}
+  .big{margin:16px 12px}
+  .wide{margin:16px 12px}
+  .caption{margin:4px 12px;color:#54595d;font-size:12px}
+</style></head>
+<body>
+  <div class="bar">
+    <div class="brand">
+      <span class="icon"></span>
+      <img src="static/images/icons/wikipedia-wordmark-en-25.svg" width="120" height="18" alt="wordmark">
+    </div>
+    <div class="grow"></div>
+    <span class="search"></span>
+  </div>
+  <p class="caption">flex header: 20px mask glyphs + 120x18 wordmark svg</p>
+  <div class="row">
+    <span class="icon"></span>
+    <span class="search"></span>
+    <img src="static/images/icons/wikipedia-wordmark-en-25.svg" width="120" height="18" alt="wordmark row">
+  </div>
+  <p class="caption">non-flex row with the same mask glyphs and wordmark</p>
+  <div class="big"><img src="static/images/icons/wikipedia-wordmark-en-25.svg" alt="wordmark 120x18 natural"></div>
+  <p class="caption">natural size 120x18 wordmark</p>
+  <div class="wide"><img src="static/images/icons/wikipedia-wordmark-en-25.svg" width="240" height="36" alt="wordmark 240x36"></div>
+  <p class="caption">scaled 2x wordmark</p>
+</body></html>

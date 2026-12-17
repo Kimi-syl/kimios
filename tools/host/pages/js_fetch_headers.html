@@ -1,0 +1,12 @@
+<!doctype html>
+<html><head><title>fetch headers</title></head>
+<body>
+<h2 id="a">pending</h2>
+<script>
+fetch('https://example.test/api.json', {
+    headers: { 'Accept': 'application/json', 'X-Bogus': 'nope' }
+}).then(function (r) {
+    document.getElementById('a').textContent = 'fname ' + (r.url.indexOf('api.json') >= 0) + ' code ' + r.status;
+});
+</script>
+</body></html>

@@ -1,0 +1,16 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>SVG use check</title>
+<style>
+body { background:#fff; color:#000; font:14px sans-serif; margin:8px; }
+img { width:240px; height:240px; border:1px solid #ccc; }
+.cap { font-size:12px; color:#555; margin:2px 0 8px 0; }
+</style></head>
+<body>
+<h3>&lt;use&gt; and &lt;symbol&gt;</h3>
+<img src="Pics/use.svg" width="240" height="240" alt="">
+<p class="cap">One &lt;symbol id="card" viewBox="0 0 20 20"&gt; instantiated at
+48, 32 and 16 px (blue plate + gold disc + a nested &lt;use href="#dot"&gt;);
+three &lt;use href="#dot"&gt; group instances; a self-referencing group
+(href="#loop") that must draw once and stop; and a symbol inside
+transform="translate(150 120) rotate(25)".</p>
+</body></html>

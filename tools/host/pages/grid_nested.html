@@ -1,0 +1,31 @@
+<!doctype html>
+<html><head>
+<meta name="viewport" content="width=480">
+<title>grid: nested grids</title>
+<style>
+  body { margin: 0; background: #ffffff; }
+  .outer {
+    display: grid;
+    grid-template-columns: 200px 1fr;
+    gap: 8px;
+  }
+  .inner {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+  #p { height: 60px; background: #cc2222; }
+  #i1 { height: 40px; background: #2255cc; }
+  #i2 { height: 40px; background: #229933; }
+  #after { height: 10px; background: #000000; }
+</style>
+</head><body>
+<div id="o" class="outer">
+  <div id="p"></div>
+  <div id="q" class="inner">
+    <div id="i1"></div>
+    <div id="i2"></div>
+  </div>
+</div>
+<div id="after"></div>
+</body></html>

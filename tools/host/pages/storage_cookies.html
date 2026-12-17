@@ -1,0 +1,13 @@
+<!doctype html>
+<html><head><title>cookies</title></head>
+<body>
+<p id="o">none</p>
+<script>
+document.cookie = 'a=1';
+document.cookie = 'b=2; Max-Age=3600';
+document.cookie = 'h=3; HttpOnly';
+document.cookie = 'a=1; Max-Age=0';
+document.cookie = 'e=4; Expires=Thu, 01 Jan 2015 00:00:00 GMT';
+document.getElementById('o').textContent = 'ck=' + document.cookie;
+</script>
+</body></html>

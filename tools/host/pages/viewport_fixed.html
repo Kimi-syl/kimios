@@ -1,0 +1,12 @@
+<!doctype html>
+<html><head><meta name="viewport" content="width=1280">
+<title>Viewport fixed</title>
+<style>
+body { margin: 0; font: 15px/1.4 sans-serif; }
+.wide { width: 1200px; height: 100px; background: #a43a3a; color: #fff; }
+</style></head>
+<body>
+<div class="wide">Explicit viewport width=1280: layout at 1280 CSS px, scaled to the screen.</div>
+<p>An explicit numeric width wins over both the device width and the 980 px
+default, and the zoom is derived from it (440 / 1280 -> about 343 per mille).</p>
+</body></html>

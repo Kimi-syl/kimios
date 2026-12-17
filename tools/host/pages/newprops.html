@@ -1,0 +1,14 @@
+<!doctype html>
+<html><head><style>
+body { margin: 8px; background: #ffffff; color: #202122; }
+.grad { height: 40px; width: 200px; background-image: linear-gradient(90deg, #cc2266, #2266cc); }
+.tile { height: 40px; width: 200px; background-image: url(data:image/gif;base64,R0lGODlhAQABAIAAAP8AAP///yH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==); background-size: cover; background-position: 50% 50%; background-repeat: no-repeat; }
+.shadow { margin-top: 8px; border: 1px solid #999999; box-shadow: 0 1px 4px #000000; z-index: 5; }
+.ellipsis { margin-top: 8px; width: 120px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+</style></head>
+<body>
+<div class="grad">gradient box</div>
+<div class="tile">tiled box</div>
+<div class="shadow">shadow box</div>
+<p class="ellipsis">a long sentence that should be clipped by the container width eventually</p>
+</body></html>

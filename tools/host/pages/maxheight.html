@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html>
+<head>
+<title>max height</title>
+<style>
+body { margin: 0; font-size: 16px; }
+p { margin: 6px 0; }
+.cap { color: #555; font-size: 12px; }
+.box { max-height: 60px; background: #eef; overflow: hidden; }
+.box p { margin: 0; }
+.tall { max-height: 40%; background: #efe; }
+</style>
+</head>
+<body>
+<p class="cap">1: inline max-width 25px and max-height 30px on a 400x250 image (25x16)</p>
+<img src="/img/big.png" style="max-width:25px;max-height:30px" alt="icon">
+<p class="cap">2: max-width 240px and max-height 50px (240x150 is too tall, so 80x50)</p>
+<img src="/img/big.png" style="max-width:240px;max-height:50px" alt="thumb">
+<p class="cap">3: div max-height 60px with three lines inside (clip to 60)</p>
+<div class="box"><p>first line of the box</p><p>second line</p><p>third line that is below the height cap</p></div>
+<p class="cap">4: max-height 40 percent of the containing block</p>
+<div class="tall"><p>percentage capped block</p></div>
+<p>Text after the capped boxes.</p>
+</body>
+</html>

@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html>
+<head>
+<title>border-spacing separate vs collapse</title>
+<style>
+  body { margin: 10px; font-size: 16px; }
+  table { width: 300px; }
+  td { border: 1px solid #999999; padding: 2px; }
+  .sep { border-collapse: separate; border-spacing: 8px; }
+  .col { border-collapse: collapse; }
+  .filt { width: 100px; height: 40px; background: #ffcc00; filter: blur(3px); backdrop-filter: blur(2px); }
+</style>
+</head>
+<body>
+<table class="sep"><tr><td>a1</td><td>b1</td></tr><tr><td>a2</td><td>b2</td></tr></table>
+<table class="col"><tr><td>c1</td><td>d1</td></tr><tr><td>c2</td><td>d2</td></tr></table>
+<div class="filt">filter box</div>
+</body>
+</html>

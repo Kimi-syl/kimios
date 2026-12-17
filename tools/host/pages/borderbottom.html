@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html><head><title>Per-side borders</title>
+<style>
+  body { background: #ffffff; color: #111111; margin: 10px; }
+  .divider { height: 0; border-bottom: 1px solid #c8ccd1; }
+  .divider-top { height: 0; border-top: 2px solid #cc0000; }
+  .divider-pad { padding: 6px; border-bottom: 1px solid #0044cc; }
+  .sides { height: 24px; border-left: 3px solid #00aa00; border-right: 3px solid #aaaa00; }
+  .header-container { border-bottom: 1px solid #c8ccd1; padding: 0 16px; }
+</style></head>
+<body>
+  <p>above the divider</p>
+  <div class="divider"></div>
+  <p>between the dividers</p>
+  <div class="divider-top"></div>
+  <p>padded divider below</p>
+  <div class="divider-pad">padded divider text</div>
+  <div class="sides">left and right borders</div>
+  <div class="header-container">header container with border-bottom only</div>
+</body></html>

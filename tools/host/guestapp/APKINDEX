@@ -1,0 +1,31 @@
+C:Q1TkHd0zseE+5fDsVqUVtKdl+obVw=
+P:bzip2
+V:1.0.8-r6
+A:x86_64
+S:137154
+I:339968
+T:A high-quality data compression program
+U:https://sourceware.org/bzip2/
+L:bzip2-1.0.6
+o:bzip2
+m:Natanael Copa <ncopa@alpinelinux.org>
+t:1684120357
+c:33283848034c9885d984c8e8697c645c57324938
+D:so:libc.musl-x86_64.so.1
+p:cmd:bunzip2=1.0.8-r6 cmd:bzcat=1.0.8-r6 cmd:bzcmp=1.0.8-r6 cmd:bzdiff=1.0.8-r6 cmd:bzegrep=1.0.8-r6 cmd:bzfgrep=1.0.8-r6 cmd:bzgrep=1.0.8-r6 cmd:bzip2=1.0.8-r6 cmd:bzip2recover=1.0.8-r6 cmd:bzless=1.0.8-r6 cmd:bzmore=1.0.8-r6
+
+C:Q1XsN+B1X2Nm1zap7fhXvIpyrwM0E=
+P:patch
+V:2.7.6-r10
+A:x86_64
+S:80398
+I:172032
+T:Utility to apply diffs to files
+U:https://www.gnu.org/software/patch/patch.html
+L:GPL-3.0-or-later
+o:patch
+m:Natanael Copa <ncopa@alpinelinux.org>
+t:1710257622
+c:fc95c59998285564fbcb0bfb2443898c62e10171
+D:so:libc.musl-x86_64.so.1
+p:cmd:patch=2.7.6-r10

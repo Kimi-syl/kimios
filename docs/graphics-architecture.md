@@ -185,3 +185,60 @@ framebuffer** (QEMU `memory-backend-memfd,share=on`, app mmaps guest RAM and bli
 the framebuffer directly). That eliminates encode/decode/socket and the VNC
 refresh wait, and works with *either* ramfb or virtio-gpu backing. See
 `kimios-android/docs/display-pipeline.md` §3.
+## 7. Software 3D renderer (k3d)
+
+The library-OS userland has no GPU and no allocator, but it does have an FPU and
+a framebuffer, so the desktop pet's 3D mode renders entirely on the CPU in Rust
+(`user/kimi-gui/src/k3d`). Nothing here touches the kernel or the display
+backends: the renderer draws into its own offscreen target and the result is
+blitted into the existing GUI surface, so all three backends work unchanged.
+
+### Pipeline
+
+1. **Model** — `model.rs` holds fixed arenas for vertices, indices, primitives,
+   nodes, materials and textures, with no heap. Bounds are computed once at load
+   for camera framing.
+2. **Streaming load** — `gltf.rs` parses GLB/glTF through a 1 KiB sliding JSON
+   window over positional reads, so a 15 MB VRM is never resident. Accessors
+   (including sparse ones), node TRS/matrix hierarchies, skins with inverse bind
+   matrices, materials and PNG textures all decode into the arenas.
+3. **Pose** — `skin.rs` writes a procedural pose (breathing, sway, spring-driven
+   secondary motion) into a `Pose`, resolves the node hierarchy into world
+   matrices, then composes `world × inverse_bind` per joint.
+4. **Rasterise** — `raster.rs` projects each triangle, clips against the near
+   plane, culls back faces by signed screen-space area, and fills with
+   perspective-correct UV/normal interpolation, a `u16` depth buffer, and
+   alpha-cutout/blend modes.
+5. **Compose** — the target is 384×512 RGBA with a matching depth buffer. A
+   two-pass look is used: an inverted-hull outline (back faces expanded along
+   their normals in a flat colour) followed by the shaded model, plus a
+   rim/fresnel term and a soft contact shadow blended into untouched pixels.
+6. **Present** — the offscreen target is box-filtered down to the pet's screen
+   rect and written 1:1. Averaging the covered source pixels is what gives the
+   anti-aliased silhouette; a nearest-neighbour copy stair-steps badly.
+
+### Why CPU rendering is not a stopgap
+
+At the pet's on-screen size the shaded triangle count is small (single-digit
+thousands) and the target is 384×512, so the renderer costs well under a
+millisecond of ALU work on a phone core. The expensive part of the pet is the
+same as before: the full-width wallpaper `memcpy` that a dirty-rect pass cannot
+avoid while the status bar spans the screen. That cost is a compositor problem,
+not a 3D one.
+
+### Math without libm
+
+`no_std` has no `f32::sqrt/sin/cos/ceil`, so `k3d/mod.rs` provides them: `sqrt`
+via a bit-hack seed plus three Newton steps, `sin`/`cos` via range reduction and
+a 7th-order Taylor series. The boot path already enables the FPU
+(`CPACR_EL1.FPEN`), so ordinary `f32` arithmetic is fast; only the transcendentals
+needed hand-written implementations.
+
+### Memory budget
+
+The arenas are static, which fixes RAM use and makes an out-of-memory load
+impossible — the trade is a hard cap. The library-OS image must also stay clear
+of the user stack at `0x6200_0000`; after the 3D work the image ends near
+`0x61bd_0000`, leaving ~4 MiB of headroom. Resizing an arena means re-checking
+that headroom (`src/elf.rs` rejects an image that would overlap the stack
+window).

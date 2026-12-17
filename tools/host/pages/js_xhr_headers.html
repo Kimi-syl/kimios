@@ -1,0 +1,20 @@
+<!doctype html>
+<html><head><title>xhr headers</title></head>
+<body>
+<h2 id="a">pending</h2>
+<p id="b">pending</p>
+<script>
+var x = new XMLHttpRequest();
+x.open('GET', 'https://example.test/api.json');
+x.setRequestHeader('X-Requested-With', 'kimi-xhr');
+x.setRequestHeader('Authorization', 'Bearer t0ken');
+x.setRequestHeader('Cookie', 'sid=secret');
+x.setRequestHeader('Dropped-Header', 'nope');
+x.onload = function () {
+    document.getElementById('a').textContent = 'xhr2 ' + x.status + ' url ' + x.responseURL;
+    document.getElementById('b').textContent = 'hdr ' + (x.getResponseHeader('content-type') || 'none');
+};
+x.onerror = function () { document.getElementById('a').textContent = 'xhr2 error'; };
+x.send();
+</script>
+</body></html>

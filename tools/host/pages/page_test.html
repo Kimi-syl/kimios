@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html>
+<head>
+<title>KimiOS Browser Test</title>
+<style>
+  body { margin: 8px; background: #f4f1ea; color: #23211e; }
+  h1 { color: #b03a2e; }
+  .card { background: #ffffff; border: 2px solid #c8beb0; }
+  .muted { color: #6b6459; }
+  a { color: #1a5fb4; }
+  .banner { background: #1b2a41; color: #ffffff; }
+</style>
+</head>
+<body>
+  <div class="banner">Kim iOS Browser &mdash; real layout, no WebView</div>
+  <h1>Heading one</h1>
+  <h2>Heading two</h2>
+  <p>This paragraph has <b>bold</b>, <i>italic</i>, <u>underline</u> and a
+  <a href="https://example.com/page">link to somewhere</a>. It should wrap on
+  word boundaries inside the content box and keep a sensible line height.</p>
+  <div class="card">
+    <p class="muted">A bordered card with a muted paragraph inside it.</p>
+  </div>
+  <ul>
+    <li>First bullet item</li>
+    <li>Second bullet item that is long enough to need wrapping at the edge</li>
+  </ul>
+  <ol>
+    <li>Ordered one</li>
+    <li>Ordered two</li>
+  </ol>
+  <table>
+    <tr><th>Name</th><th>Value</th></tr>
+    <tr><td>alpha</td><td>1</td></tr>
+    <tr><td>beta</td><td>2</td></tr>
+  </table>
+  <h3>Widths</h3>
+  <p>The quick brown fox jumps over the lazy dog. 0123456789.
+  The quick brown fox jumps over the lazy dog. 0123456789.</p>
+</body>
+</html>

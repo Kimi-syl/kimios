@@ -85,6 +85,10 @@ exit 0; `node -e 'console.log(process.version,6*7)'` → `v24.22.3 42`, exit 0.
   touch unlock). See `../ios/host-harness/build.sh`.
 - The APK builds locally and in CI: signed, `lib/arm64-v8a/libkimios.so` exports
   all JNI methods + `kimi_gui_start`, full GUI embedded.
+- The 3D pet renders on the emulator and on device (skin, textures, expressions,
+  A-pose) and the identical code path is checked natively by
+  `../ios/host-harness/harness_pet3d.c`, which reports a pass/fail bitmask per
+  model. See [docs/pet-avatars.md](../docs/pet-avatars.md#5-verifying-a-model-without-a-device).
 
 ## Build the APK
 
@@ -135,7 +139,17 @@ secret (base64), so CI and local builds share one signature. Install with
 android/
   jni/kimios_jni.c              C syscall dispatcher + JNI bridge (ANativeWindow)
   java/com/kimios/libos/        SurfaceView Activity + JNI declarations
+  java/com/kimios/libos/Toolbox.java   extracts assets/toolbox.tar.gz once
+  java/com/kimios/libos/Models.java    extracts assets/petmodels.tar.gz once
+  assets/toolbox.tar.gz         prebundled dash + coreutils (TUI toolbox)
+  assets/petmodels.tar.gz       prebundled 3D avatars for the Marketplace tab
   res/values/strings.xml
   AndroidManifest.xml
   build-apk.sh                  local/CI build script
+  build-apk.ps1                 the same steps on Windows
 ```
+
+Bundled assets are extracted into the app sandbox on first launch and guarded by
+a marker file in `files/disk/`. `petmodels.tar.gz` holds the offline fallback for
+the Marketplace **Avatars** tab; the online catalog and the avatar system are
+described in [docs/pet-avatars.md](../docs/pet-avatars.md).

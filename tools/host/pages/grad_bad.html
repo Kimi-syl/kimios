@@ -1,0 +1,13 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>gradient fallback fixture</title>
+<style>
+body{margin:0}
+.box{width:220px;height:40px}
+#bad{background-color:#336699;background-image:linear-gradient(not-a-thing)}
+#bad2{background-color:#993333;background-image:radial-gradient(circle at nowhere, red, blue)}
+#none{background-image:linear-gradient(45)}
+</style></head><body>
+<div class="box" id="bad"></div><div class="box" id="bad2"></div><div class="box" id="none"></div>
+</body></html>

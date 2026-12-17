@@ -1,0 +1,6 @@
+#include <windows.h>
+
+STRINGTABLE
+BEGIN
+    101 "Hello from resources"
+END
