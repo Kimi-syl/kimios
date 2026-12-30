@@ -56,11 +56,34 @@ pub(super) fn lock(s:&Screen,clock:[u64;7],ui:&Ui) {
     let lift=ui.motion.unlock.value;
     let mut buf=[0;5];
     let (time,ampm)=system_bar::time(clock,p,&mut buf);
-    let em=if h<690 {72} else {94};
+    let mut date_buf=[0;32];
+    let date=system_bar::date(clock,&mut date_buf);
     let top=(h/13).clamp(47,96)-lift/3;
-    let end=s.label(26,top,time,em,ink);
-    if !ampm.is_empty() {s.label(end+8,top+em*3/4,ampm,19,ink);}
-    s.label(32,top+em+7,system_bar::date(clock,&mut [0;32]),20,ink);
+    match theme::lock_style() {
+        1 => {
+            let em=if h<690 {68} else {84};
+            let time_w=Screen::measure(time,em);
+            let extra=if ampm.is_empty(){0}else{Screen::measure(ampm,18)+8};
+            let end=s.label((w-time_w-extra)/2,top+24,time,em,ink);
+            if extra!=0 {s.label(end+8,top+em,ampm,18,ink);}
+            s.centered(w/2,top+em+49,date,19,ink);
+        }
+        2 => {
+            let em=54;
+            let extra=if ampm.is_empty(){0}else{Screen::measure(ampm,16)+6};
+            let x=w-28-Screen::measure(time,em)-extra;
+            let end=s.label(x,top,time,em,ink);
+            if extra!=0 {s.label(end+6,top+36,ampm,16,ink);}
+            s.label(w-30-Screen::measure(date,17),top+em+10,date,17,ink);
+            s.round_rect(w-84,top+em+44,54,5,2,ink);
+        }
+        _ => {
+            let em=if h<690 {72} else {94};
+            let end=s.label(26,top,time,em,ink);
+            if !ampm.is_empty() {s.label(end+8,top+em*3/4,ampm,19,ink);}
+            s.label(32,top+em+7,date,20,ink);
+        }
+    }
     icons::draw(s,Icon::Lock,28,26-lift/3,25,ink);
     let count=if p.lock_alerts {ui.notice_count.min(2)} else {0};
     let now=k::uptime_ms();

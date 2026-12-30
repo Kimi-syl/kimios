@@ -117,6 +117,12 @@ pub fn exec(input: &[u8]) {
     let mut file_buffer = [0u8; 512];
     let mut listing = [0u8; 256];
 
+    if !matches!(command, b"write" | b"node" | b"nodejs" | b"python" | b"python3" | b"sh" | b"ash" | b"bash")
+        && has_shell_meta(input) && k::proc_supported()
+    {
+        linux_guest("sh", core::str::from_utf8(input).unwrap_or(""));
+        return;
+    }
     if command == &b"help"[..] {
         k::print("  ls             list files with sizes\n");
         k::print("  cat <file>     print a file (RamFS or /disk/...)\n");
@@ -141,6 +147,10 @@ pub fn exec(input: &[u8]) {
         k::print("  kill <pid>     kill a process\n");
         k::print("  uname          show system identification\n");
         k::print("  uptime         show seconds since boot\n");
+        k::print("  pwd / echo     print working directory / echo text\n");
+        k::print("  which <cmd>    locate a command in the sysroot or /disk\n");
+        k::print("  env [setup]    inspect or install full CLI & coding-agent runtime\n");
+        k::print("  sh <cmdline>   run a POSIX shell pipeline/command via busybox sh\n");
         k::print("  kpkg <sub>     package manager (update/list/install/run)\n");
         k::print("  kplugin <sub>  plugins (list/run/enable/disable/uninstall/import-alpine/import-py/catalog)\n");
         k::print("  dvm <file.dex> run a DEX file on the mini-Dalvik VM\n");
@@ -778,6 +788,43 @@ pub fn exec(input: &[u8]) {
     } else if command == &b"exit"[..] {
         k::print("bye\n");
         k::exit(0);
+    } else if command == &b"pwd"[..] {
+        k::print("/disk/home\n");
+    } else if command == &b"echo"[..] {
+        k::print_bytes(argument);
+        k::print("\n");
+    } else if command == &b"sh"[..] || command == &b"ash"[..] || command == &b"bash"[..] {
+        let arg = core::str::from_utf8(trim(argument)).unwrap_or("");
+        if arg.is_empty() {
+            k::print("usage: sh <command>   (or run `sh` directly in Terminal for interactive shell)\n");
+            return;
+        }
+        linux_guest("sh", arg);
+    } else if command == &b"which"[..] {
+        let (target, _) = split_word(argument);
+        if target.is_empty() {
+            k::print("usage: which <command>\n");
+            return;
+        }
+        let mut bin_buffer = [0u8; 160];
+        if let Some(bin) = resolve_sysroot_bin(target, &mut bin_buffer) {
+            if bin.starts_with('/') {
+                k::print(bin);
+            } else {
+                k::print("/disk/alpine/root/");
+                k::print(bin);
+            }
+            k::print("\n");
+        } else {
+            k::print_bytes(target);
+            k::print(": not found\n");
+        }
+    } else if command == &b"env"[..] {
+        if argument == &b"setup"[..] || argument == &b"install"[..] {
+            setup_full_env();
+        } else {
+            print_env_status();
+        }
     } else if command == &b"node"[..] || command == &b"nodejs"[..] {
         let arg = core::str::from_utf8(trim(argument)).unwrap_or("");
         linux_guest("usr/bin/node", arg);
@@ -787,6 +834,16 @@ pub fn exec(input: &[u8]) {
     } else if command == &b"python"[..] || command == &b"python3"[..] {
         let arg = core::str::from_utf8(trim(argument)).unwrap_or("");
         linux_guest("usr/bin/python3", arg);
+    } else if command == &b"pip"[..] || command == &b"pip3"[..] {
+        let mut pa = [0u8; 256];
+        let mut pn = 0usize;
+        let pre = b"-m pip ";
+        pa[..pre.len()].copy_from_slice(pre);
+        pn += pre.len();
+        let take = argument.len().min(pa.len() - pn);
+        pa[pn..pn + take].copy_from_slice(&argument[..take]);
+        pn += take;
+        linux_guest("usr/bin/python3", core::str::from_utf8(&pa[..pn]).unwrap_or("-m pip"));
     } else if command == &b"alpine"[..] {
         let (bin_word, rest) = split_word(argument);
         let bin = core::str::from_utf8(bin_word).unwrap_or("");
@@ -830,11 +887,115 @@ pub fn exec(input: &[u8]) {
     }
 }
 
-/// Resolve a bare command name against the Alpine sysroot PATH, returning the
-/// sysroot-relative binary path (e.g. "usr/bin/curl") for `linux_run`.
+/// Use the POSIX shell for compound commands. Quoted program text (notably
+/// JS and Python snippets) and escaped operators stay literal.
+pub fn has_shell_meta(input: &[u8]) -> bool {
+    let mut quote = 0;
+    let mut escaped = false;
+    for &c in input {
+        if escaped {
+            escaped = false;
+        } else if c == b'\\' && quote != b'\'' {
+            escaped = true;
+        } else if quote != 0 {
+            if c == quote { quote = 0; }
+        } else if c == b'\'' || c == b'"' {
+            quote = c;
+        } else if matches!(c, b'|' | b'>' | b'<' | b';' | b'&') {
+            return true;
+        }
+    }
+    false
+}
+
+/// Kept in the same order as the Code workspace diagnostics.
+pub const TOOLS: [&str; 8] = ["Shell", "Node", "npm", "Python", "pip", "Git", "curl", "rg"];
+pub const AGENT_BINS: [&str; 5] = ["opencode", "claude", "codex", "gemini", "aider"];
+
+pub fn command_installed(bin: &str) -> bool {
+    resolve_sysroot_bin(bin.as_bytes(), &mut [0; 160]).is_some()
+}
+
+pub fn tool_status() -> [bool; 8] {
+    let mut state = [false; 8];
+    for (i, bin) in ["busybox", "node", "npm", "python3", "pip3", "git", "curl", "rg"].iter().enumerate() {
+        state[i] = command_installed(bin);
+    }
+    // The APK may have shipped the ARM toolbox on an x86 emulator.
+    if state[0] {
+        if let Some(h) = k::open("/disk/alpine/root/bin/busybox") {
+            let mut hdr = [0; 20];
+            let n = k::read_file(h, 0, &mut hdr);
+            k::close(h);
+            if n == 20 && &hdr[..4] == b"\x7fELF" {
+                state[0] = u16::from_le_bytes([hdr[18], hdr[19]]) ==
+                    if cfg!(target_arch = "aarch64") { 183 } else { 62 };
+            }
+        }
+    }
+    state[2] |= k::stat("/disk/alpine/root/usr/lib/node_modules/npm/bin/npm-cli.js").is_some();
+    state
+}
+
+pub fn print_env_status() {
+    k::print("Command environment\n");
+    for (name, present) in TOOLS.iter().zip(tool_status()) {
+        k::print("  ");
+        k::print(name);
+        k::print(if present { "   installed\n" } else { "   missing\n" });
+    }
+    k::print("Coding agents\n");
+    for bin in AGENT_BINS {
+        k::print("  ");
+        k::print(bin);
+        k::print(if command_installed(bin) { "   installed\n" } else { "   missing\n" });
+    }
+    let status = k::guest_tools(0);
+    k::print(setup_message(status));
+    k::print("\n");
+}
+
+pub fn setup_message(status: Option<u64>) -> &'static str {
+    match status {
+        Some(1) => "Reading package lists...",
+        Some(2..=99) => "Installing command tools...",
+        Some(100) => "Command tools installed",
+        Some(101) => "Download failed. Check your connection.",
+        Some(102) => "Package error. Check storage and retry.",
+        Some(103) => "Setup stopped",
+        Some(104) => "This CPU is unsupported",
+        Some(_) => "Run env setup to install command tools",
+        None => "Local setup unavailable on this host",
+    }
+}
+
+pub fn setup_full_env() {
+    k::print(setup_message(k::guest_tools(1)));
+    k::print("\n");
+}
+
+/// Resolve a bare command name against the Alpine sysroot PATH and user bin
+/// dirs, returning the binary path for `linux_run`.
 fn resolve_sysroot_bin<'a>(command: &[u8], buffer: &'a mut [u8; 160]) -> Option<&'a str> {
+    // 1. Check user-installed tools in /disk/home/.local/bin/<cmd>.
+    {
+        let udir = b"/disk/home/.local/bin/";
+        let total = udir.len() + command.len();
+        if total <= buffer.len() {
+            buffer[..udir.len()].copy_from_slice(udir);
+            buffer[udir.len()..total].copy_from_slice(command);
+            if let Ok(path) = core::str::from_utf8(&buffer[..total]) {
+                if let Some((kind, _)) = k::stat(path) {
+                    if kind != 2 {
+                        return core::str::from_utf8(&buffer[..total]).ok();
+                    }
+                }
+            }
+        }
+    }
+    // 2. Check Alpine sysroot dirs (usr/local/bin first for npm global CLIs).
     let mut found = None;
-    for dir in [&b"usr/bin/"[..], b"bin/", b"usr/sbin/", b"sbin/"] {
+    for dir in [&b"usr/local/bin/"[..], b"usr/bin/", b"bin/", b"usr/sbin/", b"sbin/"] {
         let length = dir.len() + command.len();
         if length > buffer.len() {
             continue;

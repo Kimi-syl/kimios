@@ -25,6 +25,8 @@ targets:
       - path: Resources/licenses
         type: folder
         buildPhase: resources
+      - path: Resources/guest-aarch64.list
+        buildPhase: resources
     info:
       path: Info.plist
       properties:
@@ -58,6 +60,7 @@ targets:
           - "$(SRCROOT)/../deps/ish/build-ios/libish_emu.a"
           - "$(SRCROOT)/../deps/ish/build-ios/libfakefs.a"
           - "-lsqlite3"
+          - "-lz"
         LIBRARY_SEARCH_PATHS:
           - "$(SRCROOT)"
         HEADER_SEARCH_PATHS:

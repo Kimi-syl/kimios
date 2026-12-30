@@ -9,12 +9,14 @@ mod draw;
 mod font_data;
 mod keyboard;
 mod theme;
+mod packs;
 mod ui_splash;
 mod font_store;
 mod vt;
 mod ai;
 mod chat;
 mod opencode;
+mod agents;
 mod pet;
 mod k3d;
 mod hub;
@@ -934,6 +936,9 @@ impl Ui {
         self.settings.wallpaper = theme::wallpaper();
         self.settings.animations = theme::animations();
         self.settings.load();
+        if self.settings.wallpaper == theme::IMPORTED && theme::wallpaper() != theme::IMPORTED {
+            self.settings.wallpaper = theme::wallpaper();
+        }
         self.settings.dark = !theme::is_light();
         theme::set_wallpaper(self.settings.wallpaper);
         theme::set_animations(self.settings.animations);
@@ -987,6 +992,7 @@ fn gui_run() -> ! {
 
     let screen = Screen::new(base, width, height, stride);
     theme::load();
+    packs::restore();
     INSTR.store(k::instr_map().unwrap_or(0), Ordering::Relaxed);
     while k::input_poll().is_some() {}
     let mut ui = Ui::new(screen.width(), screen.height());
@@ -1181,10 +1187,15 @@ fn gui_run() -> ! {
             apps::browser_frame(&mut ui.apps, osk);
         }
 
-        if ui.scene == Scene::App(AppKind::Terminal) && !ui.shade {
-            if apps::terminal_frame(&mut ui.apps) {
-                dirty = true;
-            }
+        // Drain jobs even when their app is behind another scene. A full
+        // stdout pipe must not stall an installer or leave a zombie process.
+        if apps::command_frame(&mut ui.apps)
+            && matches!(ui.scene, Scene::App(AppKind::Terminal | AppKind::AiStudio)) && !ui.shade {
+            dirty = true;
+        }
+
+        if ui.scene == Scene::App(AppKind::Market) && !ui.shade && ui.apps.market.theme_frame() {
+            dirty = true;
         }
 
         if ui.scene == Scene::App(AppKind::AiStudio) && !ui.shade {
@@ -2753,6 +2764,32 @@ pub extern "C" fn kimi_test_render(app: u64, dst: u64) -> u64 {
         43 => {ui.scene=Scene::Home;ui.settings.wallpaper=theme::LANTERN;}
         44 => {ui.scene=Scene::Home;ui.settings.wallpaper=theme::SNOWFALL;}
         45 => {ui.scene=Scene::Home;ui.settings.wallpaper=theme::RAINY;}
+        50..=54 => {
+            ui.scene = Scene::App(AppKind::Market);
+            let store = &mut ui.apps.market.themes;
+            if app == 51 || app == 52 {
+                store.tap((230, 270));
+                if app == 52 { store.tap((396, 176)); }
+            }
+            if app == 53 || app == 54 {
+                store.tap((244, 176));
+                for _ in 0..6 {store.pump();}
+                if app == 54 {store.tap((92, 270));}
+            }
+        }
+        46..=49 => {
+            ui.scene = Scene::App(AppKind::AiStudio);
+            ui.apps.ai.tab = 1;
+            ui.apps.agents.refresh();
+            ui.apps.agents.selected = 2;
+            ui.apps.agents.page = match app {
+                47 => agents::Page::Tools,
+                48 => agents::Page::Session,
+                49 => agents::Page::Key,
+                _ => agents::Page::List,
+            };
+            ui.osk = app == 49;
+        }
         _ => return 4,
     }
     // A fixed date keeps the clock, calendar and weather screens stable
@@ -4264,8 +4301,24 @@ fn tapped(screen: &Screen, ui: &mut Ui, point: (i64, i64), clock: [u64; 7]) {
                 AppKind::Pet => pet_app_hit(ui, app_point),
                 _ => apps::tap(screen, &mut ui.apps, app, app_point, osk_now, clock),
             }
+            if app == AppKind::Market && ui.apps.market.themes.take_applied() {
+                ui.settings.wallpaper = theme::wallpaper();
+                ui.settings.dark = !theme::is_light();
+                ui.settings.save();
+                ui.paint_bg = true;
+            }
+            if let Some(agent_idx) = ui.apps.agents.launch_tui.take() {
+                open_app(screen, ui, AppKind::Terminal, clock);
+                apps::terminal_launch_agent(&mut ui.apps, agent_idx);
+                ui.osk = true;
+                return;
+            }
+            if app == AppKind::AiStudio && !apps::text_focused(&ui.apps, app) {
+                ui.osk = false;
+            }
             if apps::text_focused(&ui.apps, app)
-                && (!focused_before || apps::field_hit(&ui.apps, app, app_point, osk_now))
+                && ((!focused_before && (app != AppKind::AiStudio || ui.apps.agents.page == agents::Page::Key))
+                    || apps::field_hit(&ui.apps, app, app_point, osk_now))
             {
                 ui.osk = true;
             }

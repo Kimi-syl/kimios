@@ -2,63 +2,51 @@
 
 This matrix tracks the shared libOS userland against the two host dispatchers.
 "Shared" means the code lives in `user/libkimi` + `user/kimi-gui` and is
-compiled into both the APK and the IPA. "Android host" means the feature needs
-the Android C dispatcher (JNI/guest loader); "iOS host" means the Swift
-dispatcher implements it with Apple frameworks.
+compiled into both the APK and the IPA. "Android host" means the feature uses
+the Android C/Java dispatcher; "iOS host" means the Swift/ObjC dispatcher
+implements it with Apple frameworks and the embedded iSH-ARM64 guest.
 
-
-> **Update — iOS executes a real Linux userland locally.** The IPA embeds
-> **iSH-ARM64** (`OpenMinis/ish-arm64`), a threaded-code ARM64 Linux userspace
-> interpreter with no JIT. Alpine is bundled as a fakefs rootfs, and
-> `SYS_LINUX_RUN` / `SYS_RUN_PATH` plus streaming PTY-backed `SYS_PROC`
-> sessions run real Linux processes. The actual OpenCode ARM64 musl binary has
-> been executed inside iSH in CI (`opencode --version` → `1.19.6`). See
-> `ios/deps/build_ish.sh`, `ios/deps/prepare_rootfs.sh`,
-> `ios/deps/install_guest_runtime.sh`, and `ios/app/Sources/KimiISH.{h,m}`.
-> CI verifies that the real OpenCode binary runs inside iSH. The in-app TUI is
-> exposed through a streaming PTY and the shared VT emulator; device-level TUI
-> rendering is the remaining gate.
+> **Both Android and iOS run the full KimiOS userland and Linux command
+> environment.** On iOS, the IPA embeds **iSH-ARM64** (`OpenMinis/ish-arm64`),
+> a threaded-code ARM64 Linux userspace interpreter with no JIT. Alpine is
+> bundled as a fakefs rootfs, `/disk` is bind-mounted into the guest, `/root`
+> maps to `/disk/home`, and `KimiGuestTools` installs the exact same 45
+> SHA-256-verified Alpine aarch64 packages (`guest-aarch64.list`) on demand.
 >
 > iSH is **GPLv3**; the distributed IPA is a GPLv3 combined work. See `NOTICE`.
-> Physical-iPad verification of the in-app PTY remains the final gate.
 
-## Implemented on both
+## Implemented on both Android and iOS
 
 | Feature | Shared userland | Android host | iOS host |
 |---|---|---|---|
-| Framebuffer, input, Metal/ANativeWindow display | yes | yes | yes |
-| Filesystem `/disk/` + RamFS CRUD | yes | yes | yes |
+| Dynamic portrait framebuffer, Metal/ANativeWindow display | yes | yes | yes |
+| Primary-finger touch, cancel, and two-finger pinch (Maps) | yes | yes | yes |
+| Hardware keyboard + Back/Escape handling | yes | yes | yes |
+| Filesystem `/disk/` + RamFS CRUD + atomic `rename` | yes | yes | yes |
 | TCP/DNS sockets | yes | yes | yes |
 | Local time / RTC / uptime / sleep | yes | yes | yes |
-| `SYS_SYMLINK` | yes | yes | yes |
-| Synchronous URL fetch | yes | yes | yes |
-| Async download + progress + Bearer auth | yes | yes | yes |
-| Location fix | yes | yes | yes (CoreLocation) |
-| Open URL (Safari / WebView) | yes | yes | yes |
-| Audio play/pause/stop/query | yes | yes | yes (AVAudioPlayer) |
-| File import picker | yes | yes | yes (UIDocumentPicker) |
-| System info / process list | yes | yes | yes |
-| File copy | yes | yes | yes |
-| Embedded browser/WKWebView pixel bridge | yes | Android WebView | WKWebView snapshots |
+| `SYS_SYMLINK` (mirrored into iSH `/disk/alpine/root/...`) | yes | yes | yes |
+| Sync HTTP(S) (`42`, `59`, `61`, `62`, `63`: headers, POST, redirects) | yes | yes | yes (`URLSession`) |
+| 4-slot async GET/POST + cookie jar + response headers (`57/58/65-68`) | yes | yes | yes (`URLSession`) |
+| Location fix | yes | yes | yes (`CoreLocation`) |
+| Open URL (WebView / Safari) | yes | yes | yes |
+| Audio play/pause/stop/query | yes | yes | yes (`AVAudioPlayer`) |
+| File import & Theme Store ZIP import/export picker (`SYS_IMPORT_FILE`) | yes | yes (SAF) | yes (`UIDocumentPicker`) |
+| Theme Store (Featured, Library, Lively ZIP import, Export, Lock layouts) | yes | yes | yes |
+| System info (`battery_block`), process list, file copy | yes | yes | yes |
+| Window/screen brightness slider (`SYS_SET_WINDOW_BRIGHTNESS` 69) | yes | yes | yes (`UIScreen`) |
+| Wi-Fi status & Settings shortcut (`SYS_DEVICE_CONNECTIONS` 70) | yes | yes | yes (`NWPathMonitor`) |
+| Embedded browser pixel bridge (`SYS_WEB` 48) | yes | Android WebView | `WKWebView` |
 | VT/ANSI terminal renderer, colours, cursor, key strip | yes | yes | yes |
+| Local OpenCode server & TUI | yes | yes | yes (`NodeMobile` + `iSH`) |
+| Command tools on-demand setup (`guest-aarch64.list`, `SYS_PROC` 9) | yes | yes (`GuestTools.java`) | yes (`KimiGuestTools.swift`) |
+| Coding agents (`OpenCode`, `Claude`, `Codex`, `Gemini`, `Aider`) + scoped session keys (`SYS_PROC` 8) | yes | yes | yes (`KimiISH` `exec "$@"`) |
+| Plugins (`native`, `python`, `node`) (`SYS_PLUGIN_RUN` 54/55) | yes | yes | yes (`KimiISH`) |
 
-## Android-only / not currently possible on a sandboxed IPA
+## Platform-specific differences
 
-| Feature | Why |
+| Feature | Difference |
 |---|---|
-| `fork`/`exec` of arbitrary host binaries | iSH executes Linux ELF inside its emulated kernel; it does not grant Darwin `fork`/`exec`. |
-| GPU acceleration / Metal inside the guest | The guest is a software ARM64 interpreter; Metal is available only to the host UI. |
-
-## Practical OpenCode path on iPad
-
-The OpenCode app's **Cloud** model mode uses the shared HTTP client and works on
-the IPA. The terminal's VT emulator is available, but it intentionally reports
-the guest-execution limitation instead of attempting a broken `SYS_PROC` call.
-
-To get the OpenCode TUI on iPad, use one of:
-
-1. a remote `opencode serve`/PTY endpoint reachable from Safari/WKWebView, or
-2. a future in-app emulator (QEMU-TCG or equivalent) that hosts a Linux guest
-   without relying on iOS `fork`/`exec`.
-
-Neither is enabled by default in this build.
+| `SYS_WIN32_RUN` (64) | Android-only experimental PE shim (`kimi_win32.c`). |
+| `SYS_UI_READ` (60) | Android AccessibilityService snapshot (`KimiA11yService`). |
+| `KimiRemoteTTY` | Optional iOS fallback when running against an external `tools/kimi-pty-bridge.py` host. |

@@ -6,7 +6,7 @@
 
 use super::*;
 
-const ATLAS_PNG: &[u8] = include_bytes!("../assets/app_icons.png");
+pub(super) const ATLAS_PNG: &[u8] = include_bytes!("../assets/app_icons.png");
 const COLS: usize = 6;
 const ROWS: usize = 3;
 const TILE: usize = 160;
@@ -18,14 +18,21 @@ static mut ATLAS_STATE: u8 = 0; // 0 = unloaded, 1 = ok, 2 = failed
 
 const INK: u32 = 0x191836;
 
+pub(super) fn invalidate() {
+    // One GUI thread owns the decode cache.
+    unsafe { ATLAS_STATE = 0; }
+}
+
 fn atlas() -> Option<&'static [u32]> {
     unsafe {
         if ATLAS_STATE == 0 {
             let buf = &mut *core::ptr::addr_of_mut!(ATLAS);
-            ATLAS_STATE = match crate::web::image::full_png(ATLAS_PNG, buf) {
+            ATLAS_STATE = if crate::packs::decode_icons(buf) {
+                1
+            } else { match crate::web::image::full_png(ATLAS_PNG, buf) {
                 Some((w, h)) if w == ATLAS_W && h == ATLAS_H => 1,
                 _ => 2,
-            };
+            }};
         }
         if ATLAS_STATE == 1 {
             Some(&*core::ptr::addr_of!(ATLAS))

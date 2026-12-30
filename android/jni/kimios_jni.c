@@ -83,8 +83,8 @@ static jmethodID g_fetch_async_ex_mid;
 static jmethodID g_fetch_async_ex_slot_mid, g_fetch_progress_slot_mid;
 static jmethodID g_fetch_post_async_mid;
 static jmethodID g_fetch_mid, g_local_time_mid, g_location_mid, g_open_url_mid,
-                 g_audio_mid, g_audio_query_mid, g_import_mid,
-                 g_sysinfo_mid, g_proclist_mid, g_brightness_mid, g_connections_mid;
+                 g_audio_mid, g_audio_query_mid, g_import_mid, g_theme_mid,
+                 g_sysinfo_mid, g_proclist_mid, g_brightness_mid, g_connections_mid, g_guest_tools_mid;
 static jmethodID g_web_init_mid, g_web_buf_mid, g_web_render_mid, g_web_touch_mid,
                  g_web_load_mid, g_web_back_mid, g_web_fwd_mid, g_web_reload_mid,
                  g_web_url_mid, g_web_title_mid, g_web_canback_mid, g_web_canfwd_mid,
@@ -537,35 +537,173 @@ static uint64_t str_arg(uint64_t p, uint64_t len, char *out, size_t cap);
 struct linux_run_req { uint64_t bin_ptr, bin_len, arg_ptr, arg_len, out_ptr, out_cap, out_len, code; };
 extern int kimi_guest_capture(const char *, const char *, char *const *, char *const *, char *, size_t, size_t *, int *);
 
-// Shared guest environment (SYS_LINUX_RUN + SYS_RUN_PATH): point the dynamic
-// loader, PATH, HOME/TMPDIR, TLS certs and ICU data at the sysroot/sandbox.
-// envp needs room for 16 entries + NULL; buffers live in the caller's GuestEnv.
+// Shared guest environment (SYS_LINUX_RUN + SYS_RUN_PATH + SYS_PROC): point the
+// dynamic loader, PATH, HOME/XDG/TMPDIR, TLS certs, ICU data, package caches,
+// and project data at the private guest disk. Provider keys are passed only
+// on a scoped AI Studio launch, never via plugins or global process state.
 typedef struct {
-    char lib[700], path[700], home[400], tmp[400];
-    char sslfile[700], ssldir[600], icudata[700];
+    char lib[700], path[1024], home[400], tmp[400], shell[600];
+    char xdg_cfg[460], xdg_data[460], xdg_cache[460];
+    char sslfile[700], ssldir[600], git_ca[700], node_ca[700], icudata[700];
     char phome[500], ppath[900];
-    char npmprefix[700], nodepath[700];
+    char npmprefix[700], npmcache[460], nodepath[700], pipcache[460];
+    char gitexec[600], gittemplates[600], workdir[520], npmsh[600];
 } GuestEnv;
-static int guest_env_build(const char *sysroot, GuestEnv *s, char **envp, int is_py) {
+
+// Split a command argument string into argv tokens honoring single/double quotes
+// and backslash escapes (so `claude -p "fix main.rs"` keeps the prompt intact).
+static int split_guest_args(const char *arg, char *buf, size_t buf_cap, char **argv, int n, int max_n) {
+    size_t bi = 0;
+    const char *p = arg;
+    while (*p && n < max_n) {
+        while (*p == ' ' || *p == '\t') p++;
+        if (!*p) break;
+        if (bi + 1 >= buf_cap) break;
+        argv[n++] = buf + bi;
+        char quote = 0;
+        while (*p) {
+            char c = *p;
+            if (!quote && (c == ' ' || c == '\t')) break;
+            if (!quote && (c == '\'' || c == '"')) {
+                quote = c;
+                p++;
+                continue;
+            }
+            if (quote && c == quote) {
+                quote = 0;
+                p++;
+                continue;
+            }
+            if (c == '\\' && quote != '\'' && p[1]) {
+                p++;
+                c = *p;
+            }
+            if (bi + 1 < buf_cap) buf[bi++] = c;
+            p++;
+        }
+        if (bi < buf_cap) buf[bi++] = 0;
+    }
+    return n;
+}
+
+// Resolve a guest command name across sysroot + user bin directories, plus
+// `#!` shebang scripts (#!/usr/bin/env node, python3, sh) and busybox applets.
+static int resolve_guest_exe(
+    const char *sysroot, const char *bin,
+    char *exe_out, size_t exe_cap,
+    char *script_out, size_t script_cap,
+    const char **applet_out
+) {
+    *applet_out = NULL;
+    script_out[0] = 0;
+    const char *b0 = strrchr(bin, '/');
+    b0 = b0 ? b0 + 1 : bin;
+    char bb[600];
+    snprintf(bb, sizeof bb, "%s/bin/busybox", sysroot);
+    if (!file_exists(bb)) snprintf(bb, sizeof bb, "%s/usr/bin/busybox", sysroot);
+    if (strcmp(b0, "sh") == 0 || strcmp(b0, "ash") == 0 || bin[0] == 0) {
+        if (!file_exists(bb)) return 0;
+        snprintf(exe_out, exe_cap, "%s", bb);
+        *applet_out = "sh";
+        return 1;
+    }
+    if (strchr(bin, '/')) {
+        if (strncmp(bin, "/disk/", 6) == 0) snprintf(exe_out, exe_cap, "%s/%s", diskRoot, bin+6);
+        else if (bin[0] == '/') snprintf(exe_out, exe_cap, "%s%s", sysroot, bin);
+        else snprintf(exe_out, exe_cap, "%s/%s", sysroot, bin);
+    } else {
+        const char *dirs[7];
+        char ulocal[520], dbin[520];
+        snprintf(ulocal, sizeof ulocal, "%s/home/.local/bin", diskRoot);
+        snprintf(dbin, sizeof dbin, "%s/bin", diskRoot);
+        char s0[520], s1[520], s2[520];
+        snprintf(s0, sizeof s0, "%s/usr/local/bin", sysroot);
+        snprintf(s1, sizeof s1, "%s/usr/bin", sysroot);
+        snprintf(s2, sizeof s2, "%s/bin", sysroot);
+        char s3[520], s4[520];
+        snprintf(s3, sizeof s3, "%s/usr/sbin", sysroot);
+        snprintf(s4, sizeof s4, "%s/sbin", sysroot);
+        dirs[0] = ulocal; dirs[1] = s0; dirs[2] = s1; dirs[3] = s2;
+        dirs[4] = s3; dirs[5] = s4; dirs[6] = dbin;
+        exe_out[0] = 0;
+        for (int i = 0; i < 7; i++) {
+            char cand[600];
+            snprintf(cand, sizeof cand, "%s/%s", dirs[i], b0);
+            if (file_exists(cand) && !is_dir(cand)) { snprintf(exe_out, exe_cap, "%s", cand); break; }
+        }
+        if (!exe_out[0]) {
+            if (!file_exists(bb)) return 0;
+            snprintf(exe_out, exe_cap, "%s", bb);
+            *applet_out = b0;
+            return 1;
+        }
+    }
+    if (!file_exists(exe_out)) return 0;
+    // Detect `#!` script wrappers (e.g. npm global CLIs: claude, codex, gemini;
+    // pip CLIs: aider; or shell scripts) since Android has no /usr/bin/env.
+    FILE *f = fopen(exe_out, "rb");
+    if (f) {
+        char line[160];
+        size_t nr = fread(line, 1, sizeof(line) - 1, f);
+        fclose(f);
+        line[nr] = 0;
+        if (nr >= 3 && line[0] == '#' && line[1] == '!') {
+            char *nl = strpbrk(line, "\r\n");
+            if (nl) *nl = 0;
+            if (strstr(line, "node")) {
+                snprintf(script_out, script_cap, "%s", exe_out);
+                snprintf(exe_out, exe_cap, "%s/usr/bin/node", sysroot);
+            } else if (strstr(line, "python")) {
+                snprintf(script_out, script_cap, "%s", exe_out);
+                snprintf(exe_out, exe_cap, "%s/usr/bin/python3", sysroot);
+            } else if (strstr(line, "sh") || strstr(line, "bash")) {
+                if (file_exists(bb)) {
+                    snprintf(script_out, script_cap, "%s", exe_out);
+                    snprintf(exe_out, exe_cap, "%s", bb);
+                    *applet_out = "sh";
+                }
+            }
+        }
+    }
+    return file_exists(exe_out);
+}
+
+static int guest_env_build(const char *sysroot, GuestEnv *s, char **envp, int max_env, int is_py) {
     snprintf(s->lib, sizeof s->lib, "LD_LIBRARY_PATH=%s/usr/lib:%s/lib", sysroot, sysroot);
-    snprintf(s->path, sizeof s->path, "PATH=%s/usr/local/bin:%s/usr/bin:%s/bin", sysroot, sysroot, sysroot);
+    snprintf(s->path, sizeof s->path,
+             "PATH=%s/home/.local/bin:%s/usr/local/bin:%s/usr/bin:%s/bin:%s/usr/sbin:%s/sbin:%s/bin",
+             diskRoot, sysroot, sysroot, sysroot, sysroot, sysroot, diskRoot);
     snprintf(s->home, sizeof s->home, "HOME=%s/home", diskRoot);
     snprintf(s->tmp, sizeof s->tmp, "TMPDIR=%s/tmp", diskRoot);
-    char hd[520], td[520];
+    snprintf(s->shell, sizeof s->shell, "SHELL=%s/bin/sh", sysroot);
+    snprintf(s->xdg_cfg, sizeof s->xdg_cfg, "XDG_CONFIG_HOME=%s/home/.config", diskRoot);
+    snprintf(s->xdg_data, sizeof s->xdg_data, "XDG_DATA_HOME=%s/home/.local/share", diskRoot);
+    snprintf(s->xdg_cache, sizeof s->xdg_cache, "XDG_CACHE_HOME=%s/home/.cache", diskRoot);
+    char hd[520], td[520], sub[560];
     snprintf(hd, sizeof hd, "%s/home", diskRoot); mkdir(hd, 0755);
     snprintf(td, sizeof td, "%s/tmp", diskRoot); mkdir(td, 0755);
+    snprintf(sub, sizeof sub, "%s/.config", hd); mkdir(sub, 0755);
+    snprintf(sub, sizeof sub, "%s/.local", hd); mkdir(sub, 0755);
+    snprintf(sub, sizeof sub, "%s/.local/bin", hd); mkdir(sub, 0755);
+    snprintf(sub, sizeof sub, "%s/.local/share", hd); mkdir(sub, 0755);
+    snprintf(sub, sizeof sub, "%s/.cache", hd); mkdir(sub, 0755);
+    snprintf(sub, sizeof sub, "%s/.npm", hd); mkdir(sub, 0755);
     int e = 0;
-    envp[e++] = s->lib; envp[e++] = s->path; envp[e++] = s->home; envp[e++] = s->tmp; envp[e++] = "LANG=C.UTF-8";
+    envp[e++] = s->lib; envp[e++] = s->path; envp[e++] = s->home; envp[e++] = s->tmp;
+    envp[e++] = s->shell; envp[e++] = "LANG=C.UTF-8"; envp[e++] = "COLORTERM=truecolor";
+    envp[e++] = s->xdg_cfg; envp[e++] = s->xdg_data; envp[e++] = s->xdg_cache;
     snprintf(s->sslfile, sizeof s->sslfile, "SSL_CERT_FILE=%s/etc/ssl/certs/ca-certificates.crt", sysroot);
     snprintf(s->ssldir, sizeof s->ssldir, "SSL_CERT_DIR=%s/etc/ssl/certs", sysroot);
-    envp[e++] = s->sslfile; envp[e++] = s->ssldir;
+    snprintf(s->git_ca, sizeof s->git_ca, "GIT_SSL_CAINFO=%s/etc/ssl/certs/ca-certificates.crt", sysroot);
+    snprintf(s->node_ca, sizeof s->node_ca, "NODE_EXTRA_CA_CERTS=%s/etc/ssl/certs/ca-certificates.crt", sysroot);
+    envp[e++] = s->sslfile; envp[e++] = s->ssldir; envp[e++] = s->git_ca; envp[e++] = s->node_ca;
     snprintf(s->npmprefix, sizeof s->npmprefix, "NPM_CONFIG_PREFIX=%s/usr/local", sysroot);
+    snprintf(s->npmcache, sizeof s->npmcache, "NPM_CONFIG_CACHE=%s/home/.npm", diskRoot);
     snprintf(s->nodepath, sizeof s->nodepath,
              "NODE_PATH=%s/usr/lib/node_modules:%s/usr/local/lib/node_modules",
              sysroot, sysroot);
-    envp[e++] = "COLORTERM=truecolor";
-    envp[e++] = s->npmprefix;
-    envp[e++] = s->nodepath;
+    snprintf(s->pipcache, sizeof s->pipcache, "PIP_CACHE_DIR=%s/home/.cache/pip", diskRoot);
+    envp[e++] = s->npmprefix; envp[e++] = s->npmcache; envp[e++] = s->nodepath; envp[e++] = s->pipcache;
     // ICU data (node Intl.Collator etc.): absolute /usr/share/icu path is absent
     // on Android; point ICU_DATA at the sysroot's versioned data dir.
     s->icudata[0] = 0;
@@ -581,59 +719,72 @@ static int guest_env_build(const char *sysroot, GuestEnv *s, char **envp, int is
         }
         closedir(id);
     }
-    if (s->icudata[0]) envp[e++] = s->icudata;
-    if (is_py) {
+    if (s->icudata[0] && e < max_env - 1) envp[e++] = s->icudata;
+    if (is_py && e + 3 < max_env) {
         snprintf(s->phome, sizeof s->phome, "PYTHONHOME=%s/usr", sysroot);
-        snprintf(s->ppath, sizeof s->ppath, "PYTHONPATH=%s/usr/lib/python3.14:%s/usr/lib/python3.14/lib-dynload", sysroot, sysroot);
+        snprintf(s->ppath, sizeof s->ppath, "PYTHONPATH=%s/usr/lib/python3.14:%s/usr/lib/python3.14/lib-dynload:%s/usr/lib/python3.12:%s/usr/lib/python3.12/lib-dynload", sysroot, sysroot, sysroot, sysroot);
         envp[e++] = s->phome; envp[e++] = s->ppath; envp[e++] = "PYTHONDONTWRITEBYTECODE=1";
     }
+    snprintf(s->gitexec, sizeof s->gitexec, "GIT_EXEC_PATH=%s/usr/libexec/git-core", sysroot);
+    snprintf(s->gittemplates, sizeof s->gittemplates, "GIT_TEMPLATE_DIR=%s/usr/share/git-core/templates", sysroot);
+    snprintf(s->npmsh, sizeof s->npmsh, "NPM_CONFIG_SCRIPT_SHELL=%s/bin/sh", sysroot);
+    envp[e++] = s->gitexec; envp[e++] = s->gittemplates; envp[e++] = s->npmsh;
     return e;
 }
+// Shell commands and code sessions share a writable project directory.
+// Leave unrelated plugin and browser processes at their normal sysroot.
+static void guest_workspace(GuestEnv *s, char **envp, int *e) {
+    snprintf(s->workdir, sizeof s->workdir, "KIMI_WORKDIR=%s/home", diskRoot);
+    envp[(*e)++] = s->workdir;
+}
+
 static uint64_t fs_linux_run(uint64_t a0) {
     struct linux_run_req *rq = (struct linux_run_req *)a0;
     char bin[160], arg[4096];
     str_arg(rq->bin_ptr, rq->bin_len, bin, sizeof bin);
     str_arg(rq->arg_ptr, rq->arg_len, arg, sizeof arg);
-    char sysroot[400], exe[600];
+    char sysroot[400], exe[600], script[600];
     snprintf(sysroot, sizeof sysroot, "%s/alpine/root", diskRoot);
-    if (strchr(bin, '/')) snprintf(exe, sizeof exe, "%s/%s", sysroot, bin);
-    else snprintf(exe, sizeof exe, "%s/usr/bin/%s", sysroot, bin);
     const char *base = strrchr(bin, '/'); base = base ? base + 1 : bin;
-    int is_node = strstr(base, "node") != NULL;
-    int is_py = strstr(base, "python") != NULL;
-    int is_sh = strcmp(base, "sh") == 0;
-    // A bare `busybox` multiplexer takes the applet name as its first
-    // argument (busybox id, busybox ls -l), never `-c`.
-    int is_busybox = strcmp(base, "busybox") == 0;
+    int is_node = strcmp(base, "node") == 0 || strcmp(base, "nodejs") == 0;
+    int is_py = strcmp(base, "python") == 0 || strcmp(base, "python3") == 0;
+    int is_sh = strcmp(base, "sh") == 0 || strcmp(base, "ash") == 0 || strcmp(base, "bash") == 0;
     int is_npm = strcmp(base, "npm") == 0 || strcmp(base, "npx") == 0;
-    static char npmcli[600];
-    static char tokbuf[4096];
+    char npmcli[600];
+    char tokbuf[4096];
     char *argv[64]; int n = 0;
+    const char *applet = NULL;
     if (is_npm) {
         snprintf(exe, sizeof exe, "%s/usr/bin/node", sysroot);
         snprintf(npmcli, sizeof npmcli, "%s/usr/lib/node_modules/npm/bin/%s-cli.js", sysroot, base);
         argv[n++] = exe; argv[n++] = npmcli;
-        strncpy(tokbuf, arg, sizeof tokbuf - 1); tokbuf[sizeof tokbuf - 1] = 0;
-        char *save = NULL;
-        for (char *t = strtok_r(tokbuf, " \t", &save); t && n < 60; t = strtok_r(NULL, " \t", &save))
-            if (*t) argv[n++] = t;
+        n = split_guest_args(arg, tokbuf, sizeof tokbuf, argv, n, 60);
     } else {
+        if (!resolve_guest_exe(sysroot, bin, exe, sizeof exe, script, sizeof script, &applet)) {
+            rq->out_len = 0; rq->code = 127;
+            return 127;
+        }
         argv[n++] = exe;
+        if (applet) argv[n++] = (char *)applet;
+        if (script[0]) argv[n++] = script;
         if (arg[0]) {
-            if (is_node) { argv[n++] = "-e"; argv[n++] = arg; }
-            else if (is_py || is_sh) { argv[n++] = "-c"; argv[n++] = arg; }
+            // Preserve the original shorthand (node <js>, python <expr>), and
+            // allow real option lists and scripts for npm, pip and shell use.
+            int options = arg[0] == '-' || strstr(arg, ".py") || strstr(arg, ".js");
+            if (is_node && !script[0] && !options) { argv[n++] = "-e"; argv[n++] = arg; }
+            else if (is_py && !script[0] && !options) { argv[n++] = "-c"; argv[n++] = arg; }
+            else if (is_sh && !script[0] && strncmp(arg, "-c ", 3) != 0) { argv[n++] = "-c"; argv[n++] = arg; }
             else {
-                strncpy(tokbuf, arg, sizeof tokbuf - 1); tokbuf[sizeof tokbuf - 1] = 0;
-                char *save = NULL;
-                for (char *t = strtok_r(tokbuf, " \t", &save); t && n < 60; t = strtok_r(NULL, " \t", &save))
-                    if (*t) argv[n++] = t;
+                n = split_guest_args(arg, tokbuf, sizeof tokbuf, argv, n, 60);
             }
         }
     }
     argv[n] = NULL;
     GuestEnv ge;
-    char *envp[24];
-    int e = guest_env_build(sysroot, &ge, envp, is_py);
+    char *envp[48];
+    int e = guest_env_build(sysroot, &ge, envp, 48, is_py || strstr(exe, "python") != NULL);
+    guest_workspace(&ge, envp, &e);
+    if (!strcmp(base, "gemini")) envp[e++] = "GEMINI_CLI_NO_RELAUNCH=1";
     envp[e] = NULL;
     size_t olen = 0; int code = 0;
     kimi_guest_capture(exe, sysroot, argv, envp, (char *)rq->out_ptr, (size_t)rq->out_cap, &olen, &code);
@@ -1119,8 +1270,8 @@ static uint64_t fs_run_path(const char *path, const char *arg) {
     char sysroot[512]; snprintf(sysroot, sizeof sysroot, "%s/alpine/root", diskRoot);
     const char *base = strrchr(rel, '/'); base = base ? base + 1 : rel;
     GuestEnv ge;
-    char *envp[24];
-    int e = guest_env_build(sysroot, &ge, envp, strstr(base, "python") != NULL);
+    char *envp[48];
+    int e = guest_env_build(sysroot, &ge, envp, 48, strstr(base, "python") != NULL);
     envp[e] = NULL;
     char *argv[3]; int n = 0;
     argv[n++] = exe;
@@ -1232,7 +1383,7 @@ static uint64_t fs_plugin_run(const char *id, int background, char *outbuf, size
         snprintf(interp, sizeof interp, "%s/usr/bin/%s", sysroot, is_py ? "python3" : "node");
         if (!file_exists(interp)) return ERROR;
     }
-    static char tokbuf[2048];
+    char tokbuf[2048];
     char *argv[64]; int n = 0;
     if (is_py || is_node) { argv[n++] = interp; argv[n++] = exe; }
     else argv[n++] = exe;
@@ -1248,8 +1399,8 @@ static uint64_t fs_plugin_run(const char *id, int background, char *outbuf, size
     const char *load_exe = (is_py || is_node) ? interp : exe;
     GuestEnv ge;
     char kport[48], kpid[300], kdir[600];
-    char *envp[24];
-    int e = guest_env_build(sysroot, &ge, envp, is_py);
+    char *envp[52];
+    int e = guest_env_build(sysroot, &ge, envp, 48, is_py);
     uint64_t port = plugin_api_port();
     snprintf(kport, sizeof kport, "KIMI_API_PORT=%llu", (unsigned long long)port);
     snprintf(kpid, sizeof kpid, "KIMI_PLUGIN_ID=%s", id);
@@ -1305,7 +1456,7 @@ static uint64_t fs_copy(const char *src, const char *dst) {
     if (r == ERROR) unlink(dp);
     return r;
 }
-static uint64_t fs_rename(const char *o, const char *n) { if (strncmp(o, "/disk/", 6) || strncmp(n, "/disk/", 6)) return ERROR; char op[512], np[512]; disk_path(o + 6, op, sizeof op); disk_path(n + 6, np, sizeof np); if (!file_exists(op)) return ERROR; if (file_exists(np) && unlink(np) != 0) return ERROR; return rename(op, np) == 0 ? 0 : ERROR; }
+static uint64_t fs_rename(const char *o, const char *n) { if (strncmp(o, "/disk/", 6) || strncmp(n, "/disk/", 6)) return ERROR; char op[512], np[512]; disk_path(o + 6, op, sizeof op); disk_path(n + 6, np, sizeof np); if (!file_exists(op)) return ERROR; return rename(op, np) == 0 ? 0 : ERROR; }
 static uint64_t disk_file_count(void) { uint64_t n = 0; DIR *d = opendir(diskRoot); if (d) { struct dirent *e; while ((e = readdir(d))) if (e->d_name[0] != '.') n++; closedir(d); } return n; }
 
 // ===================== net =====================
@@ -1357,54 +1508,62 @@ extern pid_t kimi_guest_spawn_pty(const char *, const char *, char *const *, cha
 static struct { int master; int infd; int outfd; pid_t pid; int used; int exited; int code; } procs[PROC_MAX];
 static pthread_mutex_t proc_lock = PTHREAD_MUTEX_INITIALIZER;
 
-static uint64_t proc_spawn(uint64_t a1) {
-    struct proc_req { uint64_t bin_ptr, bin_len, arg_ptr, arg_len, rows, cols; } *rq = (void *)a1;
+static uint64_t proc_spawn(uint64_t a1, int with_key) {
+    struct proc_req { uint64_t bin_ptr, bin_len, arg_ptr, arg_len, rows, cols, key_ptr, key_len; } *rq = (void *)a1;
     char bin[160], arg[2048];
     str_arg(rq->bin_ptr, rq->bin_len, bin, sizeof bin);
     str_arg(rq->arg_ptr, rq->arg_len, arg, sizeof arg);
-    char sysroot[400], exe[600];
+    char sysroot[400], exe[600], script[600];
     snprintf(sysroot, sizeof sysroot, "%s/alpine/root", diskRoot);
     const char *b0 = strrchr(bin, '/'); b0 = b0 ? b0 + 1 : bin;
     const char *base = b0;
-    int is_shell = (strcmp(b0, "sh") == 0 || strcmp(b0, "ash") == 0 || bin[0] == 0);
-    static char tokbuf[2048];
+    int is_npm = strcmp(base, "npm") == 0 || strcmp(base, "npx") == 0;
+    char npmcli[600];
+    char tokbuf[2048];
     char *argv[64]; int n = 0;
     const char *applet = NULL;
-    char bb[600];
-    snprintf(bb, sizeof bb, "%s/bin/busybox", sysroot);
-    if (!file_exists(bb)) snprintf(bb, sizeof bb, "%s/usr/bin/busybox", sysroot);
-    if (is_shell) {
-        // /bin/sh is an ABSOLUTE symlink to /bin/busybox which the guest cannot
-        // resolve (absolute paths hit the Android host root). Launch busybox's
-        // sh applet directly with the real binary.
-        if (!file_exists(bb)) return ERROR;
-        snprintf(exe, sizeof exe, "%s", bb);
-        argv[n++] = exe; argv[n++] = (char *)"sh";
+    if (is_npm) {
+        snprintf(exe, sizeof exe, "%s/usr/bin/node", sysroot);
+        snprintf(npmcli, sizeof npmcli, "%s/usr/lib/node_modules/npm/bin/%s-cli.js", sysroot, base);
+        if (!file_exists(exe) || !file_exists(npmcli)) return ERROR;
+        argv[n++] = exe; argv[n++] = npmcli;
     } else {
-        if (strchr(bin, '/')) snprintf(exe, sizeof exe, "%s/%s", sysroot, bin);
-        else snprintf(exe, sizeof exe, "%s/usr/bin/%s", sysroot, bin);
-        if (!file_exists(exe)) snprintf(exe, sizeof exe, "%s/bin/%s", sysroot, b0);
-        if (!file_exists(exe)) snprintf(exe, sizeof exe, "%s/usr/local/bin/%s", sysroot, b0);
-        if (!file_exists(exe)) {
-            // Bare name that is a busybox applet (top/vi/ls/??: run it via the
-            // real busybox binary, avoiding the broken absolute symlinks.
-            if (!file_exists(bb)) return ERROR;
-            snprintf(exe, sizeof exe, "%s", bb);
-            applet = b0;
+        if (!resolve_guest_exe(sysroot, bin, exe, sizeof exe, script, sizeof script, &applet)) {
+            return ERROR;
         }
         argv[n++] = exe;
         if (applet) argv[n++] = (char *)applet;
+        if (script[0]) argv[n++] = script;
     }
     if (arg[0]) {
-        strncpy(tokbuf, arg, sizeof tokbuf - 1); tokbuf[sizeof tokbuf - 1] = 0;
-        char *save = NULL;
-        for (char *t = strtok_r(tokbuf, " \t", &save); t && n < 60; t = strtok_r(NULL, " \t", &save))
-            if (*t) argv[n++] = t;
+        n = split_guest_args(arg, tokbuf, sizeof tokbuf, argv, n, 60);
     }
     argv[n] = NULL;
+    // The GUI installer uses a user-local prefix, leaving Alpine-managed
+    // Python packages alone. This is argv substitution, not shell expansion.
+    char user_prefix[520];
+    if (strcmp(bin, "python3") == 0 && n >= 6 && !strcmp(argv[1], "-m") &&
+        !strcmp(argv[2], "pip") && !strcmp(argv[4], "--prefix") && !strcmp(argv[5], "@home")) {
+        snprintf(user_prefix, sizeof user_prefix, "%s/home/.local", diskRoot);
+        argv[5] = user_prefix;
+    }
     GuestEnv ge;
-    char *envp[24];
-    int e = guest_env_build(sysroot, &ge, envp, strstr(base, "python") != NULL);
+    char *envp[48];
+    int e = guest_env_build(sysroot, &ge, envp, 46, strstr(base, "python") != NULL || strstr(exe, "python") != NULL);
+    guest_workspace(&ge, envp, &e);
+    if (!strcmp(base, "gemini")) envp[e++] = "GEMINI_CLI_NO_RELAUNCH=1";
+    char secret[320];
+    if (with_key) {
+        const char *name = !strcmp(bin, "claude") ? "ANTHROPIC_API_KEY" :
+                           !strcmp(bin, "codex") ? "CODEX_API_KEY" :
+                           !strcmp(bin, "gemini") ? "GEMINI_API_KEY" :
+                           !strcmp(bin, "aider") ? "OPENAI_API_KEY" : NULL;
+        if (!name || !rq->key_ptr || !rq->key_len || rq->key_len > 256) return ERROR;
+        const char *key = (const char *)(uintptr_t)rq->key_ptr;
+        for (size_t i = 0; i < rq->key_len; ++i) if (key[i] <= ' ' || key[i] > '~') return ERROR;
+        snprintf(secret, sizeof secret, "%s=%.*s", name, (int)rq->key_len, key);
+        envp[e++] = secret;
+    }
     envp[e++] = "TERM=xterm-256color";
     envp[e++] = "PS1=kimios$ ";
     envp[e] = NULL;
@@ -1583,6 +1742,7 @@ uint64_t kimi_host_syscall(uint64_t n, uint64_t a0, uint64_t a1, uint64_t a2, ui
         return ERROR;
     }
     case 47: { // SYS_IMPORT_FILE: launch SAF picker into /disk dir (async copy)
+        if (a2 != 0) return call_i_long(g_theme_mid, (jint)a2);
         str_arg(a0, a1, path, sizeof path);
         const char *rel;
         if (!strcmp(path, "/disk")) rel = "";
@@ -1688,7 +1848,9 @@ uint64_t kimi_host_syscall(uint64_t n, uint64_t a0, uint64_t a1, uint64_t a2, ui
         }
     case 56: // SYS_PROC: interactive PTY sessions
         switch (a0) {
-        case 0: return proc_spawn(a1);
+        case 0: return proc_spawn(a1, 0);
+        case 8: return proc_spawn(a1, 1);
+        case 9: return call_i_long(g_guest_tools_mid, (jint)a1);
         case 1: return proc_read(a1, (void *)a2, a3);
         case 2: return proc_write(a1, (const void *)a2, a3);
         case 3: return proc_kill(a1);
@@ -1757,10 +1919,12 @@ Java_com_kimios_libos_KimiBridge_nativeInit(JNIEnv *env, jclass cls, jstring fil
         g_open_url_mid    = (*env)->GetStaticMethodID(env, g_bridge, "nativeOpenUrl",    "(Ljava/lang/String;)J");
         g_audio_mid       = (*env)->GetStaticMethodID(env, g_bridge, "nativeAudio",      "(Ljava/lang/String;I)J");
         g_audio_query_mid = (*env)->GetStaticMethodID(env, g_bridge, "nativeAudioQuery", "()[J");
+        g_theme_mid       = (*env)->GetStaticMethodID(env, g_bridge, "themePicker", "(I)J");
         g_import_mid      = (*env)->GetStaticMethodID(env, g_bridge, "nativeImportFile", "(Ljava/lang/String;)J");
         g_sysinfo_mid     = (*env)->GetStaticMethodID(env, g_bridge, "nativeSysInfo",  "()[J");
         g_proclist_mid    = (*env)->GetStaticMethodID(env, g_bridge, "nativeProcList", "(I)[J");
         g_brightness_mid  = (*env)->GetStaticMethodID(env, g_bridge, "nativeSetWindowBrightness", "(I)J");
+        g_guest_tools_mid = (*env)->GetStaticMethodID(env, g_bridge, "guestTools", "(I)J");
         g_connections_mid = (*env)->GetStaticMethodID(env, g_bridge, "nativeConnections", "(I)J");
         g_web_init_mid     = (*env)->GetStaticMethodID(env, g_bridge, "nativeWebInit",        "(II)J");
         g_web_buf_mid      = (*env)->GetStaticMethodID(env, g_bridge, "nativeWebBuf",         "()Ljava/nio/ByteBuffer;");

@@ -1,9 +1,10 @@
 // Renderer: presents the KimiOS framebuffer to the screen with Metal.
 //
-// The GUI renders 1080x1920 XRGB8888 pixels into a shared MTLBuffer (byte order
-// B,G,R,X = BGRA). Each present blits that buffer into a BGRA texture and draws
-// a full-screen quad. Rendering is on-demand (MTKView paused + setNeedsDisplay
-// on present) so the GPU only works when the GUI actually draws a new frame.
+// The GUI renders XRGB8888 pixels into a shared MTLBuffer (byte order B,G,R,X =
+// BGRA) sized to match the portrait display. Each present blits that buffer
+// into a BGRA texture and draws a full-screen quad. Rendering is on-demand
+// (MTKView paused + setNeedsDisplay on present) so the GPU only works when the
+// GUI actually draws a new frame.
 
 import Metal
 import MetalKit
@@ -14,8 +15,8 @@ final class Renderer: NSObject, MTKViewDelegate {
     private var pipeline: MTLRenderPipelineState?
     private var texture: MTLTexture?
     private var vertexBuffer: MTLBuffer?
-    private let fbWidth = 1080
-    private let fbHeight = 1920
+    private var fbWidth: Int
+    private var fbHeight: Int
 
     private static let shaderSource = """
     #include <metal_stdlib>
@@ -32,8 +33,10 @@ final class Renderer: NSObject, MTKViewDelegate {
     }
     """
 
-    init?(device: MTLDevice) {
+    init?(device: MTLDevice, width: Int, height: Int) {
         self.device = device
+        self.fbWidth = max(1, width)
+        self.fbHeight = max(1, height)
         guard let q = device.makeCommandQueue() else { return nil }
         self.queue = q
         super.init()

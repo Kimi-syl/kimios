@@ -13,6 +13,7 @@ pub mod kimport;
 pub mod kpkg;
 pub mod kplugin;
 pub mod shell;
+pub mod zip;
 
 #[cfg(target_os = "none")]
 use core::arch::asm;
@@ -953,6 +954,13 @@ pub fn import_file(dir: &str) -> bool {
     syscall3(SYS_IMPORT_FILE, dir.as_ptr() as u64, dir.len() as u64, 0) == 0
 }
 
+/// Theme picker extension. 1 selects a ZIP, 2 exports /disk/themes/KimiOS.zip,
+/// 3 polls. No arbitrary guest-supplied path is shared with the host.
+pub fn theme_picker(action: u64) -> Option<u64> {
+    let r = syscall3(SYS_IMPORT_FILE, 0, 0, action);
+    if r == ERROR { None } else { Some(r) }
+}
+
 /// Embedded browser (SYS_WEB=48, multiplexed sub-op in a0). The host renders a
 /// WebView offscreen into an RGBA buffer that KimiOS blits into its own
 /// framebuffer content rect — KimiOS keeps the chrome. Host-only.
@@ -1203,20 +1211,34 @@ pub fn proc_supported() -> bool {
     syscall3(SYS_PROC, 7, 0, 0) == 1
 }
 
+/// Configure the Android guest runtime on a worker. Action 0 polls, 1 starts,
+/// and 2 requests cancellation. Hosts without a guest return None.
+pub fn guest_tools(action: u64) -> Option<u64> {
+    let r = syscall3(SYS_PROC, 9, action, 0);
+    if r == ERROR { None } else { Some(r) }
+}
+
 /// Returns a session slot id.
 pub fn proc_spawn(bin: &str, arg: &str, rows: u64, cols: u64) -> Option<u64> {
+    proc_spawn_agent(bin, arg, rows, cols, &[])
+}
+
+/// A session-only provider token travels separately from argv, only to this
+/// process. Hosts without the scoped-key extension never receive a key.
+pub fn proc_spawn_agent(bin: &str, arg: &str, rows: u64, cols: u64, key: &[u8]) -> Option<u64> {
     #[repr(C)]
     struct Req {
         bin_ptr: u64, bin_len: u64,
         arg_ptr: u64, arg_len: u64,
         rows: u64, cols: u64,
+        key_ptr: u64, key_len: u64,
     }
     let req = Req {
         bin_ptr: bin.as_ptr() as u64, bin_len: bin.len() as u64,
         arg_ptr: arg.as_ptr() as u64, arg_len: arg.len() as u64,
-        rows, cols,
+        rows, cols, key_ptr: key.as_ptr() as u64, key_len: key.len() as u64,
     };
-    let r = syscall3(SYS_PROC, 0, &req as *const _ as u64, 0);
+    let r = syscall3(SYS_PROC, if key.is_empty() { 0 } else { 8 }, &req as *const _ as u64, 0);
     if r == ERROR { None } else { Some(r) }
 }
 

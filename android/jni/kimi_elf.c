@@ -1848,7 +1848,7 @@ static const uint32_t k_denied_nrs[] = {K_SYS_SELECT, K_SYS_POLL,
      + 1 + K_LEGACY_PROG_BUDGET /* LD nr + the legacy path pairs */          \
      + 1 + K_FIXUP_PROG_BUDGET  /* LD nr + the chdir/getcwd pairs */       \
      + 1 + K_DENIED_PROG_BUDGET /* LD nr + select/poll/epoll_wait pairs */  \
-     + 6                        /* rt_sigaction(SIGSYS) -> EPERM guard */   \
+     + 6                        /* rt_sigaction(SIGSYS) -> guest handler */   \
      + 1 + 2 * K_FAKE_COUNT     /* LD nr + the set-id pairs */               \
      + 1)                       /* final RET ALLOW */
 
@@ -1977,16 +1977,9 @@ static long install_seccomp_compat(void) {
     prog[n].jf = 0;
     prog[n].k = K_SECCOMP_RET_TRAP;
     n++;
-    // rt_sigaction(SIGSYS, ...) is refused with EPERM. The loader owns the
-    // SIGSYS disposition because it *is* the compat trap handler; a guest that
-    // resets every caught signal to SIG_DFL (git's child-process setup does
-    // exactly that) used to replace the shim, and the next trapped syscall
-    // killed the process - measured as `git clone` dying of SIGSYS(31) in its
-    // upload-pack child on its very next rt_sigprocmask. Refusing only the
-    // SIGSYS row (the filter checks args[0]) leaves sigaction() on every other
-    // signal untouched. Our own shim is installed before this filter exists,
-    // and k_exec_reset_signals() skips SIGSYS, so nothing re-issues the call
-    // from inside the handler (which would nest and die).
+    // SIGSYS belongs to the loader. Report the normal post-exec SIG_DFL
+    // disposition to guest queries (Node checks every signal during startup),
+    // but never expose the host handler or allow a guest to replace it.
     prog[n].code = K_BPF_LD_W_ABS;
     prog[n].jt = 0;
     prog[n].jf = 0;
@@ -2003,14 +1996,14 @@ static long install_seccomp_compat(void) {
     prog[n].k = 16; // offsetof(seccomp_data, args[0]) == the signal number
     n++;
     prog[n].code = K_BPF_JMP_JEQ_K;
-    prog[n].jt = 0; // SIGSYS -> RET ERRNO below
+    prog[n].jt = 0; // SIGSYS -> virtual guest disposition
     prog[n].jf = 1; // any other signal -> RET ALLOW below
     prog[n].k = (uint32_t)SIGSYS;
     n++;
     prog[n].code = K_BPF_RET_K;
     prog[n].jt = 0;
     prog[n].jf = 0;
-    prog[n].k = K_SECCOMP_RET_ERRNO | 1u; // EPERM
+    prog[n].k = K_SECCOMP_RET_TRAP;
     n++;
     prog[n].code = K_BPF_RET_K;
     prog[n].jt = 0;
@@ -2301,7 +2294,17 @@ static const char *k_disk_resolve(const char *path) {
     // the process that serves the trap, and the derive is only a strcmp.
     if (!g_disk_root[0] && g_sysroot[0]) k_disk_from_sysroot();
     const char *mapped = 0;
+    char logical[1024];
     if (g_disk_root[0] && path && path[0] == '/') {
+        // getcwd() and HOME expose the physical project path. Normalize it
+        // through the same /disk mount when a shell or git calls chdir.
+        size_t root_len = strlen(g_disk_root);
+        if (!strncmp(path, g_disk_root, root_len) &&
+            !strncmp(path + root_len, "/home", 5) &&
+            (!path[root_len + 5] || path[root_len + 5] == '/')) {
+            if (k_join(logical, sizeof logical, "/disk", path + root_len, 0) != 0) return 0;
+            path = logical;
+        }
         if (strncmp(path, "/disk", 5) == 0 &&
             (path[5] == 0 || path[5] == '/')) {
             // The mount point itself has an EMPTY tail: "/disk", "/disk/" and
@@ -3012,6 +3015,13 @@ static long k_seccomp_emulate(long nr, void *ucv) {
     long own_gid = (long)g_gid;
 
     switch (nr) {
+    case K_SYS_RT_SIGACTION: {
+        if (k_sig_arg(ucv, 0) != SIGSYS || k_sig_arg(ucv, 1) != 0) return -1; // EPERM
+        if (k_sig_arg(ucv, 3) != K_SIGSET_KERNEL_SIZE) return -22;
+        struct k_sigaction *old = (struct k_sigaction *)(uintptr_t)k_sig_arg(ucv, 2);
+        if (old) __builtin_memset(old, 0, sizeof *old);
+        return 0;
+    }
     case K_SYS_RT_SIGPROCMASK_FILTER: {
         // Re-issue the call for real through the magic-oldset channel (see the
         // filter): the kernel applies the sanitized mask immediately, which the
@@ -4130,8 +4140,16 @@ static void child_run(const char *exe, const char *sysroot, char *const argv[],
     install_sigsys_shim();
     if (g_elf_trace) k_trace("S2-shim", 0);
 
-    // 3. cwd = sysroot so relative data paths (etc/resolv.conf, etc/ssl) work.
-    long cr = k_sys(K_SYS_CHDIR, (long)(uintptr_t)sysroot, 0, 0, 0, 0, 0);
+    // Shell and coding commands start in their shared project directory.
+    // Other guest entry points retain their original sysroot working directory.
+    const char *cwd = sysroot;
+    for (int i = 0; envp && envp[i]; ++i) {
+        if (strncmp(envp[i], "KIMI_WORKDIR=", 13) == 0) {
+            cwd = envp[i] + 13;
+            break;
+        }
+    }
+    long cr = k_sys(K_SYS_CHDIR, (long)(uintptr_t)cwd, 0, 0, 0, 0, 0);
     if (g_elf_trace) k_trace("S3-chdir", cr);
 
     // 4. Compat filter last: nothing above it may trap. The value is the failing

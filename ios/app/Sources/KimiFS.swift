@@ -253,8 +253,10 @@ final class KimiFS {
     func rename(_ old: String, _ new: String) -> UInt64 {
         guard let orel = relPath(old), let nrel = relPath(new),
               let ourl = diskURL(orel), let nurl = diskURL(nrel),
-              fm.fileExists(atPath: ourl.path), !fm.fileExists(atPath: nurl.path) else { return UInt64.max }
-        return (try? fm.moveItem(at: ourl, to: nurl)) != nil ? 0 : UInt64.max
+              fm.fileExists(atPath: ourl.path) else { return UInt64.max }
+        try? fm.createDirectory(at: nurl.deletingLastPathComponent(),
+                                withIntermediateDirectories: true)
+        return Darwin.rename(ourl.path, nurl.path) == 0 ? 0 : UInt64.max
     }
 
     // MARK: disk geometry

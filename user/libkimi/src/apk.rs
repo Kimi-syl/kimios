@@ -86,16 +86,18 @@ struct BitReader<'a> {
     pos: usize,
     bitbuf: u32,
     bitcnt: u32,
+    truncated: bool,
 }
 
 impl<'a> BitReader<'a> {
     fn new(data: &'a [u8]) -> Self {
-        BitReader { data, pos: 0, bitbuf: 0, bitcnt: 0 }
+        BitReader { data, pos: 0, bitbuf: 0, bitcnt: 0, truncated: false }
     }
 
     fn bits(&mut self, need: u32) -> u32 {
         while self.bitcnt < need {
             if self.pos >= self.data.len() {
+                self.truncated = true;
                 return 0;
             }
             self.bitbuf |= (self.data[self.pos] as u32) << self.bitcnt;
@@ -153,6 +155,7 @@ fn decode_symbol(br: &mut BitReader, h: &Huffman) -> u16 {
         first <<= 1;
         code <<= 1;
     }
+    br.truncated = true;
     0
 }
 
@@ -181,6 +184,7 @@ fn inflate_block(
 ) -> bool {
     loop {
         let symbol = decode_symbol(br, lit);
+        if br.truncated { return false; }
         if symbol < 256 {
             if *out_pos >= out.len() {
                 return false;
@@ -224,6 +228,17 @@ pub fn inflate(input: &[u8], out: &mut [u8]) -> usize {
 /// DEFLATE stream length). Needed to locate the next member in a multi-stream
 /// gzip file (Alpine `.apk` packages concatenate control + data gzip members).
 pub fn inflate_ex(input: &[u8], out: &mut [u8]) -> (usize, usize) {
+    let (written, consumed, _) = inflate_stream(input, out);
+    (written, consumed)
+}
+
+/// ZIP imports need a complete stream. The APK inspector historically accepts
+/// partial output and continues to use inflate_ex for that purpose.
+pub(crate) fn inflate_exact(input: &[u8], out: &mut [u8]) -> bool {
+    inflate_stream(input, out) == (out.len(), input.len(), true)
+}
+
+fn inflate_stream(input: &[u8], out: &mut [u8]) -> (usize, usize, bool) {
     let mut br = BitReader::new(input);
     let mut out_pos = 0usize;
     loop {
@@ -236,10 +251,11 @@ pub fn inflate_ex(input: &[u8], out: &mut [u8]) -> (usize, usize) {
                     break;
                 }
                 let len = le16(br.data, br.pos) as usize;
+                if (len as u16) != !le16(br.data, br.pos + 2) { break; }
                 br.pos += 4;
                 for _ in 0..len {
                     if br.pos >= br.data.len() || out_pos >= out.len() {
-                        return (out_pos, br.pos);
+                        return (out_pos, br.pos, false);
                     }
                     out[out_pos] = br.data[br.pos];
                     br.pos += 1;
@@ -282,12 +298,13 @@ pub fn inflate_ex(input: &[u8], out: &mut [u8]) -> (usize, usize) {
                 let mut i = 0usize;
                 while i < total {
                     let symbol = decode_symbol(&mut br, &code_huff);
+                    if br.truncated {return (out_pos, br.pos, false);}
                     if symbol < 16 {
                         lengths[i] = symbol as u8;
                         i += 1;
                     } else if symbol == 16 {
                         if i == 0 {
-                            return (out_pos, br.pos);
+                            return (out_pos, br.pos, false);
                         }
                         let prev = lengths[i - 1];
                         let repeat = 3 + br.bits(2) as usize;
@@ -305,9 +322,10 @@ pub fn inflate_ex(input: &[u8], out: &mut [u8]) -> (usize, usize) {
                         let repeat = 11 + br.bits(7) as usize;
                         i += repeat;
                     } else {
-                        return (out_pos, br.pos);
+                        return (out_pos, br.pos, false);
                     }
                 }
+                if i != total || lengths[256] == 0 {break;}
                 let lit = build_huffman(&lengths[..hlit]);
                 let dist = build_huffman(&lengths[hlit..total]);
                 if !inflate_block(&mut br, out, &mut out_pos, &lit, &dist) {
@@ -316,11 +334,12 @@ pub fn inflate_ex(input: &[u8], out: &mut [u8]) -> (usize, usize) {
             }
             _ => break,
         }
+        if br.truncated { break; }
         if final_block == 1 {
-            break;
+            return (out_pos, br.pos, true);
         }
     }
-    (out_pos, br.pos)
+    (out_pos, br.pos, false)
 }
 
 // ---------------------------------------------------------------------------

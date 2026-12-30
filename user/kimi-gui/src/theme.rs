@@ -63,7 +63,26 @@ pub const SUNSET: u8 = 7;
 pub const LANTERN: u8 = 8;
 pub const SNOWFALL: u8 = 9;
 pub const RAINY: u8 = 10;
-pub const MAX_WALLPAPER: u8 = RAINY;
+pub const IMPORTED: u8 = 11;
+pub const MAX_WALLPAPER: u8 = IMPORTED;
+static ASSET_SLOT: AtomicU8 = AtomicU8::new(0);
+static LOCK_STYLE: AtomicU8 = AtomicU8::new(0);
+
+pub fn asset_slot() -> u8 { ASSET_SLOT.load(Ordering::Relaxed) }
+pub fn set_asset_slot(slot:u8) { ASSET_SLOT.store(slot.min(2),Ordering::Relaxed); }
+pub fn lock_style() -> u8 { LOCK_STYLE.load(Ordering::Relaxed) }
+pub fn set_lock_style(style:u8) { LOCK_STYLE.store(style.min(2),Ordering::Relaxed); }
+
+pub fn set_primary(primary: u32, dim: u32, ink: u32) {
+    P.primary.store(primary, Ordering::Relaxed);
+    P.primary_dim.store(dim, Ordering::Relaxed);
+    P.on_primary.store(ink, Ordering::Relaxed);
+}
+
+pub fn colors() -> [u32;11] {
+    [BLACK(),SURFACE(),SURFACE_HI(),SURFACE_MAX(),OUTLINE(),TEXT(),MUTED(),RED(),RED_DIM(),GREEN(),PANEL()]
+}
+
 static THEME: AtomicUsize = AtomicUsize::new(TWILIGHT);
 static FONT: AtomicUsize = AtomicUsize::new(0);
 static PET_SIZE: AtomicUsize = AtomicUsize::new(100);
@@ -138,7 +157,7 @@ pub fn mix(a: u32, b: u32, percent: u32) -> u32 {
 }
 
 /// Interactive, tinted and foreground colours for a preset.
-fn preset_primary(i: usize) -> (u32, u32, u32) {
+pub fn preset_primary(i: usize) -> (u32, u32, u32) {
     match i {
         TWILIGHT => (0xbeb5ff, 0x39365f, 0x221b49),
         BLOSSOM => (0x6252c6, 0xe6e1ff, 0xffffff),
@@ -335,12 +354,14 @@ pub fn set_animations(on: bool) {
     ANIMATIONS.store(on, Ordering::Relaxed);
 }
 
-pub fn save() {
-    let mut buf = [0u8; 96];
+pub fn save() { let _ = try_save(); }
+
+pub fn try_save() -> bool {
+    let mut buf = [0u8; 192];
     let mut n = 0usize;
     n = put(&mut buf, n, b"theme=");
     if is_custom() {
-        save_custom_palette();
+        if !save_custom_palette() {return false;}
         n = put_dec(&mut buf, n, 99); // custom-theme sentinel
     } else {
         n = put_dec(&mut buf, n, THEME.load(Ordering::Relaxed));
@@ -353,33 +374,38 @@ pub fn save() {
     n = put_dec(&mut buf, n, wallpaper() as usize);
     n = put(&mut buf, n, b"\nanimations=");
     n = put_dec(&mut buf, n, if animations() { 1 } else { 0 });
-    n = put(&mut buf, n, b"\n");
-    if let Some(h) = k::create(CFG) {
-        k::write_file(h, 0, &buf[..n]);
-        k::close(h);
+    for (field, value) in [
+        ("assets",asset_slot() as usize), ("lock",lock_style() as usize),
+        ("primary",ACCENT() as usize), ("dim",ACCENT_DIM() as usize), ("ink",ON_ACCENT() as usize),
+    ] {
+        n = put(&mut buf,n,b"\n");
+        n = put(&mut buf,n,field.as_bytes());
+        n = put(&mut buf,n,b"=");
+        n = put_dec(&mut buf,n,value);
     }
+    n = put(&mut buf, n, b"\n");
+    replace("/disk/config.new",CFG,&buf[..n])
 }
 
-/// Persist the active custom palette as 11 RRGGBB lines (reloaded via sentinel 99).
-fn save_custom_palette() {
-    let cols = [
-        P.black.load(Ordering::Relaxed), P.surface.load(Ordering::Relaxed),
-        P.surface_hi.load(Ordering::Relaxed), P.surface_max.load(Ordering::Relaxed),
-        P.outline.load(Ordering::Relaxed), P.text.load(Ordering::Relaxed),
-        P.muted.load(Ordering::Relaxed), P.accent.load(Ordering::Relaxed),
-        P.accent_dim.load(Ordering::Relaxed), P.green.load(Ordering::Relaxed),
-        P.panel.load(Ordering::Relaxed),
-    ];
-    let mut buf = [0u8; 8 * 11];
-    let mut n = 0usize;
-    for c in cols {
-        n = put_hex6(&mut buf, n, c);
-        if n < buf.len() { buf[n] = b'\n'; n += 1; }
+fn replace(temp:&str, dest:&str, data:&[u8]) -> bool {
+    let Some(h) = k::create(temp) else {return false};
+    let ok = k::write_file(h,0,data) == data.len();
+    k::close(h);
+    if ok && k::rename(temp,dest) {return true;}
+    let _ = k::unlink(temp);
+    false
+}
+
+pub fn color_file(cols:[u32;11]) -> [u8;77] {
+    let mut out = [b'\n';77];
+    for (i,v) in cols.iter().enumerate() {
+        put_hex6(&mut out,i*7,*v);
     }
-    if let Some(h) = k::create(CUSTOM_CFG) {
-        k::write_file(h, 0, &buf[..n]);
-        k::close(h);
-    }
+    out
+}
+
+fn save_custom_palette() -> bool {
+    replace("/disk/theme_custom.new",CUSTOM_CFG,&color_file(colors()))
 }
 
 fn put_hex6(buf: &mut [u8], n: usize, v: u32) -> usize {
@@ -406,9 +432,11 @@ fn put_dec(buf: &mut [u8], n: usize, mut v: usize) -> usize {
 
 pub fn load() {
     apply_theme(TWILIGHT);
+    set_asset_slot(0);
+    set_lock_style(0);
     let Some((_, size)) = k::stat(CFG) else { return };
     let Some(h) = k::open(CFG) else { return };
-    let mut buf = [0u8; 128];
+    let mut buf = [0u8; 192];
     let want = (size as usize).min(buf.len());
     let n = k::read_file(h, 0, &mut buf[..want]);
     k::close(h);
@@ -427,6 +455,11 @@ pub fn load() {
     if let Some(w) = field(data, b"wallpaper=") {
         WALLPAPER.store(w.min(MAX_WALLPAPER as usize) as u8, Ordering::Relaxed);
     }
+    set_asset_slot(field(data,b"assets=").unwrap_or(0).min(2) as u8);
+    set_lock_style(field(data,b"lock=").unwrap_or(0).min(2) as u8);
+    if let (Some(a),Some(d),Some(i)) = (field(data,b"primary="),field(data,b"dim="),field(data,b"ink=")) {
+        if (a|d|i) <= 0xffffff { set_primary(a as u32,d as u32,i as u32); }
+    }
     if let Some(a) = field(data, b"animations=") {
         ANIMATIONS.store(a != 0, Ordering::Relaxed);
     }
@@ -440,7 +473,7 @@ fn field(data: &[u8], key: &[u8]) -> Option<usize> {
         if b < b'0' || b > b'9' { break; }
         v = v * 10 + (b - b'0') as usize;
         digits += 1;
-        if digits > 4 { break; }
+        if digits > 8 { return None; }
     }
     if digits == 0 { None } else { Some(v) }
 }

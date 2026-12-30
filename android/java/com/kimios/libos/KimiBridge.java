@@ -738,6 +738,67 @@ public final class KimiBridge {
         }
     }
 
+    // musl reads resolv.conf. Follow Android's current network instead of
+    // pinning a public DNS server or carrying an old network across a switch.
+    private static boolean watchingNetwork;
+    public static synchronized void watchGuestNetwork(Context context) {
+        if (watchingNetwork) return;
+        final java.io.File root = new java.io.File(context.getFilesDir(), "disk/alpine/root/etc");
+        android.net.ConnectivityManager cm = (android.net.ConnectivityManager)
+                context.getSystemService(Context.CONNECTIVITY_SERVICE);
+        if (cm == null) return;
+        try {
+            cm.registerDefaultNetworkCallback(new android.net.ConnectivityManager.NetworkCallback() {
+                private android.net.Network active;
+                @Override public void onLinkPropertiesChanged(android.net.Network network, android.net.LinkProperties props) {
+                    active = network;
+                    StringBuilder text = new StringBuilder();
+                    // Do not substitute plaintext resolvers on a private DNS network.
+                    if (android.os.Build.VERSION.SDK_INT < 28 || !props.isPrivateDnsActive()) {
+                        for (java.net.InetAddress address : props.getDnsServers()) {
+                            text.append("nameserver ").append(address.getHostAddress()).append('\n');
+                        }
+                    }
+                    write(text.toString());
+                }
+                @Override public void onLost(android.net.Network network) {
+                    if (network.equals(active)) { active = null; write(""); }
+                }
+                private void write(String data) {
+                    try {
+                        root.mkdirs();
+                        java.nio.file.Path temp = java.nio.file.Files.createTempFile(root.toPath(), ".dns", ".tmp");
+                        try {
+                            java.nio.file.Files.write(temp, data.getBytes("UTF-8"));
+                            java.nio.file.Files.move(temp, root.toPath().resolve("resolv.conf"),
+                                    java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                        } finally { java.nio.file.Files.deleteIfExists(temp); }
+                    } catch (Exception e) { android.util.Log.w("KimiOS", "Guest DNS not updated", e); }
+                }
+            });
+            watchingNetwork = true;
+        } catch (RuntimeException e) { android.util.Log.w("KimiOS", "Guest networking unavailable", e); }
+    }
+
+    public static long themePicker(int action) { return ThemePicker.request(activity, action); }
+
+    public static long guestTools(int action) {
+        if (action == 0) return GuestTools.status();
+        if (action == 2) return GuestTools.stop();
+        String cpu = System.getProperty("os.arch", "");
+        String abi = cpu.equals("aarch64") || cpu.equals("arm64") ? "aarch64"
+                : cpu.equals("x86_64") || cpu.equals("amd64") ? "x86_64" : null;
+        if (abi == null) return 104;
+        Context ctx = appContext;
+        if (ctx == null) return 102;
+        try {
+            return GuestTools.start(new java.io.File(ctx.getFilesDir(), "disk"),
+                    ctx.getAssets().open("guest-" + abi + ".list"));
+        } catch (java.io.IOException e) {
+            return 102;
+        }
+    }
+
     /** Reports only the active transport. The device owns pairing, network
      *  selection and credentials. No location or nearby-device access needed. */
     public static long nativeConnections(int action) {

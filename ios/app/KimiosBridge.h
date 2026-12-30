@@ -9,5 +9,9 @@
 
 // Runs the KimiOS GUI loop forever; call on a dedicated thread.
 void kimi_gui_start(void) __attribute__((noreturn));
+uint64_t kimi_push_key(uint32_t ch);
+uint64_t kimi_request_back(void);
+uint64_t kimi_refresh_pending(void);
+uint64_t kimi_refresh_token(void);
 
 #endif

@@ -33,6 +33,8 @@ static const char *screen_name(int app) {
         "wifi", "bluetooth", "search", "spring", "shortcuts", "pet-home",
         "light", "lock-empty", "shade-empty", "edit",
         "sunset", "lantern", "snowfall", "rainy",
+        "agents", "command-tools", "agent-session", "agent-key",
+        "theme-store", "theme-home", "theme-lock", "theme-library", "theme-import",
     };
     if (app >= 0 && app < 19) return apps[app];
     if (app >= 19 && app - 19 < (int)(sizeof extra / sizeof *extra)) return extra[app - 19];
@@ -48,7 +50,7 @@ int main(int argc, char **argv) {
     snprintf(dir, sizeof dir, "%s/screens", root);
     mkdir(dir, 0755);
 
-    int first = 1, last = 45;
+    int first = 1, last = 54;
     if (argc > 2) {
         first = last = -1;
     }

@@ -392,6 +392,17 @@ if [ -f "$HERE/harness_settings.c" ]; then
     qemu-aarch64-static "$HOME/harness-out/settings" "$HOME/settings-root" || fail=1
 fi
 
+# Theme store packs: built-in apply + persist, dual KimiOS/Lively ZIP export &
+# overwrite, inbox roundtrip, standalone Lively picture import & rejection.
+if [ -f "$HERE/harness_packs.c" ]; then
+    $CC -o "$HOME/harness-out/packs" "$HERE/harness_packs.c" "$FS" "$STUB" "$LIB" \
+        -lpthread -lm -static || { echo "LINK FAILED: packs"; fail=1; }
+    echo "--- packs"
+    rm -rf "$HOME/packs-root"
+    mkdir -p "$HOME/packs-root"
+    qemu-aarch64-static "$HOME/harness-out/packs" "$HOME/packs-root" || fail=1
+fi
+
 # Maps interaction regressions: double tap zooms, a drag cancels an armed tap,
 # `recentre` follows the OS fix, edge taps resolve at the tapped point, and
 # `busy` reports tiles that are still owed so the host keeps repainting.

@@ -17,6 +17,7 @@
 #import <unistd.h>
 #import <errno.h>
 #import <signal.h>
+#import <sys/stat.h>
 #import <dispatch/dispatch.h>
 
 #if __has_include("kernel/init.h")
@@ -88,35 +89,85 @@ static BOOL kimi_ensure_rootfs(NSString **error) {
     return YES;
 }
 
-// Create placeholder sysroot entries under /disk/alpine/root/usr/bin so the
-// shared shell's command resolver (`resolve_sysroot_bin`) forwards bare names
-// like `git`, `curl`, `apk`, `node` to the iSH guest. The files are empty
-// markers; only their existence matters to the resolver.
-static void kimi_install_stubs(void) {
-    NSArray<NSString *> *docs =
-        NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
-    NSString *dir = [[docs.firstObject stringByAppendingPathComponent:@"disk/alpine/root/usr/bin"] copy];
+// Synchronise `/disk/alpine/root/` presence markers with the binaries and
+// certificates that actually exist inside the iSH fakefs rootfs. Uses `lstat`
+// so relative symlinks inside `data/` count as present even when dangling on
+// the host side.
+static BOOL kimi_guest_path_exists(NSString *dataRoot, NSString *rel) {
+    NSString *full = [dataRoot stringByAppendingPathComponent:rel];
+    struct stat st;
+    return lstat(full.fileSystemRepresentation, &st) == 0;
+}
+
+static void kimi_sync_marker_file(NSString *sysroot, NSString *rel, BOOL exists) {
     NSFileManager *fm = [NSFileManager defaultManager];
-    [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
-    NSArray<NSString *> *tools = @[
-        @"sh", @"bash", @"dash", @"ls", @"cat", @"cp", @"mv", @"rm", @"mkdir", @"rmdir",
-        @"ln", @"touch", @"chmod", @"chown", @"stat", @"find", @"grep", @"egrep", @"sed",
-        @"awk", @"sort", @"uniq", @"head", @"tail", @"wc", @"cut", @"tr", @"rev", @"seq",
-        @"tee", @"xargs", @"env", @"printenv", @"uname", @"whoami", @"id", @"groups",
-        @"pwd", @"date", @"sleep", @"true", @"false", @"yes", @"which", @"file", @"du",
-        @"df", @"tar", @"gzip", @"gunzip", @"zip", @"unzip", @"curl", @"wget", @"git",
-        @"make", @"gcc", @"cc", @"python3", @"python", @"node", @"npm", @"npx", @"apk",
-        @"vi", @"vim", @"nano", @"less", @"more", @"top", @"htop", @"ps", @"kill",
-        @"pgrep", @"pkill", @"ping", @"nc", @"ssh", @"ssh-keygen", @"openssl", @"jq",
-        @"tree", @"diff", @"patch", @"md5sum", @"sha256sum", @"base64", @"xxd", @"hexdump",
-        @"bc", @"dialog", @"tmux", @"screen", @"man", @"opencode", @"bun", @"deno"
-    ];
-    for (NSString *t in tools) {
-        NSString *p = [dir stringByAppendingPathComponent:t];
-        if (![fm fileExistsAtPath:p]) {
-            [fm createFileAtPath:p contents:[NSData data] attributes:nil];
+    NSString *dst = [sysroot stringByAppendingPathComponent:rel];
+    if (exists) {
+        if (![fm fileExistsAtPath:dst]) {
+            [fm createDirectoryAtPath:[dst stringByDeletingLastPathComponent]
+          withIntermediateDirectories:YES attributes:nil error:nil];
+            [fm createFileAtPath:dst contents:[NSData data] attributes:nil];
+        }
+    } else {
+        struct stat st;
+        if (lstat(dst.fileSystemRepresentation, &st) == 0) {
+            [fm removeItemAtPath:dst error:nil];
         }
     }
+}
+
+void kimi_sync_guest_markers(void) {
+    NSArray<NSString *> *docs =
+        NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+    if (docs.count == 0) return;
+    NSString *base = docs.firstObject;
+    NSString *dataRoot = [base stringByAppendingPathComponent:@"ish/alpine/data"];
+    NSString *sysroot = [base stringByAppendingPathComponent:@"disk/alpine/root"];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if (![fm fileExistsAtPath:dataRoot]) return;
+
+    // Track exact paths inspected by libkimi::shell::tool_status() and agents.rs.
+    NSArray<NSString *> *tracked = @[
+        @"bin/busybox", @"bin/sh", @"bin/ash",
+        @"usr/bin/git", @"usr/bin/node", @"usr/bin/npm", @"usr/bin/npx",
+        @"usr/bin/python3", @"usr/bin/python", @"usr/bin/pip3", @"usr/bin/pip",
+        @"usr/bin/curl", @"usr/bin/rg",
+        @"usr/lib/node_modules/npm/bin/npm-cli.js",
+        @"etc/ssl/certs/ca-certificates.crt",
+    ];
+    for (NSString *rel in tracked) {
+        kimi_sync_marker_file(sysroot, rel, kimi_guest_path_exists(dataRoot, rel));
+    }
+
+    // Mirror every executable/symlink currently in guest bin directories so
+    // bare shell commands and npm-installed agents resolve automatically.
+    NSArray<NSString *> *binDirs = @[@"usr/local/bin", @"usr/bin", @"bin", @"usr/sbin", @"sbin"];
+    for (NSString *dir in binDirs) {
+        NSString *srcDir = [dataRoot stringByAppendingPathComponent:dir];
+        NSString *dstDir = [sysroot stringByAppendingPathComponent:dir];
+        NSArray<NSString *> *srcNames = [fm contentsOfDirectoryAtPath:srcDir error:nil] ?: @[];
+        NSSet<NSString *> *srcSet = [NSSet setWithArray:srcNames];
+        [fm createDirectoryAtPath:dstDir withIntermediateDirectories:YES attributes:nil error:nil];
+        for (NSString *name in srcNames) {
+            if ([name hasPrefix:@"."]) continue;
+            NSString *rel = [dir stringByAppendingPathComponent:name];
+            kimi_sync_marker_file(sysroot, rel, YES);
+        }
+        NSArray<NSString *> *dstNames = [fm contentsOfDirectoryAtPath:dstDir error:nil] ?: @[];
+        for (NSString *name in dstNames) {
+            if ([name hasPrefix:@"."]) continue;
+            if (![srcSet containsObject:name]) {
+                NSString *rel = [dir stringByAppendingPathComponent:name];
+                kimi_sync_marker_file(sysroot, rel, NO);
+            }
+        }
+    }
+}
+
+static void kimi_schedule_marker_sync(void) {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        kimi_sync_guest_markers();
+    });
 }
 
 static int kimi_boot(NSString *rootDir) {
@@ -151,9 +202,12 @@ static int kimi_boot(NSString *rootDir) {
         NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
     NSString *disk = [docs.firstObject stringByAppendingPathComponent:@"disk"];
     NSString *home = [disk stringByAppendingPathComponent:@"home"];
+    NSString *localBin = [home stringByAppendingPathComponent:@".local/bin"];
+    NSString *tmp = [disk stringByAppendingPathComponent:@"tmp"];
     NSString *sysroot = [disk stringByAppendingPathComponent:@"alpine/root"];
     NSFileManager *fm = [NSFileManager defaultManager];
-    [fm createDirectoryAtPath:home withIntermediateDirectories:YES attributes:nil error:nil];
+    [fm createDirectoryAtPath:localBin withIntermediateDirectories:YES attributes:nil error:nil];
+    [fm createDirectoryAtPath:tmp withIntermediateDirectories:YES attributes:nil error:nil];
     [fm createDirectoryAtPath:sysroot withIntermediateDirectories:YES attributes:nil error:nil];
     fakefs_bind_mount("/disk", disk.fileSystemRepresentation, false);
     fakefs_bind_mount("/root", home.fileSystemRepresentation, false);
@@ -253,6 +307,7 @@ static void kimi_hangup_release(struct tty *tty) {
 
 static void kimi_session_note_exit(struct task *task, int code) {
     if (task == NULL) return;
+    bool matched = false;
     pthread_mutex_lock(&g_sessions_lock);
     for (kimi_pty_session *s = g_sessions; s != NULL; s = s->next) {
         if (s->pid == task->pid) {
@@ -260,10 +315,12 @@ static void kimi_session_note_exit(struct task *task, int code) {
             s->exited = true;
             s->code = code;
             pthread_mutex_unlock(&s->lock);
+            matched = true;
             break;
         }
     }
     pthread_mutex_unlock(&g_sessions_lock);
+    if (matched) kimi_schedule_marker_sync();
 }
 
 static kimi_pty_session *kimi_session_find(uint64_t id) {
@@ -276,8 +333,12 @@ static kimi_pty_session *kimi_session_find(uint64_t id) {
     return found;
 }
 
-int kimi_pty_spawn(const char *command, const char *cwd, int rows, int cols, uint64_t *slot) {
-    if (command == NULL || slot == NULL || ![KimiISH available]) return -1;
+static int kimi_pty_spawn_internal(char *const *sh_argv, int sh_argc,
+                                   const char *cwd,
+                                   const char *const *extra_env,
+                                   int extra_env_count,
+                                   int rows, int cols, uint64_t *slot) {
+    if (sh_argv == NULL || sh_argc < 3 || slot == NULL || ![KimiISH available]) return -1;
     if (![KimiISH prepare:NULL]) return -2;
     pthread_mutex_lock(&g_spawn_lock);
     struct task *saved = current;
@@ -311,30 +372,43 @@ int kimi_pty_spawn(const char *command, const char *cwd, int rows, int cols, uin
     tty->termios.oflags = 0;
     tty->termios.lflags = 0;
 
-    const char *cd = (cwd != NULL && cwd[0] != '\0') ? cwd : "/";
-    char wrapped[512];
-    snprintf(wrapped, sizeof(wrapped),
-             "cd '%s' 2>/dev/null || cd /; exec /bin/sh -c \"$KIMI_COMMAND\"", cd);
-    char *env_cmd = malloc(strlen(command) + 16);
-    if (env_cmd == NULL) {
-        kimi_hangup_release(tty);
-        current = saved;
-        pthread_mutex_unlock(&g_spawn_lock);
-        return -1;
-    }
-    snprintf(env_cmd, strlen(command) + 16, "KIMI_COMMAND=%s", command);
-    const char *envp[] = {
+    const char *cd = (cwd != NULL && cwd[0] != '\0') ? cwd : "/disk/home";
+    char cwd_env[512];
+    snprintf(cwd_env, sizeof(cwd_env), "KIMI_CWD=%s", cd);
+
+    const char *base_env[] = {
         "TERM=xterm-256color",
-        "HOME=/root",
-        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
         "COLORTERM=truecolor",
         "LANG=C.UTF-8",
-        env_cmd,
-        NULL,
+        "HOME=/root",
+        "TMPDIR=/disk/tmp",
+        "XDG_CONFIG_HOME=/root/.config",
+        "XDG_DATA_HOME=/root/.local/share",
+        "XDG_CACHE_HOME=/root/.cache",
+        "PATH=/disk/home/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt",
+        "SSL_CERT_DIR=/etc/ssl/certs",
+        "GIT_SSL_CAINFO=/etc/ssl/certs/ca-certificates.crt",
+        "NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt",
+        "NPM_CONFIG_PREFIX=/usr/local",
+        "NPM_CONFIG_CACHE=/root/.npm",
+        "PIP_CACHE_DIR=/root/.cache/pip",
+        "PYTHONUSERBASE=/disk/home/.local",
+        "PS1=kimios$ ",
+        cwd_env,
     };
-    char *argv[] = { "/bin/sh", "-c", wrapped, NULL };
-    err = do_execve("/bin/sh", 3, argv, envp);
-    free(env_cmd);
+    int base_count = (int)(sizeof(base_env) / sizeof(base_env[0]));
+    int extra = (extra_env != NULL && extra_env_count > 0) ? extra_env_count : 0;
+    if (extra > 32) extra = 32;
+    const char *envp[64];
+    int eidx = 0;
+    for (int i = 0; i < base_count && eidx < 63; i++) envp[eidx++] = base_env[i];
+    for (int i = 0; i < extra && eidx < 63; i++) {
+        if (extra_env[i] != NULL) envp[eidx++] = extra_env[i];
+    }
+    envp[eidx] = NULL;
+
+    err = do_execve("/bin/sh", sh_argc, (char **)sh_argv, envp);
     if (err < 0) {
         kimi_hangup_release(tty);
         current = saved;
@@ -359,6 +433,42 @@ int kimi_pty_spawn(const char *command, const char *cwd, int rows, int cols, uin
     }
     *slot = s->id;
     return 0;
+}
+
+int kimi_pty_spawn(const char *command, const char *cwd, int rows, int cols, uint64_t *slot) {
+    if (command == NULL || slot == NULL) return -1;
+    char *env_cmd = malloc(strlen(command) + 16);
+    if (env_cmd == NULL) return -1;
+    snprintf(env_cmd, strlen(command) + 16, "KIMI_COMMAND=%s", command);
+    const char *extra[] = { env_cmd };
+    char *argv[] = {
+        "/bin/sh",
+        "-c",
+        "cd \"$KIMI_CWD\" 2>/dev/null || cd /; exec /bin/sh -c \"$KIMI_COMMAND\"",
+        NULL,
+    };
+    int rc = kimi_pty_spawn_internal(argv, 3, cwd, extra, 1, rows, cols, slot);
+    free(env_cmd);
+    return rc;
+}
+
+int kimi_pty_spawn_argv(const char *const *argv, int argc, const char *cwd,
+                        const char *const *extra_env, int extra_env_count,
+                        int rows, int cols, uint64_t *slot) {
+    if (argv == NULL || argc <= 0 || slot == NULL) return -1;
+    if (argc > 64) argc = 64;
+    // `exec "$@"` keeps every argument literal (no shell expansion of prompts).
+    char *sh_argv[72];
+    int n = 0;
+    sh_argv[n++] = "/bin/sh";
+    sh_argv[n++] = "-c";
+    sh_argv[n++] = "cd \"$KIMI_CWD\" 2>/dev/null || cd /; exec \"$@\"";
+    sh_argv[n++] = "sh";
+    for (int i = 0; i < argc; i++) {
+        sh_argv[n++] = (char *)argv[i];
+    }
+    sh_argv[n] = NULL;
+    return kimi_pty_spawn_internal(sh_argv, n, cwd, extra_env, extra_env_count, rows, cols, slot);
 }
 
 long kimi_pty_read(uint64_t slot, void *buf, size_t cap) {
@@ -450,7 +560,7 @@ int kimi_pty_close(uint64_t slot) {
         if (g_bootErr < 0) {
             NSLog(@"[KimiISH] boot failed: %d", g_bootErr);
         } else {
-            kimi_install_stubs();
+            kimi_sync_guest_markers();
         }
     });
     if (g_bootErr < 0) {
@@ -468,7 +578,7 @@ int kimi_pty_close(uint64_t slot) {
     if (length) *length = 0;
     uint64_t slot = 0;
     const char *cmd = command.UTF8String ?: "";
-    int err = kimi_pty_spawn(cmd, "/disk/alpine/root", 24, 80, &slot);
+    int err = kimi_pty_spawn(cmd, "/disk/home", 24, 80, &slot);
     if (err < 0) return err;
 
     size_t total = 0;
@@ -508,6 +618,76 @@ int kimi_pty_close(uint64_t slot) {
 
 @end
 
+static int kimi_run_argv_wait(const char *const *argv, int argc, double timeout) {
+    uint64_t slot = 0;
+    int err = kimi_pty_spawn_argv(argv, argc, "/", NULL, 0, 24, 80, &slot);
+    if (err < 0) return err;
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:timeout > 0 ? timeout : 60.0];
+    uint8_t sink[2048];
+    for (;;) {
+        (void)kimi_pty_read(slot, sink, sizeof(sink));
+        int st = kimi_pty_status(slot);
+        if (st > 0) {
+            int code = st - 1;
+            kimi_pty_close(slot);
+            return (code & 0xff) ? (128 + (code & 0xff)) : ((code >> 8) & 0xff);
+        }
+        if ([deadline timeIntervalSinceNow] <= 0) {
+            kimi_pty_close(slot);
+            return -106;
+        }
+        usleep(2000);
+    }
+}
+
+int kimi_ish_symlink(const char *target, const char *guest_path) {
+    if (target == NULL || guest_path == NULL || guest_path[0] != '/') return -1;
+    const char *argv[] = {
+        "/bin/sh",
+        "-c",
+        "mkdir -p \"$(dirname \"$2\")\" && ln -sf \"$1\" \"$2\"",
+        "sh",
+        target,
+        guest_path,
+    };
+    int rc = kimi_run_argv_wait(argv, 6, 15.0);
+    if (rc == 0) kimi_sync_guest_markers();
+    return rc;
+}
+
+int kimi_ish_extract_tar(const char *disk_tar_path) {
+    if (disk_tar_path == NULL || disk_tar_path[0] != '/') return -1;
+    const char *argv[] = {
+        "/bin/busybox",
+        "tar",
+        "-xf",
+        disk_tar_path,
+        "-C",
+        "/",
+    };
+    return kimi_run_argv_wait(argv, 6, 120.0);
+}
+
+int kimi_ish_finalize_tools(void) {
+    const char *argv[] = {
+        "/bin/sh",
+        "-c",
+        "if [ -f /bin/busybox.static ]; then chmod 755 /bin/busybox.static && mv -f /bin/busybox.static /bin/busybox; fi; "
+        "for a in sh ash ls cp mv rm cat mkdir pwd echo printf grep sed env tar vi; do "
+        "  [ -e \"/bin/$a\" ] || [ -L \"/bin/$a\" ] || ln -s busybox \"/bin/$a\"; "
+        "done; "
+        "if [ -f /etc/ssl/cert.pem ] && [ ! -f /etc/ssl/certs/ca-certificates.crt ]; then "
+        "  mkdir -p /etc/ssl/certs && cp /etc/ssl/cert.pem /etc/ssl/certs/ca-certificates.crt; "
+        "fi; "
+        "for b in /bin/busybox /bin/sh /usr/bin/git /usr/bin/node /usr/bin/npm /usr/bin/python3 /usr/bin/pip3 /usr/bin/curl /usr/bin/rg /etc/ssl/certs/ca-certificates.crt; do "
+        "  [ -e \"$b\" ] || exit 1; "
+        "done",
+    };
+    int rc = kimi_run_argv_wait(argv, 3, 30.0);
+    kimi_sync_guest_markers();
+    return rc;
+}
+
 #else  // no iSH headers/libs in this build
 
 @implementation KimiISH
@@ -531,6 +711,13 @@ int kimi_pty_spawn(const char *command, const char *cwd, int rows, int cols,
     (void)command; (void)cwd; (void)rows; (void)cols; (void)slot;
     return -1;
 }
+int kimi_pty_spawn_argv(const char *const *argv, int argc, const char *cwd,
+                        const char *const *extra_env, int extra_env_count,
+                        int rows, int cols, uint64_t *slot) {
+    (void)argv; (void)argc; (void)cwd; (void)extra_env; (void)extra_env_count;
+    (void)rows; (void)cols; (void)slot;
+    return -1;
+}
 long kimi_pty_read(uint64_t slot, void *buf, size_t cap) {
     (void)slot; (void)buf; (void)cap; return -1;
 }
@@ -542,5 +729,13 @@ int kimi_pty_resize(uint64_t slot, int rows, int cols) {
 }
 int kimi_pty_status(uint64_t slot) { (void)slot; return -1; }
 int kimi_pty_close(uint64_t slot) { (void)slot; return -1; }
+void kimi_sync_guest_markers(void) {}
+int kimi_ish_symlink(const char *target, const char *guest_path) {
+    (void)target; (void)guest_path; return -1;
+}
+int kimi_ish_extract_tar(const char *disk_tar_path) {
+    (void)disk_tar_path; return -1;
+}
+int kimi_ish_finalize_tools(void) { return -1; }
 
 #endif

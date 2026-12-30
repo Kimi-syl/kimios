@@ -29,6 +29,7 @@ bash "$ROOT/ios/deps/prepare_rootfs.sh"
 
 echo "[1d/7] installing guest OpenCode runtime (libstdc++, CA certs, opencode)"
 bash "$ROOT/ios/deps/install_guest_runtime.sh"
+cp "$ROOT/android/assets/guest-aarch64.list" "$APP_DIR/Resources/guest-aarch64.list"
 
 echo "[2/7] fetching Node 24 mobile runtime"
 bash "$ROOT/tools/fetch-node-mobile.sh"

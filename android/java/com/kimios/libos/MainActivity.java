@@ -63,6 +63,7 @@ public class MainActivity extends Activity
         view.setOnTouchListener(this);
 
         KimiBridge.setContext(getApplicationContext());
+        KimiBridge.watchGuestNetwork(getApplicationContext());
         KimiBridge.setActivity(this);
         KimiBridge.nativeInit(getFilesDir().getAbsolutePath());
         new Thread(new Runnable() {
@@ -124,6 +125,10 @@ public class MainActivity extends Activity
     @Override
     protected void onActivityResult(int requestCode, int resultCode, android.content.Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == ThemePicker.OPEN || requestCode == ThemePicker.SAVE) {
+            ThemePicker.complete(getApplicationContext(), requestCode, resultCode, data);
+            return;
+        }
         if (requestCode == KimiBridge.REQ_IMPORT) KimiBridge.handleImportResult(resultCode, data);
     }
 

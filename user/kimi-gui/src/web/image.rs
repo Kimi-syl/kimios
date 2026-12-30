@@ -2460,7 +2460,7 @@ impl<'a> JpegDec<'a> {
     fn scan(&self, start: usize, order: &[usize; 3], px: &mut [u32]) -> bool {
         let w = self.w;
         let h = self.h;
-        let (sd, ssw, ssh) = scale_of(w, h);
+        let (sd, ssw, ssh) = if px.len() == w * h { (1, w, h) } else { scale_of(w, h) };
         let hmax = self.hmax;
         let vmax = self.vmax;
         let mw = 8 * hmax;
@@ -2946,6 +2946,24 @@ fn jpeg_seg<'a>(d: &'a [u8], p: &mut usize) -> Option<&'a [u8]> {
 }
 
 fn jpeg_decode(d: &[u8], store: &mut ImageStore) -> Option<u16> {
+    let mut id = 0;
+    jpeg_into(d, false, |w, h, sw, sh| {
+        let (slot, off) = store.alloc_scaled(w as i32, h as i32, sw as i32, sh as i32)?;
+        id = slot;
+        store.px.get_mut(off as usize..off as usize + sw * sh)
+    })?;
+    Some(id)
+}
+
+/// Use the caller's native-resolution backplate for wallpaper photos.
+pub(crate) fn full_art(d: &[u8], out: &mut [u32]) -> Option<(usize, usize)> {
+    if d.starts_with(&PNG_SIG) { return full_png(d, out); }
+    jpeg_into(d, true, |w,h,_,_| out.get_mut(..w.checked_mul(h)?))
+}
+
+fn jpeg_into<'a>(d: &[u8], full: bool,
+    allocate: impl FnOnce(usize,usize,usize,usize) -> Option<&'a mut [u32]>
+) -> Option<(usize,usize)> {
     if d.len() < 4 || d[0] != 0xff || d[1] != 0xd8 {
         return None;
     }
@@ -2962,16 +2980,12 @@ fn jpeg_decode(d: &[u8], store: &mut ImageStore) -> Option<u16> {
                 if !jd.prog || jd.scans == 0 {
                     return None;
                 }
-                let (sd, ssw, ssh) = scale_of(jd.w, jd.h);
-                let n = ssw * ssh;
-                let (id, off) =
-                    store.alloc_scaled(jd.w as i32, jd.h as i32, ssw as i32, ssh as i32)?;
-                let off = off as usize;
-                let px = &mut store.px[off..off + n];
+                let (sd, ssw, ssh) = if full { (1,jd.w,jd.h) } else { scale_of(jd.w, jd.h) };
+                let px = allocate(jd.w, jd.h, ssw, ssh)?;
                 if !jd.prender(sd, ssw, ssh, px) {
                     return None;
                 }
-                return Some(id);
+                return Some((jd.w,jd.h));
             }
             0xdb => {
                 let b = jpeg_seg(d, &mut p)?;
@@ -3032,16 +3046,12 @@ fn jpeg_decode(d: &[u8], store: &mut ImageStore) -> Option<u16> {
                     if sc.ns != jd.ncomp || sc.ss != 0 || sc.se != 63 || sc.ah != 0 || sc.al != 0 {
                         return None;
                     }
-                    let (_sd, _jsw, _jsh) = scale_of(jd.w, jd.h);
-                    let n = _jsw * _jsh;
-                    let (id, off) =
-                        store.alloc_scaled(jd.w as i32, jd.h as i32, _jsw as i32, _jsh as i32)?;
-                    let off = off as usize;
-                    let px = &mut store.px[off..off + n];
+                    let (_, sw, sh) = if full { (1,jd.w,jd.h) } else { scale_of(jd.w, jd.h) };
+                    let px = allocate(jd.w,jd.h,sw,sh)?;
                     if !jd.scan(start, &sc.order, px) {
                         return None;
                     }
-                    return Some(id);
+                    return Some((jd.w,jd.h));
                 }
             }
             _ => {

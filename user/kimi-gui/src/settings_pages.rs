@@ -302,7 +302,9 @@ impl SettingsPages {
         self.switch_row(s,p,480,"Tap to unlock","Swipe up is always available",p.tap_unlock);
         s.label(26,587,"Lock after inactivity",19,TEXT());
         segment(s,627,&["Never","30 sec","1 min","5 min"],p.lock_after as usize);
-        s.centered(240,723,"Screen lock has no passcode.",16,MUTED());
+        s.label(26,685,"Lock clock",17,TEXT());
+        s.label_fit(198,687,"No passcode protection",14,246,MUTED());
+        segment(s,720,&["Classic","Center","Compact"],theme::lock_style() as usize);
     }
     fn alerts(&self,s:&Screen,p:&Settings) {
         self.switch_row(s,p,110,"Do Not Disturb","Silence banners and status icons",p.dnd);
@@ -424,7 +426,8 @@ impl SettingsPages {
                 }}
             }
             Page::Home=>{
-                if let Some(timeout)=segment_hit(627,4,pt){p.lock_after=timeout;}
+                if let Some(style)=segment_hit(720,3,pt) {theme::set_lock_style(style);theme::save();}
+                else if let Some(timeout)=segment_hit(627,4,pt){p.lock_after=timeout;}
                 else if cell_hit(480,pt)==Some(0) {p.tap_unlock=!p.tap_unlock;self.toggle(p,480,p.tap_unlock);}
                 else {match cell_hit(110,pt) {
                     Some(0)=>{p.labels=!p.labels;self.toggle(p,110,p.labels);}

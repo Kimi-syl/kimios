@@ -353,9 +353,9 @@ fn band(screen: &Screen, style: u8, y0: i64, y1: i64) {
     }
 }
 
-pub const NAMES: [&str; 11] = [
+pub const NAMES: [&str; 12] = [
     "Indigo", "Aurora", "Dusk", "Graphite", "Night sky",
-    "Moonrise", "Spring", "Sunset", "Lantern", "Snowfall", "Rainy",
+    "Moonrise", "Spring", "Sunset", "Lantern", "Snowfall", "Rainy", "Imported",
 ];
 
 /// One backplate per display, plus small previews for the wallpaper picker.
@@ -369,7 +369,7 @@ static mut PLATE: [u32; FRAME] = [0; FRAME];
 static mut KEY: Option<(u8, u32, i64, i64)> = None;
 static mut PREVIEWS: [[u32; PW * PH]; ART_COUNT] = [[0; PW * PH]; ART_COUNT];
 
-fn artwork(style: u8) -> Option<&'static [u8]> {
+pub(crate) fn artwork(style: u8) -> Option<&'static [u8]> {
     match style {
         theme::MOONRISE => Some(include_bytes!("../assets/moonrise.png")),
         theme::SPRING => Some(include_bytes!("../assets/spring.png")),
@@ -386,7 +386,11 @@ pub fn bright_sky(style: u8) -> bool {
 }
 
 fn unpack(style: u8, plate: &mut [u32]) -> Option<(usize, usize)> {
-    let (w, h) = crate::web::image::full_png(artwork(style)?, plate)?;
+    let (w, h) = if style == theme::IMPORTED {
+        crate::packs::decode_wall(plate)?
+    } else {
+        crate::web::image::full_png(artwork(style)?, plate)?
+    };
     let preview = unsafe {
         &mut (*core::ptr::addr_of_mut!(PREVIEWS))[(style - theme::MOONRISE) as usize]
     };
@@ -452,13 +456,31 @@ fn fit(screen: &Screen, src: &[u32], w: usize, h: usize) {
     }
 }
 
+/// Invalidate both the full background and the imported thumbnail after
+/// swapping source files. Only the GUI thread owns the cached pixels.
+pub(crate) fn invalidate() {
+    unsafe {
+        KEY = None;
+        PREVIEWS[ART_COUNT-1][0] = 0;
+    }
+}
+
+/// Preview decoding borrows the existing native backplate. Never alias a
+/// retained wallpaper view or allocate a second full framebuffer.
+pub(crate) fn with_plate<T>(f:impl FnOnce(&mut [u32])->T)->T {
+    unsafe {
+        KEY = None;
+        f(&mut *core::ptr::addr_of_mut!(PLATE))
+    }
+}
+
 /// Draw a wallpaper once at native resolution. Cache both the colour and
 /// geometry of procedurally shaded presets, even on smaller framebuffers.
 pub fn background(screen: &Screen, style: u8) {
     let (w,h) = screen.physical_size();
     let stride = screen.stride_pixels() as usize;
     let count = (w * h) as usize;
-    let want = Some((style, if artwork(style).is_some() { 0 } else { theme::PANEL() }, w, h));
+    let want = Some((style, if style == theme::IMPORTED || artwork(style).is_some() { 0 } else { theme::PANEL() }, w, h));
     let pixels = screen.back_ptr();
     let plate = unsafe { &mut *core::ptr::addr_of_mut!(PLATE) };
     if unsafe { KEY } == want {
@@ -478,7 +500,7 @@ pub fn background(screen: &Screen, style: u8) {
         // cached plate. No blur pass, no cumulative darkening on redraw.
         let start = screen.logical_height() * 34 / 100;
         let ramp = (screen.logical_height() / 5).max(1);
-        let depth = if bright_sky(style) { 168 } else if artwork(style).is_some() { 119 } else { 52 };
+        let depth = if bright_sky(style) { 168 } else if style == theme::IMPORTED || artwork(style).is_some() { 119 } else { 52 };
         for y in start..screen.logical_height() {
             let t = ((y-start)*256/ramp).min(256);
             let t = t*t*(768-2*t)/65536;
@@ -583,7 +605,7 @@ fn palette(style: u8) -> (u32, u32) {
 /// A miniature of `style` for the Settings wallpaper picker: rounded tile in the
 /// style's own two tones, so the swatch actually shows what it selects.
 pub fn swatch(screen: &Screen, style: u8, x: i64, y: i64, w: i64, h: i64) {
-    if artwork(style).is_some() {
+    if style == theme::IMPORTED || artwork(style).is_some() {
         let idx = (style - theme::MOONRISE) as usize;
         if unsafe { PREVIEWS[idx][0] } == 0 {
             unsafe {

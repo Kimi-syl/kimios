@@ -17,7 +17,9 @@ NAMES = [
     "Recents", "Shade", "Banner", "Wallpaper", "Appearance", "Display",
     "Home & Lock", "Navigation", "Alerts", "About", "Wi-Fi", "Bluetooth",
     "Search", "Spring", "Shortcuts", "Pet on Home", "Light", "Lock (empty)",
-    "Shade (empty)", "Edit",
+    "Shade (empty)", "Edit", "Sunset", "Lantern", "Snowfall", "Rainy",
+    "Coding agents", "Command tools", "Code session", "Session key",
+    "Free themes", "Home preview", "Lock preview", "My library", "Imported theme",
 ]
 
 

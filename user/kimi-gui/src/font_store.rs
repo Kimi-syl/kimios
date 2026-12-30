@@ -54,7 +54,44 @@ fn rd_u32(d: &[u8], o: usize) -> u32 {
     u32::from_le_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]])
 }
 
-/// Load a `.kfont` (v1 or v2) file into the custom slot. Returns true on success.
+/// Validate an incoming pack before changing any live font storage.
+pub(crate) fn check(data: &[u8]) -> bool {
+    if data.len() < 32 || !(1..=256).contains(&rd_u16(data,8)) {return false;}
+    let (base, gc, cc, alen) = match &data[..8] {
+        b"KFONT002" => (32,rd_u16(data,16) as usize,rd_u16(data,18) as usize,rd_u32(data,24) as usize),
+        b"KFONT001" if rd_u16(data,10)==95 => (12,95,0,data.len().saturating_sub(12+95*16)),
+        _=>return false,
+    };
+    let off = base + gc * 16;
+    if gc==0 || gc>MAX_GLYPHS || cc>MAX_GLYPHS || alen==0 || alen>ALPHA_CAP
+        || off+cc*8+alen!=data.len() {return false;}
+    for i in 0..gc {
+        let at=base+i*16;
+        let (w,h)=(rd_u16(data,at+6) as usize,rd_u16(data,at+8) as usize);
+        if w>512 || h>512 || rd_u16(data,at)>1024 || rd_u32(data,at+10) as usize+w*h>alen {return false;}
+    }
+    for i in 0..cc {
+        let at=off+i*8;
+        let cp=rd_u32(data,at);
+        if char::from_u32(cp).is_none() || (i>0 && rd_u32(data,at-8)>=cp) || rd_u16(data,at+4) as usize>=gc {return false;}
+    }
+    true
+}
+
+/// Reconstruct the selected custom font, including a v2 Unicode map.
+pub(crate) fn export_bytes(out: &mut [u8]) -> Option<usize> {
+    if !valid() {return None;}
+    unsafe {
+        let meta=&*core::ptr::addr_of!(META);
+        let n=if &meta[..8]==b"KFONT002" {32+GLYPH_COUNT*16+CMAP_COUNT*8} else {12+95*16};
+        let size=n+ALPHA_LEN;
+        out.get_mut(..n)?.copy_from_slice(&meta[..n]);
+        out.get_mut(n..size)?.copy_from_slice(&(&*core::ptr::addr_of!(ALPHA))[..ALPHA_LEN]);
+        check(&out[..size]).then_some(size)
+    }
+}
+
+/// Load a KFONT v1 or v2 file into the custom slot.
 pub fn load(path: &str, label: &str) -> bool {
     let Some((_, size)) = k::stat(path) else { return false };
     let size = size as usize;

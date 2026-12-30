@@ -1742,6 +1742,7 @@ pub struct Apps {
     pub plugin_home: PluginLauncher,
     pub ai: crate::ai::Ai,
     pub oc: crate::opencode::Oc,
+    pub agents: crate::agents::AgentHub,
 }
 
 pub(crate) fn slice_str(bytes: &[u8]) -> &str {
@@ -2401,7 +2402,14 @@ impl Terminal {
 const TERM_CELL_W: i64 = 6;
 const TERM_CELL_H: i64 = 13;
 const TERM_X0: i64 = 12;
-const TERM_Y0: i64 = 104;
+const TERM_Y0: i64 = 142;
+
+fn terminal_bar_y(screen: &Screen, osk: bool) -> i64 {
+    let limit = if osk { 440 } else { screen.height() - 30 };
+    let room = ((limit - TERM_Y0 - 44) / TERM_CELL_H).max(4);
+    let visible = room.min(crate::vt::ROWS as i64);
+    TERM_Y0 + visible * TERM_CELL_H
+}
 
 fn terminal_start(apps: &mut Apps) {
     let t = &mut apps.terminal;
@@ -2410,8 +2418,9 @@ fn terminal_start(apps: &mut Apps) {
     }
     t.started = true;
     t.vt.reset();
-    t.note("KimiOS shell - commands run natively on the device.");
-    t.note("  ls  cat  npm install <pkg>  node ...  python3 ...  busybox ...  opencode");
+    t.note("KimiOS Terminal   /disk/home");
+    t.note("  env  env setup  sh  git  node  python3  pip");
+    t.note("  opencode  claude  codex  gemini  aider");
     t.note("");
 }
 
@@ -2420,7 +2429,16 @@ fn terminal_start(apps: &mut Apps) {
 /// through the guest loader via the libkimi shell, which runs node/python/npm
 /// and resolves PATH - and, because the loader maps the interpreter for this
 /// exec, dynamic binaries work.
-pub fn terminal_frame(apps: &mut Apps) -> bool {
+pub fn command_frame(apps: &mut Apps) -> bool {
+    let was_setup = apps.agents.setting_up();
+    let changed = apps.agents.pump();
+    if was_setup && !apps.agents.setting_up() && !apps.terminal.tui && apps.terminal.started {
+        apps.terminal.note(k::shell::setup_message(k::guest_tools(0)));
+    }
+    terminal_frame(apps) || changed
+}
+
+fn terminal_frame(apps: &mut Apps) -> bool {
     let t = &mut apps.terminal;
     if !t.tui {
         return false;
@@ -2466,13 +2484,102 @@ pub fn terminal_frame(apps: &mut Apps) -> bool {
 fn is_tui_cmd(name: &str) -> bool {
     let name = name.rsplit('/').next().unwrap_or(name);
     matches!(name,
-        "opencode" | "top" | "htop" | "btop" | "vi" | "vim" | "nvim" | "less" | "more" | "most"
+        "opencode" | "claude" | "codex" | "gemini" | "aider"
+        | "sh" | "ash" | "bash"
+        | "top" | "htop" | "btop" | "vi" | "vim" | "nvim" | "less" | "more" | "most"
         | "nano" | "watch" | "tmux" | "screen" | "mc" | "man" | "fzf" | "dialog"
         | "ctop" | "ncdu" | "atop")
 }
 
+/// Launch a coding agent (from AI Studio's TUI button) directly in a Terminal PTY.
+pub fn terminal_launch_agent(apps: &mut Apps, idx: usize) {
+    terminal_start(apps);
+    if apps.terminal.slot.is_some() {
+        apps.agents.status = "Terminal is busy";
+        return;
+    }
+    apps.terminal.input_len = 0;
+    apps.terminal.vt.reset();
+    if !k::proc_supported() {
+        apps.terminal.note("Interactive PTY is unavailable on this host.");
+        apps.terminal.note("Tip: run `env` here or configure /disk/remote-tty.cfg.");
+        return;
+    }
+    match apps.agents.spawn(idx, "", crate::vt::ROWS as u64, crate::vt::COLS as u64) {
+        Some(slot) => {
+            apps.terminal.slot = Some(slot);
+            apps.terminal.tui = true;
+            apps.terminal.exited = false;
+        }
+        None => {
+            apps.terminal.note("Agent binary not found yet.");
+            apps.terminal.note("Install it from AI Studio -> Code, or run `env setup` first.");
+        }
+    }
+}
+
+fn terminal_exec_quick(apps: &mut Apps, cmd: &str) {
+    terminal_start(apps);
+    let b = cmd.as_bytes();
+    let n = b.len().min(apps.terminal.input.len());
+    apps.terminal.input[..n].copy_from_slice(&b[..n]);
+    apps.terminal.input_len = n;
+    terminal_run(apps);
+    apps.agents.refresh();
+}
+
+fn terminal_tap(screen: &Screen, apps: &mut Apps, point: (i64, i64), osk: bool) {
+    // Top quick-action & environment bar (y = 98..134).
+    if (96..136).contains(&point.1) {
+        if apps.terminal.tui {
+            if (312..386).contains(&point.0) {
+                if let Some(slot) = apps.terminal.slot {
+                    let _ = k::proc_write(slot, b"\x03");
+                }
+            } else if (392..466).contains(&point.0) {
+                if let Some(slot) = apps.terminal.slot.take() {
+                    let _ = k::proc_kill(slot);
+                    let _ = k::proc_close(slot);
+                }
+                apps.terminal.tui = false;
+                apps.terminal.note("[session closed]");
+            }
+            return;
+        }
+        if (14..122).contains(&point.0) {
+            terminal_exec_quick(apps, "env");
+        } else if (128..226).contains(&point.0) {
+            if apps.agents.setting_up() {
+                apps.agents.toggle_setup();
+                apps.terminal.note("Stopping setup...");
+            } else {
+                terminal_exec_quick(apps, "env setup");
+            }
+        } else if (232..302).contains(&point.0) {
+            terminal_exec_quick(apps, "sh");
+        } else if (308..382).contains(&point.0) {
+            terminal_exec_quick(apps, "git --version");
+        } else if (388..466).contains(&point.0) {
+            apps.terminal.vt.reset();
+        }
+        return;
+    }
+    if apps.terminal.tui {
+        let iy = terminal_bar_y(screen, osk);
+        if point.1 >= iy && point.1 <= iy + 34 && point.0 >= 12 && point.0 < 460 {
+            let idx = ((point.0 - 12) / 64).min(6) as usize;
+            let seq: &[u8] = match idx {
+                0 => b"\x1b", 1 => b"\t", 2 => b"\x03",
+                3 => b"\x1b[D", 4 => b"\x1b[A", 5 => b"\x1b[B", _ => b"\x1b[C",
+            };
+            if let Some(slot) = apps.terminal.slot { let _ = k::proc_write(slot, seq); }
+        }
+    }
+}
+
 fn terminal_run(apps: &mut Apps) {
     let t = &mut apps.terminal;
+    if t.slot.is_some() {return;}
     let n = t.input_len.min(t.input.len());
     let mut line = [0u8; 200];
     line[..n].copy_from_slice(&t.input[..n]);
@@ -2501,7 +2608,15 @@ fn terminal_run(apps: &mut Apps) {
     // Full-screen TUI -> run under a REAL PTY so it gets a tty and can draw.
     // The emulator/rendering is shared by Android and iOS; the guest runner is
     // Android-only because iOS forbids fork/exec of downloaded binaries.
-    if is_tui_cmd(prog) {
+    if cmd == "env setup" || cmd == "env install" {
+        apps.agents.refresh();
+        if !apps.agents.setting_up() { apps.agents.toggle_setup(); }
+        t.note("Command tools: run env for status.");
+        t.note(if apps.agents.setting_up() {"Installing in background..."} else {"Setup needs the Android host."});
+        return;
+    }
+    if (is_tui_cmd(prog) && (!matches!(prog, "sh" | "ash" | "bash") || rest.is_empty() || rest.starts_with('-')))
+        || (rest.is_empty() && matches!(prog, "node" | "python3" | "python")) {
         if !k::proc_supported() {
             if prog == "opencode" {
                 t.note("No terminal backend configured.");
@@ -2640,6 +2755,7 @@ fn ai_open(apps: &mut Apps) {
     if apps.ai.chat.msg_count == 0 && apps.ai.model_len == 0 {
         ai_pick_model(apps);
     }
+    apps.agents.refresh();
 }
 
 fn ai_toggle_server(apps: &mut Apps) {
@@ -2726,15 +2842,17 @@ pub fn ai_frame(apps: &mut Apps) -> bool {
             changed = true;
         }
     }
-    if apps.ai.tab == 1 && oc_frame(apps) {
-        changed = true;
+    if apps.ai.tab == 1 {
+        if oc_frame(apps) {
+            changed = true;
+        }
     }
     changed
 }
 
 fn ai_key(apps: &mut Apps, code: u16, shift: bool) -> bool {
     if apps.ai.tab == 1 {
-        return oc_key(apps, code, shift);
+        return code_key(apps, code, shift);
     }
     if apps.ai.tab == 2 {
         return false;
@@ -2746,20 +2864,38 @@ fn ai_key(apps: &mut Apps, code: u16, shift: bool) -> bool {
     true
 }
 
+fn code_key(apps: &mut Apps, code: u16, shift: bool) -> bool {
+    if apps.agents.page == crate::agents::Page::Session && apps.agents.selected == 0 {
+        return oc_key(apps, code, shift);
+    }
+    apps.agents.key(code, shift)
+}
+
+fn code_tap(screen: &Screen, apps: &mut Apps, point: (i64, i64), osk: bool) {
+    if apps.agents.page == crate::agents::Page::Session && apps.agents.selected == 0 {
+        oc_tap(screen, apps, point, osk);
+        return;
+    }
+    apps.agents.tap(point, osk, apps.terminal.slot.is_some());
+    if apps.agents.page == crate::agents::Page::Session && apps.agents.selected == 0 {
+        oc_open(apps);
+    }
+}
+
 fn ai_tap(screen: &Screen, apps: &mut Apps, point: (i64, i64), osk: bool) {
     // Top segmented mode bar: Chat | Code | Models (y = 98..142).
     if (98..142).contains(&point.1) && (20..460).contains(&point.0) {
         let tab = ((point.0 - 20) * 3 / 440).clamp(0, 2) as u8;
-        if tab != apps.ai.tab {
-            apps.ai.tab = tab;
-            if tab == 1 {
-                oc_open(apps);
-            }
+        if tab == 1 {
+            apps.agents.open_list();
+        } else if apps.agents.page == crate::agents::Page::Key {
+            apps.agents.back();
         }
+        apps.ai.tab = tab;
         return;
     }
     if apps.ai.tab == 1 {
-        oc_tap(screen, apps, point, osk);
+        code_tap(screen, apps, point, osk);
         return;
     }
     if apps.ai.tab == 2 {
@@ -2827,15 +2963,19 @@ fn ai_tap(screen: &Screen, apps: &mut Apps, point: (i64, i64), osk: bool) {
 
 fn oc_open(apps: &mut Apps) {
     apps.oc.refresh_installed();
+    apps.agents.refresh();
     if !apps.oc.installed && apps.oc.status_len == 0 {
         apps.oc.set_status("Tap Install to download OpenCode");
     }
 }
 
-/// Per-frame pump for OpenCode: server log (password) + throttled session poll.
+/// Per-frame pump for OpenCode + multi-agent CLI processes.
 pub fn oc_frame(apps: &mut Apps) -> bool {
     let mut changed = apps.oc.pump_log();
     if apps.oc.pump_install() {
+        changed = true;
+    }
+    if apps.agents.pump() {
         changed = true;
     }
     if apps.oc.ready && !apps.oc.auto_fetched {
@@ -3130,7 +3270,7 @@ fn draw_oc_body(screen: &Screen, oc: &crate::opencode::Oc, osk: bool) {
 fn draw_oc(screen: &Screen, oc: &crate::opencode::Oc, osk: bool) {
     let width = screen.width();
     screen.fill(0, 93, width, screen.height() - 93, BLACK());
-    draw_ai_tabs(screen, 1);
+    draw_ai_tabs(screen, 1, false);
     draw_oc_body(screen, oc, osk);
 }
 
@@ -3304,6 +3444,7 @@ impl Apps {
             },
             ai: crate::ai::Ai::new(),
             oc: crate::opencode::Oc::new(),
+            agents: crate::agents::AgentHub::new(),
         }
     }
 }
@@ -3327,9 +3468,9 @@ pub fn open(apps: &mut Apps, app: AppKind) {
         AppKind::Market => apps.market.refresh(),
         AppKind::Monitor => apps.monitor.refresh(),
         AppKind::Plugins => apps.plugins.refresh(),
-        AppKind::AiStudio => ai_open(apps),
+        AppKind::AiStudio => { ai_open(apps); apps.agents.refresh(); },
         AppKind::OpenCode => oc_open(apps),
-        AppKind::Terminal => terminal_boot(apps),
+        AppKind::Terminal => { terminal_start(apps); terminal_boot(apps); apps.agents.refresh(); },
         _ => {}
     }
 }
@@ -3375,6 +3516,17 @@ pub fn back(apps: &mut Apps, app: AppKind) -> bool {
 /// when there is nothing left to unwind (the shell then closes the app).
 pub fn nav_back(apps: &mut Apps, app: AppKind) -> bool {
     match app {
+        AppKind::AiStudio if apps.ai.tab == 1 => {
+            if apps.agents.page == crate::agents::Page::Session && apps.agents.selected == 0
+                && (apps.oc.setup || apps.oc.picker) {
+                apps.oc.setup = false;
+                apps.oc.picker = false;
+                apps.oc.edit = 0;
+                true
+            } else {
+                apps.agents.back()
+            }
+        }
         AppKind::Notes => apps.notes.back(),
 
         AppKind::Files => apps.files.back(),
@@ -3400,7 +3552,12 @@ pub fn nav_back(apps: &mut Apps, app: AppKind) -> bool {
         }
         AppKind::Market => {
             let m = &mut apps.market;
-            if m.searching {
+            if m.tab == 0 && m.themes.back() {
+                true
+            } else if m.av_searching {
+                m.av_searching=false;
+                true
+            } else if m.searching {
                 m.searching = false;
                 true
             } else {
@@ -3563,8 +3720,8 @@ pub fn keycode_for_char(byte: u8) -> Option<(u16, bool)> {
 pub fn text_focused(apps: &Apps, app: AppKind) -> bool {
     match app {
         AppKind::Notes => apps.notes.editing() || apps.notes.searching(),
-        AppKind::Terminal => !apps.terminal.tui,
-        AppKind::AiStudio => apps.ai.tab != 2,
+        AppKind::Terminal => true,
+        AppKind::AiStudio => apps.ai.tab == 0 || (apps.ai.tab == 1 && apps.agents.input()),
         AppKind::OpenCode => true,
         AppKind::Browser => apps.browser.editing,
         AppKind::Files => false,
@@ -3582,8 +3739,13 @@ pub fn field_hit(apps: &Apps, app: AppKind, point: (i64, i64), _osk: bool) -> bo
                 || (apps.notes.searching()
                     && point.0 >= 20 && point.0 <= 460 && point.1 >= 150 && point.1 <= 186)
         }
-        AppKind::Terminal => !apps.terminal.tui && point.1 > 96 && point.1 < 770,
-        AppKind::AiStudio => apps.ai.tab != 2 && crate::chat::input_hit(if _osk { 406 } else { 718 }, point),
+        AppKind::Terminal => point.1 >= 140 && point.1 < 790,
+        AppKind::AiStudio if apps.ai.tab == 1 => {
+            if apps.agents.selected == 0 && apps.oc.setup && apps.oc.mode == crate::opencode::MODE_CLOUD {
+                (284..416).contains(&point.1)
+            } else { apps.agents.input_hit(point, _osk) }
+        }
+        AppKind::AiStudio => apps.ai.tab == 0 && crate::chat::input_hit(if _osk { 406 } else { 718 }, point),
         AppKind::OpenCode => crate::chat::input_hit(if _osk { 406 } else { 718 }, point),
         AppKind::Browser => {
             (point.0 >= 20 && point.0 < 390 && point.1 >= 104 && point.1 <= 148)
@@ -3837,16 +3999,7 @@ pub fn tap(screen: &Screen, apps: &mut Apps, app: AppKind, point: (i64, i64), os
         AppKind::Plugins => plugins_tap(screen, apps, point),
         AppKind::AiStudio => ai_tap(screen, apps, point, osk),
         AppKind::OpenCode => oc_tap(screen, apps, point, osk),
-        AppKind::Terminal => {
-            if apps.terminal.tui && point.1 >= 416 && point.1 <= 448 && point.0 >= 12 && point.0 < 460 {
-                let idx = ((point.0 - 12) / 64).min(6) as usize;
-                let seq: &[u8] = match idx {
-                    0 => b"\x1b", 1 => b"\t", 2 => b"\x03",
-                    3 => b"\x1b[D", 4 => b"\x1b[A", 5 => b"\x1b[B", _ => b"\x1b[C",
-                };
-                if let Some(slot) = apps.terminal.slot { let _ = k::proc_write(slot, seq); }
-            }
-        }
+        AppKind::Terminal => terminal_tap(screen, apps, point, osk),
         _ => {}
     }
 }
@@ -3856,6 +4009,9 @@ pub fn tap(screen: &Screen, apps: &mut Apps, app: AppKind, point: (i64, i64), os
 /// scrolls to later items. Returns true when the scroll position changed.
 pub fn drag_scroll(apps: &mut Apps, app: AppKind, dy_app: i64, accum: &mut i64) -> bool {
     let tab = apps.market.tab;
+    if app == AppKind::Market && tab == 0 && !apps.market.themes.legacy() {
+        return apps.market.themes.scroll(dy_app,accum);
+    }
     let market_count = apps.market.tab_count(tab);
     let notes_count = apps.notes.visible_count();
     if app == AppKind::Files {
@@ -4007,14 +4163,14 @@ pub fn draw(screen: &Screen, apps: &mut Apps, app: AppKind, clock: [u64; 7], osk
         AppKind::Photos => draw_photos(screen, &mut apps.photos),
         AppKind::Files => draw_files(screen, &apps.files, osk),
         AppKind::Weather => draw_weather(screen, &apps.weather, clock),
-        AppKind::Terminal => draw_terminal(screen, &apps.terminal, osk),
+        AppKind::Terminal => draw_terminal(screen, &apps.terminal, &apps.agents, osk),
         AppKind::Browser => draw_browser(screen, &mut apps.browser, osk),
         AppKind::Apk => draw_apk(screen, &apps.apk),
         AppKind::Dvm => draw_dvm(screen, &apps.dvm),
         AppKind::Market => draw_market(screen, &mut apps.market, osk),
         AppKind::Monitor => draw_monitor(screen, &mut apps.monitor),
         AppKind::Plugins => draw_plugins(screen, &apps.plugins),
-        AppKind::AiStudio => draw_ai(screen, &apps.ai, &apps.oc, osk),
+        AppKind::AiStudio => draw_ai(screen, &apps.ai, &apps.oc, &apps.agents, osk),
         AppKind::OpenCode => draw_oc(screen, &apps.oc, osk),
         _ => {}
     }
@@ -4230,9 +4386,27 @@ fn cell_glyph(cp: u32) -> u8 {
     }
 }
 
-fn draw_terminal(screen: &Screen, terminal: &Terminal, osk: bool) {
+fn draw_terminal(screen: &Screen, terminal: &Terminal, hub: &crate::agents::AgentHub, osk: bool) {
     let width = screen.width();
     screen.fill(0, 93, width, screen.height() - 93, BLACK());
+    let pill = |x:i64,w:i64,label:&str,primary:bool| {
+        screen.round_rect(x,98,w,36,17,if primary {ACCENT()} else {SURFACE()});
+        screen.centered(x+w/2,116,label,15,if primary {ON_ACCENT()} else {TEXT()});
+    };
+    if terminal.tui {
+        screen.label(20,105,"Interactive session",16,TEXT());
+        pill(312,74,"Ctrl C",false);
+        pill(392,74,"Close",true);
+    } else {
+        pill(14,108,"Tools",false);
+        pill(128,98,if hub.setting_up() {"Cancel"} else {"Setup"},true);
+        pill(232,70,"Shell",false);
+        pill(308,74,"Git",false);
+        pill(388,78,"Clear",false);
+        if hub.setting_up() {
+            screen.round_rect(14,136,(452 * hub.progress() as i64/100).max(5),4,2,ACCENT());
+        }
+    }
     let vt = &terminal.vt;
     let cw = TERM_CELL_W;
     let chh = TERM_CELL_H;
@@ -4246,7 +4420,7 @@ fn draw_terminal(screen: &Screen, terminal: &Terminal, osk: bool) {
     // screen has its output at the top, and the input line stays just below.
     let last = ((vt.cy as i64) + 1).max(visible).min(crate::vt::ROWS as i64);
     let first = last - visible;
-    for row in 0..crate::vt::ROWS {
+    for row in first as usize..last as usize {
         if (row as i64) < first {
             continue;
         }
@@ -4316,7 +4490,7 @@ fn draw_terminal(screen: &Screen, terminal: &Terminal, osk: bool) {
         screen.text_mono(28, bar_y + 13, "$ ", 1, ACCENT());
         screen.label(48, bar_y + 10, "Type a command (ls, python3, uname)...", 14, MUTED());
     } else {
-        screen.text_mono(28, bar_y + 13, slice_str(&line[..ln]), 1, TEXT());
+        screen.text_mono(28, bar_y + 13, slice_str(&line[ln.saturating_sub(70)..ln]), 1, TEXT());
     }
 }
 
@@ -4332,9 +4506,9 @@ fn ai_emit(screen: &Screen, y: &mut i64, no: &mut usize, skip: usize, max_y: i64
     *no += 1;
 }
 
-fn draw_ai_tabs(screen: &Screen, active: u8) {
+fn draw_ai_tabs(screen: &Screen, active: u8, nested: bool) {
     screen.round_rect(20, 98, 440, 44, 22, SURFACE());
-    let tabs = ["Chat", "Code", "Models"];
+    let tabs = ["Chat", if nested { "Agents" } else { "Code" }, "Models"];
     for (i, &name) in tabs.iter().enumerate() {
         let x = 24 + i as i64 * 144;
         let on = active as usize == i;
@@ -4345,13 +4519,17 @@ fn draw_ai_tabs(screen: &Screen, active: u8) {
     }
 }
 
-fn draw_ai(screen: &Screen, ai: &crate::ai::Ai, oc: &crate::opencode::Oc, osk: bool) {
+fn draw_ai(screen: &Screen, ai: &crate::ai::Ai, oc: &crate::opencode::Oc, hub: &crate::agents::AgentHub, osk: bool) {
     let width = screen.width();
     screen.fill(0, 93, width, screen.height() - 93, BLACK());
-    draw_ai_tabs(screen, ai.tab);
+    draw_ai_tabs(screen, ai.tab, ai.tab == 1 && hub.page != crate::agents::Page::List);
 
     if ai.tab == 1 {
-        draw_oc_body(screen, oc, osk);
+        if hub.page == crate::agents::Page::Session && hub.selected == 0 {
+            draw_oc_body(screen, oc, osk);
+        } else {
+            hub.draw(screen, osk);
+        }
         return;
     }
 
@@ -5966,6 +6144,7 @@ const NPM_CATALOG: [(&str, &str); 48] = [
 ];
 
 pub struct Market {
+    pub(crate) themes: crate::packs::Store,
     tab: usize,
     scroll: [usize; 4],
     items: [MarketItem; 40],
@@ -6037,6 +6216,7 @@ fn contains_ci(hay: &[u8], needle: &[u8]) -> bool {
 impl Market {
     pub fn new() -> Self {
         let mut m = Self {
+            themes: crate::packs::Store::new(),
             tab: 0,
             scroll: [0; 4],
             items: [EMPTY_ITEM; 40],
@@ -6093,6 +6273,10 @@ impl Market {
         self.toast_until_ms = k::uptime_ms() + 3500;
     }
 
+    pub fn theme_frame(&mut self) -> bool {
+        self.tab == 0 && !self.themes.legacy() && self.themes.pump()
+    }
+
     fn sync_download_status(&mut self) {
         use crate::vroid_dl::Phase;
         match crate::vroid_dl::phase() {
@@ -6134,6 +6318,7 @@ impl Market {
         self.count = 0;
         let _ = k::mkdir("/disk/themes");
         let _ = k::mkdir("/disk/fonts");
+        self.themes.refresh();
         for i in 0..crate::theme::theme_count() {
             self.push(crate::theme::theme_name(i), "Built-in theme", 0, 0, i, true);
         }
@@ -6700,7 +6885,7 @@ fn market_tap(screen: &Screen, apps: &mut Apps, point: (i64, i64), osk: bool) {
     }
     if point.1 >= 100 && point.1 <= 142 {
         let rects = market_tab_rects();
-        let mut tab = 3usize;
+        let mut tab = m.tab;
         for t in 0..4 {
             if point.0 >= rects[t].0 && point.0 < rects[t].0 + rects[t].1 {
                 tab = t;
@@ -6709,6 +6894,7 @@ fn market_tap(screen: &Screen, apps: &mut Apps, point: (i64, i64), osk: bool) {
         if tab != m.tab {
             m.tab = tab;
             m.searching = false;
+            m.av_searching = false;
             m.dd_open = false;
             m.cat_pending = None;
             if tab == 2 {
@@ -6727,7 +6913,15 @@ fn market_tap(screen: &Screen, apps: &mut Apps, point: (i64, i64), osk: bool) {
         }
         return;
     }
+    if m.tab == 0 && !m.themes.legacy() {
+        m.themes.tap(point);
+        return;
+    }
     if point.1 >= 150 && point.1 <= 186 {
+        if m.tab == 0 && point.0 < 200 {
+            m.themes.back();
+            return;
+        }
         if m.tab == 3 {
             // Search field, or load a catalog source.
             if point.0 < 244 {
@@ -7079,6 +7273,10 @@ fn draw_market(screen: &Screen, m: &mut Market, osk: bool) {
         screen.centered(x + w / 2, 120, tabs[t], 16, if active { ON_ACCENT() } else { TEXT() });
     }
 
+    if m.tab == 0 && !m.themes.legacy() {
+        m.themes.draw(screen);
+        return;
+    }
     if m.tab == 2 {
         screen.round_rect(20, 150, 290, 38, 19, if m.searching { SURFACE_HI() } else { SURFACE() });
         crate::icons::draw(screen, crate::icons::Icon::Search, 34, 160, 18, MUTED());
@@ -7109,7 +7307,7 @@ fn draw_market(screen: &Screen, m: &mut Market, osk: bool) {
         screen.round_rect(356, 150, 104, 38, 19, SURFACE_HI());
         screen.centered(408, 169, "Catalog", 15, TEXT());
     } else {
-        let label = if m.tab == 0 { "Built-in & local themes" } else { "System & custom fonts" };
+        let label = if m.tab == 0 { "←  All themes" } else { "System & custom fonts" };
         screen.label_fit(24, 160, label, 15, 172, MUTED());
         screen.round_rect(200, 150, 122, 38, 19, ACCENT_DIM());
         screen.centered(261, 169, "Import", 15, ACCENT());

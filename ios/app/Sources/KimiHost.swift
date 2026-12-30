@@ -2,9 +2,9 @@
 //
 // libkimi (compiled for aarch64-apple-ios) routes every KimiOS syscall to the
 // C-ABI `kimi_host_syscall` below instead of trapping to EL1. This implements
-// the same syscall contract as the bare-metal kernel using iOS primitives:
-// a Metal-shared framebuffer, UIKit touches, mach time, and the app sandbox.
-// The entire KimiOS userland (GUI + apps + shell) runs unchanged and native.
+// the same syscall contract as the Android host and bare-metal kernel using
+// iOS primitives: a Metal-shared framebuffer, UIKit multi-touch, mach time,
+// the app sandbox, URLSession, and embedded iSH Linux userland.
 
 import Foundation
 import Metal
@@ -13,8 +13,12 @@ import Darwin
 final class KimiHost {
     static let shared = KimiHost()
 
-    let width = 1080
-    let height = 1920
+    private static let touchW = 1080
+    private static let touchH = 1920
+    private static let maxFramePixels = 1440 * 3200
+
+    private(set) var width = 1080
+    private(set) var height = 1920
     var stride: Int { width * 4 }
 
     // Double framebuffer: GUI renders into `back`, publishes dirty rects to
@@ -40,7 +44,19 @@ final class KimiHost {
     // this to trigger an on-demand Metal redraw on the main thread.
     var onPresent: (() -> Void)?
 
-    func configure(device: MTLDevice) {
+    func configure(device: MTLDevice, width reqW: Int = 1080, height reqH: Int = 1920) {
+        var w = 1080, h = 1920
+        if reqW >= 320 && reqH >= reqW {
+            w = reqW
+            h = reqH
+            while w * h > Self.maxFramePixels {
+                w = w * 15 / 16
+                h = h * 15 / 16
+            }
+        }
+        width = w
+        height = h
+
         let bytes = width * height * 4
         backBuffer = device.makeBuffer(length: bytes, options: .storageModeShared)
         frontBuffer = device.makeBuffer(length: bytes, options: .storageModeShared)
@@ -54,6 +70,12 @@ final class KimiHost {
         instrBox?.initialize(repeating: 0, count: 16)
         startNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
         KimiNode.shared.prepare()
+        _ = KimiConnections.shared
+        if KimiISH.available() {
+            DispatchQueue.global(qos: .utility).async {
+                _ = KimiISH.prepare(nil)
+            }
+        }
     }
 
     var frontBufferMTL: MTLBuffer? { frontBuffer }
@@ -61,38 +83,58 @@ final class KimiHost {
     private func nowNs() -> UInt64 { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) }
     private func elapsedMs() -> UInt64 { (nowNs() - startNs) / 1_000_000 }
 
-    // MARK: input (UIKit touches -> virtio-style events, ABS range 0..32767)
+    // MARK: input (UIKit touches -> virtio-style events, normalized 1080x1920 -> 0..32767)
 
-    func pushTouch(x: Int, y: Int, down: Bool) {
-        let ax = UInt32(max(0, min(32767, x * 32767 / max(1, width))))
-        let ay = UInt32(max(0, min(32767, y * 32767 / max(1, height))))
-        var events: [UInt64] = []
-        if down {
-            events.append(pack(3, 0, ax))        // EV_ABS ABS_X
-            events.append(pack(3, 1, ay))        // EV_ABS ABS_Y
-            events.append(pack(1, 0x14a, 1))     // EV_KEY BTN_TOUCH down
-        } else {
-            events.append(pack(3, 0, ax))
-            events.append(pack(3, 1, ay))
-            events.append(pack(1, 0x14a, 0))     // EV_KEY BTN_TOUCH up
-        }
-        inputLock.lock()
-        inputQueue.append(contentsOf: events)
-        inputLock.unlock()
+    private func inputAxis(_ v: Int, span: Int) -> UInt32 {
+        let clamped = max(0, min(span - 1, v))
+        return UInt32(clamped * 32767 / max(1, span - 1))
     }
 
     private func pack(_ kind: UInt16, _ code: UInt16, _ value: UInt32) -> UInt64 {
         (UInt64(kind) << 48) | (UInt64(code) << 32) | UInt64(value)
     }
 
-    // Position update while a touch is held (drag / home-screen swipe).
-    func pushMove(x: Int, y: Int) {
-        let ax = UInt32(max(0, min(32767, x * 32767 / max(1, width))))
-        let ay = UInt32(max(0, min(32767, y * 32767 / max(1, height))))
+    private func enqueue(_ events: [UInt64], boundary: Bool) {
         inputLock.lock()
-        inputQueue.append(pack(3, 0, ax))
-        inputQueue.append(pack(3, 1, ay))
+        let limit = boundary ? 256 : 240
+        if inputQueue.count + events.count <= limit {
+            inputQueue.append(contentsOf: events)
+        }
         inputLock.unlock()
+    }
+
+    /// `state`: 1 = down, 0 = up, -1 = cancel (encoded as 2, matching Android).
+    func pushTouch(x: Int, y: Int, state: Int) {
+        let ax = inputAxis(x, span: Self.touchW)
+        let ay = inputAxis(y, span: Self.touchH)
+        let val: UInt32 = state < 0 ? 2 : (state != 0 ? 1 : 0)
+        enqueue([pack(3, 0, ax), pack(3, 1, ay), pack(1, 0x14a, val)], boundary: true)
+    }
+
+    func pushTouch(x: Int, y: Int, down: Bool) {
+        pushTouch(x: x, y: y, state: down ? 1 : 0)
+    }
+
+    func pushMove(x: Int, y: Int) {
+        let ax = inputAxis(x, span: Self.touchW)
+        let ay = inputAxis(y, span: Self.touchH)
+        enqueue([pack(3, 0, ax), pack(3, 1, ay)], boundary: false)
+    }
+
+    func pushPointers(count: Int, x0: Int, y0: Int, x1: Int, y1: Int) {
+        let ax0 = inputAxis(x0, span: Self.touchW)
+        let ay0 = inputAxis(y0, span: Self.touchH)
+        let ax1 = inputAxis(x1, span: Self.touchW)
+        let ay1 = inputAxis(y1, span: Self.touchH)
+        if count >= 2 {
+            enqueue([
+                pack(3, 0, ax0), pack(3, 1, ay0),
+                pack(3, 0x35, ax1), pack(3, 0x36, ay1),
+                pack(3, 0x2f, 2),
+            ], boundary: false)
+        } else {
+            enqueue([pack(3, 0x2f, 1)], boundary: true)
+        }
     }
 
     private func pollInput() -> UInt64 {
@@ -211,13 +253,9 @@ final class KimiHost {
             guard a1 >= 1, let out = UnsafeMutablePointer<UInt64>(bitPattern: UInt(a0)) else { return UInt64.max }
             out[0] = 1; out[1] = 0; out[2] = 2; out[3] = 0   // pid ppid state=run exit
             return 1
-        case 38: // SYS_GFX_BENCH (no kernel display path to benchmark here)
+        case 38: // SYS_GFX_BENCH
             return 0
-        case 7, 9, 35: // SYS_EXEC / SYS_SPAWN / SYS_SPAWN_ARGS
-            // Loading external ELF/PE images needs the JIT ELF loader (mode B);
-            // fail gracefully so the shell reports "spawn failed".
-            return UInt64.max
-        case 10, 24: // SYS_WAIT / SYS_KILL (no child processes)
+        case 7, 9, 35, 10, 24:
             return UInt64.max
 
         // ---- host services shared with the Android dispatcher ----
@@ -277,7 +315,8 @@ final class KimiHost {
             }
             let path = a2 == 0 ? userStr(a0, a1) : nil
             return KimiAudio.shared.command(path: path, cmd: a2)
-        case 47: // SYS_IMPORT_FILE(dir,len)
+        case 47: // SYS_IMPORT_FILE(dir,len) or the bounded theme picker
+            if a2 != 0 { return KimiImporter.shared.themeRequest(a2) }
             return KimiImporter.shared.launch(dir: userStr(a0, a1)) ? 0 : UInt64.max
         case 49: // SYS_SYSINFO(out[10])
             guard let out = UnsafeMutablePointer<UInt64>(bitPattern: UInt(a0)) else {
@@ -293,6 +332,23 @@ final class KimiHost {
         case 52: // SYS_COPY(src,srclen,dst,dstlen)
             return KimiSystem.copyFile(src: userStr(a0, a1), dst: userStr(a2, a3))
                 ? 0 : UInt64.max
+        case 54: // SYS_PLUGIN_RUN(id,len,bg)
+            let id = userStr(a0, a1)
+            guard let res = KimiPlugins.run(id: id, background: a2 != 0, outPtr: nil, outCap: 0) else {
+                return UInt64.max
+            }
+            return res.code
+        case 55: // SYS_PLUGIN_RUN_OUT(req{id_ptr,id_len,out_ptr,out_cap,out_len,code})
+            guard let base = userPtr(a0) else { return UInt64.max }
+            let f = base.assumingMemoryBound(to: UInt64.self)
+            let id = userStr(f[0], f[1])
+            let outp = UnsafeMutablePointer<UInt8>(bitPattern: UInt(f[2]))
+            guard let res = KimiPlugins.run(id: id, background: false, outPtr: outp, outCap: Int(f[3])) else {
+                return UInt64.max
+            }
+            f[4] = UInt64(res.len)
+            f[5] = res.code
+            return res.code
         case 57: // SYS_FETCH_ASYNC(url,urlLen,dest,destLen)
             return KimiFetch.shared.startAsync(url: userStr(a0, a1), dest: userStr(a2, a3))
                 ? 0 : UInt64.max
@@ -300,20 +356,107 @@ final class KimiHost {
             guard let out = UnsafeMutablePointer<UInt64>(bitPattern: UInt(a0)) else {
                 return UInt64.max
             }
-            return KimiFetch.shared.progress(out: out)
+            return KimiFetch.shared.progress(out: out, slot: 0)
         case 48: // SYS_WEB: embedded WKWebView
             return webSyscall(a0, a1, a2, a3, a4)
-        case 56: // SYS_PROC: remote PTY sessions
+        case 56: // SYS_PROC: PTY sessions, scoped agent runs & guest tools setup
             return procSyscall(a0, a1, a2, a3, a4)
         case 59: // SYS_FETCH_AUTH(req{up,ul,dp,dl,kp,kl})
-            guard let base = UnsafeMutableRawPointer(bitPattern: UInt(a0)) else {
+            guard let base = userPtr(a0) else { return UInt64.max }
+            let f = base.assumingMemoryBound(to: UInt64.self)
+            return KimiFetch.shared.fetchSync(
+                url: userStr(f[0], f[1]),
+                dest: userStr(f[2], f[3]),
+                bearer: userStr(f[4], f[5])
+            ) ?? UInt64.max
+        case 61: // SYS_FETCH_HDR(req{up,ul,dp,dl,np,nl,vp,vl})
+            guard let base = userPtr(a0) else { return UInt64.max }
+            let f = base.assumingMemoryBound(to: UInt64.self)
+            return KimiFetch.shared.fetchHdr(
+                url: userStr(f[0], f[1]),
+                dest: userStr(f[2], f[3]),
+                name: userStr(f[4], f[5]),
+                value: userStr(f[6], f[7])
+            ) ?? UInt64.max
+        case 62: // SYS_FETCH_POST(req{up,ul,dp,dl,bp,bl,cp,cl,np,nl,vp,vl})
+            guard let base = userPtr(a0) else { return UInt64.max }
+            let f = base.assumingMemoryBound(to: UInt64.self)
+            return KimiFetch.shared.fetchPost(
+                url: userStr(f[0], f[1]),
+                dest: userStr(f[2], f[3]),
+                body: userStr(f[4], f[5]),
+                contentType: userStr(f[6], f[7]),
+                name: userStr(f[8], f[9]),
+                value: userStr(f[10], f[11])
+            ) ?? UInt64.max
+        case 63: // SYS_FETCH_EX(req{mp,ml,up,ul,dp,dl,bp,bl, 4*(np,nl,vp,vl), follow, hp, hl})
+            guard let base = userPtr(a0) else { return UInt64.max }
+            let f = base.assumingMemoryBound(to: UInt64.self)
+            var hdrs: [(String, String)] = []
+            for i in 0..<4 {
+                let b = 8 + i * 4
+                if f[b + 1] > 0 {
+                    hdrs.append((userStr(f[b], f[b + 1]), userStr(f[b + 2], f[b + 3])))
+                }
+            }
+            let hdrDest = f[26] > 0 ? userStr(f[25], f[26]) : nil
+            return KimiFetch.shared.fetchEx(
+                method: userStr(f[0], f[1]),
+                url: userStr(f[2], f[3]),
+                dest: userStr(f[4], f[5]),
+                body: userStr(f[6], f[7]),
+                headers: hdrs,
+                follow: f[24] != 0,
+                headerDest: hdrDest
+            ) ?? UInt64.max
+        case 65: // SYS_FETCH_ASYNC_EX(req{up,ul,dp,dl,cp,cl,hp,hl})
+            guard let base = userPtr(a0) else { return UInt64.max }
+            let f = base.assumingMemoryBound(to: UInt64.self)
+            return KimiFetch.shared.startAsyncSlot(
+                url: userStr(f[0], f[1]),
+                dest: userStr(f[2], f[3]),
+                body: nil,
+                contentType: nil,
+                cookie: f[5] > 0 ? userStr(f[4], f[5]) : nil,
+                headerDest: f[7] > 0 ? userStr(f[6], f[7]) : nil,
+                reqHeaderPath: nil,
+                slot: 0
+            ) ? 0 : UInt64.max
+        case 66: // SYS_FETCH_ASYNC_SLOT(req{up,ul,dp,dl,cp,cl,hp,hl,slot,rp,rl})
+            guard let base = userPtr(a0) else { return UInt64.max }
+            let f = base.assumingMemoryBound(to: UInt64.self)
+            return KimiFetch.shared.startAsyncSlot(
+                url: userStr(f[0], f[1]),
+                dest: userStr(f[2], f[3]),
+                body: nil,
+                contentType: nil,
+                cookie: f[5] > 0 ? userStr(f[4], f[5]) : nil,
+                headerDest: f[7] > 0 ? userStr(f[6], f[7]) : nil,
+                reqHeaderPath: f[10] > 0 ? userStr(f[9], f[10]) : nil,
+                slot: Int(f[8])
+            ) ? 0 : UInt64.max
+        case 67: // SYS_FETCH_PROGRESS_SLOT(out[3], slot)
+            guard let out = UnsafeMutablePointer<UInt64>(bitPattern: UInt(a0)) else {
                 return UInt64.max
             }
+            return KimiFetch.shared.progress(out: out, slot: Int(a1))
+        case 68: // SYS_FETCH_ASYNC_POST(req{up,ul,dp,dl,bp,bl,ctp,ctl,ckp,ckl,hp,hl,slot,rp,rl})
+            guard let base = userPtr(a0) else { return UInt64.max }
             let f = base.assumingMemoryBound(to: UInt64.self)
-            let url = userStr(f[0], f[1])
-            let dest = userStr(f[2], f[3])
-            let key = userStr(f[4], f[5])
-            return KimiFetch.shared.fetchSync(url: url, dest: dest, bearer: key) ?? UInt64.max
+            return KimiFetch.shared.startAsyncSlot(
+                url: userStr(f[0], f[1]),
+                dest: userStr(f[2], f[3]),
+                body: userStr(f[4], f[5]),
+                contentType: f[7] > 0 ? userStr(f[6], f[7]) : nil,
+                cookie: f[9] > 0 ? userStr(f[8], f[9]) : nil,
+                headerDest: f[11] > 0 ? userStr(f[10], f[11]) : nil,
+                reqHeaderPath: f[14] > 0 ? userStr(f[13], f[14]) : nil,
+                slot: Int(f[12])
+            ) ? 0 : UInt64.max
+        case 69: // SYS_SET_WINDOW_BRIGHTNESS
+            return KimiSystem.setBrightness(a0)
+        case 70: // SYS_DEVICE_CONNECTIONS
+            return KimiConnections.shared.request(a0)
         default:
             return UInt64.max
         }
@@ -323,36 +466,135 @@ final class KimiHost {
         (slot >> 32) == 0x4953485F
     }
 
+    /// Mirror Android's `split_guest_args`: tokenize quoted arguments without
+    /// invoking a shell so agent prompts remain literal argv entries.
+    private func splitGuestArgs(_ arg: String) -> [String] {
+        var result: [String] = []
+        let bytes = Array(arg.utf8)
+        var i = 0
+        while i < bytes.count && result.count < 60 {
+            while i < bytes.count && (bytes[i] == 0x20 || bytes[i] == 0x09) { i += 1 }
+            if i >= bytes.count { break }
+            var token: [UInt8] = []
+            var quote: UInt8 = 0
+            while i < bytes.count {
+                var c = bytes[i]
+                if quote == 0 && (c == 0x20 || c == 0x09) { break }
+                if quote == 0 && (c == 0x27 || c == 0x22) {
+                    quote = c
+                    i += 1
+                    continue
+                }
+                if quote != 0 && c == quote {
+                    quote = 0
+                    i += 1
+                    continue
+                }
+                if c == 0x5c && quote != 0x27 && i + 1 < bytes.count {
+                    i += 1
+                    c = bytes[i]
+                }
+                token.append(c)
+                i += 1
+            }
+            result.append(String(decoding: token, as: UTF8.self))
+        }
+        return result
+    }
+
+    private func spawnProc(_ reqPtr: UInt64, withKey: Bool) -> UInt64 {
+        guard let base = userPtr(reqPtr) else { return UInt64.max }
+        let f = base.assumingMemoryBound(to: UInt64.self)
+        let bin = userStr(f[0], f[1])
+        let arg = userStr(f[2], f[3])
+        let rows = f[4]
+        let cols = f[5]
+
+        var extraEnv: [String] = []
+        let baseName = (bin as NSString).lastPathComponent
+        if baseName == "gemini" {
+            extraEnv.append("GEMINI_CLI_NO_RELAUNCH=1")
+        }
+        if withKey {
+            let envName: String?
+            switch baseName {
+            case "claude": envName = "ANTHROPIC_API_KEY"
+            case "codex":  envName = "CODEX_API_KEY"
+            case "gemini": envName = "GEMINI_API_KEY"
+            case "aider":  envName = "OPENAI_API_KEY"
+            default:       envName = nil
+            }
+            let keyLen = Int(f[7])
+            guard let envName, keyLen > 0, keyLen <= 256, let kp = userPtr(f[6]) else {
+                return UInt64.max
+            }
+            let keyBytes = UnsafeBufferPointer(start: kp.assumingMemoryBound(to: UInt8.self), count: keyLen)
+            for b in keyBytes {
+                if b <= 0x20 || b > 0x7e { return UInt64.max }
+            }
+            let keyStr = String(decoding: keyBytes, as: UTF8.self)
+            extraEnv.append("\(envName)=\(keyStr)")
+        }
+
+        if !withKey && KimiNode.shared.canRun(bin: bin, arg: arg),
+           let slot = KimiNode.shared.spawnServer(port: 4199) {
+            return slot
+        }
+
+        if KimiISH.available() {
+            var prog = bin.isEmpty ? "/bin/sh" : bin
+            if !prog.hasPrefix("/") && prog.contains("/") { prog = "/" + prog }
+            var argv = [prog]
+            if !arg.isEmpty {
+                argv.append(contentsOf: splitGuestArgs(arg))
+            }
+            // Mirror Android's user-local pip prefix substitution (`@home`).
+            if baseName == "python3" && argv.count >= 6 &&
+               argv[1] == "-m" && argv[2] == "pip" &&
+               argv[4] == "--prefix" && argv[5] == "@home" {
+                argv[5] = "/disk/home/.local"
+            }
+
+            let rawArgs = argv.map { strdup($0) ?? strdup("")! }
+            let rawEnv = extraEnv.map { strdup($0) ?? strdup("")! }
+            let cArgs = rawArgs.map { UnsafePointer<CChar>($0) }
+            let cEnv = rawEnv.map { UnsafePointer<CChar>($0) }
+            defer {
+                rawArgs.forEach { free($0) }
+                rawEnv.forEach { free($0) }
+            }
+
+            var slot: UInt64 = 0
+            let rc: Int32 = cArgs.withUnsafeBufferPointer { ab in
+                cEnv.withUnsafeBufferPointer { eb in
+                    "/disk/home".withCString { cwd in
+                        kimi_pty_spawn_argv(
+                            ab.baseAddress!, Int32(ab.count), cwd,
+                            eb.count > 0 ? eb.baseAddress : nil, Int32(eb.count),
+                            Int32(min(rows, UInt64(Int32.max))),
+                            Int32(min(cols, UInt64(Int32.max))),
+                            &slot
+                        )
+                    }
+                }
+            }
+            if rc == 0 { return slot }
+            return UInt64.max
+        }
+
+        if withKey { return UInt64.max }
+        return KimiRemoteTTY.shared.spawn(bin: bin, arg: arg, rows: rows, cols: cols) ?? UInt64.max
+    }
+
     private func procSyscall(_ op: UInt64, _ a1: UInt64, _ a2: UInt64,
                              _ a3: UInt64, _ a4: UInt64) -> UInt64 {
         switch Int(op) {
-        case 0: // spawn(req{bin,binLen,arg,argLen,rows,cols})
-            guard let base = UnsafeMutableRawPointer(bitPattern: UInt(a1)) else {
-                return UInt64.max
-            }
-            let f = base.assumingMemoryBound(to: UInt64.self)
-            let bin = userStr(f[0], f[1])
-            let arg = userStr(f[2], f[3])
-            if KimiNode.shared.canRun(bin: bin, arg: arg),
-               let slot = KimiNode.shared.spawnServer(port: 4199) {
-                return slot
-            }
-            // Full-screen terminal programs run in the local iSH AArch64 guest.
-            if KimiISH.available() {
-                let command = arg.isEmpty ? bin : bin + " " + arg
-                var slot: UInt64 = 0
-                let rc = command.withCString { cmd in
-                    "/disk".withCString { cwd in
-                        kimi_pty_spawn(cmd, cwd,
-                                       Int32(min(f[4], UInt64(Int32.max))),
-                                       Int32(min(f[5], UInt64(Int32.max))),
-                                       &slot)
-                    }
-                }
-                if rc == 0 { return slot }
-            }
-            return KimiRemoteTTY.shared.spawn(bin: bin, arg: arg, rows: f[4], cols: f[5])
-                ?? UInt64.max
+        case 0: // spawn without key
+            return spawnProc(a1, withKey: false)
+        case 8: // spawn with scoped agent API key
+            return spawnProc(a1, withKey: true)
+        case 9: // guest tools installer (0 poll, 1 start, 2 cancel)
+            return KimiGuestTools.shared.request(a1)
         case 1: // read(slot,buf,cap)
             guard let p = UnsafeMutableRawPointer(bitPattern: UInt(a2)) else { return 0 }
             if isISHSlot(a1) {
