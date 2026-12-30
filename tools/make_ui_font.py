@@ -97,6 +97,9 @@ def main():
     ap.add_argument("--font", default="",
                     help="TTF/TTC path; default tries segoeui, arial, msgothic")
     ap.add_argument("--size", type=int, default=24)
+    ap.add_argument("--weight", type=int, help="weight for a single-axis variable face")
+    ap.add_argument("--coverage", choices=("auto", "latin", "clock"), default="auto",
+                    help="override the default size-dependent character set")
     ap.add_argument("--gamma", type=float, default=1.0,
                     help="alpha curve; 1.0 keeps the native coverage (the atlas "
                          "is drawn near 1:1, nothing to thicken)")
@@ -116,15 +119,19 @@ def main():
                 fonts.append(ImageFont.truetype(fb, args.size, index=0,
                                                 layout_engine=ImageFont.Layout.BASIC))
     font = fonts[0]
+    if args.weight is not None:
+        font.set_variation_by_axes([args.weight])
     ascent, descent = font.getmetrics()
-    if not (0 < ascent < 128 and 0 <= descent < 128):
+    if not (0 < ascent < 512 and 0 <= descent < 512):
         sys.exit(f"implausible font metrics ascent={ascent} descent={descent}")
     # PIL reports glyph boxes relative to the ascender line; the renderer
     # (draw.rs) treats the draw y as the top of the em box, i.e. baseline-em.
     # Move every glyph up by (ascent - em) so both conventions agree and the
     # 24 px face keeps the same baseline as the old 11 px atlas.
     anchor_shift = ascent - args.size
-    cps = codepoints(args.size)
+    cps = codepoints(24 if args.coverage == "latin" else args.size)
+    if args.coverage == "clock":
+        cps = list(map(ord, "0123456789:"))
     if len(cps) > MAX_GLYPHS:
         sys.exit(f"too many codepoints ({len(cps)} > {MAX_GLYPHS})")
 

@@ -28,7 +28,9 @@ pub const FONT_LARGE: u8 = 2;
 const CFG: &str = "/disk/settings.cfg";
 const TMP: &str = "/disk/settings.new";
 const WIFI_NAME_MAX: usize = 32;
-const CFG_BUF: usize = 512;
+const CFG_BUF: usize = 768;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 
 pub struct Settings {
     pub wifi: bool,
@@ -41,6 +43,20 @@ pub struct Settings {
     pub pet: bool,
     pub pet3d: bool,
     pub wallpaper: u8,
+    pub labels: bool,
+    pub clock_24: bool,
+    pub battery_percent: bool,
+    pub banners: bool,
+    pub lock_alerts: bool,
+    pub previews: bool,
+    pub tap_unlock: bool,
+    pub edge_back: bool,
+    pub bottom_swipe: bool,
+    pub reverse_buttons: bool,
+    pub motion_speed: u8,
+    pub lock_after: u8,
+    pub music_widget: bool,
+    pub manual_brightness: bool,
     /// Editor font step: 0 small, 1 default, 2 large (see `FONT_*`).
     pub font: u8,
     wifi_name: [u8; WIFI_NAME_MAX],
@@ -57,9 +73,23 @@ impl Settings {
             torch: false,
             brightness: 70,
             animations: true,
-            pet: true,
+            pet: false,
             pet3d: true,
-            wallpaper: 4,
+            wallpaper: crate::theme::MOONRISE,
+            labels: true,
+            clock_24: true,
+            battery_percent: true,
+            banners: true,
+            lock_alerts: true,
+            previews: true,
+            tap_unlock: true,
+            edge_back: true,
+            bottom_swipe: true,
+            reverse_buttons: false,
+            motion_speed: 1,
+            lock_after: 0,
+            music_widget: true,
+            manual_brightness: false,
             font: FONT_DEFAULT,
             wifi_name: [0; WIFI_NAME_MAX],
             wifi_name_len: 0,
@@ -108,7 +138,7 @@ impl Settings {
             self.torch = v == 1;
         }
         if let Some(v) = field(data, b"brightness=") {
-            self.brightness = v as i64;
+            self.brightness = v.clamp(5, 100) as i64;
         }
         if let Some(v) = field(data, b"animations=") {
             self.animations = v == 1;
@@ -120,17 +150,42 @@ impl Settings {
             self.pet3d = v == 1;
         }
         if let Some(v) = field(data, b"wallpaper=") {
-            self.wallpaper = (v & 0xff) as u8;
+            if v <= crate::theme::MAX_WALLPAPER as usize { self.wallpaper = v as u8; }
         }
         if let Some(v) = field(data, b"font=") {
-            self.font = (v as u8).min(FONT_LARGE);
+            self.font = v.min(FONT_LARGE as usize) as u8;
         }
+        macro_rules! boolean {
+            ($($f:ident),+) => { $(
+                if let Some(v @ 0..=1) = field(data, concat!(stringify!($f), "=").as_bytes()) {
+                    self.$f = v != 0;
+                }
+            )+ };
+        }
+        boolean!(labels, clock_24, battery_percent, banners, lock_alerts, previews,
+                 tap_unlock, edge_back, bottom_swipe, reverse_buttons, music_widget, manual_brightness);
+        if let Some(v) = field(data, b"motion_speed=") { self.motion_speed = v.min(2) as u8; }
+        if let Some(v) = field(data, b"lock_after=") { self.lock_after = v.min(3) as u8; }
         self.wifi_name_len = 0;
         if let Some(v) = field_bytes(data, b"wifiname=") {
             let n = v.len().min(WIFI_NAME_MAX);
             self.wifi_name[..n].copy_from_slice(&v[..n]);
             self.wifi_name_len = n;
         }
+    }
+
+    pub fn save_changes(&self, before: &Self) {
+        if self == before { return; }
+        if self.wallpaper != before.wallpaper || self.animations != before.animations {
+            crate::theme::set_wallpaper(self.wallpaper);
+            crate::theme::set_animations(self.animations);
+            crate::theme::save();
+        }
+        self.save();
+    }
+
+    pub fn text_size(&self, size: i64) -> i64 {
+        size + (self.font as i64 - 1) * 2
     }
 
     /// Persist every field. Atomic through `<file>.new` + rename.
@@ -160,15 +215,24 @@ impl Settings {
         n = put_dec(&mut buf, n, self.wallpaper as usize);
         n = put(&mut buf, n, b"\nfont=");
         n = put_dec(&mut buf, n, self.font as usize);
+        macro_rules! fields {
+            ($($f:ident),+) => { $(
+                n = put(&mut buf, n, concat!("\n", stringify!($f), "=").as_bytes());
+                n = put_dec(&mut buf, n, self.$f as usize);
+            )+ };
+        }
+        fields!(labels, clock_24, battery_percent, banners, lock_alerts, previews,
+                tap_unlock, edge_back, bottom_swipe, reverse_buttons, music_widget,
+                manual_brightness, motion_speed, lock_after);
         n = put(&mut buf, n, b"\nwifiname=");
         n = put(&mut buf, n, self.wifi_name());
         n = put(&mut buf, n, b"\n");
         // The temp file is what makes this atomic; an old `.new` is simply
         // overwritten by the create.
         if let Some(h) = k::create(TMP) {
-            k::write_file(h, 0, &buf[..n]);
+            let written = k::write_file(h, 0, &buf[..n]);
             k::close(h);
-            let _ = k::rename(TMP, CFG);
+            if written == n { let _ = k::rename(TMP, CFG); }
         }
     }
 }

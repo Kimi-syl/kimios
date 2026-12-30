@@ -1324,13 +1324,23 @@ impl FilesApp {
         let mut y = top;
         while i < self.count && y + ROW_H <= bottom {
             let e = &self.entries[i];
-            if self.sel == i as i32 {
-                screen.round_rect(ax + 6, y + 2, aw - 12, ROW_H - 4, 12, theme::SURFACE_HI());
-            }
-            let icon_x = ax + 18;
-            let icon_y = y + (ROW_H - ICON_SIZE) / 2;
+            let card_bg = if self.sel == i as i32 { theme::SURFACE_HI() } else { theme::SURFACE() };
+            screen.round_rect(ax + 16, y + 4, aw - 32, ROW_H - 8, 18, card_bg);
             let glyph = if e.dir { Icon::Files } else { icon_for(e.name()) };
-            icons::draw(screen, glyph, icon_x, icon_y, ICON_SIZE, theme::TEXT());
+            let chip_color = if e.dir {
+                0xffdb9f
+            } else {
+                match glyph {
+                    Icon::Photos => 0xc6baff,
+                    Icon::Music => 0xf8c2d9,
+                    Icon::Notes => 0x9ce2ce,
+                    _ => 0xa5cfff,
+                }
+            };
+            screen.square(y + ROW_H / 2, |cy| {
+                screen.round_rect(ax + 28, cy - 18, 36, 36, 12, chip_color);
+                icons::draw(screen, glyph, ax + 36, cy - 10, 20, 0x242042);
+            });
             // Right column: the byte size, or the word "Folder".
             let mut meta = [0u8; 16];
             let mlen = if e.dir {
@@ -1344,27 +1354,20 @@ impl FilesApp {
             };
             let mut mw = 0i64;
             if let Ok(ms) = core::str::from_utf8(&meta[..mlen]) {
-                mw = Screen::text_width(ms, 1);
-                screen.text(ax + aw - 16 - mw, y + 26, ms, 1, theme::MUTED());
+                mw = Screen::measure(ms, 14);
+                let my = if !e.dir && e.date != 0 { y + 14 } else { y + ROW_H / 2 - 8 };
+                screen.label(ax + aw - 32 - mw, my, ms, 14, theme::MUTED());
             }
-            let text_x = ax + 52;
-            let avail = (aw - 60 - mw - 8).max(24);
-            let name = self.truncated(e.text(), 2, avail);
-            screen.text(text_x, y + 14, name, 2, theme::TEXT());
-            // The date parsed out of the name (the kernel exposes no mtime);
-            // it sits in the right column, under the size.
+            let text_x = ax + 76;
+            let avail = (aw - 116 - mw).max(40);
+            screen.label_fit(text_x, y + ROW_H / 2 - 10, e.text(), 17, avail, theme::TEXT());
             if !e.dir && e.date != 0 {
                 let mut d = [0u8; 10];
                 let dn = crate::photos::entry_date(e.name(), &mut d);
                 if let Ok(ds) = core::str::from_utf8(&d[..dn]) {
-                    let dw = Screen::text_width(ds, 1);
-                    screen.text(ax + aw - 16 - dw, y + 42, ds, 1, theme::MUTED());
+                    let dw = Screen::measure(ds, 12);
+                    screen.label(ax + aw - 32 - dw, y + 34, ds, 12, theme::MUTED());
                 }
-            }
-            // A hairline between rows keeps the list from floating; it starts
-            // at x=88 so the selection pill's left edge stays clean.
-            if y + ROW_H < bottom {
-                screen.fill(ax + 88, y + ROW_H - 1, (aw - 88 - 16).max(0), 1, theme::OUTLINE());
             }
             y += ROW_H;
             i += 1;
@@ -1383,20 +1386,19 @@ impl FilesApp {
         let strip_y = ay - STRIP_H;
         if strip_y >= 0 && aw > 40 {
             screen.fill(ax, strip_y, aw, STRIP_H, theme::BLACK());
-            let pill_w = aw - 40;
-            let pill_h = 34;
-            let pill_x = ax + 20;
-            let pill_y = strip_y + 3;
-            screen.round_rect(pill_x, pill_y, pill_w, pill_h, 17, theme::SURFACE());
-            self.draw_breadcrumb(screen, pill_x + 14, pill_y + 7, pill_w - 28);
+            let pill_w = aw - 32;
+            let pill_h = 36;
+            let pill_x = ax + 16;
+            let pill_y = strip_y + 2;
+            screen.round_rect(pill_x, pill_y, pill_w, pill_h, 18, theme::SURFACE());
+            icons::draw(screen, Icon::Files, pill_x + 14, pill_y + 9, 18, theme::ACCENT());
+            self.draw_breadcrumb(screen, pill_x + 40, pill_y + 6, pill_w - 54);
         }
         let mut line = [0u8; 24];
         let n = count_text(self.count, &mut line);
         if let Ok(s) = core::str::from_utf8(&line[..n]) {
-            screen.text(ax + 16, ay + 8, s, 1, theme::MUTED());
+            screen.label(ax + 20, ay + 6, s, 14, theme::MUTED());
         }
-        // The mode lives in three chips so it can be seen and picked directly;
-        // the count text stays separate, so the label never has to explain it.
         let labels = ["Name", "Size", "Date"];
         let rects = sort_chip_rects(ax, ay, aw);
         let mut i = 0usize;
@@ -1405,11 +1407,10 @@ impl FilesApp {
             if x >= ax + 12 {
                 let active = self.sort as usize == i;
                 if active {
-                    screen.round_rect(x, y, w, h, 10, theme::SURFACE_HI());
+                    screen.round_rect(x, y, w, h, h / 2, theme::ACCENT_DIM());
                 }
-                let ink = if active { theme::TEXT() } else { theme::MUTED() };
-                let tw = Screen::text_width(labels[i], 1);
-                screen.text(x + (w - tw) / 2, y + 5, labels[i], 1, ink);
+                let ink = if active { theme::ACCENT() } else { theme::MUTED() };
+                screen.centered(x + w / 2, y + h / 2, labels[i], 13, ink);
             }
             i += 1;
         }

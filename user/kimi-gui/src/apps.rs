@@ -1993,15 +1993,17 @@ fn av_row(screen: &Screen, y: i64, name: &str, sub: &str, sub_color: u32, thumb:
     }
 }
 
-/// Paging controls under the Avatars list. `more` adds the Hub paging button.
 fn av_controls(screen: &Screen, y: i64, more: bool, count_text: &str) {
-    button(screen, 20, y, 72, 36, "Up", SURFACE_HI(), TEXT());
+    screen.round_rect(20, y, 76, 36, 18, SURFACE_HI());
+    screen.centered(58, y + 18, "← Prev", 14, TEXT());
     if more {
-        button(screen, 104, y, 104, 36, "More", ACCENT_DIM(), TEXT());
+        screen.round_rect(104, y, 108, 36, 18, ACCENT_DIM());
+        screen.centered(158, y + 18, "Load more", 14, ACCENT());
     }
-    button(screen, 220, y, 72, 36, "Down", SURFACE_HI(), TEXT());
-    let w = Screen::text_width(count_text, 1);
-    screen.text(448 - w, y + 12, count_text, 1, MUTED());
+    screen.round_rect(220, y, 76, 36, 18, SURFACE_HI());
+    screen.centered(258, y + 18, "Next →", 14, TEXT());
+    let w = Screen::measure(count_text, 14);
+    screen.label(452 - w, y + 10, count_text, 14, MUTED());
 }
 
 /// Case-insensitive substring match, used by the Avatars search field.
@@ -2315,6 +2317,8 @@ impl Music {
         }
     }
 }
+
+pub fn has_music(music: &Music) -> bool { music.count > 0 }
 
 pub fn home_music(music: &Music) -> (&str, &str, bool, i64) {
     if music.count == 0 {
@@ -2690,40 +2694,51 @@ fn ai_send(apps: &mut Apps) {
     }
 }
 
-/// Per-frame pump: drain server log + stream SSE tokens. Returns true on change.
+/// Per-frame pump: drain server log + stream SSE tokens, plus OpenCode when Code tab is active.
 pub fn ai_frame(apps: &mut Apps) -> bool {
-    let ai = &mut apps.ai;
     let mut changed = false;
-    if let Some(slot) = ai.server_slot {
-        let mut buf = [0u8; 1024];
-        if let Some(n) = k::proc_read(slot, &mut buf) {
-            if n > 0 {
-                let room = ai.server_log.len() - ai.server_log_len;
-                if n > room {
-                    let keep = ai.server_log_len.saturating_sub(n);
-                    ai.server_log.copy_within(keep..ai.server_log_len, 0);
-                    ai.server_log_len = keep;
+    {
+        let ai = &mut apps.ai;
+        if let Some(slot) = ai.server_slot {
+            let mut buf = [0u8; 1024];
+            if let Some(n) = k::proc_read(slot, &mut buf) {
+                if n > 0 {
+                    let room = ai.server_log.len() - ai.server_log_len;
+                    if n > room {
+                        let keep = ai.server_log_len.saturating_sub(n);
+                        ai.server_log.copy_within(keep..ai.server_log_len, 0);
+                        ai.server_log_len = keep;
+                    }
+                    let take = n.min(ai.server_log.len() - ai.server_log_len);
+                    ai.server_log[ai.server_log_len..ai.server_log_len + take].copy_from_slice(&buf[..take]);
+                    ai.server_log_len += take;
+                    changed = true;
                 }
-                let take = n.min(ai.server_log.len() - ai.server_log_len);
-                ai.server_log[ai.server_log_len..ai.server_log_len + take].copy_from_slice(&buf[..take]);
-                ai.server_log_len += take;
+            }
+            if let Some(Some(_)) = k::proc_status(slot) {
+                ai.server_slot = None;
+                ai.server_started = false;
+                ai.chat.set_status("Server exited");
                 changed = true;
             }
         }
-        if let Some(Some(_)) = k::proc_status(slot) {
-            ai.server_slot = None;
-            ai.server_started = false;
-            ai.chat.set_status("Server exited");
+        if ai.chat.pump() {
             changed = true;
         }
     }
-    if ai.chat.pump() {
+    if apps.ai.tab == 1 && oc_frame(apps) {
         changed = true;
     }
     changed
 }
 
 fn ai_key(apps: &mut Apps, code: u16, shift: bool) -> bool {
+    if apps.ai.tab == 1 {
+        return oc_key(apps, code, shift);
+    }
+    if apps.ai.tab == 2 {
+        return false;
+    }
     let submit = crate::chat::key(&mut apps.ai.chat, code, shift);
     if submit {
         ai_send(apps);
@@ -2731,16 +2746,81 @@ fn ai_key(apps: &mut Apps, code: u16, shift: bool) -> bool {
     true
 }
 
-fn ai_tap(apps: &mut Apps, point: (i64, i64)) {
-    if point.1 >= 150 && point.1 <= 186 {
-        if point.0 >= 20 && point.0 < 150 {
+fn ai_tap(screen: &Screen, apps: &mut Apps, point: (i64, i64), osk: bool) {
+    // Top segmented mode bar: Chat | Code | Models (y = 98..142).
+    if (98..142).contains(&point.1) && (20..460).contains(&point.0) {
+        let tab = ((point.0 - 20) * 3 / 440).clamp(0, 2) as u8;
+        if tab != apps.ai.tab {
+            apps.ai.tab = tab;
+            if tab == 1 {
+                oc_open(apps);
+            }
+        }
+        return;
+    }
+    if apps.ai.tab == 1 {
+        oc_tap(screen, apps, point, osk);
+        return;
+    }
+    if apps.ai.tab == 2 {
+        // Models & PocketLLM workbench tab.
+        // Local engine actions (y = 228..270).
+        if (228..272).contains(&point.1) {
+            if (36..234).contains(&point.0) {
+                ai_pick_model(apps);
+            } else if (246..444).contains(&point.0) {
+                ai_toggle_server(apps);
+            }
+            return;
+        }
+        // 2x2 System Persona grid (y = 342..448).
+        if (342..452).contains(&point.1) && (36..444).contains(&point.0) {
+            let row = if point.1 >= 400 { 1 } else { 0 };
+            let col = if point.0 >= 244 { 1 } else { 0 };
+            apps.ai.persona = (row * 2 + col) as u8;
+            return;
+        }
+        // Max tokens segmented selector (y = 516..560).
+        if (516..562).contains(&point.1) && (36..444).contains(&point.0) {
+            apps.ai.max_tokens_idx = ((point.0 - 36) * 4 / 408).clamp(0, 3) as u8;
+            return;
+        }
+        // Temperature segmented selector (y = 608..652).
+        if (608..654).contains(&point.1) && (36..444).contains(&point.0) {
+            apps.ai.temp_idx = ((point.0 - 36) * 3 / 408).clamp(0, 2) as u8;
+            return;
+        }
+        return;
+    }
+    // Chat tab status/action strip (y = 152..196).
+    if (152..196).contains(&point.1) {
+        if (274..364).contains(&point.0) {
             ai_toggle_server(apps);
-        } else if point.0 >= 160 && point.0 < 290 {
+        } else if (372..448).contains(&point.0) {
             apps.ai.chat.msg_count = 0;
             apps.ai.chat.partial_len = 0;
             apps.ai.chat.set_status("Cleared");
-        } else if point.0 >= 300 {
-            ai_pick_model(apps);
+        } else if (20..268).contains(&point.0) {
+            apps.ai.tab = 2;
+        }
+        return;
+    }
+    let max_y = if osk { 406 } else { 718 };
+    // Send button on composer bar.
+    if crate::chat::send_hit(max_y, point) && apps.ai.chat.input_len > 0 && !apps.ai.chat.streaming {
+        ai_send(apps);
+        return;
+    }
+    // Quick starter chips when chat is empty.
+    if apps.ai.chat.msg_count == 0 && !apps.ai.chat.streaming {
+        if let Some(idx) = crate::chat::starter_hit(204, max_y, osk, point) {
+            let prompt = crate::chat::STARTERS_CHAT[idx].as_bytes();
+            let n = prompt.len().min(apps.ai.chat.input.len());
+            apps.ai.chat.input[..n].copy_from_slice(&prompt[..n]);
+            apps.ai.chat.input_len = n;
+            if apps.ai.server_started {
+                ai_send(apps);
+            }
         }
     }
 }
@@ -2805,40 +2885,37 @@ fn oc_key(apps: &mut Apps, code: u16, shift: bool) -> bool {
     true
 }
 
-fn oc_tap(screen: &Screen, apps: &mut Apps, point: (i64, i64)) {
+fn oc_tap(screen: &Screen, apps: &mut Apps, point: (i64, i64), osk: bool) {
     let _ = screen;
-    if point.1 >= 120 && point.1 <= 148 && point.0 >= 330 && apps.oc.ready {
-        let _ = k::open_url("http://127.0.0.1:4199/");
-        return;
-    }
     let oc = &mut apps.oc;
     if oc.setup {
-        if point.1 >= 104 && point.1 <= 144 && point.0 <= 120 {
+        if (150..192).contains(&point.1) && (20..124).contains(&point.0) {
             oc.setup = false;
             oc.edit = 0;
             return;
         }
-        if point.1 >= 150 && point.1 <= 186 {
-            if point.0 >= 20 && point.0 < 140 {
+        if (206..250).contains(&point.1) && (20..460).contains(&point.0) {
+            let slot = ((point.0 - 20) * 3 / 440).clamp(0, 2);
+            if slot == 0 {
                 oc.set_mode(crate::opencode::MODE_FREE);
-            } else if point.0 >= 150 && point.0 < 270 {
+            } else if slot == 1 {
                 oc.set_mode(crate::opencode::MODE_LOCAL);
-            } else if point.0 >= 280 {
+            } else {
                 oc.mode = crate::opencode::MODE_CLOUD;
                 oc.edit = 1;
             }
             return;
         }
         if oc.mode == crate::opencode::MODE_CLOUD {
-            if point.1 >= 196 && point.1 <= 232 {
+            if (284..332).contains(&point.1) {
                 oc.edit = 1;
                 return;
             }
-            if point.1 >= 240 && point.1 <= 276 {
+            if (362..410).contains(&point.1) {
                 oc.edit = 2;
                 return;
             }
-            if point.1 >= 292 && point.1 <= 332 {
+            if (428..474).contains(&point.1) {
                 if point.0 < 240 {
                     oc.fetch_cloud();
                 } else {
@@ -2851,8 +2928,9 @@ fn oc_tap(screen: &Screen, apps: &mut Apps, point: (i64, i64)) {
         }
         return;
     }
-    if point.1 >= 150 && point.1 <= 186 {
-        if point.0 >= 12 && point.0 < 116 {
+    // Action bar row (y = 152..196).
+    if (152..196).contains(&point.1) {
+        if (20..124).contains(&point.0) {
             if !oc.installed {
                 oc.start_install();
             } else if oc.started {
@@ -2860,26 +2938,30 @@ fn oc_tap(screen: &Screen, apps: &mut Apps, point: (i64, i64)) {
             } else {
                 oc.start_server();
             }
-        } else if point.0 >= 124 && point.0 < 228 {
+        } else if (132..236).contains(&point.0) {
             if oc.picker {
                 oc.picker = false;
             } else {
                 oc.fetch_models();
                 oc.picker = true;
             }
-        } else if point.0 >= 236 && point.0 < 340 {
+        } else if (244..348).contains(&point.0) {
             oc.setup = true;
             oc.edit = if oc.mode == crate::opencode::MODE_CLOUD { 1 } else { 0 };
-        } else if point.0 >= 348 {
-            oc.chat.msg_count = 0;
-            oc.chat.partial_len = 0;
-            oc.chat.set_status("Cleared");
+        } else if (356..460).contains(&point.0) {
+            if oc.ready && point.0 >= 412 {
+                let _ = k::open_url("http://127.0.0.1:4199/");
+            } else {
+                oc.chat.msg_count = 0;
+                oc.chat.partial_len = 0;
+                oc.chat.set_status("Cleared");
+            }
         }
         return;
     }
     if oc.picker {
-        if point.1 >= 196 {
-            let idx = ((point.1 - 196) / 40) as usize;
+        if point.1 >= 210 {
+            let idx = ((point.1 - 210) / 52) as usize;
             if idx < oc.model_count.min(8) {
                 oc.select_model(idx);
                 oc.picker = false;
@@ -2887,85 +2969,109 @@ fn oc_tap(screen: &Screen, apps: &mut Apps, point: (i64, i64)) {
         }
         return;
     }
+    let max_y = if osk { 406 } else { 718 };
+    if crate::chat::send_hit(max_y, point) && oc.chat.input_len > 0 && !oc.chat.streaming {
+        oc.send();
+        return;
+    }
+    if oc.chat.msg_count == 0 && !oc.chat.streaming {
+        if let Some(idx) = crate::chat::starter_hit(208, max_y, osk, point) {
+            let prompt = crate::chat::STARTERS_CODE[idx].as_bytes();
+            let n = prompt.len().min(oc.chat.input.len());
+            oc.chat.input[..n].copy_from_slice(&prompt[..n]);
+            oc.chat.input_len = n;
+            if oc.ready {
+                oc.send();
+            }
+        }
+    }
 }
 
-fn draw_oc(screen: &Screen, oc: &crate::opencode::Oc, osk: bool) {
+fn draw_oc_body(screen: &Screen, oc: &crate::opencode::Oc, osk: bool) {
     let width = screen.width();
-    screen.fill(0, 93, width, screen.height() - 93, BLACK());
-    screen.text(20, 104, "OpenCode", 2, TEXT());
     if oc.setup {
-        button(screen, 20, 104, 100, 40, "Back", SURFACE_HI(), TEXT());
-        screen.text(140, 116, "Model setup", 1, MUTED());
-        let modes = [("Free", crate::opencode::MODE_FREE, 20i64, 120i64),
-                     ("Local", crate::opencode::MODE_LOCAL, 150, 120),
-                     ("Cloud", crate::opencode::MODE_CLOUD, 280, 176)];
-        for (label, m, x, w) in modes {
-            screen.round_rect(x, 150, w, 36, 18, if oc.mode == m { ACCENT_DIM() } else { SURFACE_HI() });
-            screen.text_centered(x + w / 2, 160, label, 2, TEXT());
+        screen.round_rect(20, 152, 98, 38, 19, SURFACE_HI());
+        screen.centered(69, 171, "← Back", 15, TEXT());
+        screen.label(134, 160, "Provider setup", 19, TEXT());
+
+        // 3-way provider selector card
+        screen.round_rect(20, 206, 440, 46, 20, SURFACE());
+        let modes = [("Free", crate::opencode::MODE_FREE), ("Local", crate::opencode::MODE_LOCAL), ("Cloud", crate::opencode::MODE_CLOUD)];
+        for (i, (label, m)) in modes.iter().enumerate() {
+            let x = 24 + i as i64 * 144;
+            let active = oc.mode == *m;
+            if active {
+                screen.round_rect(x, 210, 140, 38, 16, ACCENT());
+            }
+            screen.centered(x + 70, 229, label, 16, if active { ON_ACCENT() } else { TEXT() });
         }
         if oc.mode == crate::opencode::MODE_CLOUD {
-            screen.text(20, 200, "Base URL (https://.../v1)", 1, MUTED());
-            screen.round_rect(20, 216, width - 40, 32, 12, if oc.edit == 1 { SURFACE_MAX() } else { SURFACE_HI() });
+            screen.round_rect(20, 266, 440, 224, 24, SURFACE());
+            screen.label(38, 280, "Base URL (OpenAI-compatible /v1)", 14, MUTED());
+            screen.round_rect(36, 302, 408, 40, 14, if oc.edit == 1 { SURFACE_MAX() } else { SURFACE_HI() });
             let b = slice_str(&oc.base[..oc.base_len]);
-            let bl = b.len().min(52);
-            screen.text(28, 224, if oc.base_len > 0 { &b[..bl] } else { "tap to type" }, 1, TEXT());
-            screen.text(20, 254, "API Key", 1, MUTED());
-            screen.round_rect(20, 268, width - 40, 32, 12, if oc.edit == 2 { SURFACE_MAX() } else { SURFACE_HI() });
-            // masked key
-            let mut kbuf = [b'*'; 52];
-            let kl = oc.key_len.min(52);
-            for c in &mut kbuf[..kl] { *c = b'*'; }
-            screen.text(28, 276, if oc.key_len > 0 { slice_str(&kbuf[..kl]) } else { "tap to type" }, 1, TEXT());
-            button(screen, 20, 306, 200, 34, "Fetch models", SURFACE_HI(), TEXT());
-            button(screen, 240, 306, 200, 34, "Save & use", ACCENT(), ON_ACCENT());
+            screen.label_fit(48, 312, if oc.base_len > 0 { b } else { "https://api.example.com/v1" }, 15, 384, if oc.base_len > 0 { TEXT() } else { MUTED() });
+
+            screen.label(38, 354, "API Key", 14, MUTED());
+            screen.round_rect(36, 376, 408, 40, 14, if oc.edit == 2 { SURFACE_MAX() } else { SURFACE_HI() });
+            let mut kbuf = [b'*'; 44];
+            let kl = oc.key_len.min(44);
+            screen.label(48, 386, if oc.key_len > 0 { slice_str(&kbuf[..kl]) } else { "Tap to enter API key" }, 15, if oc.key_len > 0 { TEXT() } else { MUTED() });
+
+            screen.round_rect(36, 432, 196, 42, 21, SURFACE_HI());
+            screen.centered(134, 453, "Fetch models", 15, TEXT());
+            screen.round_rect(248, 432, 196, 42, 21, ACCENT());
+            screen.centered(346, 453, "Save & use", 15, ON_ACCENT());
+
             let st = slice_str(&oc.status[..oc.status_len]);
-            let sl = st.len().min(50);
-            screen.text(20, 350, &st[..sl], 1, GREEN());
+            if !st.is_empty() {
+                screen.label_fit(26, 506, st, 15, 428, GREEN());
+            }
+        } else {
+            screen.round_rect(20, 268, 440, 108, 24, SURFACE());
+            let (title, sub) = if oc.mode == crate::opencode::MODE_FREE {
+                ("Built-in Free Provider", "Uses OpenCode's default free tier models.")
+            } else {
+                ("Local GGUF Server", "Connects to AI Studio's local llama-server on :8080.")
+            };
+            screen.label(40, 290, title, 18, TEXT());
+            screen.label_fit(40, 322, sub, 15, 400, MUTED());
         }
         return;
     }
-    // current model
-    let cur = if oc.model_count > 0 && oc.sel_model < oc.model_count {
-        oc.models[oc.sel_model].name_str()
-    } else {
-        "no model"
-    };
-    let cl = cur.len().min(26);
-    screen.text(150, 112, &cur[..cl], 1, MUTED());
-    let st = slice_str(&oc.status[..oc.status_len]);
-    let sl = st.len().min(40);
-    screen.text(20, 132, &st[..sl], 1, GREEN());
-    if oc.ready {
-        screen.text(width - 76, 132, "Web UI", 1, ACCENT());
-    }
-    let (l0, bg0) = if !oc.installed {
-        ("Install", ACCENT())
+
+    let (l0, bg0, fg0) = if !oc.installed {
+        ("Install", ACCENT(), ON_ACCENT())
     } else if oc.started {
-        ("Stop", ACCENT_DIM())
+        ("Stop", RED_DIM(), RED())
     } else {
-        ("Start", ACCENT())
+        ("Start", ACCENT(), ON_ACCENT())
     };
-    button(screen, 12, 150, 104, 36, l0, bg0, ON_ACCENT());
-    button(screen, 124, 150, 104, 36, "Model", if oc.picker { ACCENT_DIM() } else { SURFACE_HI() }, TEXT());
-    button(screen, 236, 150, 104, 36, "Setup", SURFACE_HI(), TEXT());
-    button(screen, 348, 150, 108, 36, "Clear", SURFACE_HI(), TEXT());
+    screen.round_rect(20, 152, 104, 40, 20, bg0);
+    screen.centered(72, 172, l0, 15, fg0);
+    screen.round_rect(132, 152, 104, 40, 20, if oc.picker { ACCENT_DIM() } else { SURFACE_HI() });
+    screen.centered(184, 172, "Model", 15, if oc.picker { ACCENT() } else { TEXT() });
+    screen.round_rect(244, 152, 104, 40, 20, SURFACE_HI());
+    screen.centered(296, 172, "Setup", 15, TEXT());
+    screen.round_rect(356, 152, 104, 40, 20, SURFACE_HI());
+    screen.centered(408, 172, if oc.ready { "Clear" } else { "Clear" }, 15, TEXT());
 
     if oc.installing {
+        screen.round_rect(20, 248, 440, 160, 26, SURFACE());
+        screen.centered(width / 2, 286, "Installing OpenCode", 20, TEXT());
         let bar_w = 360i64;
         let bx = (width - bar_w) / 2;
-        let by = 340i64;
-        screen.text_centered(width / 2, 280, "Installing OpenCode", 2, TEXT());
-        screen.round_rect(bx, by, bar_w, 20, 10, SURFACE_HI());
+        screen.round_rect(bx, 324, bar_w, 16, 8, SURFACE_HI());
         let (fill, label): (i64, &str) = if oc.stage == 1 {
             if oc.dltotal > 0 {
-                ((oc.dldone * bar_w as u64 / oc.dltotal) as i64, "downloading")
+                ((oc.dldone * bar_w as u64 / oc.dltotal) as i64, "Downloading...")
             } else {
-                (bar_w / 40, "connecting")
+                (bar_w / 24, "Connecting...")
             }
         } else {
-            (bar_w, "extracting + libs")
+            (bar_w, "Extracting libraries...")
         };
-        screen.round_rect(bx, by, fill.clamp(0, bar_w), 20, 10, ACCENT());
+        screen.round_rect(bx, 324, fill.clamp(0, bar_w), 16, 8, ACCENT());
         let mut line = [0u8; 48];
         let mut ln = 0usize;
         if oc.dltotal > 0 && oc.stage == 1 {
@@ -2975,39 +3081,57 @@ fn draw_oc(screen: &Screen, oc: &crate::opencode::Oc, osk: bool) {
             push_str(&mut line, &mut ln, b"%  ");
         }
         push_str(&mut line, &mut ln, label.as_bytes());
-        screen.text_centered(width / 2, by + 34, slice_str(&line[..ln]), 1, MUTED());
+        screen.centered(width / 2, 366, slice_str(&line[..ln]), 15, MUTED());
         return;
     }
 
     if oc.picker {
         let n = oc.model_count.min(8);
         if n == 0 {
-            screen.text_centered(width / 2, 300, "No models", 2, MUTED());
-            screen.text_centered(width / 2, 336, "Start the server; add a provider/key if empty", 1, MUTED());
+            screen.round_rect(20, 224, 440, 132, 24, SURFACE());
+            screen.centered(width / 2, 272, "No models available", 19, TEXT());
+            screen.centered(width / 2, 306, "Start the server or configure a provider in Setup", 15, MUTED());
             return;
         }
         for i in 0..n {
-            let y = 196 + i as i64 * 40;
-            screen.round_rect(20, y, width - 40, 36, 12, if i == oc.sel_model { ACCENT_DIM() } else { SURFACE_HI() });
+            let y = 210 + i as i64 * 52;
+            let active = i == oc.sel_model;
+            screen.round_rect(20, y, width - 40, 44, 16, if active { ACCENT_DIM() } else { SURFACE() });
             let e = oc.models[i];
-            let nm = e.name_str();
-            let nl = nm.len().min(30);
-            screen.text(32, y + 10, &nm[..nl], 1, TEXT());
+            screen.label_fit(36, y + 12, e.name_str(), 16, 270, if active { ACCENT() } else { TEXT() });
             let pr = e.provider_str();
-            let pl = pr.len().min(14);
-            screen.text(width - 130, y + 10, &pr[..pl], 1, MUTED());
+            let pw = Screen::measure(pr, 14);
+            screen.label(width - 36 - pw, y + 14, pr, 14, MUTED());
         }
         return;
     }
-    let max_y = if osk { 420 } else { 640 };
+
+    let max_y = if osk { 406 } else { 718 };
     let hint = if !oc.installed {
-        "Tap Install to download OpenCode (~200MB)"
+        "Tap Install to set up OpenCode (~200 MB)"
     } else if oc.model_count == 0 {
-        "Start, tap Model to choose, then type"
+        "Start server and choose a coding model"
     } else {
-        "type a prompt"
+        "Ask about code, files, or debugging"
     };
-    crate::chat::draw_body(screen, &oc.chat, 196, max_y, osk, hint);
+    crate::chat::draw_body_titled(
+        screen,
+        &oc.chat,
+        204,
+        max_y,
+        osk,
+        "Code Agent",
+        hint,
+        &crate::chat::STARTERS_CODE,
+        "Ask OpenCode anything...",
+    );
+}
+
+fn draw_oc(screen: &Screen, oc: &crate::opencode::Oc, osk: bool) {
+    let width = screen.width();
+    screen.fill(0, 93, width, screen.height() - 93, BLACK());
+    draw_ai_tabs(screen, 1);
+    draw_oc_body(screen, oc, osk);
 }
 
 /// Modal busy screen shown while a blocking install runs (the guest userland
@@ -3255,7 +3379,7 @@ pub fn nav_back(apps: &mut Apps, app: AppKind) -> bool {
 
         AppKind::Files => apps.files.back(),
 
-        AppKind::Photos => apps.photos.viewing().is_some(),
+        AppKind::Photos => apps.photos.close(),
         AppKind::Apk => apps.apk.selected.take().is_some(),
         AppKind::Dvm => apps.dvm.selected.take().is_some(),
         AppKind::Monitor => apps.monitor.selected.take().is_some(),
@@ -3440,7 +3564,7 @@ pub fn text_focused(apps: &Apps, app: AppKind) -> bool {
     match app {
         AppKind::Notes => apps.notes.editing() || apps.notes.searching(),
         AppKind::Terminal => !apps.terminal.tui,
-        AppKind::AiStudio => true,
+        AppKind::AiStudio => apps.ai.tab != 2,
         AppKind::OpenCode => true,
         AppKind::Browser => apps.browser.editing,
         AppKind::Files => false,
@@ -3459,8 +3583,8 @@ pub fn field_hit(apps: &Apps, app: AppKind, point: (i64, i64), _osk: bool) -> bo
                     && point.0 >= 20 && point.0 <= 460 && point.1 >= 150 && point.1 <= 186)
         }
         AppKind::Terminal => !apps.terminal.tui && point.1 > 96 && point.1 < 770,
-        AppKind::AiStudio => point.1 > 420 && point.1 < 452,
-        AppKind::OpenCode => point.1 > 420 && point.1 < 452,
+        AppKind::AiStudio => apps.ai.tab != 2 && crate::chat::input_hit(if _osk { 406 } else { 718 }, point),
+        AppKind::OpenCode => crate::chat::input_hit(if _osk { 406 } else { 718 }, point),
         AppKind::Browser => {
             (point.0 >= 20 && point.0 < 390 && point.1 >= 104 && point.1 <= 148)
                 || (apps.browser.field_focus && in_web_content(point))
@@ -3711,8 +3835,8 @@ pub fn tap(screen: &Screen, apps: &mut Apps, app: AppKind, point: (i64, i64), os
         AppKind::Market => market_tap(screen, apps, point, osk),
         AppKind::Monitor => monitor_tap(apps, point),
         AppKind::Plugins => plugins_tap(screen, apps, point),
-        AppKind::AiStudio => ai_tap(apps, point),
-        AppKind::OpenCode => oc_tap(screen, apps, point),
+        AppKind::AiStudio => ai_tap(screen, apps, point, osk),
+        AppKind::OpenCode => oc_tap(screen, apps, point, osk),
         AppKind::Terminal => {
             if apps.terminal.tui && point.1 >= 416 && point.1 <= 448 && point.0 >= 12 && point.0 < 460 {
                 let idx = ((point.0 - 12) / 64).min(6) as usize;
@@ -3796,51 +3920,52 @@ pub fn scroll_drag_hit(apps: &Apps, app: AppKind, point: (i64, i64), osk: bool) 
 
 fn music_tap(apps: &mut Apps, point: (i64, i64)) {
     let music = &mut apps.music;
-    if point.1 >= 104 && point.1 <= 144 {
-        if point.0 >= 236 && point.0 <= 346 {
+    // Import / Rescan pills inside the Now Playing hero card.
+    if (218..258).contains(&point.1) {
+        if (178..300).contains(&point.0) {
             if k::import_file("/disk/music") {
-                music.set_status("Import started - rescan after");
+                music.set_status("Import started — rescan after");
             } else {
                 music.set_status("Import unavailable");
             }
             return;
         }
-        if point.0 >= 352 && point.0 <= 456 {
+        if (310..436).contains(&point.0) {
             music.refresh();
             return;
         }
     }
-    let dy = point.1 - 470;
+    let dy = point.1 - 404;
     let dx = point.0 - 240;
-    if dx * dx + dy * dy <= 42 * 42 {
+    if dx * dx + dy * dy <= 40 * 40 {
         music.toggle();
         return;
     }
-    let dx = point.0 - 140;
+    let dx = point.0 - 144;
     if dx * dx + dy * dy <= 32 * 32 {
         music.previous();
         return;
     }
-    let dx = point.0 - 340;
+    let dx = point.0 - 336;
     if dx * dx + dy * dy <= 32 * 32 {
         music.next();
         return;
     }
-    if point.1 >= 516 && point.1 <= 544 {
-        if point.0 >= 368 && point.0 <= 408 {
+    if (462..494).contains(&point.1) {
+        if (362..408).contains(&point.0) {
             music.scroll = music.scroll.saturating_sub(1);
             return;
         }
-        if point.0 >= 416 && point.0 <= 456 {
-            if music.scroll + 4 < music.count {
+        if (414..460).contains(&point.0) {
+            if music.scroll + 5 < music.count {
                 music.scroll += 1;
             }
             return;
         }
     }
-    if point.1 >= 548 && point.1 < 756 && point.0 >= 20 && point.0 < 460 {
-        let row = ((point.1 - 548) / 52) as usize;
-        if row < 4 {
+    if (504..774).contains(&point.1) && (20..460).contains(&point.0) {
+        let row = ((point.1 - 504) / 54) as usize;
+        if row < 5 {
             let index = music.scroll + row;
             if index < music.count {
                 music.play_track(index);
@@ -3889,7 +4014,7 @@ pub fn draw(screen: &Screen, apps: &mut Apps, app: AppKind, clock: [u64; 7], osk
         AppKind::Market => draw_market(screen, &mut apps.market, osk),
         AppKind::Monitor => draw_monitor(screen, &mut apps.monitor),
         AppKind::Plugins => draw_plugins(screen, &apps.plugins),
-        AppKind::AiStudio => draw_ai(screen, &apps.ai, osk),
+        AppKind::AiStudio => draw_ai(screen, &apps.ai, &apps.oc, osk),
         AppKind::OpenCode => draw_oc(screen, &apps.oc, osk),
         _ => {}
     }
@@ -3898,83 +4023,116 @@ pub fn draw(screen: &Screen, apps: &mut Apps, app: AppKind, clock: [u64; 7], osk
 fn draw_music(screen: &Screen, music: &Music) {
     let width = screen.width();
     screen.fill(0, 93, width, screen.height() - 93, BLACK());
-    button(screen, 236, 104, 110, 40, "IMPORT", SURFACE_HI(), TEXT());
-    button(screen, 352, 104, 104, 40, "Rescan", SURFACE_HI(), MUTED());
-    screen.gradient(40, 160, 160, 120, 0x0030_2028, ACCENT_DIM());
-    screen.circle(120, 220, 46, 0x0010_0c10);
-    screen.ring(120, 220, 46, 2, ACCENT());
+
     let (pos, dur, playing) = match k::audio_query() {
         Some(q) => (q[0], q[1], q[2] != 0),
         None => (music.pos_ms, music.dur_ms, music.playing),
     };
+
+    // 1. Now Playing hero card with anime vinyl artwork + track info + actions.
+    screen.round_rect(20, 104, 440, 174, 26, SURFACE());
+    screen.square(191, |cy| {
+        let ax = 38;
+        let ay = cy - 64;
+        screen.round_gradient(ax, ay, 128, 128, 22, 0x5c2f59, ACCENT_DIM());
+        screen.circle(ax + 64, cy, 46, 0x161428);
+        screen.ring(ax + 64, cy, 46, 2, ACCENT());
+        screen.ring(ax + 64, cy, 32, 1, OUTLINE());
+        screen.circle(ax + 64, cy, 14, RED());
+        screen.circle(ax + 64, cy, 5, 0x161428);
+    });
+    screen.label(182, 122, if playing { "Now playing" } else { "Music library" }, 14, ACCENT());
     if music.count > 0 {
         let name = slice_str(&music.names[music.track][..music.name_len[music.track] as usize]);
-        let shown = name.len().min(28);
-        screen.text(40, 300, &name[..shown], 2, TEXT());
+        screen.label_fit(182, 146, name, 22, 256, TEXT());
     } else {
-        screen.text(40, 300, "No tracks", 2, MUTED());
+        screen.label(182, 146, "No tracks yet", 22, MUTED());
     }
     if music.status_len > 0 {
-        screen.text(40, 336, slice_str(&music.status[..music.status_len]), 1, RED());
+        screen.label_fit(182, 180, slice_str(&music.status[..music.status_len]), 14, 256, RED());
     } else {
-        screen.text(40, 336, "/disk/music", 1, MUTED());
+        screen.label(182, 180, "/disk/music", 14, MUTED());
     }
-    screen.round_rect(40, 380, width - 80, 8, 4, OUTLINE());
+    screen.round_rect(180, 220, 120, 38, 19, ACCENT_DIM());
+    screen.centered(240, 239, "Import", 15, ACCENT());
+    screen.round_rect(310, 220, 126, 38, 19, SURFACE_HI());
+    screen.centered(373, 239, "Rescan", 15, TEXT());
+
+    // 2. Progress + Transport card.
+    screen.round_rect(20, 292, 440, 158, 26, SURFACE());
+    let bar_x = 40;
+    let bar_w = 400;
+    let bar_y = 320;
+    screen.round_rect(bar_x, bar_y, bar_w, 8, 4, SURFACE_HI());
     let progress = if dur > 0 {
         ((pos.min(dur) * 1000 / dur) as i64).clamp(0, 1000)
     } else {
         0
     };
-    screen.round_rect(40, 380, (width - 80) * progress / 1000, 8, 4, ACCENT());
+    let fill_w = bar_w * progress / 1000;
+    if fill_w > 0 {
+        screen.round_rect(bar_x, bar_y, fill_w.max(8), 8, 4, ACCENT());
+    }
+    screen.circle(bar_x + fill_w, bar_y + 4, 7, ACCENT());
     let mut time = [0u8; 12];
     let left = format_ms(pos, &mut time);
-    screen.text(40, 400, left, 1, MUTED());
+    screen.label(bar_x, 336, left, 13, MUTED());
     let mut time2 = [0u8; 12];
     let right = format_ms(dur, &mut time2);
-    screen.text(width - 40 - Screen::text_width(right, 1), 400, right, 1, MUTED());
-    screen.circle(140, 470, 28, SURFACE_HI());
-    screen.line(148, 458, 148, 482, 3, TEXT());
-    screen.line(148, 458, 132, 470, 3, TEXT());
-    screen.line(148, 482, 132, 470, 3, TEXT());
-    draw_play_button(screen, 240, 470, playing);
-    screen.circle(340, 470, 28, SURFACE_HI());
-    screen.line(332, 458, 332, 482, 3, TEXT());
-    screen.line(332, 458, 348, 470, 3, TEXT());
-    screen.line(332, 482, 348, 470, 3, TEXT());
-    screen.text(24, 524, "TRACKS", 1, MUTED());
-    button(screen, 368, 516, 40, 28, "up", SURFACE_HI(), MUTED());
-    button(screen, 416, 516, 40, 28, "dn", SURFACE_HI(), MUTED());
+    screen.label(bar_x + bar_w - Screen::measure(right, 13), 336, right, 13, MUTED());
+
+    screen.square(404, |cy| {
+        screen.circle(144, cy, 26, SURFACE_HI());
+        screen.line(151, cy - 10, 151, cy + 10, 3, TEXT());
+        screen.line(151, cy - 10, 137, cy, 3, TEXT());
+        screen.line(151, cy + 10, 137, cy, 3, TEXT());
+        draw_play_button(screen, 240, cy, playing);
+        screen.circle(336, cy, 26, SURFACE_HI());
+        screen.line(329, cy - 10, 329, cy + 10, 3, TEXT());
+        screen.line(329, cy - 10, 343, cy, 3, TEXT());
+        screen.line(329, cy + 10, 343, cy, 3, TEXT());
+    });
+
+    // 3. Playlist queue section.
+    screen.label(26, 470, "Queue", 17, TEXT());
+    screen.round_rect(364, 464, 44, 30, 15, SURFACE_HI());
+    screen.centered(386, 479, "↑", 15, TEXT());
+    screen.round_rect(416, 464, 44, 30, 15, SURFACE_HI());
+    screen.centered(438, 479, "↓", 15, TEXT());
     if music.count == 0 {
-        screen.text_centered(width / 2, 580, "Import music to begin", 2, MUTED());
+        screen.round_rect(20, 504, 440, 130, 24, SURFACE());
+        screen.centered(width / 2, 556, "Your queue is empty", 18, TEXT());
+        screen.centered(width / 2, 586, "Tap Import to add tracks from storage", 14, MUTED());
         return;
     }
-    for row in 0..4usize {
+    for row in 0..5usize {
         let index = music.scroll + row;
         if index >= music.count {
             break;
         }
-        let y = 548 + row as i64 * 52;
+        let y = 504 + row as i64 * 54;
         let active = index == music.track;
-        screen.round_rect(20, y, width - 40, 46, 18, if active { SURFACE_HI() } else { SURFACE() });
+        screen.round_rect(20, y, width - 40, 48, 18, if active { ACCENT_DIM() } else { SURFACE() });
+        let idx_buf = [b'0' + ((index + 1) / 10 % 10) as u8, b'0' + ((index + 1) % 10) as u8];
+        screen.centered(44, y + 24, slice_str(&idx_buf), 14, if active { ACCENT() } else { MUTED() });
         let name = slice_str(&music.names[index][..music.name_len[index] as usize]);
-        let shown = name.len().min(34);
-        screen.text(40, y + 15, &name[..shown], 2, if active { TEXT() } else { MUTED() });
+        screen.label_fit(68, y + 14, name, 17, 340, if active { TEXT() } else { MUTED() });
         if active {
-            screen.circle(width - 46, y + 23, 6, ACCENT());
+            screen.circle(width - 42, y + 24, 5, ACCENT());
         }
     }
 }
 
 fn draw_play_button(screen: &Screen, cx: i64, cy: i64, playing: bool) {
-    screen.circle(cx, cy, 38, ACCENT());
+    screen.circle(cx, cy, 34, ACCENT());
     let ink = ON_ACCENT();
     if playing {
-        screen.fill(cx - 10, cy - 13, 6, 26, ink);
-        screen.fill(cx + 4, cy - 13, 6, 26, ink);
+        screen.fill(cx - 9, cy - 12, 6, 24, ink);
+        screen.fill(cx + 3, cy - 12, 6, 24, ink);
     } else {
-        screen.line(cx - 8, cy - 14, cx - 8, cy + 14, 4, ink);
-        screen.line(cx - 8, cy - 14, cx + 14, cy, 4, ink);
-        screen.line(cx - 8, cy + 14, cx + 14, cy, 4, ink);
+        screen.line(cx - 7, cy - 12, cx - 7, cy + 12, 4, ink);
+        screen.line(cx - 7, cy - 12, cx + 12, cy, 4, ink);
+        screen.line(cx - 7, cy + 12, cx + 12, cy, 4, ink);
     }
 }
 
@@ -4146,18 +4304,19 @@ fn draw_terminal(screen: &Screen, terminal: &Terminal, osk: bool) {
         }
         return;
     }
-    // Input line.
-    screen.fill(12, iy - 2, width - 24, 1, OUTLINE());
+    // Input line inside a sleek rounded command bar.
+    let bar_y = iy + 4;
+    screen.round_rect(14, bar_y, width - 28, 38, 19, SURFACE());
     let mut line = [0u8; 210];
     let mut ln = 0usize;
     push_str(&mut line, &mut ln, b"$ ");
     let n = terminal.input_len.min(terminal.input.len());
     push_str(&mut line, &mut ln, &terminal.input[..n]);
-    screen.text_mono(12, iy, slice_str(&line[..ln]), 1, TEXT());
-    if !osk && terminal.input_len == 0 {
-        // Short enough to fit 480 px of mono: a 79-character hint ran off the
-        // right edge (the screen gallery caught it clipped).
-        screen.text_mono(12, iy + 16, "try: ls  cat etc/alpine-release  python3", 1, MUTED());
+    if terminal.input_len == 0 {
+        screen.text_mono(28, bar_y + 13, "$ ", 1, ACCENT());
+        screen.label(48, bar_y + 10, "Type a command (ls, python3, uname)...", 14, MUTED());
+    } else {
+        screen.text_mono(28, bar_y + 13, slice_str(&line[..ln]), 1, TEXT());
     }
 }
 
@@ -4173,22 +4332,118 @@ fn ai_emit(screen: &Screen, y: &mut i64, no: &mut usize, skip: usize, max_y: i64
     *no += 1;
 }
 
-fn draw_ai(screen: &Screen, ai: &crate::ai::Ai, osk: bool) {
+fn draw_ai_tabs(screen: &Screen, active: u8) {
+    screen.round_rect(20, 98, 440, 44, 22, SURFACE());
+    let tabs = ["Chat", "Code", "Models"];
+    for (i, &name) in tabs.iter().enumerate() {
+        let x = 24 + i as i64 * 144;
+        let on = active as usize == i;
+        if on {
+            screen.round_rect(x, 102, 144, 36, 18, ACCENT());
+        }
+        screen.centered(x + 72, 120, name, 16, if on { ON_ACCENT() } else { TEXT() });
+    }
+}
+
+fn draw_ai(screen: &Screen, ai: &crate::ai::Ai, oc: &crate::opencode::Oc, osk: bool) {
     let width = screen.width();
     screen.fill(0, 93, width, screen.height() - 93, BLACK());
-    screen.text(20, 104, "AI Studio", 2, TEXT());
-    let model = slice_str(&ai.model[..ai.model_len]);
-    let ml = model.len().min(28);
-    screen.text(160, 112, &model[..ml], 1, MUTED());
-    let st = slice_str(&ai.chat.status[..ai.chat.status_len]);
-    let sl = st.len().min(46);
-    screen.text(20, 132, &st[..sl], 1, GREEN());
-    let start_label = if ai.server_started { "Stop" } else { "Start" };
-    button(screen, 20, 150, 120, 36, start_label, if ai.server_started { ACCENT_DIM() } else { ACCENT() }, if ai.server_started { TEXT() } else { ON_ACCENT() });
-    button(screen, 160, 150, 120, 36, "Clear", SURFACE_HI(), TEXT());
-    button(screen, 300, 150, 156, 36, "Model", SURFACE_HI(), TEXT());
-    let max_y = if osk { 420 } else { 640 };
-    crate::chat::draw_body(screen, &ai.chat, 196, max_y, osk, "Start the server, then type below");
+    draw_ai_tabs(screen, ai.tab);
+
+    if ai.tab == 1 {
+        draw_oc_body(screen, oc, osk);
+        return;
+    }
+
+    if ai.tab == 2 {
+        // PocketLLM-style Models & Inference Workbench.
+        screen.round_rect(20, 152, 440, 132, 24, SURFACE());
+        screen.label(38, 168, "Local LLM Engine", 18, TEXT());
+        let model_raw = slice_str(&ai.model[..ai.model_len]);
+        let model = if model_raw.is_empty() { "No GGUF model selected" } else { model_raw };
+        screen.label_fit(38, 196, model, 15, 290, MUTED());
+        let (st_lbl, st_bg, st_fg) = if ai.server_started {
+            ("Running", ACCENT_DIM(), GREEN())
+        } else {
+            ("Offline", SURFACE_HI(), MUTED())
+        };
+        screen.round_rect(356, 168, 88, 28, 14, st_bg);
+        screen.centered(400, 182, st_lbl, 13, st_fg);
+
+        screen.round_rect(36, 228, 198, 42, 21, ACCENT());
+        screen.centered(135, 249, "Pick GGUF model", 15, ON_ACCENT());
+        screen.round_rect(246, 228, 198, 42, 21, if ai.server_started { RED_DIM() } else { SURFACE_HI() });
+        screen.centered(345, 249, if ai.server_started { "Stop server" } else { "Start server" }, 15, if ai.server_started { RED() } else { TEXT() });
+
+        // System Persona presets (2x2 cards)
+        screen.round_rect(20, 298, 440, 166, 24, SURFACE());
+        screen.label(38, 314, "System Persona", 18, TEXT());
+        for (i, &(name, desc, _)) in crate::ai::PERSONAS.iter().enumerate() {
+            let x = 36 + (i % 2) as i64 * 208;
+            let y = 346 + (i / 2) as i64 * 56;
+            let active = ai.persona as usize == i;
+            screen.round_rect(x, y, 200, 48, 16, if active { ACCENT_DIM() } else { SURFACE_HI() });
+            screen.label(x + 14, y + 7, name, 16, if active { ACCENT() } else { TEXT() });
+            screen.label_fit(x + 14, y + 27, desc, 13, 174, MUTED());
+        }
+
+        // Generation parameters (Max tokens + Temperature)
+        screen.round_rect(20, 478, 440, 192, 24, SURFACE());
+        screen.label(38, 492, "Max tokens", 16, MUTED());
+        screen.round_rect(36, 518, 408, 42, 18, SURFACE_HI());
+        let tok_labels = ["128", "256", "512", "1024"];
+        for (i, &lbl) in tok_labels.iter().enumerate() {
+            let x = 40 + i as i64 * 100;
+            let active = ai.max_tokens_idx as usize == i;
+            if active { screen.round_rect(x, 522, 98, 34, 14, ACCENT()); }
+            screen.centered(x + 49, 539, lbl, 15, if active { ON_ACCENT() } else { TEXT() });
+        }
+
+        screen.label(38, 582, "Temperature", 16, MUTED());
+        screen.round_rect(36, 608, 408, 42, 18, SURFACE_HI());
+        for (i, &(lbl, _)) in crate::ai::TEMP_OPTS.iter().enumerate() {
+            let x = 40 + i as i64 * 133;
+            let active = ai.temp_idx as usize == i;
+            if active { screen.round_rect(x, 612, 132, 34, 14, ACCENT()); }
+            screen.centered(x + 66, 629, lbl, 15, if active { ON_ACCENT() } else { TEXT() });
+        }
+        return;
+    }
+
+    // Chat mode: compact status strip + modern bubble chat + composer.
+    screen.round_rect(20, 152, 440, 44, 22, SURFACE());
+    screen.circle(40, 174, 5, if ai.server_started { GREEN() } else { MUTED() });
+    let model_raw = slice_str(&ai.model[..ai.model_len]);
+    let persona_name = crate::ai::PERSONAS[(ai.persona as usize).min(3)].0;
+    let subtitle = if !model_raw.is_empty() { model_raw } else { persona_name };
+    screen.label_fit(54, 164, subtitle, 15, 206, TEXT());
+    let (slbl, sbg, sfg) = if ai.server_started {
+        ("Stop", RED_DIM(), RED())
+    } else {
+        ("Start", ACCENT(), ON_ACCENT())
+    };
+    screen.round_rect(274, 158, 88, 32, 16, sbg);
+    screen.centered(318, 174, slbl, 14, sfg);
+    screen.round_rect(370, 158, 80, 32, 16, SURFACE_HI());
+    screen.centered(410, 174, "Clear", 14, TEXT());
+
+    let max_y = if osk { 406 } else { 718 };
+    let hint = if ai.server_started {
+        "Local model ready — ask anything"
+    } else {
+        "Tap Start or configure a model in Models"
+    };
+    crate::chat::draw_body_titled(
+        screen,
+        &ai.chat,
+        204,
+        max_y,
+        osk,
+        "AI Studio",
+        hint,
+        &crate::chat::STARTERS_CHAT,
+        "Message AI Studio...",
+    );
 }
 
 // --- browser chrome ------------------------------------------------------
@@ -4722,30 +4977,29 @@ fn draw_browser(screen: &Screen, browser: &mut Browser, osk: bool) {
             screen.text_centered(width / 2, 360, &st[..n], 2, 0x00e0_8a8a);
             screen.text_centered(width / 2, 396, "Tap the address bar to try again", 1, MUTED());
         } else {
-            screen.text(24, 186, "Favourites", 2, TEXT());
+            screen.label(24, 184, "Favourites", 19, TEXT());
+            const FAV_COLORS: [u32; 4] = [0xffb894, 0xc6baff, 0xa5cfff, 0xf8c2d9];
             let mut i = 0;
             while i < START_CHIPS {
                 let row = (i / 2) as i64;
                 let col = (i % 2) as i64;
-                // Full-bleed page: two 200 px chips and a 20 px gutter centre on
-                // the screen (30..450), which is also where the hint below is
-                // centred, instead of leaving a 40 px margin on the right.
-                let x = 30 + col * 220;
+                let x = 24 + col * 222;
                 let y = START_TOP + row * START_PITCH;
-                screen.round_rect(x, y, 200, START_H, 14, SURFACE_HI());
-                screen.text_centered(x + 100, y + 16, WEB_START[i].0, 2, TEXT());
+                screen.round_rect(x, y, 210, START_H, 18, SURFACE());
+                screen.circle(x + 22, y + START_H / 2, 6, FAV_COLORS[i % 4]);
+                screen.label_fit(x + 38, y + START_H / 2 - 10, WEB_START[i].0, 17, 160, TEXT());
                 i += 1;
             }
             if browser.start && browser.url_len == 0 {
-                screen.text_centered(
+                screen.centered(
                     width / 2,
-                    START_TOP + 2 * START_PITCH + 12,
-                    "Type an address above",
-                    1,
+                    START_TOP + 2 * START_PITCH + 20,
+                    "Enter a URL or search query above",
+                    15,
                     MUTED(),
                 );
             }
-            screen.text_centered(width / 2, 660, "Content loads over the network.", 1, MUTED());
+            screen.centered(width / 2, 654, "Pages load over the network", 13, MUTED());
         }
     }
 
@@ -4785,11 +5039,11 @@ fn draw_browser(screen: &Screen, browser: &mut Browser, osk: bool) {
         // edge to edge and the digits look clipped, while 1x on SURFACE_HI was
         // the fuzzy grey the round-12 render showed.
         screen.round_rect(ZOOM_PCT_X, ZOOM_Y, ZOOM_PCT_W, ZOOM_H, 10, SURFACE());
-        screen.text_centered(
+        screen.centered(
             ZOOM_PCT_X + ZOOM_PCT_W / 2,
-            ZOOM_Y + 7,
+            ZOOM_Y + ZOOM_H / 2,
             pct_text,
-            1,
+            12,
             TEXT(),
         );
 
@@ -4823,13 +5077,11 @@ fn draw_browser(screen: &Screen, browser: &mut Browser, osk: bool) {
         bar_glyph(screen, BAR_TABS, Icon::Tabs, true);
         bar_glyph(screen, BAR_MENU, Icon::More, true);
         if browser.tab_count > 1 {
-            // A tab count badge, so the reader knows the sheet has more than
-            // the page they are looking at.
             let mut buf = [0u8; 20];
             let count = unsigned(browser.tab_count as u64, &mut buf);
             let cx = bar_button_x(BAR_TABS as i64);
-            screen.round_rect(cx + 6, BAR_CY - 18, 20, 14, 7, ACCENT());
-            screen.text_centered(cx + 16, BAR_CY - 15, count, 1, ON_ACCENT());
+            screen.round_rect(cx + 6, BAR_CY - 20, 20, 18, 9, ACCENT());
+            screen.centered(cx + 16, BAR_CY - 11, count, 12, ON_ACCENT());
         }
     }
 
@@ -5190,32 +5442,20 @@ fn draw_monitor(screen: &Screen, m: &mut Monitor) {
         return;
     }
 
-    if !m.has_info {
-        screen.text_centered(width / 2, 300, "System stats unavailable", 2, MUTED());
-        screen.text_centered(width / 2, 340, "Needs the libOS host (SYS_SYSINFO)", 1, MUTED());
-    }
-
     let cpu_permille = (m.info[0] as i64 * 100 / 10).min(1000);
-    screen.round_rect(20, 104, width - 40, 84, 22, SURFACE());
-    screen.text(36, 116, "CPU", 1, MUTED());
+    screen.round_rect(20, 102, width - 40, 74, 22, SURFACE());
+    screen.label(38, 114, "CPU", 15, MUTED());
     let mut buf = [0u8; 20];
     let mut line = [0u8; 32];
     let mut used = 0;
     push_str(&mut line, &mut used, format_tenths(m.info[0] as i64, &mut buf).as_bytes());
     push_str(&mut line, &mut used, b"%");
-    screen.text(width - 36 - Screen::text_width(slice_str(&line[..used]), 2), 112, slice_str(&line[..used]), 2, TEXT());
-    monitor_bar(screen, 36, 142, 240, 12, cpu_permille, ACCENT());
-    let hist_x = 300i64;
-    let hist_w = 144i64;
-    for i in 0..m.hist_len {
-        let x = hist_x + (i as i64 * hist_w) / 48;
-        let h = (m.cpu_hist[i] as i64 * 30 / 100).max(1);
-        screen.fill(x, 172 - h, 2, h, ACCENT_DIM());
-    }
-    screen.text(36, 164, "load history", 1, MUTED());
+    let cpu_txt = slice_str(&line[..used]);
+    screen.label(width - 38 - Screen::measure(cpu_txt, 19), 110, cpu_txt, 19, TEXT());
+    monitor_bar(screen, 38, 148, width - 76, 10, cpu_permille, ACCENT());
 
-    screen.round_rect(20, 196, width - 40, 64, 20, SURFACE());
-    screen.text(36, 206, "RAM", 1, MUTED());
+    screen.round_rect(20, 186, width - 40, 66, 20, SURFACE());
+    screen.label(38, 198, "Memory", 15, MUTED());
     let mut ram = [0u8; 48];
     let mut rn = 0;
     let mut t1 = [0u8; 24];
@@ -5223,61 +5463,67 @@ fn draw_monitor(screen: &Screen, m: &mut Monitor) {
     push_str(&mut ram, &mut rn, kb_text(m.info[2], &mut t1).as_bytes());
     push_str(&mut ram, &mut rn, b" / ");
     push_str(&mut ram, &mut rn, kb_text(m.info[1], &mut t2).as_bytes());
-    screen.text(width - 36 - Screen::text_width(slice_str(&ram[..rn]), 1), 206, slice_str(&ram[..rn]), 1, TEXT());
+    let ram_txt = slice_str(&ram[..rn]);
+    screen.label(width - 38 - Screen::measure(ram_txt, 15), 198, ram_txt, 15, TEXT());
     let ram_permille = if m.info[1] > 0 { (m.info[2] * 1000 / m.info[1]) as i64 } else { 0 };
-    monitor_bar(screen, 36, 234, width - 72, 12, ram_permille, 0x00b8_c4ff);
+    monitor_bar(screen, 38, 228, width - 76, 10, ram_permille, 0x00b8_c4ff);
 
-    screen.round_rect(20, 268, width - 40, 64, 20, SURFACE());
-    screen.text(36, 278, "STORAGE", 1, MUTED());
+    screen.round_rect(20, 262, width - 40, 66, 20, SURFACE());
+    screen.label(38, 274, "Storage", 15, MUTED());
     let mut sto = [0u8; 48];
     let mut sn = 0;
     push_str(&mut sto, &mut sn, kb_text(m.info[4], &mut t1).as_bytes());
     push_str(&mut sto, &mut sn, b" / ");
     push_str(&mut sto, &mut sn, kb_text(m.info[3], &mut t2).as_bytes());
-    screen.text(width - 36 - Screen::text_width(slice_str(&sto[..sn]), 1), 278, slice_str(&sto[..sn]), 1, TEXT());
+    let sto_txt = slice_str(&sto[..sn]);
+    screen.label(width - 38 - Screen::measure(sto_txt, 15), 274, sto_txt, 15, TEXT());
     let sto_permille = if m.info[3] > 0 { (m.info[4] * 1000 / m.info[3]) as i64 } else { 0 };
-    monitor_bar(screen, 36, 306, width - 72, 12, sto_permille, GREEN());
+    monitor_bar(screen, 38, 304, width - 76, 10, sto_permille, GREEN());
 
-    let mut row1 = [0u8; 96];
-    let mut u1 = 0;
-    push_str(&mut row1, &mut u1, b"Battery ");
-    push_str(&mut row1, &mut u1, unsigned(m.info[7], &mut buf).as_bytes());
-    push_str(&mut row1, &mut u1, if m.info[8] != 0 { b"% charging" } else { b"%" });
-    push_str(&mut row1, &mut u1, b"   Uptime ");
-    let up = m.info[5];
-    push_str(&mut row1, &mut u1, unsigned(up / 3600, &mut buf).as_bytes());
-    push_str(&mut row1, &mut u1, b"h ");
-    push_str(&mut row1, &mut u1, unsigned((up / 60) % 60, &mut buf).as_bytes());
-    push_str(&mut row1, &mut u1, b"m");
-    screen.text(24, 348, slice_str(&row1[..u1]), 1, TEXT());
-    let mut row2 = [0u8; 96];
-    let mut u2 = 0;
-    push_str(&mut row2, &mut u2, b"Processes ");
-    push_str(&mut row2, &mut u2, unsigned(m.info[6], &mut buf).as_bytes());
-    push_str(&mut row2, &mut u2, b"   FPS ");
-    push_str(&mut row2, &mut u2, format_tenths(m.fps_x10 as i64, &mut buf).as_bytes());
-    screen.text(24, 372, slice_str(&row2[..u2]), 1, TEXT());
-
-    screen.text(24, 400, "ACTIVE APPS", 1, MUTED());
-    let mut apps_line = [0u8; 128];
-    let mut an = 0;
-    for i in 0..m.active_count {
-        if i > 0 {
-            push_str(&mut apps_line, &mut an, b"  ");
-        }
-        push_str(&mut apps_line, &mut an, &m.active[i][..m.active_len[i] as usize]);
+    // Two clean summary cards (zero text collision even when host sysinfo is absent).
+    screen.round_rect(20, 338, 214, 86, 20, SURFACE());
+    screen.label(36, 350, "Battery & Uptime", 13, MUTED());
+    if m.has_info {
+        let mut btxt = [0u8; 32];
+        let mut bn = 0;
+        push_str(&mut btxt, &mut bn, unsigned(m.info[7], &mut buf).as_bytes());
+        push_str(&mut btxt, &mut bn, if m.info[8] != 0 { "% · Charging".as_bytes() } else { b"%" });
+        screen.label(36, 372, slice_str(&btxt[..bn]), 16, TEXT());
+        let mut utxt = [0u8; 32];
+        let mut un = 0;
+        let up = m.info[5];
+        push_str(&mut utxt, &mut un, b"Up ");
+        push_str(&mut utxt, &mut un, unsigned(up / 3600, &mut buf).as_bytes());
+        push_str(&mut utxt, &mut un, b"h ");
+        push_str(&mut utxt, &mut un, unsigned((up / 60) % 60, &mut buf).as_bytes());
+        push_str(&mut utxt, &mut un, b"m");
+        screen.label(36, 396, slice_str(&utxt[..un]), 13, MUTED());
+    } else {
+        screen.label(36, 374, "Host stats offline", 15, MUTED());
+        screen.label(36, 397, "Preview mode", 13, OUTLINE());
     }
-    if an == 0 {
-        push_str(&mut apps_line, &mut an, b"(none yet)");
-    }
-    let shown = an.min(56);
-    screen.text(24, 420, slice_str(&apps_line[..shown]), 1, TEXT());
 
-    screen.text(24, 452, "PROCESSES", 1, MUTED());
-    button(screen, 360, 440, 44, 30, "up", SURFACE_HI(), MUTED());
-    button(screen, 412, 440, 44, 30, "dn", SURFACE_HI(), MUTED());
+    screen.round_rect(246, 338, 214, 86, 20, SURFACE());
+    screen.label(262, 350, "System Activity", 13, MUTED());
+    let mut ptxt = [0u8; 32];
+    let mut pn = 0;
+    push_str(&mut ptxt, &mut pn, unsigned(m.info[6].max(m.proc_count as u64), &mut buf).as_bytes());
+    push_str(&mut ptxt, &mut pn, b" processes");
+    screen.label(262, 372, slice_str(&ptxt[..pn]), 16, TEXT());
+    let mut ftxt = [0u8; 24];
+    let mut fn_len = 0;
+    push_str(&mut ftxt, &mut fn_len, format_tenths(m.fps_x10 as i64, &mut buf).as_bytes());
+    push_str(&mut ftxt, &mut fn_len, b" FPS");
+    screen.label(262, 396, slice_str(&ftxt[..fn_len]), 13, MUTED());
+
+    screen.label(26, 444, "Processes", 17, TEXT());
+    screen.round_rect(360, 440, 44, 30, 15, SURFACE_HI());
+    screen.centered(382, 455, "↑", 15, TEXT());
+    screen.round_rect(412, 440, 44, 30, 15, SURFACE_HI());
+    screen.centered(434, 455, "↓", 15, TEXT());
     if m.proc_count == 0 {
-        screen.text_centered(width / 2, 560, "No process data (host only)", 1, MUTED());
+        screen.round_rect(20, 480, 440, 100, 22, SURFACE());
+        screen.centered(width / 2, 530, "No process data on this host", 16, MUTED());
         return;
     }
     for row in 0..10usize {
@@ -5287,22 +5533,21 @@ fn draw_monitor(screen: &Screen, m: &mut Monitor) {
         }
         let p = &m.procs[index];
         let y = 476 + row as i64 * 28;
-        screen.round_rect(20, y, width - 40, 26, 10, if row % 2 == 0 { SURFACE() } else { BLACK() });
+        screen.round_rect(20, y, width - 40, 25, 10, if row % 2 == 0 { SURFACE() } else { BLACK() });
         let mut pid = [0u8; 20];
-        screen.text(28, y + 8, unsigned(p.pid, &mut pid), 1, MUTED());
+        screen.label(32, y + 5, unsigned(p.pid, &mut pid), 13, MUTED());
         let name = slice_str(&p.name[..p.name_len]);
-        let nlen = name.len().min(18);
-        screen.text(76, y + 8, &name[..nlen], 1, TEXT());
+        screen.label_fit(78, y + 5, name, 14, 164, TEXT());
         let mut mem = [0u8; 24];
         let mem_text = kb_text(p.ram_kb, &mut mem);
-        screen.text(250, y + 8, mem_text, 1, MUTED());
+        screen.label(252, y + 5, mem_text, 13, MUTED());
         let mut cpu = [0u8; 20];
         let mut cn = 0;
         push_str(&mut cpu, &mut cn, format_tenths(p.cpu_x10 as i64, &mut pid).as_bytes());
         push_str(&mut cpu, &mut cn, b"%");
-        screen.text(340, y + 8, slice_str(&cpu[..cn]), 1, MUTED());
+        screen.label(346, y + 5, slice_str(&cpu[..cn]), 13, MUTED());
         let state = match p.state { 0 => "R", 1 => "S", 2 => "Z", _ => "?" };
-        screen.text(430, y + 8, state, 1, if p.state == 0 { GREEN() } else { MUTED() });
+        screen.label(432, y + 5, state, 13, if p.state == 0 { GREEN() } else { MUTED() });
     }
 }
 
@@ -5407,28 +5652,32 @@ fn draw_plugins(screen: &Screen, plugins: &Plugins) {
         return;
     }
 
-    button(screen, 20, 104, 100, 40, "Import", ACCENT_DIM(), TEXT());
-    button(screen, 128, 104, 120, 40, "Services", SURFACE_HI(), MUTED());
-    button(screen, 356, 104, 100, 40, "Refresh", SURFACE_HI(), MUTED());
-    let port = kplugin::api_port();
-    let mut port_buf = [0u8; 20];
-    let port_text = unsigned(port as u64, &mut port_buf);
-    let mut line = [0u8; 32];
-    let mut used = 0;
-    push_str(&mut line, &mut used, b"API :");
-    push_str(&mut line, &mut used, port_text.as_bytes());
-    screen.text(256, 116, slice_str(&line[..used]), 1, if port > 0 { GREEN() } else { MUTED() });
+    screen.round_rect(20, 104, 104, 40, 20, ACCENT());
+    screen.centered(72, 124, "Import", 15, ON_ACCENT());
+    screen.round_rect(132, 104, 118, 40, 20, SURFACE_HI());
+    screen.centered(191, 124, "Services", 15, TEXT());
+    screen.round_rect(356, 104, 104, 40, 20, SURFACE_HI());
+    screen.centered(408, 124, "Refresh", 15, TEXT());
 
+    let port = kplugin::api_port();
     if plugins.status_len > 0 {
-        let shown = plugins.status_len.min(52);
-        screen.text(24, 156, slice_str(&plugins.status[..shown]), 1, GREEN());
+        screen.label_fit(24, 154, slice_str(&plugins.status[..plugins.status_len]), 14, 430, GREEN());
+    } else if port > 0 {
+        let mut port_buf = [0u8; 20];
+        let port_text = unsigned(port as u64, &mut port_buf);
+        let mut line = [0u8; 40];
+        let mut used = 0;
+        push_str(&mut line, &mut used, "Tap a plugin to manage  ·  API :".as_bytes());
+        push_str(&mut line, &mut used, port_text.as_bytes());
+        screen.label(24, 154, slice_str(&line[..used]), 14, MUTED());
     } else {
-        screen.text(24, 156, "Tap a plugin to select it", 1, MUTED());
+        screen.label(24, 154, "Tap a plugin to configure or run", 14, MUTED());
     }
 
     if plugins.count == 0 {
-        screen.text_centered(width / 2, 380, "No plugins installed", 2, MUTED());
-        screen.text_centered(width / 2, 416, "Import a .kplugin to get started", 1, MUTED());
+        screen.round_rect(20, 236, 440, 156, 24, SURFACE());
+        screen.centered(width / 2, 294, "No plugins installed", 20, TEXT());
+        screen.centered(width / 2, 330, "Import a .kplugin package to extend KimiOS", 15, MUTED());
     }
     for row in 0..PLUGIN_ROWS {
         let i = plugins.scroll + row;
@@ -5439,41 +5688,50 @@ fn draw_plugins(screen: &Screen, plugins: &Plugins) {
         let y = PLG_LIST_Y + row as i64 * PLG_ROW_H;
         let selected = plugins.selected == Some(i);
         screen.round_rect(20, y, width - 40, 54, 18, if selected { SURFACE_HI() } else { SURFACE() });
-        let name = info.name_str();
-        let shown = name.len().min(22);
-        screen.text(40, y + 12, &name[..shown], 2, TEXT());
+        screen.label_fit(38, y + 8, info.name_str(), 17, 300, TEXT());
         let mut sub = [0u8; 48];
         let mut sn = 0;
-        push_str(&mut sub, &mut sn, b"v");
-        push_str(&mut sub, &mut sn, info.version_str().as_bytes());
-        push_str(&mut sub, &mut sn, b"  ");
+        let ver = info.version_str();
+        if !ver.is_empty() {
+            push_str(&mut sub, &mut sn, b"v");
+            push_str(&mut sub, &mut sn, ver.as_bytes());
+            push_str(&mut sub, &mut sn, "  ·  ".as_bytes());
+        }
         push_str(&mut sub, &mut sn, plugin_type_badge(info.ptype).as_bytes());
-        screen.text(40, y + 38, slice_str(&sub[..sn]), 1, MUTED());
+        screen.label(38, y + 31, slice_str(&sub[..sn]), 13, MUTED());
         let on = info.enabled;
-        screen.round_rect(width - 104, y + 15, 64, 24, 12, if on { ACCENT_DIM() } else { SURFACE_MAX() });
-        screen.text_centered(width - 72, y + 19, if on { "ON" } else { "OFF" }, 1, if on { TEXT() } else { MUTED() });
+        screen.round_rect(width - 102, y + 14, 64, 26, 13, if on { ACCENT_DIM() } else { SURFACE_MAX() });
+        screen.centered(width - 70, y + 27, if on { "On" } else { "Off" }, 13, if on { ACCENT() } else { MUTED() });
     }
 
     if let Some(i) = plugins.selected {
         let info = &plugins.items[i];
         let toggle_label = if info.enabled { "Disable" } else { "Enable" };
-        button(screen, 20, PLG_ACTION_Y, 130, 44, toggle_label, SURFACE_HI(), TEXT());
-        let (mid_label, mid_bg) = match info.ptype {
-            TYPE_APP => ("Run", ACCENT()),
-            TYPE_UI => ("Apply", ACCENT()),
-            _ => ("Start", SURFACE_HI()),
+        screen.round_rect(20, PLG_ACTION_Y, 130, 44, 22, SURFACE_HI());
+        screen.centered(85, PLG_ACTION_Y + 22, toggle_label, 15, TEXT());
+        let (mid_label, mid_bg, mid_fg) = match info.ptype {
+            TYPE_APP => ("Run", ACCENT(), ON_ACCENT()),
+            TYPE_UI => ("Apply", ACCENT(), ON_ACCENT()),
+            _ => ("Start", SURFACE_HI(), TEXT()),
         };
-        button(screen, 160, PLG_ACTION_Y, 130, 44, mid_label, mid_bg, ON_ACCENT());
-        let del_label = if plugins.confirm_uninstall { "SURE?" } else { "Uninstall" };
+        screen.round_rect(160, PLG_ACTION_Y, 130, 44, 22, mid_bg);
+        screen.centered(225, PLG_ACTION_Y + 22, mid_label, 15, mid_fg);
+        let del_label = if plugins.confirm_uninstall { "Confirm?" } else { "Uninstall" };
         let del_bg = if plugins.confirm_uninstall { RED() } else { RED_DIM() };
-        button(screen, 300, PLG_ACTION_Y, 140, 44, del_label, del_bg, TEXT());
+        screen.round_rect(300, PLG_ACTION_Y, 140, 44, 22, del_bg);
+        screen.centered(370, PLG_ACTION_Y + 22, del_label, 15, if plugins.confirm_uninstall { ON_ACCENT() } else { RED() });
     }
 
-    button(screen, 20, 728, 120, 36, "UP", SURFACE_HI(), MUTED());
-    button(screen, 340, 728, 120, 36, "DOWN", SURFACE_HI(), MUTED());
+    screen.round_rect(20, 728, 112, 36, 18, SURFACE_HI());
+    screen.centered(76, 746, "← Prev", 14, TEXT());
+    screen.round_rect(348, 728, 112, 36, 18, SURFACE_HI());
+    screen.centered(404, 746, "Next →", 14, TEXT());
     let mut buf = [0u8; 20];
-    let count = unsigned(plugins.count as u64, &mut buf);
-    screen.text_centered(width / 2, 738, count, 1, MUTED());
+    let mut tot = [0u8; 32];
+    let mut tn = 0;
+    push_str(&mut tot, &mut tn, unsigned(plugins.count as u64, &mut buf).as_bytes());
+    push_str(&mut tot, &mut tn, b" plugins");
+    screen.centered(width / 2, 746, slice_str(&tot[..tn]), 14, MUTED());
 }
 
 fn plugins_tap(screen: &Screen, apps: &mut Apps, point: (i64, i64)) {
@@ -6555,6 +6813,28 @@ fn market_tap(screen: &Screen, apps: &mut Apps, point: (i64, i64), osk: bool) {
                 return;
             }
             let hub_n = crate::hub::count();
+            let remote_n = crate::pet3d::remote_count();
+            // Empty-state quick action buttons inside the Avatars welcome card.
+            if hub_n == 0 && remote_n == 0 && (468..516).contains(&point.1) {
+                if (44..232).contains(&point.0) {
+                    if crate::hub::load_first_page() {
+                        m.set_status("VRoid Hub catalog loaded");
+                        m.av_scroll = 0;
+                    } else {
+                        m.set_toast(true, "Could not reach VRoid Hub");
+                    }
+                    return;
+                }
+                if (248..436).contains(&point.0) {
+                    if crate::pet3d::fetch_catalog() {
+                        m.set_status("Avatar catalog updated");
+                        m.av_scroll = 0;
+                    } else {
+                        m.set_toast(true, "Catalog fetch failed");
+                    }
+                    return;
+                }
+            }
             let ctrl_y = av_ctrl_y(osk);
             if point.1 >= ctrl_y && point.1 < ctrl_y + 44 {
                 let more = hub_n > 0 && point.0 >= 104 && point.0 < 208;
@@ -6736,28 +7016,7 @@ fn draw_toast(screen: &Screen, m: &Market) {
 /// edge; the row still has to stay inside the 440 px content width, so the
 /// padding shrinks before any label would be cut.
 fn market_tab_rects() -> [(i64, i64); 4] {
-    const LABELS: [&str; 4] = ["Themes", "Fonts", "Store", "Avatars"];
-    let mut widths = [0i64; 4];
-    let mut total = 0i64;
-    for t in 0..4 {
-        widths[t] = Screen::text_width(LABELS[t], 2) + 30;
-        total += widths[t];
-    }
-    let gap = if total + 3 * 8 <= 440 { 8 } else { 6 };
-    let avail = 440 - 3 * gap;
-    if total > avail {
-        let extra = (total - avail) / 4 + 1;
-        for t in 0..4 {
-            widths[t] = (widths[t] - extra).max(40);
-        }
-    }
-    let mut out = [(0i64, 0i64); 4];
-    let mut x = 20i64;
-    for t in 0..4 {
-        out[t] = (x, widths[t]);
-        x += widths[t] + gap;
-    }
-    out
+    [(24, 108), (132, 108), (240, 108), (348, 108)]
 }
 
 fn draw_market(screen: &Screen, m: &mut Market, osk: bool) {
@@ -6807,63 +7066,55 @@ fn draw_market(screen: &Screen, m: &mut Market, osk: bool) {
         let _ = crate::hub::load_cached();
     }
 
+    // Clean segmented tab bar matching Settings.
+    screen.round_rect(20, 98, 440, 44, 22, SURFACE());
     let tabs = ["Themes", "Fonts", "Store", "Avatars"];
     let rects = market_tab_rects();
     for t in 0..4 {
         let (x, w) = rects[t];
         let active = m.tab == t;
-        screen.round_rect(x, 100, w, 42, 21, if active { ACCENT_DIM() } else { SURFACE() });
-        screen.text_centered(x + w / 2, 110, tabs[t], 2, if active { TEXT() } else { MUTED() });
+        if active {
+            screen.round_rect(x, 102, w, 36, 18, ACCENT());
+        }
+        screen.centered(x + w / 2, 120, tabs[t], 16, if active { ON_ACCENT() } else { TEXT() });
     }
 
     if m.tab == 2 {
-        screen.round_rect(20, 150, 276, 36, 18, if m.searching { SURFACE_HI() } else { SURFACE() });
+        screen.round_rect(20, 150, 290, 38, 19, if m.searching { SURFACE_HI() } else { SURFACE() });
+        crate::icons::draw(screen, crate::icons::Icon::Search, 34, 160, 18, MUTED());
         let label = if m.search_len > 0 {
             slice_str(&m.search[..m.search_len])
         } else {
             "Search packages..."
         };
-        let shown = label.len().min(30);
-        screen.text(36, 162, &label[..shown], 1, if m.search_len > 0 { TEXT() } else { MUTED() });
+        screen.label_fit(60, 160, label, 15, 236, if m.search_len > 0 { TEXT() } else { MUTED() });
         let src_label = match m.src { 1 => "Installed", 2 => "Alpine", 3 => "npm", _ => "All" };
         let mut pill = [0u8; 16];
         let mut pn = 0usize;
         push_str(&mut pill, &mut pn, src_label.as_bytes());
         push_str(&mut pill, &mut pn, b" v");
-        button(screen, 320, 150, 136, 36, slice_str(&pill[..pn]),
-            if m.dd_open { ACCENT_DIM() } else { SURFACE_HI() }, TEXT());
-    } else {
-        let status_shown = m.status_len.min(32);
-        screen.text(24, 162, slice_str(&m.status[..status_shown]), 1, MUTED());
-        if m.tab == 3 {
-            // Search field plus catalog sources. Typography matches the buttons
-            // beside it (scale 2) so the header row reads as one unit.
-            screen.round_rect(20, 150, 224, 36, 18, if m.av_searching { SURFACE_HI() } else { SURFACE() });
-            let label = if m.av_search_len > 0 {
-                slice_str(&m.av_search[..m.av_search_len])
-            } else {
-                "Search avatars..."
-            };
-            let mut shown = label.len().min(16);
-            while shown > 0 && !label.is_char_boundary(shown) {
-                shown -= 1;
-            }
-            while shown > 0 && Screen::text_width(&label[..shown], 2) > 188 {
-                shown -= 1;
-            }
-            screen.text(
-                36,
-                158,
-                &label[..shown],
-                2,
-                if m.av_search_len > 0 { TEXT() } else { MUTED() },
-            );
-            button(screen, 252, 150, 96, 36, "Hub", ACCENT_DIM(), TEXT());
-            button(screen, 356, 150, 96, 36, "Refresh", SURFACE_HI(), TEXT());
+        screen.round_rect(318, 150, 142, 38, 19, if m.dd_open { ACCENT_DIM() } else { SURFACE_HI() });
+        screen.centered(389, 169, slice_str(&pill[..pn]), 15, if m.dd_open { ACCENT() } else { TEXT() });
+    } else if m.tab == 3 {
+        screen.round_rect(20, 150, 224, 38, 19, if m.av_searching { SURFACE_HI() } else { SURFACE() });
+        crate::icons::draw(screen, crate::icons::Icon::Search, 32, 160, 18, MUTED());
+        let label = if m.av_search_len > 0 {
+            slice_str(&m.av_search[..m.av_search_len])
         } else {
-            button(screen, 200, 150, 120, 36, "Import", ACCENT_DIM(), TEXT());
-            button(screen, 330, 150, 126, 36, "Refresh", SURFACE_HI(), TEXT());
-        }
+            "Search avatars..."
+        };
+        screen.label_fit(56, 160, label, 15, 178, if m.av_search_len > 0 { TEXT() } else { MUTED() });
+        screen.round_rect(252, 150, 96, 38, 19, ACCENT_DIM());
+        screen.centered(300, 169, "VRoid", 15, ACCENT());
+        screen.round_rect(356, 150, 104, 38, 19, SURFACE_HI());
+        screen.centered(408, 169, "Catalog", 15, TEXT());
+    } else {
+        let label = if m.tab == 0 { "Built-in & local themes" } else { "System & custom fonts" };
+        screen.label_fit(24, 160, label, 15, 172, MUTED());
+        screen.round_rect(200, 150, 122, 38, 19, ACCENT_DIM());
+        screen.centered(261, 169, "Import", 15, ACCENT());
+        screen.round_rect(330, 150, 130, 38, 19, SURFACE_HI());
+        screen.centered(395, 169, "Refresh", 15, TEXT());
     }
 
     if m.tab == 3 {
@@ -6906,11 +7157,12 @@ fn draw_market(screen: &Screen, m: &mut Market, osk: bool) {
                 if signed { GREEN() } else { MUTED() },
             )
         };
-        screen.round_rect(20, 196, 440, 40, 12, SURFACE());
-        screen.text(28, 206, slice_str(&head_buf[..hn]), 1, head_color);
+        screen.round_rect(20, 196, 440, 42, 16, SURFACE());
+        screen.label_fit(34, 208, slice_str(&head_buf[..hn]), 14, 290, head_color);
         if !action.is_empty() {
-            let fill = if signed { SURFACE_HI() } else { ACCENT_DIM() };
-            button(screen, 338, 200, 110, 32, action, fill, TEXT());
+            let (fill, fg) = if signed { (SURFACE_HI(), TEXT()) } else { (ACCENT(), ON_ACCENT()) };
+            screen.round_rect(340, 201, 110, 32, 16, fill);
+            screen.centered(395, 217, action, 14, fg);
         }
         if dl_active {
             let mut p = [0u64; 2];
@@ -7090,16 +7342,18 @@ fn draw_market(screen: &Screen, m: &mut Market, osk: bool) {
             idx += 1;
         }
         if n == 0 {
-            // An empty list is a state, not an error: say what the two ways to
-            // fill it are instead of printing a bare "no catalog" in the void.
-            // Centred in the list area (roughly y 196..740), not at its top.
-            screen.text_centered(width / 2, 420, "No avatars yet", 2, TEXT());
-            let hint = if crate::oauthflow::signed_in() {
-                "Tap Refresh to load the Hub, or install a model from a file"
-            } else {
-                "Sign in to VRoid Hub, or tap Refresh to retry the catalog"
-            };
-            screen.text_centered(width / 2, 454, hint, 1, MUTED());
+            screen.round_rect(20, 276, 440, 260, 26, SURFACE());
+            screen.square(334, |cy| {
+                screen.circle(width / 2, cy, 30, ACCENT_DIM());
+                crate::icons::draw(screen, crate::icons::Icon::Market, width / 2 - 15, cy - 15, 30, ACCENT());
+            });
+            screen.centered(width / 2, 388, "Browse 3D Avatars", 21, TEXT());
+            screen.centered(width / 2, 418, "Explore VRM companions on VRoid Hub", 15, MUTED());
+            screen.centered(width / 2, 440, "or load the curated community catalog.", 15, MUTED());
+            screen.round_rect(44, 468, 188, 46, 23, ACCENT());
+            screen.centered(138, 491, "Browse VRoid Hub", 15, ON_ACCENT());
+            screen.round_rect(248, 468, 188, 46, 23, SURFACE_HI());
+            screen.centered(342, 491, "Load Catalog", 15, TEXT());
         }
         draw_toast(screen, m);
         return;
@@ -7163,50 +7417,61 @@ fn draw_market(screen: &Screen, m: &mut Market, osk: bool) {
             if skipped < m.scroll[m.tab] { skipped += 1; continue; }
             let y = 196 + row * 96;
             if y + 88 > max_y { break; }
-            screen.round_rect(20, y, width - 40, 88, 20, SURFACE());
-            let name = it.name_str();
-            let nlen = name.len().min(22);
-            screen.text(40, y + 14, &name[..nlen], 2, TEXT());
-            let desc = it.desc_str();
-            let dlen = desc.len().min(44);
-            screen.text(40, y + 46, &desc[..dlen], 1, MUTED());
-            let tag = match (it.kind, it.source) {
-                (_, 2) => "LOCAL",
-                (0, _) => "THEME",
-                (1, _) => "FONT",
-                _ => "PLUGIN",
+            screen.round_rect(20, y, width - 40, 88, 22, SURFACE());
+            // Visual swatch for themes or typography preview for fonts.
+            let text_x = if it.kind == 0 && it.source == 0 && it.index < crate::theme::THEMES.len() {
+                let def = &crate::theme::THEMES[it.index];
+                screen.square(y + 44, |cy| {
+                    screen.circle(54, cy, 22, def.black);
+                    screen.circle(59, cy - 5, 11, def.accent);
+                    screen.circle(46, cy + 7, 7, def.text);
+                });
+                90
+            } else if it.kind == 1 {
+                screen.square(y + 44, |cy| {
+                    screen.round_rect(34, cy - 22, 44, 44, 14, SURFACE_HI());
+                    screen.centered(56, cy, "Aa", 18, ACCENT());
+                });
+                90
+            } else {
+                40
             };
-            screen.text(40, y + 66, tag, 1, OUTLINE());
+            screen.label_fit(text_x, y + 16, it.name_str(), 18, 320 - text_x, TEXT());
+            screen.label_fit(text_x, y + 46, it.desc_str(), 14, 320 - text_x, MUTED());
 
             let active = item_active(&it);
             let (label, bg, fg) = if it.source == 2 {
-                if it.installed { ("Installed", SURFACE_HI(), MUTED()) } else { ("Import", ACCENT_DIM(), TEXT()) }
+                if it.installed { ("Installed", SURFACE_HI(), MUTED()) } else { ("Import", ACCENT_DIM(), ACCENT()) }
             } else if it.source == 3 {
                 let on = it.index < m.plugin_count && m.plugins[it.index].enabled;
                 if on { ("On", ACCENT_DIM(), GREEN()) } else { ("Off", SURFACE_HI(), MUTED()) }
             } else if active {
-                ("Active", SURFACE_MAX(), GREEN())
+                ("Active", ACCENT_DIM(), GREEN())
             } else if it.installed || it.source == 0 {
                 ("Apply", ACCENT(), ON_ACCENT())
             } else {
                 ("Install", SURFACE_HI(), TEXT())
             };
-            button(screen, 330, y + 24, 110, 40, label, bg, fg);
+            screen.round_rect(336, y + 24, 108, 40, 20, bg);
+            screen.centered(390, y + 44, label, 15, fg);
             row += 1;
             if row >= 6 { break; }
         }
         if row == 0 {
-            screen.text_centered(width / 2, 300, "Nothing here yet", 2, MUTED());
-            screen.text_centered(width / 2, 336, "Tap Refresh to fetch the kpkg repo", 1, MUTED());
+            screen.round_rect(20, 260, 440, 144, 24, SURFACE());
+            screen.centered(width / 2, 314, "Nothing here yet", 19, TEXT());
+            screen.centered(width / 2, 348, "Tap Refresh to check the package repository", 15, MUTED());
         }
     }
 
     if !osk {
-        button(screen, 20, 760, 120, 32, "UP", SURFACE_HI(), MUTED());
-        button(screen, 340, 760, 120, 32, "DOWN", SURFACE_HI(), MUTED());
+        screen.round_rect(20, 756, 108, 34, 17, SURFACE_HI());
+        screen.centered(74, 773, "← Prev", 14, TEXT());
+        screen.round_rect(352, 756, 108, 34, 17, SURFACE_HI());
+        screen.centered(406, 773, "Next →", 14, TEXT());
         let total = m.tab_count(m.tab);
         let mut buf = [0u8; 20];
-        let pos = unsigned((m.scroll[m.tab] + 1) as u64, &mut buf);
+        let pos = unsigned((m.scroll[m.tab] + 1).min(total.max(1)) as u64, &mut buf);
         let mut buf2 = [0u8; 20];
         let tot = unsigned(total as u64, &mut buf2);
         let mut line = [0u8; 48];
@@ -7216,7 +7481,7 @@ fn draw_market(screen: &Screen, m: &mut Market, osk: bool) {
             line[ln..ln + take].copy_from_slice(&piece[..take]);
             ln += take;
         }
-        screen.text_centered(width / 2, 768, slice_str(&line[..ln]), 1, MUTED());
+        screen.centered(width / 2, 773, slice_str(&line[..ln]), 14, MUTED());
     }
 }
 

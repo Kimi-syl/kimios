@@ -1570,26 +1570,32 @@ impl NotesApp {
             theme::MUTED()
         };
         screen.text(sx + 16, sy + 7, s, 2, col);
-        // "+" control.
+        // "+" control (highlighted as primary action).
         let bx = ax + aw - PAD - CTRL;
         let by = sy - 2;
-        screen.round_rect(bx, by, CTRL, CTRL, 10, theme::SURFACE_MAX());
+        screen.round_rect(bx, by, CTRL, CTRL, 14, theme::ACCENT());
         let cx = bx + CTRL / 2;
         let cy = by + CTRL / 2;
-        screen.fill(cx - 8, cy - 2, 16, 4, theme::TEXT());
-        screen.fill(cx - 2, cy - 8, 4, 16, theme::TEXT());
+        screen.fill(cx - 8, cy - 1, 16, 3, theme::ON_ACCENT());
+        screen.fill(cx - 1, cy - 8, 3, 16, theme::ON_ACCENT());
     }
 
     fn draw_list(&self, screen: &Screen, area: (i64, i64, i64, i64)) {
         let (ax, ay, aw, ah) = area;
         self.draw_toolbar(screen, area);
         if self.shown_count == 0 {
-            let y = ay + ah / 2 - 24;
+            let cy = ay + ah / 2 - 42;
+            screen.round_rect(ax + 20, cy - 54, aw - 40, 176, 26, theme::SURFACE());
+            screen.square(cy, |sy| {
+                screen.circle(ax + aw / 2, sy, 28, theme::ACCENT_DIM());
+                crate::icons::draw(screen, crate::icons::Icon::Notes, ax + aw / 2 - 14, sy - 14, 28, theme::ACCENT());
+            });
             if self.query_len > 0 {
-                screen.text_centered(ax + aw / 2, y, "No matches", 2, theme::TEXT());
+                screen.centered(ax + aw / 2, cy + 52, "No matching notes", 19, theme::TEXT());
+                screen.centered(ax + aw / 2, cy + 80, "Try a different keyword", 15, theme::MUTED());
             } else {
-                screen.text_centered(ax + aw / 2, y, "No notes yet", 2, theme::TEXT());
-                screen.text_centered(ax + aw / 2, y + 32, "Tap + to write one", 1, theme::MUTED());
+                screen.centered(ax + aw / 2, cy + 52, "No notes yet", 20, theme::TEXT());
+                screen.centered(ax + aw / 2, cy + 80, "Tap + above to start writing", 15, theme::MUTED());
             }
             self.draw_trash_strip(screen, area);
             return;

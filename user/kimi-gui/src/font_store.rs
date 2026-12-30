@@ -392,6 +392,30 @@ pub fn init_families() -> bool {
     }
 }
 
+// The shell is laid out at 480 logical pixels, but typically paints at 2.25x.
+// Keep the glyph masks in read-only storage and borrow the aligned records.
+// Only the GUI thread initialises these slots, as for the family atlases above.
+macro_rules! bundled_face {
+    ($get:ident, $path:literal) => {
+        pub fn $get() -> Option<&'static Font> {
+            static BLOB: FamilyBlob<{ include_bytes!($path).len() }> =
+                FamilyBlob(*include_bytes!($path));
+            static mut FACE: Font = Font {
+                em: 0, ascent: 0, descent: 0, glyphs: &[], cmap: &[], alpha: &[],
+            };
+            static mut VALID: bool = false;
+            unsafe {
+                if !VALID {
+                    VALID = attach(&BLOB.0, core::ptr::addr_of_mut!(FACE));
+                }
+                if VALID { Some(&*core::ptr::addr_of!(FACE)) } else { None }
+            }
+        }
+    };
+}
+bundled_face!(shell, "../assets/nunito.kfont");
+bundled_face!(clock, "../assets/clock.kfont");
+
 // --- 24 px title atlas ----------------------------------------------------
 //
 // Every built-in atlas is rasterised at a 12 px em and the renderer upscales it,

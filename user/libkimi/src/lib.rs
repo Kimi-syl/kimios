@@ -996,6 +996,8 @@ pub const SYS_SYSINFO: u64 = 49;
 /// Apply a 0..100 brightness to the current window (SYS_SET_WINDOW_BRIGHTNESS).
 /// Backed by Java `KimiBridge.nativeSetWindowBrightness` -> Window.setAttributes.
 pub const SYS_SET_WINDOW_BRIGHTNESS: u64 = 69;
+/// Query the active Wi-Fi transport, or ask the mobile host for its radio panel.
+pub const SYS_DEVICE_CONNECTIONS: u64 = 70;
 pub const SYS_PROCLIST: u64 = 50;
 pub const SYS_RUN_PATH: u64 = 51;
 pub const SYS_COPY: u64 = 52;
@@ -1100,7 +1102,23 @@ pub fn ram_kb() -> Option<(u64, u64)> {
 /// the system".
 pub fn set_window_brightness(percent: u8) -> bool {
     let v = if percent > 100 { 100 } else { percent };
-    syscall3(SYS_SET_WINDOW_BRIGHTNESS, v as u64, 0, 0) != ERROR
+    syscall3(SYS_SET_WINDOW_BRIGHTNESS, v as u64, 0, 0) == 1
+}
+
+pub fn follow_window_brightness() -> bool {
+    syscall3(SYS_SET_WINDOW_BRIGHTNESS, 101, 0, 0) == 1
+}
+
+pub fn wifi_connected() -> Option<bool> {
+    match syscall3(SYS_DEVICE_CONNECTIONS, 0, 0, 0) {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
+
+pub fn open_connection_settings(bluetooth: bool) -> bool {
+    syscall3(SYS_DEVICE_CONNECTIONS, if bluetooth { 2 } else { 1 }, 0, 0) == 1
 }
 
 /// Process list: `out` holds N records of 8 u64 each:

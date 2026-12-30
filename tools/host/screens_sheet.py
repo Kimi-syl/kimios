@@ -3,7 +3,7 @@
     python tools/host/screens_sheet.py <png dir> <out.png> [columns]
 
 Each frame is scaled down and labelled, so a whole UI review is one image
-instead of 23.
+instead of many separate captures.
 """
 import os
 import sys
@@ -14,7 +14,10 @@ NAMES = [
     "Music", "Clock", "Settings", "Calculator", "Notes", "Maps", "Photos",
     "Files", "Weather", "Terminal", "Browser", "Apk", "Dvm", "Market",
     "Monitor", "Plugins", "AI", "OpenCode", "Pet", "Home 1", "Home 2", "Lock",
-    "Recents",
+    "Recents", "Shade", "Banner", "Wallpaper", "Appearance", "Display",
+    "Home & Lock", "Navigation", "Alerts", "About", "Wi-Fi", "Bluetooth",
+    "Search", "Spring", "Shortcuts", "Pet on Home", "Light", "Lock (empty)",
+    "Shade (empty)", "Edit",
 ]
 
 
@@ -32,7 +35,9 @@ def main(argv):
         print("no sNN.png frames in %s" % src)
         return 1
 
-    cell_w, cell_h, pad, label_h = 216, 384, 8, 22
+    cell_w, pad, label_h = 216, 8, 22
+    with Image.open(paths[0][1]) as first:
+        cell_h = round(cell_w * first.height / first.width)
     rows = (len(paths) + cols - 1) // cols
     sheet = Image.new(
         "RGB",
@@ -41,10 +46,11 @@ def main(argv):
     )
     draw = ImageDraw.Draw(sheet)
     for slot, (index, path) in enumerate(paths):
-        frame = Image.open(path).convert("RGB").resize((cell_w, cell_h), Image.LANCZOS)
+        frame = Image.open(path).convert("RGB")
+        frame.thumbnail((cell_w, cell_h), Image.LANCZOS)
         x = pad + (slot % cols) * (cell_w + pad)
         y = pad + (slot // cols) * (cell_h + label_h + pad)
-        sheet.paste(frame, (x, y))
+        sheet.paste(frame, (x + (cell_w - frame.width) // 2, y + (cell_h - frame.height) // 2))
         draw.rectangle([x, y, x + cell_w - 1, y + cell_h - 1], outline=(70, 70, 80))
         draw.text((x + 2, y + cell_h + 4), NAMES[index], fill=(230, 230, 235))
     sheet.save(out)

@@ -182,7 +182,7 @@ impl<'a> Pen<'a> {
     }
 
     fn scale(&self, g: i64) -> i64 {
-        g * self.size / 240
+        (g * self.size + 120) / 240
     }
 
     fn x(&self, g: i64) -> i64 {
@@ -193,60 +193,23 @@ impl<'a> Pen<'a> {
         self.oy + self.scale(g)
     }
 
-    /// Stroke width in pixels. Two grid units is right from about 20 px up, but
-    /// at the 15-17 px the status bar and the Home weather chip use, two units
-    /// is a 1.5 px stroke that the renderer rounds up in places and down in
-    /// others -- mush. Below 18 px the pen drops to one unit, which the size
-    /// calculation below lands on exactly one physical pixel.
+    // Keep subpixel positions all the way to the renderer. Rounding each 5°
+    // segment to logical units used to leave stair steps on Wi-Fi and globes.
     fn sw(&self) -> i64 {
-        if self.size <= 18 {
-            (self.size / 24).max(1)
-        } else {
-            (self.size * 2 / 24).max(1)
-        }
+        ((self.size * 18 + 120) / 240).max(1)
     }
 
     fn line(&self, x0: i64, y0: i64, x1: i64, y1: i64) {
-        let t = self.sw();
-        let (ax, ay, bx, by) = (self.x(x0), self.y(y0), self.x(x1), self.y(y1));
-        self.screen.line(ax, ay, bx, by, t, self.color);
-        // Round caps: the renderer's line ends square, which reads as a chip
-        // out of a 2 px stroke at 24 px.
-        if t >= 2 {
-            let r = t / 2;
-            self.screen.circle(ax, ay, r, self.color);
-            self.screen.circle(bx, by, r, self.color);
-        }
-    }
-
-    /// A segment with no caps. Polylines and arcs must use this: round caps on
-    /// every 5-degree vertex double the stroke width and turn a 24 px arc into
-    /// a solid blob.
-    fn seg(&self, x0: i64, y0: i64, x1: i64, y1: i64) {
-        let t = self.sw();
-        self.screen
-            .line(self.x(x0), self.y(y0), self.x(x1), self.y(y1), t, self.color);
-    }
-
-    fn cap(&self, gx: i64, gy: i64) {
-        let t = self.sw();
-        if t >= 2 {
-            self.screen
-                .circle(self.x(gx), self.y(gy), t / 2, self.color);
-        }
+        self.screen.stroke(
+            self.ox * 240 + x0 * self.size, self.oy * 240 + y0 * self.size,
+            self.ox * 240 + x1 * self.size, self.oy * 240 + y1 * self.size,
+            self.size * 18, self.color,
+        );
     }
 
     fn poly(&self, pts: &[(i64, i64)]) {
-        let mut i = 1;
-        while i < pts.len() {
-            self.seg(pts[i - 1].0, pts[i - 1].1, pts[i].0, pts[i].1);
-            i += 1;
-        }
-        if let Some(first) = pts.first() {
-            self.cap(first.0, first.1);
-        }
-        if let Some(last) = pts.last() {
-            self.cap(last.0, last.1);
+        for pair in pts.windows(2) {
+            self.line(pair[0].0, pair[0].1, pair[1].0, pair[1].1);
         }
     }
 
@@ -276,38 +239,40 @@ impl<'a> Pen<'a> {
         let mut d = a0;
         let mut px = cx + rx * cos_deg(d) / 1000;
         let mut py = cy + ry * sin_deg(d) / 1000;
-        let sx = px;
-        let sy = py;
         while d < a1 {
             d += 5;
             let nx = cx + rx * cos_deg(d) / 1000;
             let ny = cy + ry * sin_deg(d) / 1000;
-            self.seg(px, py, nx, ny);
+            self.line(px, py, nx, ny);
             px = nx;
             py = ny;
         }
-        self.cap(sx, sy);
-        self.cap(px, py);
     }
 
     fn circle_arc(&self, cx: i64, cy: i64, r: i64, a0: i64, a1: i64) {
         self.arc(cx, cy, r, r, a0, a1);
     }
 
-    /// Closed outline of an axis-aligned rounded rectangle, drawn as four
-    /// straights and four corner arcs.
-    /// Closed rectangle outline. Corners are square on purpose: a 2-3 px corner
-/// arc turns into a stair-stepped chip at 24 px, and the square corner is what
-/// makes the frame-based icons (Files, Photos, Notes, Calculator, Camera) stay
-/// crisp at the small size.
-    fn boxed(&self, x0: i64, y0: i64, x1: i64, y1: i64, _radius: i64) {
-        self.poly(&[(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)]);
+    fn boxed(&self, x0: i64, y0: i64, x1: i64, y1: i64, radius: i64) {
+        let r = radius.max(12).min((x1 - x0) / 2).min((y1 - y0) / 2);
+        self.line(x0+r, y0, x1-r, y0);
+        self.line(x0+r, y1, x1-r, y1);
+        self.line(x0, y0+r, x0, y1-r);
+        self.line(x1, y0+r, x1, y1-r);
+        self.circle_arc(x1-r, y0+r, r, 270, 360);
+        self.circle_arc(x1-r, y1-r, r, 0, 90);
+        self.circle_arc(x0+r, y1-r, r, 90, 180);
+        self.circle_arc(x0+r, y0+r, r, 180, 270);
     }
 }
 
 /// Draw `kind` in a `size`x`size` logical-pixel box whose top-left corner is
 /// `(x, y)`. `size` is clamped to at least 1; a 24 px icon is the reference.
 pub fn draw(screen: &Screen, kind: Icon, x: i64, y: i64, size: i64, color: u32) {
+    screen.square(y+size/2, |cy| draw_square(screen,kind,x,cy-size/2,size,color));
+}
+
+fn draw_square(screen: &Screen, kind: Icon, x: i64, y: i64, size: i64, color: u32) {
     let p = Pen::new(screen, x, y, size, color);
     match kind {
         Icon::Browser => browser(&p),
@@ -498,7 +463,7 @@ fn weather(p: &Pen) {
     while k < 8 {
         let a = k * 45;
         let (c, s) = (cos_deg(a), sin_deg(a));
-        p.seg(72 + c * 46 / 1000, 74 + s * 46 / 1000, 72 + c * 66 / 1000, 74 + s * 66 / 1000);
+        p.line(72 + c * 46 / 1000, 74 + s * 46 / 1000, 72 + c * 66 / 1000, 74 + s * 66 / 1000);
         k += 1;
     }
     p.line(84, 184, 200, 184);
@@ -601,7 +566,7 @@ fn bluetooth(p: &Pen) {
 /// Half moon / contrast: a left half-disc closed by its chord.
 fn moon(p: &Pen) {
     p.circle_arc(120, 120, 88, 90, 270);
-    p.seg(120, 32, 120, 208);
+    p.line(120, 32, 120, 208);
 }
 
 /// Padlock: shackle over a square body with a keyhole.
@@ -609,7 +574,7 @@ fn lock(p: &Pen) {
     p.arc(120, 104, 56, 56, 200, 340);
     p.poly(&[(56, 120), (184, 120), (184, 208), (56, 208), (56, 120)]);
     p.dot(120, 152, 12);
-    p.seg(120, 160, 120, 184);
+    p.line(120, 160, 120, 184);
 }
 
 /// Do Not Disturb: a ring with the bar across it.
@@ -628,7 +593,7 @@ fn globe(p: &Pen) {
     if p.size <= 18 {
         p.ring(120, 120, 92);
         p.line(28, 120, 212, 120);
-        p.seg(120, 28, 120, 212);
+        p.line(120, 28, 120, 212);
         return;
     }
     p.ring(120, 120, 94);

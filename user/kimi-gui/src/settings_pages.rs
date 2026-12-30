@@ -1,744 +1,470 @@
-//! Settings, as a small stack of full-height pages: Wi-Fi, Bluetooth,
-//! Display and About device.
-//!
-//! The shell's Settings screen used to be one flat list. This module keeps that
-//! list's visual language (SURFACE cards, a 44 px leading tile, scale-2 title
-//! over a scale-1 MUTED subtitle, radius-22 cards) but pushes each section one
-//! level deep:
-//!
-//! - [`Page`] names the open sheet (`None` when the flat list is showing);
-//! - [`SettingsPages::open_row`] maps a row of the flat list onto a page;
-//! - [`SettingsPages::draw`] paints the open sheet and returns `true` while a
-//!   page is up (so the shell can hide its chrome), `false` when none is;
-//! - [`SettingsPages::tap`] consumes a tap on the sheet;
-//! - [`SettingsPages::poll`] advances time-based rows (Wi-Fi scan, Bluetooth
-//!   pairing, the About storage cache) once per frame.
-//!
-//! This is UI, not a radio stack. Wi-Fi and Bluetooth are believable models of
-//! the shell's own switches; the Display page writes the real values that the
-//! shell reads back through [`crate::settings::Settings`], which persists
-//! itself, so a toggle made here survives a reboot.
-//!
-//! Everything is allocation-free: state is a fixed struct and every string is
-//! either a literal or a byte buffer built in place.
-
-use libkimi as k;
-
-use crate::draw::Screen;
+//! Settings. Each section uses the same geometry for painting and input. All
+//! controls write to the shell's Settings object, including the shade slider.
+use super::*;
 use crate::icons::{self, Icon};
-use crate::settings::{Settings, FONT_DEFAULT, FONT_LARGE, FONT_SMALL};
-use crate::theme;
 
-// ---------------------------------------------------------------------------
-// Pages
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Copy,Clone,PartialEq,Eq)]
+#[repr(u8)]
 pub enum Page {
-    None,
-    Wifi,
-    Bluetooth,
-    Display,
-    About,
+    None, Wifi, Bluetooth, Display, About, Appearance, Wallpaper, Navigation, Home, Notifications,
 }
+
+const ROOT: [(Page, Icon, &str, u32);7] = [
+    (Page::Wallpaper, Icon::Photos, "Home and lock screen backgrounds", 0xf8c2d9),
+    (Page::Appearance, Icon::Moon, "Colors and typeface", 0xc6baff),
+    (Page::Display, Icon::Weather, "Brightness, text size and status bar", 0xffdb9f),
+    (Page::Home, Icon::Home, "App labels, pet and screen timeout", 0x9ce2ce),
+    (Page::Navigation, Icon::Tabs, "Buttons, gestures and motion", 0xa5cfff),
+    (Page::Notifications, Icon::Chat, "Banners, privacy and Do Not Disturb", 0xf8b9b4),
+    (Page::About, Icon::Settings, "System, battery and storage", 0xbac4e7),
+];
+const PALETTES: [usize;10] = [theme::TWILIGHT,theme::BLOSSOM,2,3,4,5,6,7,0,1];
+const WALLS: [u8;11] = [
+    theme::MOONRISE, theme::SPRING, theme::SUNSET,
+    theme::LANTERN, theme::SNOWFALL, theme::RAINY,
+    0, 1, 2, 3, 4,
+];
+const ROW_TOP:i64=206;
+const ROW_STEP:i64=82;
+const CELL:i64=86;
+const MARGIN:i64=20;
+const WIDTH:i64=440;
+const DISPLAY_SLIDER:i64=153;
+const BG:u32=0x292345;
 
 impl Page {
-    pub fn index(self) -> u8 {
+    pub fn index(self) -> u8 { self as u8 }
+    pub fn title(self) -> &'static str {
         match self {
-            Page::None => 0,
-            Page::Wifi => 1,
-            Page::Bluetooth => 2,
-            Page::Display => 3,
-            Page::About => 4,
+            Self::None => "Settings", Self::Wifi => "Wi-Fi", Self::Bluetooth => "Bluetooth",
+            Self::Display => "Display", Self::About => "About KimiOS",
+            Self::Appearance => "Appearance", Self::Wallpaper => "Wallpaper",
+            Self::Navigation => "Navigation", Self::Home => "Home & lock screen",
+            Self::Notifications => "Notifications",
         }
     }
-
-    /// Page opened by row `row` of the flat Settings list: 0 Wi-Fi,
-    /// 1 Bluetooth, 2 Display, anything else About device.
-    pub fn from_row(row: usize) -> Self {
-        match row {
-            0 => Page::Wifi,
-            1 => Page::Bluetooth,
-            2 => Page::Display,
-            _ => Page::About,
+    fn root_hit((x,y):(i64,i64)) -> Self {
+        if (104..188).contains(&y) {
+            if (20..234).contains(&x) { return Self::Wifi; }
+            if (246..460).contains(&x) { return Self::Bluetooth; }
         }
+        if in_card(x) && y>=ROW_TOP && (y-ROW_TOP)%ROW_STEP < 76 {
+            if let Some(row)=ROOT.get(((y-ROW_TOP)/ROW_STEP) as usize) { return row.0; }
+        }
+        Self::None
     }
 }
-
-// ---------------------------------------------------------------------------
-// Constants
-// ---------------------------------------------------------------------------
-
-const ROW_H: i64 = 80;
-const ROW_GAP: i64 = 10;
-const MARGIN: i64 = 20;
-const BACK_TOP: i64 = 36;
-const TILE: i64 = 44;
-const CONTENT_TOP: i64 = 118;
-
-const SCAN_MS: u64 = 2500;
-const PAIR_MS: u64 = 4000;
-const TOAST_MS: u64 = 2600;
-const SYS_MS: u64 = 1000;
-
-const BIT_OPEN: u64 = 1 << 0;
-const BIT_BACK: u64 = 1 << 1;
-const BIT_WIFI_OFF: u64 = 1 << 2;
-const BIT_SCAN: u64 = 1 << 3;
-const BIT_NET_SWITCH: u64 = 1 << 4;
-const BIT_PAIR: u64 = 1 << 5;
-const BIT_BRIGHTNESS: u64 = 1 << 6;
-const BIT_FONT: u64 = 1 << 7;
-const BIT_ABOUT: u64 = 1 << 8;
-const BIT_RENDER: u64 = 1 << 9;
-const BIT_ABOUT_LIVE: u64 = 1 << 10;
-const BIT_ABOUT_FALLBACK: u64 = 1 << 11;
-const BIT_BRIGHTNESS_APPLY: u64 = 1 << 12;
-
-/// One network row on the Wi-Fi sheet.
-struct Net {
-    name: &'static [u8],
-    locked: bool,
-    signal: u8,
-}
-
-const NETS: [Net; 4] = [
-    Net { name: b"KimiOS-5G", locked: false, signal: 4 },
-    Net { name: b"KimiOS-Guest", locked: false, signal: 2 },
-    Net { name: b"Home-2.4G", locked: true, signal: 3 },
-    Net { name: b"Neighbor-5G", locked: true, signal: 1 },
-];
-
-// ---------------------------------------------------------------------------
-// State
-// ---------------------------------------------------------------------------
 
 pub struct SettingsPages {
     pub page: Page,
-    /// Width of the sheet as last drawn; the tap zones are derived from it.
-    area_w: i64,
-    scan_round: u8,
-    scanning: bool,
-    scan_ms: u64,
-    /// Index into `NETS` of the connected network (0 = KimiOS-5G).
-    connected: u8,
-    pairing: bool,
-    pair_ms: u64,
-    pair_round: u8,
-    bt_connected: bool,
-    /// Second paired device appended by "Pair new device".
-    extra_paired: bool,
-    sys: [u64; 10],
-    /// False when the platform reported no sysinfo at all; the About sheet then
-    /// says `Unavailable` instead of inventing zeros.
-    sys_ok: bool,
-    sys_ms: u64,
-    status: [u8; 40],
-    status_len: usize,
-    status_ms: u64,
-    /// Last brightness percent pushed to the window (-1 = never pushed yet).
-    bright_last: i64,
-    /// Number of window-brightness syscalls issued (probe-visible).
-    bright_calls: u32,
-    /// Whether the platform confirmed the last window-brightness call.
-    bright_ok: bool,
-    /// Set when the Display sheet opens so the OS is re-synced to the slider.
-    bright_synced: bool,
+    pub wifi: Option<bool>,
+    next_probe: u64,
+    sys: Option<[u64;10]>,
+    last_level: Option<u8>,
+    native_level: bool,
+    switch_y: i64,
+    travel: motion::Tween,
+    link_failed: bool,
+}
+
+fn in_card(x:i64) -> bool { (MARGIN..MARGIN+WIDTH).contains(&x) }
+fn selected(s:&Screen,x:i64,y:i64) {
+    s.circle(x,y,11,ACCENT());
+    s.line(x-5,y,x-1,y+4,2,ON_ACCENT());
+    s.line(x-1,y+4,x+5,y-4,2,ON_ACCENT());
+}
+
+fn chevron(s:&Screen, x:i64, y:i64) {
+    s.line(x-2,y-5,x+3,y,2,MUTED());
+    s.line(x+3,y,x-2,y+5,2,MUTED());
+}
+
+fn chip(s:&Screen,x:i64,y:i64,glyph:Icon,color:u32) {
+    s.square(y+22,|cy|{
+        s.round_rect(x,cy-22,44,44,15,color);
+        icons::draw(s,glyph,x+9,cy-13,26,BG);
+    });
+}
+
+pub(super) fn button(s:&Screen,cy:i64,text:&str) {
+    s.round_rect(24,cy-27,432,54,27,ACCENT());
+    s.centered(240,cy,text,18,ON_ACCENT());
+}
+
+fn segment(s:&Screen,y:i64, labels:&[&str], index:usize) {
+    s.round_rect(MARGIN,y,WIDTH,56,20,SURFACE());
+    let n=labels.len() as i64;
+    for (i,&name) in labels.iter().enumerate() {
+        let x=MARGIN+WIDTH*i as i64/n;
+        let w=MARGIN+WIDTH*(i+1) as i64/n-x;
+        if i==index { s.round_rect(x+4,y+4,w-8,48,16,ACCENT()); }
+        s.centered(x+w/2,y+28,name,17,if i==index {ON_ACCENT()} else {TEXT()});
+    }
+}
+fn segment_hit(y:i64, n:i64, point:(i64,i64))->Option<u8> {
+    if in_card(point.0) && (y..y+56).contains(&point.1) {
+        Some(((point.0-MARGIN)*n/WIDTH) as u8)
+    } else {None}
+}
+
+fn cell_hit(first:i64,(x,y):(i64,i64))->Option<usize>{
+    if in_card(x) && y>=first && (y-first)%CELL < 78 { Some(((y-first)/CELL) as usize) } else { None }
+}
+
+pub(super) fn slider(s:&Screen,center:i64,p:&Settings) {
+    // Match the diameter of the thumb to its complete travel at either end.
+    s.round_rect(20,center-32,440,64,25,SURFACE());
+    let (x,y)=(51,center);
+    s.ring(x,y,7,2,ACCENT());
+    for i in 0..8 {
+        let (dx,dy)=[(10,0),(7,7),(0,10),(-7,7),(-10,0),(-7,-7),(0,-10),(7,-7)][i];
+        s.line(x+dx,y+dy,x+dx*14/10,y+dy*14/10,2,ACCENT());
+    }
+    let thumb=84+(p.brightness-5).clamp(0,95)*290/95;
+    s.round_rect(84,center-5,290,10,5,SURFACE_MAX());
+    s.round_rect(84,center-5,thumb-84,10,5,ACCENT());
+    s.circle(thumb,center,12,ACCENT());
+    s.circle(thumb,center,5,ON_ACCENT());
+    let mut b=[0u8;6];
+    let txt=if p.manual_brightness {
+        let n=put_dec(&mut b,0,p.brightness as usize);
+        b[n]=b'%';
+        str_of(&b[..n+1])
+    } else { "System" };
+    s.centered(419,center,txt,15,TEXT());
+}
+
+pub(super) fn slider_hit((x,y):(i64,i64),shade:bool,display:bool)->bool {
+    (shade||display) && (66..393).contains(&x) &&
+        (y-if shade {panels::SLIDER} else {DISPLAY_SLIDER}).abs()<=32
 }
 
 impl SettingsPages {
     pub fn new() -> Self {
         Self {
-            page: Page::None,
-            area_w: 480,
-            scan_round: 0,
-            scanning: false,
-            scan_ms: 0,
-            connected: 0,
-            pairing: false,
-            pair_ms: 0,
-            pair_round: 0,
-            bt_connected: false,
-            extra_paired: false,
-            sys: [0; 10],
-            sys_ok: false,
-            sys_ms: 0,
-            status: [0; 40],
-            status_len: 0,
-            status_ms: 0,
-            bright_last: -1,
-            bright_calls: 0,
-            bright_ok: false,
-            bright_synced: false,
+            page: Page::None, wifi:k::wifi_connected(), next_probe:0, sys:None,
+            last_level:None, native_level:false, switch_y:-1, travel:motion::Tween::new(),
+            link_failed:false,
         }
     }
-
-    pub fn blank() -> Self {
-        Self::new()
+    pub fn open(&mut self,page:Page) {
+        self.page=page;
+        self.next_probe=0;
+        self.travel.set(0);
+        self.switch_y=-1;
+        self.link_failed=false;
+        if page==Page::About {self.sys=k::sysinfo();}
     }
-
-    pub fn count() -> usize {
-        5
-    }
-
-    /// Open the sheet belonging to row `row` of the flat Settings list.
-    pub fn open_row(&mut self, row: usize) {
-        self.page = Page::from_row(row);
-        self.status_len = 0;
-        if self.page == Page::Display {
-            // Re-assert the stored value on the window when the sheet opens so
-            // the OS and the slider agree even after an external change.
-            self.bright_synced = false;
-        }
-    }
-
-    /// Push `settings.brightness` to the window if it differs from the last
-    /// value applied. Cheap no-op otherwise (the shell taps every frame-safe
-    /// path); `bright_ok` records whether the platform confirmed it.
-    pub fn apply_brightness(&mut self, settings: &Settings) {
-        let v = settings.brightness.max(0).min(100) as i64;
-        if v == self.bright_last {
-            return;
-        }
-        self.bright_last = v;
-        self.bright_calls = self.bright_calls.wrapping_add(1);
-        self.bright_ok = k::set_window_brightness(v as u8);
-    }
-
-    /// Close the current sheet. Returns whether one was open.
     pub fn back(&mut self) -> bool {
-        if self.page == Page::None {
-            return false;
-        }
-        self.page = Page::None;
-        self.status_len = 0;
+        if self.page == Page::None { return false; }
+        self.open(Page::None);
         true
     }
-
-    /// Advance time-based rows. Call once per frame while a page is open.
-    pub fn poll(&mut self, settings: &mut Settings) -> bool {
-        let now = k::uptime_ms();
-        let mut changed = false;
-        if self.scanning && now.saturating_sub(self.scan_ms) >= SCAN_MS {
-            self.scanning = false;
-            self.scan_round = self.scan_round.wrapping_add(1);
-            self.toast(b"Networks refreshed");
-            changed = true;
+    pub fn poll(&mut self) -> bool {
+        let now=k::uptime_ms();
+        let mut dirty=self.travel.advance(now);
+        if now>=self.next_probe {
+            self.next_probe=now+3000;
+            let wifi=k::wifi_connected();
+            dirty |= wifi!=self.wifi;
+            self.wifi=wifi;
+            if self.page==Page::About {
+                let sys=k::sysinfo();
+                dirty|=sys!=self.sys;
+                self.sys=sys;
+            }
         }
-        if self.pairing && now.saturating_sub(self.pair_ms) >= PAIR_MS {
-            self.pairing = false;
-            self.extra_paired = true;
-            self.pair_round = self.pair_round.wrapping_add(1);
-            self.toast(b"KimiOS Buds paired");
-            changed = true;
+        dirty
+    }
+    pub fn set_level(&mut self,p:&mut Settings,x:i64) {
+        p.brightness=5+((x-84).clamp(0,290)*95+145)/290;
+        p.manual_brightness=true;
+    }
+    pub fn apply_brightness(&mut self,p:&Settings) {
+        let percent=if p.manual_brightness {p.brightness.clamp(5,100) as u8} else {101};
+        if self.last_level == Some(percent) {return;}
+        self.last_level=Some(percent);
+        self.native_level=if p.manual_brightness {
+            k::set_window_brightness(percent)
+        } else { k::follow_window_brightness() };
+    }
+    pub fn dim(&self,p:&Settings)->u32 {
+        if self.native_level || !p.manual_brightness {0} else { ((100-p.brightness.clamp(5,100))*2) as u32 }
+    }
+    pub fn wifi_status(&self)->&'static str {
+        match self.wifi { Some(true)=>"Connected",Some(false)=>"Not in use",None=>"Device settings" }
+    }
+    pub fn toggle_dark(p:&mut Settings) {
+        theme::apply_theme(if theme::is_light() {theme::TWILIGHT} else {theme::BLOSSOM});
+        p.dark=!theme::is_light();
+        theme::save();
+    }
+    fn toggle(&mut self,p:&Settings,y:i64,new:bool) {
+        self.switch_y=y;
+        self.travel.set(if new {0} else {100});
+        self.travel.to(if new {100} else {0}, k::uptime_ms(), motion::duration(p,155));
+    }
+    fn switch_row(&self,s:&Screen,p:&Settings,y:i64,title:&str,subtitle:&str,on:bool) {
+        s.round_rect(20,y,440,78,22,SURFACE());
+        s.label_fit(39,y+12,title,p.text_size(19),330,TEXT());
+        s.label_fit(39,y+42,subtitle,15,340,MUTED());
+        let pct=if self.switch_y==y && self.travel.active(){self.travel.value as u32}else if on {100}else {0};
+        let track=theme::mix(SURFACE_MAX(),ACCENT(),pct);
+        s.square(y+39,|cy| {
+            s.round_rect(384,cy-16,54,32,16,track);
+            s.circle(400+22*pct as i64/100,cy,11,theme::mix(MUTED(),ON_ACCENT(),pct));
+        });
+    }
+    fn root(&self,s:&Screen,p:&Settings,press:Option<(i64,i64)>) {
+        let down=press.map(Page::root_hit).unwrap_or(Page::None);
+        for (i,(page,glyph,color,detail)) in [
+            (Page::Wifi,Icon::Wifi,0x98e7d5,self.wifi_status()),
+            (Page::Bluetooth,Icon::Bluetooth,0xaacbff,"Device settings"),
+        ].iter().copied().enumerate(){
+            let x=20+i as i64*226;
+            s.round_rect(x,104,214,84,25,if down==page{SURFACE_MAX()} else {SURFACE()});
+            chip(s,x+14,124,glyph,color);
+            s.label(x+70,120,page.title(),p.text_size(18),TEXT());
+            s.label(x+70,148,detail,15,MUTED());
         }
-        if self.status_len > 0 && now.saturating_sub(self.status_ms) > TOAST_MS {
-            self.status_len = 0;
-            changed = true;
-        }
-        if self.page == Page::About && now.saturating_sub(self.sys_ms) > SYS_MS {
-            self.sys_ms = now;
-            let info = k::sysinfo();
-            self.sys_ok = info.is_some();
-            self.sys = info.unwrap_or([0; 10]);
-            changed = true;
-        }
-        let _ = settings;
-        changed
-    }
-
-    fn toast(&mut self, text: &[u8]) {
-        let n = text.len().min(self.status.len());
-        self.status[..n].copy_from_slice(&text[..n]);
-        self.status_len = n;
-        self.status_ms = k::uptime_ms();
-    }
-
-    fn status_text(&self) -> &str {
-        as_str(&self.status[..self.status_len]).unwrap_or("")
-    }
-
-    // -- drawing ------------------------------------------------------------
-
-    /// Draw the open sheet. Returns `true` while a page is up.
-    pub fn draw(&mut self, screen: &Screen, settings: &mut Settings) -> bool {
-        if self.page == Page::None {
-            return false;
-        }
-        let w = screen.width();
-        let h = screen.height();
-        self.area_w = w;
-        screen.fill(0, 0, w, h, theme::BLACK());
-        self.draw_header(screen, w);
-        match self.page {
-            Page::Wifi => self.draw_wifi(screen, settings, w),
-            Page::Bluetooth => self.draw_bt(screen, settings, w),
-            Page::Display => self.draw_display(screen, settings, w),
-            Page::About => self.draw_about(screen, w),
-            Page::None => {}
-        }
-        if self.status_len > 0 {
-            screen.text_centered(w / 2, h - 40, self.status_text(), 1, theme::MUTED());
-        }
-        true
-    }
-
-    fn draw_header(&self, screen: &Screen, w: i64) {
-        screen.round_rect(20, BACK_TOP, 48, 48, 24, theme::SURFACE_HI());
-        icons::draw(screen, Icon::Back, 34, BACK_TOP + 14, 20, theme::TEXT());
-        let title: &str = match self.page {
-            Page::Wifi => "Wi-Fi",
-            Page::Bluetooth => "Bluetooth",
-            Page::Display => "Display",
-            Page::About => "About device",
-            Page::None => "",
-        };
-        screen.text(92, BACK_TOP + 12, title, 2, theme::TEXT());
-        screen.fill(0, 100, w, 1, theme::SURFACE_MAX());
-    }
-
-    fn card(&self, screen: &Screen, w: i64, y: i64, h: i64) {
-        screen.round_rect(MARGIN, y, w - 2 * MARGIN, h, 22, theme::SURFACE());
-    }
-
-    fn tile(&self, screen: &Screen, y: i64, tint: u32, glyph: Icon, fg: u32) {
-        let ty = y + (ROW_H - TILE) / 2;
-        screen.round_rect(MARGIN + 16, ty, TILE, TILE, 12, tint);
-        icons::draw(screen, glyph, MARGIN + 16 + 12, ty + 12, 20, fg);
-    }
-
-    fn title(&self, screen: &Screen, y: i64, text: &str, color: u32) {
-        screen.text(MARGIN + 16 + TILE + 16, y + 18, text, 2, color);
-    }
-
-    fn subtitle(&self, screen: &Screen, y: i64, text: &str, color: u32) {
-        screen.text(MARGIN + 16 + TILE + 16, y + 48, text, 1, color);
-    }
-
-    fn row(&self, screen: &Screen, w: i64, y: i64, tint: u32, glyph: Icon, title: &str, sub: &str) {
-        self.card(screen, w, y, ROW_H);
-        self.tile(screen, y, tint, glyph, theme::TEXT());
-        self.title(screen, y, title, theme::TEXT());
-        self.subtitle(screen, y, sub, theme::MUTED());
-    }
-
-    fn bars(&self, screen: &Screen, w: i64, y: i64, level: u8, color: u32, inset: i64) {
-        let base = y + ROW_H / 2 + 9;
-        let x0 = w - MARGIN - 28 - inset;
-        let mut i = 0i64;
-        while i < 4 {
-            let h = 6 + i * 4;
-            let lit = (i + 1) as u8 <= level;
-            let c = if lit { color } else { theme::SURFACE_MAX() };
-            screen.round_rect(x0 + i * 7, base - h, 4, h, 1, c);
-            i += 1;
+        for (i,(page,icon,detail,tint)) in ROOT.iter().copied().enumerate() {
+            let y=ROW_TOP+i as i64*ROW_STEP;
+            s.round_rect(20,y,WIDTH,76,22,if down==page {SURFACE_MAX()} else {SURFACE()});
+            chip(s,36,y+16,icon,tint);
+            s.label(95,y+11,page.title(),p.text_size(19),TEXT());
+            s.label_fit(95,y+40,detail,15,309,MUTED());
+            chevron(s,431,y+38);
         }
     }
-
-    fn switch(&self, screen: &Screen, w: i64, y: i64, on: bool) {
-        let sx = w - MARGIN - 16 - 56;
-        let sy = y + (ROW_H - 30) / 2;
-        let track = if on { theme::ACCENT() } else { theme::SURFACE_MAX() };
-        screen.round_rect(sx, sy, 56, 30, 15, track);
-        let kx = if on { sx + 40 } else { sx + 16 };
-        screen.circle(kx, sy + 15, 11, theme::TEXT());
-    }
-
-    fn button(&self, screen: &Screen, w: i64, y: i64, label: &str, fill: u32) {
-        let bw = w - 2 * MARGIN;
-        screen.round_rect(MARGIN, y, bw, 56, 22, fill);
-        let fg = if fill == theme::ACCENT() { theme::BLACK() } else { theme::TEXT() };
-        screen.text_centered(MARGIN + bw / 2, y + 18, label, 2, fg);
-    }
-
-    fn draw_wifi(&self, screen: &Screen, settings: &Settings, w: i64) {
-        let mut y = CONTENT_TOP;
-        if !settings.wifi {
-            self.card(screen, w, y, ROW_H);
-            self.tile(screen, y, 0x005c1a16, Icon::Lock, theme::MUTED());
-            self.title(screen, y, "Wi-Fi is off", theme::TEXT());
-            self.subtitle(screen, y, "Turn it on to see networks", theme::MUTED());
-            y += ROW_H + ROW_GAP;
-            self.button(screen, w, y, "Turn on", theme::ACCENT());
-            return;
+    fn appearance(&self,s:&Screen) {
+        s.label(26,109,"Color theme",19,TEXT());
+        for (i,&index) in PALETTES.iter().enumerate() {
+            let def=&theme::THEMES[index];
+            let (x,y)=(20+i as i64%2*226,148+i as i64/2*70);
+            let active=!theme::is_custom() && theme::active_theme()==index;
+            if active {s.round_rect(x-2,y-2,218,65,21,ACCENT());}
+            s.round_rect(x,y,214,61,19,SURFACE());
+            s.circle(x+27,y+31,17,def.black);
+            s.circle(x+31,y+27,9,def.accent);
+            s.circle(x+20,y+36,6,def.text);
+            s.label_fit(x+52,y+19,def.name,17,if active {128}else{155},TEXT());
+            if active {selected(s,x+193,y+31);}
         }
-        let name: &str = if settings.wifi_name().is_empty() {
-            "KimiOS-5G"
+        s.label(26,514,"Typeface",19,TEXT());
+        for i in 0..theme::font_count() {
+            if i==4 && !crate::font_store::valid() {continue;}
+            let (x,y)=(20+(i as i64%2)*226,555+i as i64/2*68);
+            let active=theme::active_font()==i;
+            s.round_rect(x,y,214,58,19,if active {theme::ACCENT_DIM()} else {SURFACE()});
+            s.label_fit(x+16,y+17,theme::font_name(i),17,160,if active {ACCENT()} else {TEXT()});
+            if active {selected(s,x+191,y+29);}
+        }
+    }
+    fn walls(&self,s:&Screen,p:&Settings) {
+        s.label(26,104,"Choose a background for Home and Lock.",17,MUTED());
+        for (i,&style) in WALLS.iter().enumerate() {
+            let (x,y,w,h)=wall_rect(i);
+            let on=style==p.wallpaper;
+            if on {s.round_rect(x-4,y-4,w+8,h+8,16,ACCENT());}
+            wallpaper::swatch(s,style,x,y,w,h);
+            if on {selected(s,x+w-19,y+19);}
+            let em = if i < 6 { 16 } else { 15 };
+            s.centered(x+w/2,y+h+18,wallpaper::NAMES[style as usize],em,if on{ACCENT()}else{TEXT()});
+        }
+    }
+    fn display(&self,s:&Screen,p:&Settings) {
+        slider(s,DISPLAY_SLIDER,p);
+        self.switch_row(s,p,204,"Use system brightness","Move the slider for a manual level",!p.manual_brightness);
+        self.switch_row(s,p,290,"Dark mode","Switch between Twilight and Blossom",!theme::is_light());
+        s.label(26,400,"Text size",19,TEXT());
+        segment(s,436,&["Small","Default","Large"],p.font as usize);
+        s.centered(240,531,"Home labels, settings and alerts",p.text_size(17),MUTED());
+        self.switch_row(s,p,583,"24-hour clock","Show time without AM and PM",p.clock_24);
+        self.switch_row(s,p,669,"Battery percentage","Show the level beside the battery",p.battery_percent);
+    }
+    fn navigation(&self,s:&Screen,p:&Settings) {
+        self.switch_row(s,p,110,"Reverse buttons","Swap Back and Recents",p.reverse_buttons);
+        self.switch_row(s,p,196,"Swipe to go back","Swipe inward from a side edge",p.edge_back);
+        self.switch_row(s,p,282,"Swipe up from the bar","Go Home or hold for Recents",p.bottom_swipe);
+        self.switch_row(s,p,403,"Reduce motion","Skip transitions and animated controls",!p.animations);
+        s.label(26,511,"Animation speed",19,TEXT());
+        segment(s,551,&["Fast","Normal","Slow"],p.motion_speed as usize);
+        s.round_rect(20,637,440,110,26,theme::ACCENT_DIM());
+        icons::draw(s,Icon::Home,40,664,28,ACCENT());
+        s.label(86,657,"The three buttons always work.",18,TEXT());
+        s.label(86,688,"Tap Home twice for the first page.",16,MUTED());
+    }
+    fn home(&self,s:&Screen,p:&Settings) {
+        self.switch_row(s,p,110,"Show app labels","Names below icons on Home",p.labels);
+        self.switch_row(s,p,196,"Music controls","Show a player when a track is loaded",p.music_widget);
+        self.switch_row(s,p,282,"Desktop pet","Show your companion on Home",p.pet);
+        self.switch_row(s,p,368,"3D avatar","Use a model instead of a sprite",p.pet3d);
+        self.switch_row(s,p,480,"Tap to unlock","Swipe up is always available",p.tap_unlock);
+        s.label(26,587,"Lock after inactivity",19,TEXT());
+        segment(s,627,&["Never","30 sec","1 min","5 min"],p.lock_after as usize);
+        s.centered(240,723,"Screen lock has no passcode.",16,MUTED());
+    }
+    fn alerts(&self,s:&Screen,p:&Settings) {
+        self.switch_row(s,p,110,"Do Not Disturb","Silence banners and status icons",p.dnd);
+        self.switch_row(s,p,196,"Pop-up banners","Show alerts while using apps",p.banners);
+        self.switch_row(s,p,282,"Lock screen alerts","Show the two most recent alerts",p.lock_alerts);
+        self.switch_row(s,p,368,"Show message previews","Include message text on Lock",p.previews);
+        s.label(26,490,"Lock screen preview",19,TEXT());
+        s.round_rect(20,531,440,166,26,theme::ACCENT_DIM());
+        if p.lock_alerts {
+            panels::notification(s,p,36,574,408,AppKind::Notes,
+                if p.previews {"Note saved"} else {"New notification"},"now",false);
+        } else {s.centered(240,614,"Alerts hidden",18,MUTED());}
+    }
+    fn connections(&self,s:&Screen) {
+        let bt=self.page==Page::Bluetooth;
+        s.round_rect(20,112,440,226,32,SURFACE());
+        s.circle(240,189,46,theme::ACCENT_DIM());
+        icons::draw(s,if bt {Icon::Bluetooth} else {Icon::Wifi},215,164,50,ACCENT());
+        s.centered(240,267,self.page.title(),25,TEXT());
+        s.centered(240,301,if bt {"Device settings"} else {self.wifi_status()},16,MUTED());
+        s.centered(240,389,if bt {"Pair accessories in your device settings."} else {"Choose a network in your device settings."},17,TEXT());
+        if cfg!(target_os="android") && !self.link_failed {
+            button(s,466,if bt {"Open Bluetooth settings"} else {"Open Wi-Fi settings"});
         } else {
-            as_str(settings.wifi_name()).unwrap_or("KimiOS-5G")
-        };
-        self.row(screen, w, y, 0x0030a46c, Icon::Wifi, name, "Connected");
-        self.bars(screen, w, y, 4, theme::GREEN(), 70);
-        // The switch sits in the right half of the connected row.
-        self.switch(screen, w, y, true);
-        y += ROW_H + ROW_GAP;
-
-        let mut i = 1usize;
-        while i < NETS.len() {
-            let net = &NETS[i];
-            let (sub, tint) = if net.locked {
-                ("Secured", 0x00474b5c)
-            } else {
-                ("Open", 0x00243a2e)
+            s.centered(240,438,"This host manages the connection.",16,MUTED());
+        }
+    }
+    fn about(&self,s:&Screen) {
+        s.round_rect(20,108,440,188,32,theme::ACCENT_DIM());
+        s.square(174,|cy|ui_splash::mark(s,240,cy,76));
+        s.centered(240,251,"KimiOS",31,TEXT());
+        let sys=self.sys.unwrap_or([0;10]);
+        let mut buf=[0u8;56];
+        for (i,name) in ["Storage","Memory","Battery","Platform"].iter().enumerate() {
+            let y=329+105*i as i64;
+            let n=match i {
+                0=>about_storage_text(&sys,self.sys.is_some(),&mut buf),
+                1=>about_ram_text(&sys,self.sys.is_some(),&mut buf),
+                2=>about_battery_text(&sys,self.sys.is_some(),&mut buf),
+                _=>push(&mut buf,0,if cfg!(target_os="android"){b"Android"}else if cfg!(target_os="ios"){b"iOS"}else if cfg!(target_os="none"){b"KimiOS kernel"}else{b"Host preview"}),
             };
-            let glyph = if net.locked { Icon::Lock } else { Icon::Signal };
-            self.row(screen, w, y, tint, glyph, as_str(net.name).unwrap_or(""), sub);
-            self.bars(screen, w, y, net.signal, theme::MUTED(), 0);
-            if self.connected as usize == i {
-                screen.ring(w - MARGIN - 44, y + ROW_H / 2, 9, 2, theme::GREEN());
-            }
-            y += ROW_H + ROW_GAP;
-            i += 1;
-        }
-
-        if self.scanning {
-            self.card(screen, w, y, ROW_H);
-            self.tile(screen, y, 0x001e1e25, Icon::Signal, theme::MUTED());
-            self.title(screen, y, "Scanning…", theme::TEXT());
-            self.subtitle(screen, y, "Looking for networks", theme::MUTED());
-        } else {
-            self.row(screen, w, y, 0x001e1e25, Icon::Signal, "Scan for networks", "Tap to refresh the list");
+            s.round_rect(20,y,440,91,23,SURFACE());
+            s.label(40,y+13,name,16,MUTED());
+            s.label(40,y+42,str_of(&buf[..n]),20,TEXT());
         }
     }
-
-    fn draw_bt(&self, screen: &Screen, settings: &Settings, w: i64) {
-        let mut y = CONTENT_TOP;
-        if !settings.bluetooth {
-            self.card(screen, w, y, ROW_H);
-            self.tile(screen, y, 0x003b3c54, Icon::Lock, theme::MUTED());
-            self.title(screen, y, "Bluetooth is off", theme::TEXT());
-            self.subtitle(screen, y, "Turn it on to pair devices", theme::MUTED());
-            y += ROW_H + ROW_GAP;
-            self.button(screen, w, y, "Turn on", theme::ACCENT());
-            return;
-        }
-        let state = if self.bt_connected { "Connected" } else { "Not connected" };
-        self.row(screen, w, y, 0x003b3c54, Icon::Bluetooth, "Bluetooth", state);
-        y += ROW_H + ROW_GAP;
-
-        let devices: [&str; 2] = ["WH-1000XM4", "KimiOS Buds"];
-        let mut d = 0usize;
-        while d < 2 {
-            if d == 1 && !self.extra_paired {
-                d += 1;
-                continue;
-            }
-            let connected = d == 0 && self.bt_connected || d == 1 && self.bt_connected;
-            let sub = if d == 0 && connected { "Connected" } else { "Paired" };
-            self.row(screen, w, y, 0x003b3c54, Icon::Bluetooth, devices[d], sub);
-            let bw = 120;
-            let bx = w - MARGIN - 16 - bw;
-            screen.round_rect(bx, y + 16, bw, 48, 22, theme::SURFACE_MAX());
-            let label = if d == 0 && connected { "Disconnect" } else { "Connect" };
-            screen.text_centered(bx + bw / 2, y + 32, label, 1, theme::TEXT());
-            y += ROW_H + ROW_GAP;
-            d += 1;
-        }
-
-        if self.pairing {
-            self.card(screen, w, y, ROW_H);
-            self.tile(screen, y, 0x001e1e25, Icon::Search, theme::TEXT());
-            self.title(screen, y, "Searching…", theme::TEXT());
-            self.subtitle(screen, y, "Keep devices close to the phone", theme::MUTED());
-        } else {
-            self.row(screen, w, y, 0x001e1e25, Icon::Bluetooth, "Pair new device", "Search and pair nearby devices");
-        }
-    }
-
-    fn draw_display(&mut self, screen: &Screen, settings: &mut Settings, w: i64) {
-        if !self.bright_synced {
-            self.apply_brightness(settings);
-            self.bright_synced = true;
-        }
-        let mut y = CONTENT_TOP;
-        self.row(screen, w, y, 0x009c74e8, Icon::Moon, "Dark mode", "Nothing palette");
-        self.switch(screen, w, y, settings.dark);
-        y += ROW_H + ROW_GAP;
-
-        // Brightness: card with title row and a track under it.
-        let card_h = ROW_H + 26;
-        self.card(screen, w, y, card_h);
-        self.tile(screen, y, 0x00d89040, Icon::Battery, theme::TEXT());
-        self.title(screen, y, "Brightness", theme::TEXT());
-        let mut num = [0u8; 20];
-        let v = settings.brightness.max(0).min(100);
-        let digits = format_i64(v, &mut num);
-        let mut label = [0u8; 6];
-        let mut m = 0usize;
-        m = push(&mut label, m, &num[..digits]);
-        m = push(&mut label, m, b"%");
-        if let Some(t) = as_str(&label[..m]) {
-            let tw = Screen::text_width(t, 1);
-            screen.text(w - MARGIN - 24 - tw, y + 20, t, 1, theme::MUTED());
-        }
-        let tx = MARGIN + 32;
-        let tw = w - MARGIN - 32 - 28;
-        let ty = y + card_h - 26;
-        screen.round_rect(tx, ty, tw, 6, 3, theme::SURFACE_MAX());
-        let fill = (tw * v) / 100;
-        if fill > 0 {
-            screen.round_rect(tx, ty, fill, 6, 3, theme::ACCENT());
-        }
-        let knob_x = (tx + fill).min(tx + tw);
-        screen.circle(knob_x, ty + 3, 10, theme::TEXT());
-        y += card_h + ROW_GAP;
-
-        // Font size: three segment pills.
-        self.card(screen, w, y, card_h);
-        self.tile(screen, y, 0x0060a8fa, Icon::Notes, theme::TEXT());
-        self.title(screen, y, "Font size", theme::TEXT());
-        self.subtitle(screen, y, "Editor and list text", theme::MUTED());
-        let labels: [&str; 3] = ["Small", "Default", "Large"];
-        let seg_w = (w - 2 * MARGIN - 48) / 3;
-        let seg_y = y + card_h - 40;
-        let mut i = 0i64;
-        while i < 3 {
-            let sx = MARGIN + 24 + i * seg_w;
-            let selected = settings.font as i64 == i;
-            let bg = if selected { theme::ACCENT() } else { theme::SURFACE_MAX() };
-            screen.round_rect(sx, seg_y, seg_w - 8, 36, 16, bg);
-            let fg = if selected { theme::BLACK() } else { theme::TEXT() };
-            screen.text_centered(sx + (seg_w - 8) / 2, seg_y + 10, labels[i as usize], 1, fg);
-            i += 1;
-        }
-    }
-
-    fn draw_about(&mut self, screen: &Screen, w: i64) {
-        let mut y = CONTENT_TOP;
-        let rows: [(&str, &str); 4] = [
-            ("Model", "KimiOS 1.0"),
-            ("Serial", "KIMIOS-2026-0001"),
-            ("Android version", "15 (API 35)"),
-            ("Kernel", "KimiOS 6.6.30"),
-        ];
-        let mut i = 0usize;
-        while i < rows.len() {
-            self.card(screen, w, y, 64);
-            screen.text(MARGIN + 24, y + 24, rows[i].0, 2, theme::TEXT());
-            let tw = Screen::text_width(rows[i].1, 1);
-            screen.text(w - MARGIN - 24 - tw, y + 26, rows[i].1, 1, theme::MUTED());
-            y += 64 + 8;
-            i += 1;
-        }
-        // Live values only: when the platform reports nothing the row says
-        // `Unavailable` rather than inventing a number.
-        let mut line = [0u8; 56];
-        let n = about_storage_text(&self.sys, self.sys_ok, &mut line);
-        self.value_row(screen, w, y, "Storage", &line[..n]);
-        y += 64 + 8;
-
-        let mut line2 = [0u8; 56];
-        let n = about_ram_text(&self.sys, self.sys_ok, &mut line2);
-        self.value_row(screen, w, y, "RAM", &line2[..n]);
-        y += 64 + 8;
-
-        let mut line3 = [0u8; 56];
-        let n = about_battery_text(&self.sys, self.sys_ok, &mut line3);
-        self.value_row(screen, w, y, "Battery", &line3[..n]);
-        y += 64 + 8;
-
-        self.card(screen, w, y, 64);
-        screen.text(MARGIN + 24, y + 24, "Build", 2, theme::TEXT());
-        let t = "2026.12.09-1";
-        let tw = Screen::text_width(t, 1);
-        screen.text(w - MARGIN - 24 - tw, y + 26, t, 1, theme::MUTED());
-        if self.bright_calls > 0 && !self.bright_ok {
-            screen.text(MARGIN + 24, y + 74, "Brightness change not applied", 1, theme::MUTED());
-        }
-    }
-
-    /// One About row: scale-2 label on the left, scale-1 muted value right-aligned.
-    fn value_row(&self, screen: &Screen, w: i64, y: i64, title: &str, value: &[u8]) {
-        self.card(screen, w, y, 64);
-        screen.text(MARGIN + 24, y + 24, title, 2, theme::TEXT());
-        if let Some(t) = as_str(value) {
-            let tw = Screen::text_width(t, 1);
-            screen.text(w - MARGIN - 24 - tw, y + 26, t, 1, theme::MUTED());
-        }
-    }
-
-    // -- input ---------------------------------------------------------------
-
-    /// Consume a tap. Returns `true` while a page is still open.
-    pub fn tap(&mut self, settings: &mut Settings, point: (i64, i64)) -> bool {
-        if self.page == Page::None {
-            return false;
-        }
-        if point.0 >= 16 && point.0 < 76 && point.1 >= BACK_TOP && point.1 < BACK_TOP + 56 {
-            return self.back();
-        }
-        let w = self.area_w;
+    pub fn draw(&self,s:&Screen,p:&Settings,press:Option<(i64,i64)>) {
+        s.fill(0,0,480,800,BLACK());
         match self.page {
-            Page::Wifi => self.tap_wifi(settings, w, point),
-            Page::Bluetooth => self.tap_bt(settings, w, point),
-            Page::Display => self.tap_display(settings, w, point),
-            Page::About => {}
-            Page::None => {}
+            Page::None=>self.root(s,p,press),
+            Page::Wifi|Page::Bluetooth=>self.connections(s),
+            Page::Appearance=>self.appearance(s),
+            Page::Wallpaper=>self.walls(s,p),
+            Page::Display=>self.display(s,p),
+            Page::Navigation=>self.navigation(s,p),
+            Page::Home=>self.home(s,p),
+            Page::Notifications=>self.alerts(s,p),
+            Page::About=>self.about(s),
         }
-        true
     }
-
-    fn row_y(row: usize) -> i64 {
-        CONTENT_TOP + row as i64 * (ROW_H + ROW_GAP)
-    }
-
-    fn tap_wifi(&mut self, settings: &mut Settings, w: i64, point: (i64, i64)) {
-        if !settings.wifi {
-            let by = Self::row_y(1);
-            if point.1 >= by && point.1 < by + 56 {
-                settings.wifi = true;
-                settings.save();
-                self.toast(b"Wi-Fi on");
-            }
-            return;
-        }
-        let top = Self::row_y(0);
-        if point.1 >= top && point.1 < top + ROW_H && point.0 > w - 100 {
-            settings.wifi = false;
-            settings.save();
-            self.toast(b"Wi-Fi off");
-            return;
-        }
-        let mut i = 1usize;
-        while i < NETS.len() {
-            let y = Self::row_y(i);
-            if point.1 >= y && point.1 < y + ROW_H {
-                if NETS[i].locked {
-                    self.toast(b"Password required");
-                } else {
-                    self.connected = i as u8;
-                    settings.set_wifi_name(NETS[i].name);
-                    settings.save();
-                    self.toast(b"Connected");
+    pub fn tap(&mut self,p:&mut Settings,pt:(i64,i64)) {
+        let before=*p;
+        match self.page {
+            Page::None=>self.open(Page::root_hit(pt)),
+            Page::Wifi|Page::Bluetooth=>{
+                if cfg!(target_os="android") && !self.link_failed && in_card(pt.0) && (pt.1-466).abs()<28 {
+                    self.link_failed=!k::open_connection_settings(self.page==Page::Bluetooth);
                 }
-                return;
             }
-            i += 1;
-        }
-        let y = Self::row_y(NETS.len());
-        if point.1 >= y && point.1 < y + ROW_H && !self.scanning {
-            self.scanning = true;
-            self.scan_ms = k::uptime_ms();
-            self.toast(b"Scanning");
-        }
-    }
-
-    fn tap_bt(&mut self, settings: &mut Settings, w: i64, point: (i64, i64)) {
-        if !settings.bluetooth {
-            let by = Self::row_y(1);
-            if point.1 >= by && point.1 < by + 56 {
-                settings.bluetooth = true;
-                settings.save();
-                self.toast(b"Bluetooth on");
-            }
-            return;
-        }
-        let y0 = Self::row_y(1);
-        if point.1 >= y0 && point.1 < y0 + ROW_H && point.0 > w - 160 {
-            self.bt_connected = !self.bt_connected;
-            self.toast(if self.bt_connected { b"Connected to WH-1000XM4" } else { b"Disconnected" });
-            return;
-        }
-        let mut count = 1usize;
-        if self.extra_paired {
-            count = 2;
-            let y1 = Self::row_y(2);
-            if point.1 >= y1 && point.1 < y1 + ROW_H && point.0 > w - 160 {
-                self.bt_connected = true;
-                self.toast(b"Connected to KimiOS Buds");
-                return;
-            }
-        }
-        let yp = Self::row_y(1 + count);
-        if point.1 >= yp && point.1 < yp + ROW_H && !self.pairing {
-            self.pairing = true;
-            self.pair_ms = k::uptime_ms();
-            self.toast(b"Searching");
-        }
-    }
-
-    fn tap_display(&mut self, settings: &mut Settings, w: i64, point: (i64, i64)) {
-        let y0 = Self::row_y(0);
-        if point.1 >= y0 && point.1 < y0 + ROW_H && point.0 > w - 100 {
-            settings.dark = !settings.dark;
-            settings.save();
-            return;
-        }
-        let by = Self::row_y(1);
-        let card_h = ROW_H + 26;
-        if point.1 >= by && point.1 < by + card_h {
-            let tx = MARGIN + 32;
-            let tw = (w - MARGIN - 32 - 28).max(1);
-            let rel = (point.0 - tx).max(0).min(tw);
-            settings.brightness = (rel * 100) / tw;
-            settings.save();
-            self.bright_synced = true;
-            self.apply_brightness(settings);
-            return;
-        }
-        let fy = Self::row_y(2);
-        if point.1 >= fy && point.1 < fy + card_h {
-            let seg_w = (w - 2 * MARGIN - 48).max(3) / 3;
-            let mut i = 0i64;
-            while i < 3 {
-                let sx = MARGIN + 24 + i * seg_w;
-                if point.0 >= sx && point.0 < sx + seg_w - 8 {
-                    settings.font = i as u8;
-                    settings.save();
-                    return;
+            Page::Appearance=>{
+                if let Some(i)=two_columns(pt,148,70,61) {
+                    if let Some(&index)=PALETTES.get(i) {
+                        theme::apply_theme(index);
+                        p.dark=!theme::is_light();
+                        theme::save();
+                    }
                 }
-                i += 1;
+                if let Some(i)=two_columns(pt,555,68,58) {
+                    if i<theme::font_count() && (i!=4 || crate::font_store::valid()) {
+                        theme::apply_font(i);
+                        theme::save();
+                    }
+                }
             }
+            Page::Wallpaper=>{
+                for (i,&style) in WALLS.iter().enumerate(){
+                    let (x,y,w,h)=wall_rect(i);
+                    if (x..x+w).contains(&pt.0) && (y..y+h+32).contains(&pt.1) {p.wallpaper=style;}
+                }
+            }
+            Page::Display=>{
+                if slider_hit(pt,false,true) {
+                    self.set_level(p,pt.0);
+                    self.apply_brightness(p);
+                } else if let Some(font)=segment_hit(436,3,pt) {p.font=font;}
+                else {match cell_hit(204,pt) {
+                    Some(0)=>{
+                        p.manual_brightness=!p.manual_brightness;
+                        self.apply_brightness(p);
+                        self.toggle(p,204,!p.manual_brightness);
+                    }
+                    Some(1)=>{Self::toggle_dark(p);self.toggle(p,290,p.dark);}
+                    _=>match cell_hit(583,pt){
+                        Some(0)=>{p.clock_24=!p.clock_24;self.toggle(p,583,p.clock_24);}
+                        Some(1)=>{p.battery_percent=!p.battery_percent;self.toggle(p,669,p.battery_percent);}
+                        _=>{}
+                    }
+                }}
+            }
+            Page::Navigation=>{
+                if let Some(speed)=segment_hit(551,3,pt){p.motion_speed=speed;}
+                else if cell_hit(403,pt)==Some(0) {
+                    p.animations=!p.animations;self.toggle(p,403,!p.animations);
+                } else {match cell_hit(110,pt){
+                    Some(0)=>{p.reverse_buttons=!p.reverse_buttons;self.toggle(p,110,p.reverse_buttons);}
+                    Some(1)=>{p.edge_back=!p.edge_back;self.toggle(p,196,p.edge_back);}
+                    Some(2)=>{p.bottom_swipe=!p.bottom_swipe;self.toggle(p,282,p.bottom_swipe);}
+                    _=>{}
+                }}
+            }
+            Page::Home=>{
+                if let Some(timeout)=segment_hit(627,4,pt){p.lock_after=timeout;}
+                else if cell_hit(480,pt)==Some(0) {p.tap_unlock=!p.tap_unlock;self.toggle(p,480,p.tap_unlock);}
+                else {match cell_hit(110,pt) {
+                    Some(0)=>{p.labels=!p.labels;self.toggle(p,110,p.labels);}
+                    Some(1)=>{p.music_widget=!p.music_widget;self.toggle(p,196,p.music_widget);}
+                    Some(2)=>{p.pet=!p.pet;self.toggle(p,282,p.pet);}
+                    Some(3)=>{p.pet3d=!p.pet3d;self.toggle(p,368,p.pet3d);}
+                    _=>{}
+                }}
+            }
+            Page::Notifications=>match cell_hit(110,pt) {
+                Some(0)=>{p.dnd=!p.dnd;self.toggle(p,110,p.dnd);}
+                Some(1)=>{p.banners=!p.banners;self.toggle(p,196,p.banners);}
+                Some(2)=>{p.lock_alerts=!p.lock_alerts;self.toggle(p,282,p.lock_alerts);}
+                Some(3)=>{p.previews=!p.previews;self.toggle(p,368,p.previews);}
+                _=>{}
+            }
+            Page::About=>{}
         }
+        p.save_changes(&before);
     }
 }
 
-impl Default for SettingsPages {
-    fn default() -> Self {
-        Self::new()
+fn two_columns((x,y):(i64,i64),first:i64,step:i64,h:i64)->Option<usize>{
+    if !in_card(x) || (234..246).contains(&x) || y<first || (y-first)%step>=h {return None;}
+    Some(((y-first)/step*2 + (x>=246) as i64) as usize)
+}
+
+fn wall_rect(i:usize)->(i64,i64,i64,i64){
+    if i<6 {
+        let col=(i%3) as i64;
+        let row=(i/3) as i64;
+        (20+col*152,138+row*242,136,200)
+    } else {
+        (20+(i-6) as i64*90,634,80,112)
     }
 }
-
-/// Free-function form for the shell's dispatch.
-pub fn draw(screen: &Screen, pages: &mut SettingsPages, settings: &mut Settings) -> bool {
-    pages.draw(screen, settings)
-}
-
-/// Free-function form for the shell's dispatch.
-pub fn tap(pages: &mut SettingsPages, settings: &mut Settings, point: (i64, i64)) -> bool {
-    pages.tap(settings, point)
-}
-
-// ---------------------------------------------------------------------------
-// Text helpers (no allocator)
-// ---------------------------------------------------------------------------
-
-fn as_str(bytes: &[u8]) -> Option<&str> {
-    core::str::from_utf8(bytes).ok()
-}
-
 fn push(buf: &mut [u8], n: usize, s: &[u8]) -> usize {
     let take = s.len().min(buf.len() - n);
     buf[n..n + take].copy_from_slice(&s[..take]);
     n + take
-}
-
-fn format_i64(mut v: i64, buf: &mut [u8; 20]) -> usize {
-    if v < 0 {
-        v = 0;
-    }
-    let mut i = buf.len();
-    loop {
-        i -= 1;
-        buf[i] = b'0' + (v % 10) as u8;
-        v /= 10;
-        if v == 0 {
-            break;
-        }
-    }
-    let n = buf.len() - i;
-    buf.copy_within(i.., 0);
-    n
 }
 
 fn gib_text(kb: u64, out: &mut [u8; 20]) -> usize {
@@ -856,288 +582,87 @@ fn screen_small() -> Screen {
     Screen::new(fb.as_mut_ptr() as u64, 240, 400, 240 * 4)
 }
 
-/// Probe for the pages: zero is healthy.
-///
-/// * bit0 - row -> page mapping / count is wrong
-/// * bit1 - the back chip does not close the sheet
-/// * bit2 - the Wi-Fi off state or its "Turn on" button is broken
-/// * bit3 - the scan row does not resolve after its deadline
-/// * bit4 - choosing an open network does not switch the marker/save it
-/// * bit5 - Bluetooth pairing does not add a device after its search
-/// * bit6 - dark mode / brightness are not written and reloaded
-/// * bit7 - the font segments do not write `settings.font`
-/// * bit8 - the About sheet paints nothing (or panics on empty sysinfo)
-/// * bit9 - one of the five seeded variants renders nothing
-/// * bit10 - About does not show a live, formatted sysinfo value
-/// * bit11 - the About `Unavailable` fallback is not neutral
-/// * bit12 - brightness is not pushed once per change (or again when Display opens)
+/// Exercise the same controls as the device and read the resulting file back.
+/// Each failure is a separate bit reported by harness_settings.c.
 #[no_mangle]
 pub extern "C" fn kimi_test_settings_pages() -> u64 {
-    let mut bits = 0u64;
-
-    // bit0/bit1: mapping + back.
-    {
-        let mut p = SettingsPages::new();
-        if p.page != Page::None || SettingsPages::count() != 5 {
-            bits |= BIT_OPEN;
-        }
-        let want = [Page::Wifi, Page::Bluetooth, Page::Display, Page::About];
-        let mut row = 0usize;
-        while row < 4 {
-            p.open_row(row);
-            if p.page != want[row] {
-                bits |= BIT_OPEN;
-            }
-            row += 1;
-        }
-        if !p.back() || p.page != Page::None {
-            bits |= BIT_BACK;
-        }
-        p.open_row(0);
-        p.tap(&mut Settings::new(), (40, BACK_TOP + 10));
-        if p.page != Page::None {
-            bits |= BIT_BACK;
-        }
+    let mut bits=0;
+    let mut pages=SettingsPages::new();
+    let mut p=Settings::new();
+    for (i,row) in ROOT.iter().enumerate(){
+        pages.tap(&mut p,(240,ROW_TOP+i as i64*ROW_STEP+32));
+        if pages.page != row.0 {bits|=1;}
+        if !pages.back() || pages.page!=Page::None || pages.back() {bits|=2;}
     }
-
-    // bit2/bit3/bit4: Wi-Fi off -> on -> pick a network -> scan resolves.
-    {
-        let screen = screen_small();
-        let mut p = SettingsPages::new();
-        let mut s = Settings::new();
-        p.open_row(0);
-        s.wifi = false;
-        p.draw(&screen, &mut s);
-        let by = SettingsPages::row_y(1);
-        p.tap(&mut s, (120, by + 20));
-        if !s.wifi {
-            bits |= BIT_WIFI_OFF;
-        }
-        p.draw(&screen, &mut s);
-        let guest_y = SettingsPages::row_y(1);
-        p.tap(&mut s, (120, guest_y + 20));
-        if s.wifi_name() != &b"KimiOS-Guest"[..] {
-            bits |= BIT_NET_SWITCH;
-        }
-        let mut reload = Settings::new();
-        reload.load();
-        if reload.wifi_name() != &b"KimiOS-Guest"[..] {
-            bits |= BIT_NET_SWITCH;
-        }
-        let scan_y = SettingsPages::row_y(NETS.len());
-        p.tap(&mut s, (120, scan_y + 20));
-        let before = p.scan_round;
-        k::sleep_ms(SCAN_MS + 150);
-        p.poll(&mut s);
-        if p.scanning || p.scan_round == before {
-            bits |= BIT_SCAN;
-        }
+    pages.tap(&mut p,(64,132));
+    if pages.page!=Page::Wifi {bits|=4;}
+    pages.back();
+    pages.tap(&mut p,(352,132));
+    if pages.page!=Page::Bluetooth {bits|=4;}
+    pages.open(Page::Navigation);
+    for y in [140,226,314,440,578] {pages.tap(&mut p,(400,y));}
+    if !p.reverse_buttons || p.edge_back || p.bottom_swipe || p.animations || p.motion_speed!=2 {bits|=8;}
+    pages.open(Page::Home);
+    for y in [140,224,312,398,520,651] {pages.tap(&mut p,(400,y));}
+    if p.labels || p.music_widget || !p.pet || p.pet3d || p.tap_unlock || p.lock_after!=3 {bits|=16;}
+    pages.open(Page::Notifications);
+    for y in [140,224,312,398] {pages.tap(&mut p,(400,y));}
+    if !p.dnd || p.banners || p.lock_alerts || p.previews {bits|=32;}
+    pages.open(Page::Display);
+    pages.tap(&mut p,(355,DISPLAY_SLIDER));
+    pages.tap(&mut p,(355,615));
+    pages.tap(&mut p,(355,700));
+    if p.brightness!=94 || !p.manual_brightness || p.clock_24 || p.battery_percent {bits|=64;}
+    pages.tap(&mut p,(385,455));
+    if p.font!=2 || p.text_size(16)!=18 {bits|=128;}
+    pages.open(Page::Wallpaper);
+    pages.tap(&mut p,(240,220));
+    let mut read=Settings::new();
+    read.load();
+    if read!=p || p.wallpaper!=theme::SPRING {bits|=256;}
+    pages.tap(&mut p,(390,480));
+    let mut read2=Settings::new();
+    read2.load();
+    if read2!=p || p.wallpaper!=theme::RAINY {bits|=256;}
+    for page in [Page::None, Page::Wifi,Page::Bluetooth,Page::Display,Page::About,Page::Wallpaper,
+        Page::Appearance,Page::Home,Page::Navigation,Page::Notifications] {
+        pages.open(page);
+        let screen=screen_small();
+        screen.set_app_space(true);
+        pages.draw(&screen,&p,None);
+        let fb=unsafe {&*core::ptr::addr_of!(FB_SMALL)};
+        if !fb.iter().any(|&x|x!=fb[0]) {bits|=512;}
     }
-
-    // bit5: Bluetooth on, then "Pair new device" resolves into a second row.
-    {
-        let screen = screen_small();
-        let mut p = SettingsPages::new();
-        let mut s = Settings::new();
-        p.open_row(1);
-        p.draw(&screen, &mut s);
-        let by = SettingsPages::row_y(1);
-        p.tap(&mut s, (120, by + 20));
-        if !s.bluetooth {
-            bits |= BIT_PAIR;
-        }
-        p.draw(&screen, &mut s);
-        let py = SettingsPages::row_y(2);
-        p.tap(&mut s, (120, py + 20));
-        let before = p.pair_round;
-        k::sleep_ms(PAIR_MS + 200);
-        p.poll(&mut s);
-        if p.pairing || p.pair_round == before || !p.extra_paired {
-            bits |= BIT_PAIR;
-        }
+    let mut txt=[0u8;56];
+    if let Some(sys)=k::sysinfo(){
+        let n=about_storage_text(&sys,true,&mut txt);
+        if sys[3]>0 && !txt[..n].windows(4).any(|w|w==b"free"){bits|=1024;}
     }
-
-    // bit6/bit7: display writes dark, brightness and font and persists them.
-    {
-        let screen = screen_small();
-        let mut p = SettingsPages::new();
-        let mut s = Settings::new();
-        p.open_row(2);
-        p.draw(&screen, &mut s);
-        let dark = s.dark;
-        p.tap(&mut s, (430, SettingsPages::row_y(0) + 40));
-        if s.dark == dark {
-            bits |= BIT_BRIGHTNESS;
-        }
-        let by = SettingsPages::row_y(1);
-        p.tap(&mut s, (240, by + 70));
-        if !(40..=60).contains(&s.brightness) {
-            bits |= BIT_BRIGHTNESS;
-        }
-        let fy = SettingsPages::row_y(2);
-        let seg_w = (480 - 2 * MARGIN - 48) / 3;
-        p.tap(&mut s, (MARGIN + 24 + 2 * seg_w + 20, fy + 70));
-        if s.font != FONT_LARGE {
-            bits |= BIT_FONT;
-        }
-        let mut reload = Settings::new();
-        reload.load();
-        if reload.font != FONT_LARGE || !(40..=60).contains(&reload.brightness) {
-            bits |= BIT_FONT | BIT_BRIGHTNESS;
-        }
-    }
-
-    // bit8: About paints with empty sysinfo.
-    {
-        let screen = screen_small();
-        let mut p = SettingsPages::new();
-        let mut s = Settings::new();
-        p.open_row(3);
-        p.poll(&mut s);
-        p.draw(&screen, &mut s);
-        let fb = unsafe { &*core::ptr::addr_of!(FB_SMALL) };
-        let mut lit = 0usize;
-        for &px in fb.iter() {
-            if px != 0 {
-                lit += 1;
-            }
-        }
-        if lit == 0 {
-            bits |= BIT_ABOUT;
-        }
-    }
-
-    // bit9: all five seeded variants paint pixels.
-    {
-        let screen = screen_small();
-        let fb = unsafe { &*core::ptr::addr_of!(FB_SMALL) };
-        for variant in 0..5usize {
-            for px in unsafe { &mut *core::ptr::addr_of_mut!(FB_SMALL) }.iter_mut() {
-                *px = 0;
-            }
-            let mut p = SettingsPages::new();
-            let mut s = Settings::new();
-            match variant {
-                0 => p.open_row(0),
-                1 => {
-                    p.open_row(0);
-                    s.wifi = false;
-                }
-                2 => {
-                    p.open_row(1);
-                    s.bluetooth = true;
-                }
-                3 => p.open_row(2),
-                _ => p.open_row(3),
-            }
-            p.draw(&screen, &mut s);
-            let mut lit = 0usize;
-            for &px in fb.iter() {
-                if px != 0 {
-                    lit += 1;
-                }
-            }
-            if lit < 200 {
-                bits |= BIT_RENDER;
-            }
-        }
-    }
-
-    // bit10/bit11: About reads the live sysinfo values, and falls back to the
-    // neutral `Unavailable` text when the platform reports nothing.
-    {
-        let mut p = SettingsPages::new();
-        let mut s = Settings::new();
-        p.open_row(3);
-        p.poll(&mut s);
-        let mut b = [0u8; 56];
-        if p.sys_ok {
-            let n = about_storage_text(&p.sys, true, &mut b);
-            if n == 0 || &b[..n] == b"Unavailable" || as_str(&b[..n]).is_none() {
-                bits |= BIT_ABOUT_LIVE;
-            }
-            let n = about_battery_text(&p.sys, true, &mut b);
-            if n == 0 || &b[..n] == b"Unavailable" {
-                bits |= BIT_ABOUT_LIVE;
-            }
-        }
-        let n = about_storage_text(&[0u64; 10], false, &mut b);
-        if &b[..n] != b"Unavailable" {
-            bits |= BIT_ABOUT_FALLBACK;
-        }
-        let n = about_battery_text(&[0u64; 10], false, &mut b);
-        if &b[..n] != b"Unavailable" {
-            bits |= BIT_ABOUT_FALLBACK;
-        }
-    }
-
-    // bit12: the brightness slider pushes the value to the window exactly once per
-    // change, never for an unchanged value, and re-asserts it when Display opens.
-    {
-        let mut p = SettingsPages::new();
-        let mut s = Settings::new();
-        s.brightness = 40;
-        p.apply_brightness(&s);
-        let first = p.bright_calls;
-        p.apply_brightness(&s);
-        if first != 1 || p.bright_calls != 1 {
-            bits |= BIT_BRIGHTNESS_APPLY;
-        }
-        let screen = screen_small();
-        let mut q = SettingsPages::new();
-        q.open_row(2);
-        q.draw(&screen, &mut s);
-        if q.bright_calls != 1 {
-            bits |= BIT_BRIGHTNESS_APPLY;
-        }
-        q.draw(&screen, &mut s);
-        if q.bright_calls != 1 {
-            bits |= BIT_BRIGHTNESS_APPLY;
-        }
-        let by = SettingsPages::row_y(1);
-        q.tap(&mut s, (300, by + 70));
-        if q.bright_calls != 2 {
-            bits |= BIT_BRIGHTNESS_APPLY;
-        }
-        // The stored value survives a failed platform call (host has no 69).
-        let mut reload = Settings::new();
-        reload.load();
-        if reload.brightness != s.brightness {
-            bits |= BIT_BRIGHTNESS_APPLY;
-        }
-    }
-
-    let _ = (FONT_SMALL, FONT_DEFAULT);
+    let n=about_battery_text(&[0;10],false,&mut txt);
+    if &txt[..n]!=b"Unavailable" {bits|=2048;}
+    pages.open(Page::Display);
+    pages.tap(&mut p,(90,212));
+    if p.manual_brightness || pages.last_level!=Some(101) || pages.dim(&p)!=0 {bits|=4096;}
+    pages.tap(&mut p,(84,DISPLAY_SLIDER));
+    if pages.last_level!=Some(5) || !p.manual_brightness {bits|=4096;}
+    let defaults=Settings::new();
+    defaults.save_changes(&p);
     bits
 }
 
-/// Render one seeded variant into a caller-owned 480x800 framebuffer.
-///
-/// `variant`: 0 Wi-Fi, 1 Wi-Fi off, 2 Bluetooth, 3 Display, 4 About.
-/// Returns 0 on success, 1 when `cap` is smaller than 480*800.
 #[no_mangle]
-pub extern "C" fn kimi_test_settings_pages_render(out: *mut u32, cap: usize, variant: u64) -> u64 {
-    if out.is_null() || cap < 480 * 800 {
-        return 1;
-    }
-    let screen = Screen::new(out as u64, 480, 800, 480 * 4);
-    let mut p = SettingsPages::new();
-    let mut s = Settings::new();
-    match variant {
-        0 => p.open_row(0),
-        1 => {
-            p.open_row(0);
-            s.wifi = false;
-        }
-        2 => {
-            p.open_row(1);
-            s.bluetooth = true;
-        }
-        3 => p.open_row(2),
-        _ => p.open_row(3),
-    }
-    p.poll(&mut s);
-    p.draw(&screen, &mut s);
+pub extern "C" fn kimi_test_settings_pages_render(out:*mut u32,cap:usize,variant:u64)->u64 {
+    if out.is_null() || cap<480*800 {return 1;}
+    let s=Screen::new(out as u64,480,800,480*4);
+    let mut pages=SettingsPages::new();
+    pages.open(match variant {
+        0=>Page::Wifi, 1=>Page::None,2=>Page::Bluetooth,3=>Page::Display,4=>Page::About,
+        5=>Page::Wallpaper,6=>Page::Appearance,7=>Page::Home,8=>Page::Navigation,_=>Page::Notifications,
+    });
+    let prefs=Settings::new();
+    s.set_app_space(true);
+    pages.draw(&s,&prefs,None);
+    s.label(28,42,pages.page.title(),28,TEXT());
     0
 }
 

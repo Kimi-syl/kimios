@@ -8,6 +8,19 @@ use crate::chat::{self, Chat};
 
 pub const PORT: u64 = 8080;
 
+pub const PERSONAS: [(&str, &str, &str); 4] = [
+    ("Assistant", "Balanced daily helper", "You are a helpful on-device assistant. Keep replies clear and concise."),
+    ("Coder", "Code & debugging focus", "You are a concise software engineering assistant. Give accurate code and brief explanations."),
+    ("Concise", "Short bullet answers", "Answer in brief, direct bullet points with no filler."),
+    ("Creative", "Anime & story writing", "You are a creative writer with a vivid Japanese anime sensibility."),
+];
+pub const MAX_TOKENS_OPTS: [u16; 4] = [128, 256, 512, 1024];
+pub const TEMP_OPTS: [(&str, &str); 3] = [
+    ("Precise", "0.2"),
+    ("Balanced", "0.7"),
+    ("Creative", "1.0"),
+];
+
 pub struct Ai {
     pub server_slot: Option<u64>,
     pub server_started: bool,
@@ -15,6 +28,10 @@ pub struct Ai {
     pub model_len: usize,
     pub server_log: [u8; 512],
     pub server_log_len: usize,
+    pub tab: u8,
+    pub persona: u8,
+    pub max_tokens_idx: u8,
+    pub temp_idx: u8,
     pub chat: Chat,
 }
 
@@ -27,6 +44,10 @@ impl Ai {
             model_len: 0,
             server_log: [0; 512],
             server_log_len: 0,
+            tab: 0,
+            persona: 0,
+            max_tokens_idx: 1,
+            temp_idx: 1,
             chat: Chat::new(),
         }
     }
@@ -59,10 +80,38 @@ fn json_escape(dst: &mut [u8], n: &mut usize, src: &[u8]) {
 
 /// Build the HTTP POST (headers + JSON) for /v1/chat/completions, streaming.
 pub fn build_request(chat: &Chat, out: &mut [u8]) -> usize {
+    build_request_cfg(chat, 0, 1, 1, out)
+}
+
+/// Configurable variant used by AI Studio (persona, max_tokens, temperature).
+pub fn build_request_cfg(
+    chat: &Chat,
+    persona: u8,
+    max_tokens_idx: u8,
+    temp_idx: u8,
+    out: &mut [u8],
+) -> usize {
     let mut body = [0u8; 4096];
     let mut bn = 0usize;
-    append(&mut body, &mut bn, b"{\"model\":\"local\",\"stream\":true,\"max_tokens\":256,\"messages\":[");
-    append(&mut body, &mut bn, b"{\"role\":\"system\",\"content\":\"You are a helpful on-device assistant. Keep replies short.\"}");
+    let max_tok = MAX_TOKENS_OPTS[(max_tokens_idx as usize).min(MAX_TOKENS_OPTS.len() - 1)];
+    let temp = TEMP_OPTS[(temp_idx as usize).min(TEMP_OPTS.len() - 1)].1;
+    let sys_prompt = PERSONAS[(persona as usize).min(PERSONAS.len() - 1)].2;
+    append(&mut body, &mut bn, b"{\"model\":\"local\",\"stream\":true,\"max_tokens\":");
+    let mut tnum = [0u8; 8];
+    let mut ti = tnum.len();
+    let mut tv = max_tok as u64;
+    loop {
+        ti -= 1;
+        tnum[ti] = b'0' + (tv % 10) as u8;
+        tv /= 10;
+        if tv == 0 { break; }
+    }
+    append(&mut body, &mut bn, &tnum[ti..]);
+    append(&mut body, &mut bn, b",\"temperature\":");
+    append(&mut body, &mut bn, temp.as_bytes());
+    append(&mut body, &mut bn, b",\"messages\":[{\"role\":\"system\",\"content\":\"");
+    json_escape(&mut body, &mut bn, sys_prompt.as_bytes());
+    append(&mut body, &mut bn, b"\"}");
     for i in 0..chat.msg_count {
         let m = &chat.msgs[i];
         append(&mut body, &mut bn, b",{\"role\":\"");
@@ -96,7 +145,7 @@ pub fn build_request(chat: &Chat, out: &mut [u8]) -> usize {
 pub fn begin_chat(ai: &Ai) -> Option<u64> {
     let slot = k::net_tcp_connect(0x7F00_0001, PORT as u16, 1500)?;
     let mut req = [0u8; 4600];
-    let n = build_request(&ai.chat, &mut req);
+    let n = build_request_cfg(&ai.chat, ai.persona, ai.max_tokens_idx, ai.temp_idx, &mut req);
     let mut sent = 0usize;
     while sent < n {
         let w = k::net_tcp_send(slot, &req[sent..]);

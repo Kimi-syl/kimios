@@ -118,8 +118,10 @@ if (Test-Path "$out\dex")     { Remove-Item "$out\dex" -Recurse -Force }
 New-Item -ItemType Directory -Force -Path "$out\classes","$out\dex" | Out-Null
 $jf = Get-ChildItem "$AD\java" -Recurse -Filter *.java | ForEach-Object { $_.FullName }
 & "$env:JAVA_HOME\bin\javac.exe" -nowarn -encoding UTF-8 -source 8 -target 8 -bootclasspath $jar -d "$out\classes" @jf 2>&1 | Select-String 'error' | Select-Object -First 8
+if ($LASTEXITCODE -ne 0) { Write-Host "JAVA BUILD FAILED"; exit 1 }
 $cf = Get-ChildItem "$out\classes" -Recurse -Filter *.class | ForEach-Object { $_.FullName }
 & "$BT\d8.bat" --release --lib $jar --output "$out\dex" @cf 2>&1 | Out-Null
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path "$out\dex\classes.dex")) { Write-Host "DEX BUILD FAILED"; exit 1 }
 
 Write-Host "[4/6] aapt2"
 & "$BT\aapt2.exe" compile --dir "$AD\res" -o "$out\res.zip" 2>&1 | Out-Null

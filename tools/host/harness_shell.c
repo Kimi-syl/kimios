@@ -10,7 +10,7 @@
 uint64_t kimi_test_shell(void);
 uint64_t kimi_test_shell_one(uint64_t step);
 
-static const char *LABELS[12] = {
+static const char *LABELS[] = {
     "fling up from home opens the switcher",
     "fling up from the switcher goes home",
     "pull down from the status bar opens the shade",
@@ -23,18 +23,29 @@ static const char *LABELS[12] = {
     "do-not-disturb keeps the card off the screen",
     "the same notice raises a card without do-not-disturb",
     "a single-finger pan pans the map",
+    "dock and two-stage Home",
+    "settings history and reversed Back / Recents",
+    "swipe-only unlock",
+    "disabled gestures leave buttons accessible",
+    "page motion, cancellation and reduced motion",
+    "keyboard ownership, local app search and Home",
+    "drag and cancel brightness without closing shade",
+    "dismiss and open notifications",
+    "recent ordering, paging, dismissal and clear",
+    "native-resolution motion and timing",
 };
 
 int main(void) {
     int i;
     int bad = 0;
-    for (i = 0; i < 12; i++) {
+    for (i = 0; i < (int)(sizeof LABELS / sizeof *LABELS); i++) {
         uint64_t r = kimi_test_shell_one((uint64_t)(i + 1));
         printf("[shell] %2d %-46s %s\n", i + 1, LABELS[i], r == 0 ? "ok" : "FAIL");
         fflush(stdout);
         bad |= (int)r;
     }
-    printf("[shell] bits=0x%llx %s\n",
-           (unsigned long long)kimi_test_shell(), bad ? "FAIL" : "PASS");
+    uint64_t all = kimi_test_shell();
+    bad |= all != 0;
+    printf("[shell] bits=0x%llx %s\n", (unsigned long long)all, bad ? "FAIL" : "PASS");
     return bad ? 1 : 0;
 }

@@ -1,13 +1,36 @@
-//! Software renderer for the KimiOS phone UI at 1080p.
+//! Native-pixel software renderer for the KimiOS phone UI.
 //!
-//! The UI is laid out in a 480x800 logical coordinate space; every primitive
-//! maps to the 1080x1920 framebuffer with integer scaling. Text is sampled
-//! with 4x supersampling so glyph edges are anti-aliased instead of blocky.
+//! Shell coordinates use a 480-unit width. App space reserves a separate
+//! navigation strip, so a keyboard or web toolbar never sits under a button.
+//! Shapes and glyph coverage are rasterised in physical pixels.
 
 use crate::font_data::{self, Font};
 
 const LOGICAL_WIDTH: i64 = 480;
 const APP_HEIGHT: i64 = 800;
+
+// Android renders directly into the first portrait surface. Fixed buffers
+// bound the cache memory without requiring a guest heap. Other hosts keep
+// their existing 1080p budget. Larger frames always have a direct draw path.
+#[cfg(target_os="android")]
+pub const FRAME_PIXELS: usize = 1440*3200;
+#[cfg(not(target_os="android"))]
+pub const FRAME_PIXELS: usize = 1080*1920;
+
+/// 53 logical pixels on the native 1080x1920 canvas. Keep the control strip
+/// reachable on compact devices without changing the apps' 480x800 contract.
+pub fn navigation_height(height: i64) -> i64 {
+    (height - APP_HEIGHT).clamp(48, 56)
+}
+
+fn ui_size(scale: i64) -> i64 {
+    match scale {
+        1 => 13,
+        2 => 20,
+        3 => 30,
+        _ => 11 * scale,
+    }
+}
 
 /// Horizontal advance of one glyph, in font units (1 em = `font.em`).
 ///
@@ -84,6 +107,22 @@ fn scale_advance(primary: &Font, face: &Font, ch: char, glyph: &font_data::Glyph
     }
 }
 
+/// The shell font has enough resolution for 2x and 3x devices. Preserve other
+/// selected UI faces, and leave the existing CSS family resolver independent.
+fn text_glyph(ch: char, size: i64, base: &Font) -> Option<(&Font, &font_data::Glyph)> {
+    if core::ptr::eq(base, crate::theme::ui_font()) {
+        if size >= 42 && crate::theme::active_font() == 0 {
+            if let Some(face) = crate::font_store::clock() {
+                if let Some(g) = face.glyph_for(ch as u32) {
+                    return Some((face, g));
+                }
+            }
+        }
+        if let Some(g) = base.glyph_for(ch as u32) { return Some((base, g)); }
+    }
+    resolve_glyph(ch, size, base)
+}
+
 pub struct Screen {
     pixels: *mut u32,
     physical_width: i64,
@@ -113,6 +152,11 @@ impl Screen {
 
     /// Expand the dirty bounding box to include a physical-pixel rectangle.
     fn mark_dirty(&self, x0: i64, y0: i64, x1: i64, y1: i64) {
+        let x0 = x0.max(0);
+        let y0 = y0.max(0);
+        let x1 = x1.min(self.physical_width);
+        let y1 = y1.min(self.physical_height);
+        if x0 >= x1 || y0 >= y1 { return; }
         let mut d = self.dirty.get();
         if x0 < d[0] {
             d[0] = x0;
@@ -160,6 +204,26 @@ impl Screen {
         self.app_space.set(enabled);
     }
 
+    /// Position a square illustration within the app layout without stretching
+    /// it when the app viewport is taller than the design canvas.
+    pub fn square(&self,cy:i64,paint:impl FnOnce(i64)) {
+        if self.app_space.get() && self.content_height()>APP_HEIGHT {
+            self.set_app_space(false);
+            paint((cy*self.content_height()+APP_HEIGHT/2)/APP_HEIGHT);
+            self.set_app_space(true);
+        } else {
+            paint(cy);
+        }
+    }
+
+    pub fn content_height(&self) -> i64 {
+        self.logical_height - navigation_height(self.logical_height)
+    }
+
+    pub fn app_y(&self, y: i64) -> i64 {
+        y * APP_HEIGHT / self.content_height()
+    }
+
     /// Compress a design-space y into the real logical height (home/lock).
     pub fn sy(&self, y: i64) -> i64 {
         y * self.height() / APP_HEIGHT
@@ -190,7 +254,11 @@ impl Screen {
     }
 
     pub fn map_y(&self, y: i64) -> i64 {
-        y * self.physical_height / self.height()
+        if self.app_space.get() {
+            y * (self.content_height() * self.physical_height / self.logical_height) / APP_HEIGHT
+        } else {
+            y * self.physical_height / self.logical_height
+        }
     }
 
     fn solid_run(&self, start: i64, length: i64, color: u32) {
@@ -505,9 +573,8 @@ impl Screen {
     }
 
     /// Like [`image_scaled`](Self::image_scaled), but masks the corners to a
-    /// rounded rectangle of `radius` logical pixels. With a square destination
-    /// and a radius of half its side this is a circle, which is what
-    /// `border-radius: 50%` on an avatar needs.
+    /// rounded rectangle of `radius` logical pixels and bilinearly filters the
+    /// source pixels so previews and avatars stay smooth without stair-stepping.
     pub fn image_rounded(
         &self,
         dx: i64,
@@ -544,14 +611,19 @@ impl Screen {
         self.mark_dirty(px0, py0, px1, py1);
         let dw_px = (px1 - px0).max(1);
         let dh_px = (py1 - py0).max(1);
-        // Corner geometry in sixteenths of a logical pixel, so the mask edge
-        // gets a one-pixel alpha ramp instead of a staircase.
+        let du = (sw << 16) / dw_px;
+        let dv = (sh << 16) / dh_px;
         let r = radius.min(dw.min(dh) / 2).max(1) * 16;
         let wide = dw * 16;
         let high = dh * 16;
         let mut py = py0;
         while py < py1 {
-            let sy = ((py - py0) * sh / dh_px).clamp(0, sh - 1);
+            let v = ((py - py0) * dv + dv / 2 - 32768).max(0);
+            let sy0 = (v >> 16).min(sh - 1);
+            let sy1 = (sy0 + 1).min(sh - 1);
+            let fy = ((v >> 8) & 255) as u32;
+            let row0 = (sy0 * sw) as usize;
+            let row1 = (sy1 * sw) as usize;
             let ly = ((py - py0) * high / dh_px).min(high);
             let cy = ly.clamp(r, high - r);
             let dyl = ly - cy;
@@ -563,14 +635,25 @@ impl Screen {
                 let dist = Self::isqrt((dxl * dxl + dyl * dyl) as u64) as i64;
                 let cover = (r - dist + 8).clamp(0, 16);
                 if cover > 0 {
-                    let sx = ((px - px0) * sw / dw_px).clamp(0, sw - 1);
-                    let p = src[(sy * sw + sx) as usize];
-                    let mut a = p & 0xff;
+                    let u = ((px - px0) * du + du / 2 - 32768).max(0);
+                    let sx0 = (u >> 16).min(sw - 1) as usize;
+                    let sx1 = (sx0 + 1).min((sw - 1) as usize);
+                    let fx = ((u >> 8) & 255) as u32;
+                    let c00 = src[row0 + sx0];
+                    let c10 = src[row0 + sx1];
+                    let c01 = src[row1 + sx0];
+                    let c11 = src[row1 + sx1];
+                    let interp = |shift: u32| -> u32 {
+                        let top = ((c00 >> shift) & 0xff) * (256 - fx) + ((c10 >> shift) & 0xff) * fx;
+                        let bot = ((c01 >> shift) & 0xff) * (256 - fx) + ((c11 >> shift) & 0xff) * fx;
+                        (top * (256 - fy) + bot * fy + 32768) >> 16
+                    };
+                    let mut a = interp(0);
                     if a != 0 {
                         if cover < 16 {
                             a = a * cover as u32 / 16;
                         }
-                        let color = (p >> 8) & 0x00ff_ffff;
+                        let color = (interp(24) << 16) | (interp(16) << 8) | interp(8);
                         if a >= 250 {
                             self.phys_fill(px, py, 1, 1, color);
                         } else if a > 0 {
@@ -581,6 +664,139 @@ impl Screen {
                 px += 1;
             }
             py += 1;
+        }
+    }
+
+    /// Blit a square tile `(tx, ty, ts, ts)` from an `0xRRGGBBAA` atlas of
+    /// width `atlas_w` into `(dx, dy, size, size)` with subpixel-antialiased
+    /// rounded corners and a subtle glass rim sheen. Uses area supersampling
+    /// when shrinking below half size and bilinear interpolation otherwise,
+    /// keeping app icons razor-sharp from 20 px folder miniatures up to 1440p.
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit_icon_tile(
+        &self,
+        dx: i64,
+        dy: i64,
+        size: i64,
+        radius: i64,
+        src: &[u32],
+        atlas_w: i64,
+        tx: i64,
+        ty: i64,
+        ts: i64,
+    ) {
+        if size <= 0 || ts <= 0 || atlas_w <= 0 || src.is_empty() {
+            return;
+        }
+        let px0 = self.map_x(dx);
+        let py0 = self.map_y(dy);
+        let px1 = self.map_x(dx + size);
+        let py1 = self.map_y(dy + size);
+        let dw_px = (px1 - px0).max(1);
+        let dh_px = (py1 - py0).max(1);
+        let cx0 = px0.max(0);
+        let cy0 = py0.max(0);
+        let cx1 = px1.min(self.physical_width);
+        let cy1 = py1.min(self.physical_height);
+        if cx0 >= cx1 || cy0 >= cy1 {
+            return;
+        }
+        self.mark_dirty(cx0, cy0, cx1, cy1);
+        let du = (ts << 16) / dw_px;
+        let dv = (ts << 16) / dh_px;
+        let taps = ((du.max(dv) + 32768) >> 16).clamp(1, 4);
+        // Subpixel rounded-rect corner geometry in 24.8 physical pixels.
+        let r_px = (self.map_x(radius)).clamp(1, dw_px.min(dh_px) / 2);
+        let r_fp = r_px << 8;
+        let wide_fp = dw_px << 8;
+        let high_fp = dh_px << 8;
+        for py in cy0..cy1 {
+            let oy = py - py0;
+            let ly = (oy << 8) + 128;
+            let cy_c = ly.clamp(r_fp, high_fp - r_fp);
+            let dyl = ly - cy_c;
+            let v_base = oy * dv;
+            // Subtle top-to-bottom glass highlight along the 1.5-px inner rim.
+            let rim_glow = if dw_px >= 64 {
+                (52 - (oy * 36 / dh_px)).clamp(14, 52) as u32
+            } else {
+                0
+            };
+            for px in cx0..cx1 {
+                let ox = px - px0;
+                let lx = (ox << 8) + 128;
+                let cx_c = lx.clamp(r_fp, wide_fp - r_fp);
+                let dxl = lx - cx_c;
+                let dist = if dxl == 0 && dyl == 0 {
+                    0
+                } else {
+                    Self::isqrt((dxl * dxl + dyl * dyl) as u64) as i64
+                };
+                let cover = (r_fp - dist + 128).clamp(0, 256) as u32;
+                if cover == 0 {
+                    continue;
+                }
+                let u_base = ox * du;
+                let (mut r_ch, mut g_ch, mut b_ch) = if taps >= 2 {
+                    let (mut sr, mut sg, mut sb) = (0u32, 0u32, 0u32);
+                    let step_u = du / taps;
+                    let step_v = dv / taps;
+                    for j in 0..taps {
+                        let sy = ty + ((v_base + step_v / 2 + j * step_v) >> 16).clamp(0, ts - 1);
+                        let row = (sy * atlas_w) as usize;
+                        for i in 0..taps {
+                            let sx = tx + ((u_base + step_u / 2 + i * step_u) >> 16).clamp(0, ts - 1);
+                            let c = src[row + sx as usize];
+                            sr += (c >> 24) & 0xff;
+                            sg += (c >> 16) & 0xff;
+                            sb += (c >> 8) & 0xff;
+                        }
+                    }
+                    let div = (taps * taps) as u32;
+                    (sr / div, sg / div, sb / div)
+                } else {
+                    let u = (u_base + du / 2 - 32768).max(0);
+                    let v = (v_base + dv / 2 - 32768).max(0);
+                    let sx0 = (u >> 16).min(ts - 1);
+                    let sx1 = (sx0 + 1).min(ts - 1);
+                    let sy0 = (v >> 16).min(ts - 1);
+                    let sy1 = (sy0 + 1).min(ts - 1);
+                    let fx = ((u >> 8) & 255) as u32;
+                    let fy = ((v >> 8) & 255) as u32;
+                    let r0 = ((ty + sy0) * atlas_w) as usize;
+                    let r1 = ((ty + sy1) * atlas_w) as usize;
+                    let c00 = src[r0 + (tx + sx0) as usize];
+                    let c10 = src[r0 + (tx + sx1) as usize];
+                    let c01 = src[r1 + (tx + sx0) as usize];
+                    let c11 = src[r1 + (tx + sx1) as usize];
+                    let interp = |shift: u32| -> u32 {
+                        let top = ((c00 >> shift) & 0xff) * (256 - fx) + ((c10 >> shift) & 0xff) * fx;
+                        let bot = ((c01 >> shift) & 0xff) * (256 - fx) + ((c11 >> shift) & 0xff) * fx;
+                        (top * (256 - fy) + bot * fy + 32768) >> 16
+                    };
+                    (interp(24), interp(16), interp(8))
+                };
+                // Hairline inner specular rim on the rounded badge border.
+                if rim_glow > 0 {
+                    let edge_in = if dxl == 0 && dyl == 0 {
+                        ox.min(dw_px - 1 - ox).min(oy).min(dh_px - 1 - oy) << 8
+                    } else {
+                        r_fp - dist
+                    };
+                    if edge_in >= 0 && edge_in < 384 {
+                        let a = rim_glow;
+                        r_ch = (r_ch * (255 - a) + 255 * a) / 255;
+                        g_ch = (g_ch * (255 - a) + 255 * a) / 255;
+                        b_ch = (b_ch * (255 - a) + 255 * a) / 255;
+                    }
+                }
+                let color = (r_ch << 16) | (g_ch << 8) | b_ch;
+                if cover >= 255 {
+                    self.phys_fill(px, py, 1, 1, color);
+                } else {
+                    self.phys_blend(px, py, color, cover);
+                }
+            }
         }
     }
 
@@ -688,25 +904,58 @@ impl Screen {
         }
     }
 
-    pub fn round_rect(&self, x: i64, y: i64, width: i64, height: i64, radius: i64, color: u32) {
-        let px = self.map_x(x);
-        let py = self.map_y(y);
-        let pw = self.map_x(x + width) - px;
-        let ph = self.map_y(y + height) - py;
-        let radius = self.map_x(radius).min(pw / 2).min(ph / 2).max(0);
-        let top_rows = radius.min(ph);
-        for row in 0..top_rows {
-            let dy = radius - row;
-            let inset = radius - isqrt(((radius * radius - dy * dy).max(0)) as u64) as i64;
-            self.phys_fill(px + inset, py + row, (pw - inset * 2).max(0), 1, color);
+    // Horizontal coverage spans in 24.8 fixed point. Only the two edge
+    // pixels need blending on an opaque row.
+    fn span(&self, y: i64, left: i64, right: i64, color: u32, alpha: u32) {
+        if y < 0 || y >= self.physical_height || right <= left { return; }
+        let l = left.max(0);
+        let r = right.min(self.physical_width << 8);
+        if l >= r { return; }
+        let x = l >> 8;
+        let end = r >> 8;
+        if x == end {
+            self.phys_blend(x, y, color, ((r-l) as u32 * alpha) >> 8);
+            return;
         }
-        if ph > radius * 2 {
-            self.phys_fill(px, py + radius, pw, ph - radius * 2, color);
+        let start = (l + 255) >> 8;
+        if start != x {
+            self.phys_blend(x, y, color, ((256 - (l & 255)) as u32 * alpha) >> 8);
         }
-        for row in ph.saturating_sub(radius)..ph {
-            let dy = row - (ph - radius - 1);
-            let inset = radius - isqrt(((radius * radius - dy * dy).max(0)) as u64) as i64;
-            self.phys_fill(px + inset, py + row, (pw - inset * 2).max(0), 1, color);
+        if alpha == 255 {
+            self.solid_run(y * self.stride + start, end - start, color);
+        } else {
+            for px in start..end { self.phys_blend(px, y, color, alpha); }
+        }
+        if r & 255 != 0 {
+            self.phys_blend(end, y, color, ((r & 255) as u32 * alpha) >> 8);
+        }
+    }
+
+    pub fn round_rect(&self, x: i64, y: i64, w: i64, h: i64, radius: i64, color: u32) {
+        self.round_fill(x, y, w, h, radius, color, color, 255);
+    }
+
+    pub fn round_gradient(&self, x: i64, y: i64, w: i64, h: i64, radius: i64, top: u32, bottom: u32) {
+        self.round_fill(x, y, w, h, radius, top, bottom, 255);
+    }
+
+    fn round_fill(&self, x: i64, y: i64, w: i64, h: i64, radius: i64, top: u32, bottom: u32, alpha: u32) {
+        if w <= 0 || h <= 0 || alpha == 0 { return; }
+        let (l, t) = (self.map_x(x), self.map_y(y));
+        let (r, b) = (self.map_x(x + w), self.map_y(y + h));
+        let rad = self.map_x(radius).min((r-l)/2).min((b-t)/2).max(0);
+        self.mark_dirty(l, t, r, b);
+        let rr = rad << 8;
+        for row in t.max(0)..b.min(self.physical_height) {
+            let d = rad - (row-t).min(b-row-1);
+            let inset = if d > 0 {
+                let dy = (d << 8) - 128;
+                rr - isqrt((rr * rr - dy * dy) as u64) as i64
+            } else { 0 };
+            let c = if top == bottom { top } else {
+                lerp_color(top, bottom, ((row-t) * 255 / (b-t-1).max(1)) as u32)
+            };
+            self.span(row, (l << 8) + inset, (r << 8) - inset, c, alpha.min(255));
         }
     }
 
@@ -725,132 +974,147 @@ impl Screen {
         }
     }
 
-    pub fn round_rect_blend(
-        &self,
-        x: i64,
-        y: i64,
-        width: i64,
-        height: i64,
-        radius: i64,
-        color: u32,
-        alpha: u32,
-    ) {
-        let px = self.map_x(x);
-        let py = self.map_y(y);
-        let pw = self.map_x(x + width) - px;
-        let ph = self.map_y(y + height) - py;
-        self.mark_dirty(px, py, px + pw, py + ph);
-        let radius = self.map_x(radius).min(pw / 2).min(ph / 2).max(0);
-        for row in 0..ph {
-            let dy = if row < radius {
-                radius - row
-            } else if row >= ph - radius {
-                row - (ph - radius - 1)
-            } else {
-                0
-            };
-            let inset = if dy > 0 {
-                radius - isqrt(((radius * radius - dy * dy).max(0)) as u64) as i64
-            } else {
-                0
-            };
-            for column in px + inset..px + pw - inset {
-                self.phys_blend(column, py + row, color, alpha);
-            }
+    /// Same subpixel edge math as a filled rounded rectangle, with the
+    /// interior left transparent. Used for the Recents button over artwork.
+    pub fn round_outline(&self,cx:i64,cy:i64,size:i64,radius:i64,stroke:i64,color:u32) {
+        let half=self.map_x(size)/2;
+        if half<1 {return;}
+        let t=self.map_x(stroke).clamp(1,half);
+        let r=self.map_x(radius).clamp(0,half);
+        let (x,y)=(self.map_x(cx),self.map_y(cy));
+        self.mark_dirty(x-half,y-half,x+half,y+half);
+        let inset=|rad:i64,edge:i64| {
+            if rad<=edge {return 0;}
+            let rr=rad<<8;
+            let dy=((rad-edge)<<8)-128;
+            rr-isqrt((rr*rr-dy*dy) as u64) as i64
+        };
+        for row in (y-half).max(0)..(y+half).min(self.physical_height){
+            let edge=(row-y+half).min(y+half-row-1);
+            let outer=(half<<8)-inset(r,edge);
+            let inner=if edge<t {0}else{((half-t)<<8)-inset((r-t).max(0),edge-t)};
+            self.span(row,(x<<8)-outer,(x<<8)-inner,color,255);
+            self.span(row,(x<<8)+inner,(x<<8)+outer,color,255);
         }
+    }
+
+    pub fn round_rect_blend(&self, x: i64, y: i64, w: i64, h: i64, radius: i64, color: u32, alpha: u32) {
+        self.round_fill(x, y, w, h, radius, color, color, alpha);
     }
 
     pub fn circle(&self, cx: i64, cy: i64, radius: i64, color: u32) {
-        if radius <= 0 {
-            return;
-        }
-        let center_x = self.map_x(cx);
-        let center_y = self.map_y(cy);
-        let rx = self.map_x(radius);
-        if rx <= 0 {
-            return;
-        }
-        for dy in -rx..=rx {
-            let dx = isqrt(((rx * rx - dy * dy).max(0)) as u64) as i64;
-            self.phys_fill(center_x - dx, center_y + dy, dx * 2 + 1, 1, color);
-        }
+        self.ring(cx, cy, radius, radius, color);
     }
 
     pub fn ring(&self, cx: i64, cy: i64, radius: i64, thickness: i64, color: u32) {
-        if radius <= 0 || thickness <= 0 {
-            return;
-        }
-        let center_x = self.map_x(cx);
-        let center_y = self.map_y(cy);
-        let rx = self.map_x(radius);
-        let inner = self.map_x((radius - thickness).max(0));
-        for dy in -rx..=rx {
-            let outer_dx = isqrt(((rx * rx - dy * dy).max(0)) as u64) as i64;
-            let inner_dx = if dy.abs() <= inner {
-                isqrt(((inner * inner - dy * dy).max(0)) as u64) as i64
+        if radius <= 0 || thickness <= 0 { return; }
+        let x = self.map_x(cx);
+        let y = self.map_y(cy);
+        let r = self.map_x(radius);
+        let inside = self.map_x((radius - thickness).max(0)) << 8;
+        let outer = r << 8;
+        self.mark_dirty(x - r, y - r, x + r, y + r);
+        for row in (y-r).max(0)..(y+r).min(self.physical_height) {
+            let d = ((row-y) << 8) + 128;
+            let a = isqrt((outer * outer - d * d) as u64) as i64;
+            let middle = x << 8;
+            if d.abs() < inside {
+                let b = isqrt((inside * inside - d * d) as u64) as i64;
+                self.span(row, middle - a, middle - b, color, 255);
+                self.span(row, middle + b, middle + a, color, 255);
             } else {
-                0
-            };
-            self.phys_fill(
-                center_x - outer_dx,
-                center_y + dy,
-                (outer_dx - inner_dx).max(0),
-                1,
-                color,
-            );
-            self.phys_fill(
-                center_x + inner_dx + 1,
-                center_y + dy,
-                (outer_dx - inner_dx).max(0),
-                1,
-                color,
-            );
-            if inner_dx == 0 {
-                self.phys_fill(
-                    center_x - outer_dx,
-                    center_y + dy,
-                    outer_dx * 2 + 1,
-                    1,
-                    color,
-                );
+                self.span(row, middle - a, middle + a, color, 255);
             }
         }
     }
 
     pub fn line(&self, x0: i64, y0: i64, x1: i64, y1: i64, thickness: i64, color: u32) {
-        let x0 = self.map_x(x0);
-        let y0 = self.map_y(y0);
-        let x1 = self.map_x(x1);
-        let y1 = self.map_y(y1);
-        let thickness = self.map_x(thickness.max(1)).max(1);
-        let dx = (x1 - x0).abs();
-        let dy = -(y1 - y0).abs();
-        let sx = if x0 < x1 { 1 } else { -1 };
-        let sy = if y0 < y1 { 1 } else { -1 };
-        let mut error = dx + dy;
-        let (mut x, mut y) = (x0, y0);
-        let half = thickness / 2;
-        loop {
-            self.phys_fill(x - half, y - half, thickness, thickness, color);
-            if x == x1 && y == y1 {
-                break;
-            }
-            let doubled = error * 2;
-            if doubled >= dy {
-                error += dy;
-                x += sx;
-            }
-            if doubled <= dx {
-                error += dx;
-                y += sy;
+        self.stroke(x0 * 240, y0 * 240, x1 * 240, y1 * 240, thickness.max(1) * 240, color);
+    }
+
+    /// Round-ended line in 1/240 logical units, matching the icon grid. Walk
+    /// just the band around the major axis, even for a screen-wide diagonal.
+    pub fn stroke(&self, x0: i64, y0: i64, x1: i64, y1: i64, width: i64, color: u32) {
+        let sx = |v: i64| v * self.physical_width * 16 / (240 * LOGICAL_WIDTH);
+        let sy = |v: i64| v * self.map_y(self.height()) * 16 / (240 * self.height());
+        let (mut ax, mut ay, mut bx, mut by) = (sx(x0), sy(y0), sx(x1), sy(y1));
+        let radius = (sx(width) / 2).max(8);
+        let edge = radius + 8;
+        self.mark_dirty((ax.min(bx)-edge)>>4, (ay.min(by)-edge)>>4,
+                        ((ax.max(bx)+edge)>>4)+1, ((ay.max(by)+edge)>>4)+1);
+        let steep = (by-ay).abs() > (bx-ax).abs();
+        if steep {
+            core::mem::swap(&mut ax, &mut ay);
+            core::mem::swap(&mut bx, &mut by);
+        }
+        if ax > bx {
+            core::mem::swap(&mut ax, &mut bx);
+            core::mem::swap(&mut ay, &mut by);
+        }
+        let (dx, dy) = (bx-ax, by-ay);
+        let len2 = dx*dx + dy*dy;
+        let len = (isqrt(len2 as u64) as i64).max(1);
+        let limit = if steep { self.physical_height } else { self.physical_width };
+        for x in ((ax-edge)>>4).max(0)..=(((bx+edge)>>4).min(limit-1)) {
+            let u = x * 16 + 8 - ax;
+            let cy = ay + dy * u.clamp(0,dx) / dx.max(1);
+            let band = edge * 3 / 2;
+            for y in (cy-band)>>4..=(cy+band)>>4 {
+                let v = y * 16 + 8 - ay;
+                let dot = u*dx + v*dy;
+                let d = if dot <= 0 || dot >= len2 {
+                    let (du, dv) = if dot <= 0 { (u,v) } else { (u-dx, v-dy) };
+                    let sq = du*du + dv*dv;
+                    if sq >= edge*edge { continue; }
+                    isqrt(sq as u64) as i64
+                } else {
+                    (u*dy - v*dx).abs() / len
+                };
+                if d < edge {
+                    let a = ((edge-d)*16).min(255) as u32;
+                    if steep { self.phys_blend(y, x, color, a); }
+                    else { self.phys_blend(x, y, color, a); }
+                }
             }
         }
     }
 
-    /// Nothing OS type (NType82), anti-aliased. `scale` keeps the old
-    /// 8px-cell layout units; the em size is 11 logical px per scale step.
+    /// Logical type sizes for shell components, independent of screen density.
+    pub fn label(&self, x: i64, y: i64, text: &str, size: i64, color: u32) -> i64 {
+        self.font_text(x, y, text, size, color, crate::theme::ui_font())
+    }
+
+    pub fn measure(text: &str, size: i64) -> i64 {
+        Self::font_width(text, size, crate::theme::ui_font())
+    }
+
+    pub fn centered(&self, cx: i64, cy: i64, text: &str, size: i64, color: u32) {
+        let left = cx - Self::measure(text, size) / 2;
+        self.label(left, cy - (size * 64 + 50) / 100, text, size, color);
+    }
+
+    /// End-ellipsis with matching advance measurement and UTF-8 boundaries.
+    pub fn label_fit(&self, x: i64, y: i64, text: &str, size: i64, max: i64, color: u32) {
+        if Self::measure(text, size) <= max {
+            self.label(x, y, text, size, color);
+            return;
+        }
+        let more = "...";
+        let room = max - Self::measure(more, size);
+        if room < 0 { return; }
+        let mut len = 0;
+        for (start, ch) in text.char_indices() {
+            let end = start + ch.len_utf8();
+            if Self::measure(&text[..end], size) > room { break; }
+            len = end;
+        }
+        let end = self.label(x, y, text[..len].trim_end(), size, color);
+        self.label(end, y, more, size, color);
+    }
+
+    /// Text using the legacy app size steps.
     pub fn text(&self, x: i64, y: i64, text: &str, scale: i64, color: u32) -> i64 {
-        self.font_text(x, y, text, 11 * scale, color, crate::theme::ui_font())
+        self.font_text(x, y, text, ui_size(scale), color, crate::theme::ui_font())
     }
 
     pub fn text_mono(&self, x: i64, y: i64, text: &str, scale: i64, color: u32) -> i64 {
@@ -872,13 +1136,15 @@ impl Screen {
         // (space 20/128 em * 11 px => 1 px, period likewise), which ran words
         // together ("KimiOS 0.1 is up to date" rendered as "KimiOS0lisuptodate").
         let mut pen_fp = x * em;
+        let pen_x = |p: i64| (p * self.physical_width + em * LOGICAL_WIDTH / 2)
+            .div_euclid(em * LOGICAL_WIDTH);
         for ch in text.chars() {
             // A space never needs ink, and it must never pick up the `?` that
             // marks a missing glyph: a font whose atlas happens to have no
             // space record would then put `?` in every word gap. Keep the same
             // floor `layout::char_px` uses so wrapping and painting agree.
             if ch == ' ' {
-                let adv = match resolve_glyph(' ', size, font) {
+                let adv = match text_glyph(' ', size, font) {
                     Some((face, g)) => scale_advance(font, face, ' ', g),
                     None => em / 3,
                 };
@@ -888,14 +1154,14 @@ impl Screen {
             // Fall back to the 24 px title atlas for big text and to the
             // bundled CJK atlas for codepoints the Latin faces do not cover
             // (Japanese Hub model names).
-            let Some((use_font, glyph)) = resolve_glyph(ch, size, font) else {
+            let Some((use_font, glyph)) = text_glyph(ch, size, font) else {
                 // No live font can draw this codepoint (rare hanzi outside GB2312
                 // level 1, emoji, private use). Draw the placeholder `?` so a
                 // reader sees that a character is missing instead of silently
                 // losing it, and keep the pen advancing at the same rate.
-                if let Some((pf, q)) = resolve_glyph('?', size, font) {
+                if let Some((pf, q)) = text_glyph('?', size, font) {
                     if q.w > 0 && q.h > 0 {
-                        self.draw_font_glyph(pf, q, pen_fp / em, y, size, color);
+                        self.draw_font_glyph(pf, q, pen_x(pen_fp), y, size, color);
                     }
                     pen_fp += scale_advance(font, pf, '?', q) * size;
                 } else {
@@ -904,7 +1170,7 @@ impl Screen {
                 continue;
             };
             if glyph.w > 0 && glyph.h > 0 {
-                self.draw_font_glyph(use_font, glyph, pen_fp / em, y, size, color);
+                self.draw_font_glyph(use_font, glyph, pen_x(pen_fp), y, size, color);
             }
             pen_fp += scale_advance(font, use_font, ch, glyph) * size;
         }
@@ -921,50 +1187,74 @@ impl Screen {
         color: u32,
     ) {
         let em = font.em as i64;
-        let gx = pen_x + glyph.x0 as i64 * size / em;
-        let gy = pen_y + glyph.y0 as i64 * size / em;
-        let gw = ((glyph.w as i64 * size + em - 1) / em).max(1);
-        let gh = ((glyph.h as i64 * size + em - 1) / em).max(1);
-        let ox = self.map_x(gx);
-        let oy = self.map_y(gy);
-        let pw = (self.map_x(gx + gw) - ox).max(1);
-        let ph = (self.map_y(gy + gh) - oy).max(1);
-        self.mark_dirty(ox, oy, ox + pw, oy + ph);
-
+        if size <= 0 { return; }
+        // Round only *after* conversion to physical pixels. Quantising either
+        // the pen or the mask bounds to whole logical units caused wavy stems.
+        let dx = em * LOGICAL_WIDTH;
+        let dy = em * self.height();
+        let area_h = self.map_y(self.height());
+        let horizontal = |n: i64| (n * size * self.physical_width + dx / 2).div_euclid(dx);
+        // Taller phones have extra space between rows. Centre the type on
+        // that row, keeping the glyph aspect ratio of the original typeface.
+        let center=em*64/100;
+        let anchor=((pen_y*em+center*size)*area_h+dy/2).div_euclid(dy);
+        let vertical=|n:i64| {
+            if self.app_space.get() && area_h*LOGICAL_WIDTH > self.physical_width*APP_HEIGHT {
+                anchor+horizontal(n-center)
+            } else {
+                ((pen_y*em+n*size)*area_h+dy/2).div_euclid(dy)
+            }
+        };
         let w = glyph.w as i64;
         let h = glyph.h as i64;
-        let step_u = (w << 16) / pw;
-        let step_v = (h << 16) / ph;
+        let ox = pen_x + horizontal(glyph.x0 as i64);
+        let oy = vertical(glyph.y0 as i64);
+        let pw = horizontal(w).max(1);
+        let ph = (vertical(glyph.y0 as i64 + h) - oy).max(1);
+        self.mark_dirty(ox, oy, ox + pw, oy + ph);
         let base = glyph.offset as usize;
-
-        let mut v = step_v / 2;
-        for py in 0..ph {
-            let sv = (v >> 16).min(h - 1);
-            let sv1 = (sv + 1).min(h - 1);
-            let fv = v & 0xffff;
-            let mut u = step_u / 2;
-            for px in 0..pw {
-                let su = (u >> 16).min(w - 1);
-                let su1 = (su + 1).min(w - 1);
-                let fu = u & 0xffff;
-                let a00 = font.alpha[base + (sv * w + su) as usize] as i64;
-                let a10 = font.alpha[base + (sv * w + su1) as usize] as i64;
-                let a01 = font.alpha[base + (sv1 * w + su) as usize] as i64;
-                let a11 = font.alpha[base + (sv1 * w + su1) as usize] as i64;
-                let top = a00 + ((a10 - a00) * fu >> 16);
-                let bot = a01 + ((a11 - a01) * fu >> 16);
-                let alpha = top + ((bot - top) * fv >> 16);
-                if alpha > 0 {
-                    self.phys_blend(ox + px, oy + py, color, alpha as u32);
-                }
-                u += step_u;
+        let mask = &font.alpha[base..base + (w * h) as usize];
+        let du = (w << 16) / pw;
+        let dv = (h << 16) / ph;
+        // Average coverage when shrinking a detailed mask. At native size the
+        // centre of a destination pixel must sample the exact source texel.
+        let taps = ((du.max(dv) + 32768) >> 16).clamp(1, 4);
+        for py in (0.max(-oy))..ph.min(self.physical_height - oy) {
+            let v = py * dv;
+            for px in (0.max(-ox))..pw.min(self.physical_width - ox) {
+                let u = px * du;
+                let alpha = if taps >= 2 {
+                    let mut coverage = 0u32;
+                    let step = du / taps;
+                    let line = dv / taps;
+                    for j in 0..taps {
+                        let row = ((v + line / 2 + j * line) >> 16) * w;
+                        for i in 0..taps {
+                            let col = (u + step / 2 + i * step) >> 16;
+                            coverage += mask[(row + col) as usize] as u32;
+                        }
+                    }
+                    coverage / (taps * taps) as u32
+                } else {
+                    let sx = (u + du / 2 - 32768).max(0);
+                    let sy = (v + dv / 2 - 32768).max(0);
+                    let x0 = sx >> 16;
+                    let y0 = sy >> 16;
+                    let x1 = (x0 + 1).min(w - 1);
+                    let y1 = (y0 + 1).min(h - 1);
+                    let fx = (sx >> 8 & 255) as u32;
+                    let fy = (sy >> 8 & 255) as u32;
+                    let at = |y: i64| mask[(y * w + x0) as usize] as u32 * (256 - fx)
+                        + mask[(y * w + x1) as usize] as u32 * fx;
+                    (at(y0) * (256 - fy) + at(y1) * fy + 32768) >> 16
+                };
+                if alpha != 0 { self.phys_blend(ox + px, oy + py, color, alpha); }
             }
-            v += step_v;
         }
     }
 
     pub fn text_width(text: &str, scale: i64) -> i64 {
-        Self::font_width(text, 11 * scale, crate::theme::ui_font())
+        Self::font_width(text, ui_size(scale), crate::theme::ui_font())
     }
 
     pub fn font_width(text: &str, size: i64, font: &Font) -> i64 {
@@ -975,9 +1265,15 @@ impl Screen {
         // the 24 px atlas exactly as it is drawn.
         let mut width_fp = 0i64;
         for ch in text.chars() {
-            match resolve_glyph(ch, size, font) {
+            match text_glyph(ch, size, font) {
                 Some((face, g)) => width_fp += scale_advance(font, face, ch, g) * size,
-                None => width_fp += (size * 4 / 10) * em,
+                None if ch == ' ' => width_fp += em / 3 * size,
+                None => {
+                    width_fp += match text_glyph('?', size, font) {
+                        Some((face, g)) => scale_advance(font, face, '?', g) * size,
+                        None => (size * 4 / 10) * em,
+                    };
+                }
             }
         }
         width_fp / em
@@ -1062,8 +1358,8 @@ pub fn isqrt(value: u64) -> u64 {
     if value == 0 {
         return 0;
     }
-    let mut x = value;
-    let mut y = (x + 1) / 2;
+    let mut x = 1u64 << ((64 - value.leading_zeros() + 1) / 2);
+    let mut y = (x + value / x) / 2;
     while y < x {
         x = y;
         y = (x + value / x) / 2;

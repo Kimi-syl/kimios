@@ -83,9 +83,9 @@ int main(int argc, char **argv)
     static const char *const store_names[] = {
         "store.save_load", "store.short_blob", "store.file_shape"};
     static const char *const page_names[] = {
-        "pages.open_mapping", "pages.back", "pages.wifi_off", "pages.scan",
-        "pages.network_switch", "pages.pair", "pages.display", "pages.font",
-        "pages.about", "pages.render_all", "pages.about_live",
+        "pages.open_mapping", "pages.back", "pages.connections", "pages.navigation",
+        "pages.home", "pages.notifications", "pages.display", "pages.font",
+        "pages.persist", "pages.render_all", "pages.about_live",
         "pages.about_fallback", "pages.brightness_apply"};
     const char *root = argc > 1 ? argv[1] : "/tmp/settings-root";
     uint32_t *fb;

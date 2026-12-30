@@ -5,7 +5,7 @@
 
 use libkimi as k;
 use crate::draw::Screen;
-use crate::theme::{BLACK, SURFACE_HI, OUTLINE, TEXT, MUTED, RED, RED_DIM, GREEN};
+use crate::theme::{ACCENT, ACCENT_DIM, MUTED, ON_ACCENT, SURFACE, SURFACE_HI, TEXT};
 
 pub const MAX_MSGS: usize = 24;
 pub const MSG_CAP: usize = 512;
@@ -246,79 +246,239 @@ pub fn feed_chunk(
     done
 }
 
-// ---- reusable view ---------------------------------------------------------
+// ---- reusable modern bubble view -------------------------------------------
 
-fn lines(len: usize, cols: usize) -> usize {
-    if len == 0 { 1 } else { (len + cols - 1) / cols }
-}
+/// Starter prompt chips shown in the empty state of AI Studio / Code mode.
+pub const STARTERS_CHAT: [&str; 4] = [
+    "Plan my day",
+    "Summarize notes",
+    "Explain a concept",
+    "Write a short story",
+];
 
-fn emit(screen: &Screen, y: &mut i64, no: &mut usize, skip: usize, max_y: i64, text: &[u8], color: u32) {
-    if *no >= skip && *y + 13 <= max_y {
-        screen.text_mono(20, *y, crate::apps::slice_str(text), 1, color);
-        *y += 13;
+pub const STARTERS_CODE: [&str; 4] = [
+    "Explain this repo",
+    "Find bugs in code",
+    "Write a quick script",
+    "Refactor a function",
+];
+
+/// Hit-test the 2x2 starter chips when the chat is empty.
+pub fn starter_hit(top: i64, max_y: i64, osk: bool, point: (i64, i64)) -> Option<usize> {
+    if osk || max_y - top < 210 {
+        return None;
     }
-    *no += 1;
+    let cy = top + (max_y - top) / 2 + 24;
+    for i in 0..4usize {
+        let x = 24 + (i % 2) as i64 * 222;
+        let y = cy + (i / 2) as i64 * 52;
+        if (x..x + 210).contains(&point.0) && (y..y + 42).contains(&point.1) {
+            return Some(i);
+        }
+    }
+    None
 }
 
-/// Render the message history + streaming partial + input line.
-/// `top` is where messages start; `max_y` bounds them; input goes at `max_y`.
+/// Hit-test the Send button on the right side of the composer bar.
+pub fn send_hit(max_y: i64, point: (i64, i64)) -> bool {
+    let iy = max_y + 10;
+    (404..458).contains(&point.0) && (iy..iy + 50).contains(&point.1)
+}
+
+/// Hit-test the composer input bar.
+pub fn input_hit(max_y: i64, point: (i64, i64)) -> bool {
+    let iy = max_y + 10;
+    (20..404).contains(&point.0) && (iy..iy + 50).contains(&point.1)
+}
+
+fn wrap_lines(text: &str, max_px: i64, em: i64, out: &mut [(usize, usize); 16]) -> usize {
+    let mut count = 0usize;
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    while start < bytes.len() && count < out.len() {
+        if bytes[start] == b'\n' {
+            start += 1;
+            continue;
+        }
+        let mut end = start;
+        let mut last_space = 0usize;
+        while end < bytes.len() && bytes[end] != b'\n' {
+            let mut next = end + 1;
+            while next < bytes.len() && !text.is_char_boundary(next) {
+                next += 1;
+            }
+            if Screen::measure(&text[start..next], em) > max_px {
+                break;
+            }
+            if bytes[end] == b' ' {
+                last_space = end;
+            }
+            end = next;
+        }
+        if end < bytes.len() && bytes[end] != b'\n' && last_space > start {
+            out[count] = (start, last_space);
+            start = last_space + 1;
+        } else {
+            if end == start {
+                let mut next = start + 1;
+                while next < bytes.len() && !text.is_char_boundary(next) {
+                    next += 1;
+                }
+                end = next;
+            }
+            out[count] = (start, end);
+            start = if end < bytes.len() && bytes[end] == b'\n' { end + 1 } else { end };
+        }
+        count += 1;
+    }
+    count
+}
+
+fn draw_bubble(
+    screen: &Screen,
+    y: i64,
+    role: u8,
+    text: &str,
+    streaming: bool,
+    em: i64,
+) -> i64 {
+    let pad_x = 16i64;
+    let pad_y = 11i64;
+    let line_h = em + 6;
+    let max_text_w = 326i64;
+    let mut spans = [(0usize, 0usize); 16];
+    let n = wrap_lines(text, max_text_w, em, &mut spans);
+    let rows = n.max(1) as i64;
+    let mut max_w = 0i64;
+    for i in 0..n {
+        let w = Screen::measure(&text[spans[i].0..spans[i].1], em);
+        if w > max_w { max_w = w; }
+    }
+    if n == 0 && streaming {
+        max_w = Screen::measure("Thinking...", em);
+    }
+    let bw = (max_w + pad_x * 2).clamp(64, 360);
+    let bh = rows * line_h + pad_y * 2 - 4;
+    let (bx, bg, fg) = match role {
+        ROLE_USER => (screen.width() - 20 - bw, ACCENT(), ON_ACCENT()),
+        ROLE_SYSTEM => ((screen.width() - bw) / 2, SURFACE_HI(), MUTED()),
+        _ => (20, SURFACE(), TEXT()),
+    };
+    screen.round_rect(bx, y, bw, bh, 20, bg);
+    if n == 0 && streaming {
+        screen.label(bx + pad_x, y + pad_y, "Thinking...", em, MUTED());
+    } else {
+        for i in 0..n {
+            screen.label(bx + pad_x, y + pad_y + i as i64 * line_h, &text[spans[i].0..spans[i].1], em, fg);
+        }
+    }
+    if streaming {
+        screen.circle(bx + bw - 14, y + bh - 12, 4, ACCENT());
+    }
+    bh
+}
+
+/// Render the message history as modern bubbles + polished empty state + rounded composer.
 pub fn draw_body(screen: &Screen, chat: &Chat, top: i64, max_y: i64, osk: bool, hint: &str) {
+    draw_body_titled(screen, chat, top, max_y, osk, "AI Studio", hint, &STARTERS_CHAT, "Message AI Studio...");
+}
+
+pub fn draw_body_titled(
+    screen: &Screen,
+    chat: &Chat,
+    top: i64,
+    max_y: i64,
+    osk: bool,
+    title: &str,
+    hint: &str,
+    starters: &[&str; 4],
+    placeholder: &str,
+) {
     let width = screen.width();
-    let cols = 60usize;
-    let maxlines = ((max_y - top) / 13) as usize;
-    let mut total = 0usize;
-    for i in 0..chat.msg_count {
-        total += 1 + lines(chat.msgs[i].len, cols);
-    }
-    if chat.streaming {
-        total += 1 + lines(chat.partial_len, cols);
-    }
-    let skip = total.saturating_sub(maxlines);
-    let mut y = top;
-    let mut no = 0usize;
-    for i in 0..chat.msg_count {
-        let m = &chat.msgs[i];
-        let (tag, color) = match m.role {
-            ROLE_USER => ("You", TEXT()),
-            ROLE_SYSTEM => ("Sys", MUTED()),
-            _ => ("AI", GREEN()),
-        };
-        emit(screen, &mut y, &mut no, skip, max_y, tag.as_bytes(), RED());
-        let mut off = 0usize;
-        loop {
-            let end = (off + cols).min(m.len);
-            emit(screen, &mut y, &mut no, skip, max_y, &m.text[off..end], color);
-            off = end;
-            if off >= m.len {
-                break;
-            }
-        }
-    }
-    if chat.streaming {
-        emit(screen, &mut y, &mut no, skip, max_y, b"AI", RED());
-        let mut off = 0usize;
-        loop {
-            let end = (off + cols).min(chat.partial_len);
-            emit(screen, &mut y, &mut no, skip, max_y, &chat.partial[off..end], GREEN());
-            off = end;
-            if off >= chat.partial_len {
-                break;
-            }
-        }
-    }
+    let em = 16i64;
+    let gap = 10i64;
+
     if chat.msg_count == 0 && !chat.streaming {
-        screen.text_centered(width / 2, top + 90, "Local AI chat", 2, MUTED());
-        screen.text_centered(width / 2, top + 122, hint, 1, MUTED());
+        let mid = top + (max_y - top) / 2;
+        if !osk && max_y - top >= 210 {
+            let cy = mid - 72;
+            screen.square(cy, |sy| {
+                screen.circle(width / 2, sy, 32, ACCENT_DIM());
+                crate::icons::draw(screen, crate::icons::Icon::Chat, width / 2 - 16, sy - 16, 32, ACCENT());
+            });
+            screen.centered(width / 2, cy + 52, title, 22, TEXT());
+            screen.centered(width / 2, cy + 78, hint, 15, MUTED());
+            let chip_top = mid + 24;
+            for i in 0..4usize {
+                let x = 24 + (i % 2) as i64 * 222;
+                let y = chip_top + (i / 2) as i64 * 52;
+                screen.round_rect(x, y, 210, 42, 21, SURFACE());
+                screen.centered(x + 105, y + 21, starters[i], 15, TEXT());
+            }
+        } else {
+            screen.centered(width / 2, mid - 10, title, 20, TEXT());
+            screen.centered(width / 2, mid + 18, hint, 14, MUTED());
+        }
+    } else {
+        // Measure bubbles from bottom up so the newest messages stay anchored above the composer.
+        let mut heights = [0i64; MAX_MSGS + 1];
+        let mut total_n = chat.msg_count;
+        for i in 0..chat.msg_count {
+            let txt = crate::apps::slice_str(&chat.msgs[i].text[..chat.msgs[i].len]);
+            let mut spans = [(0usize, 0usize); 16];
+            let rows = wrap_lines(txt, 326, em, &mut spans).max(1) as i64;
+            heights[i] = rows * (em + 6) + 18;
+        }
+        if chat.streaming {
+            let txt = crate::apps::slice_str(&chat.partial[..chat.partial_len]);
+            let mut spans = [(0usize, 0usize); 16];
+            let rows = wrap_lines(txt, 326, em, &mut spans).max(1) as i64;
+            heights[total_n] = rows * (em + 6) + 18;
+            total_n += 1;
+        }
+        let mut start_idx = total_n;
+        let mut used = 0i64;
+        let avail = (max_y - top - 8).max(40);
+        while start_idx > 0 {
+            let h = heights[start_idx - 1] + if start_idx < total_n { gap } else { 0 };
+            if used + h > avail && start_idx < total_n {
+                break;
+            }
+            used += h;
+            start_idx -= 1;
+        }
+        let mut y = top + 4;
+        for i in start_idx..total_n {
+            if i < chat.msg_count {
+                let m = &chat.msgs[i];
+                let txt = crate::apps::slice_str(&m.text[..m.len]);
+                y += draw_bubble(screen, y, m.role, txt, false, em) + gap;
+            } else {
+                let txt = crate::apps::slice_str(&chat.partial[..chat.partial_len]);
+                y += draw_bubble(screen, y, ROLE_AI, txt, true, em) + gap;
+            }
+            if y >= max_y { break; }
+        }
     }
 
-    let iy = max_y + 2;
-    screen.fill(20, iy - 6, width - 40, 1, OUTLINE());
-    screen.text_mono(20, iy, ">", 2, RED());
-    let shown = chat.input_len.min(48);
-    screen.text_mono(44, iy, crate::apps::slice_str(&chat.input[..shown]), 2, TEXT());
+    // Modern rounded composer bar with Send button.
+    let iy = max_y + 10;
+    screen.round_rect(20, iy, width - 40, 50, 25, SURFACE());
     if chat.input_len == 0 {
-        screen.text_mono(44, iy, "ask anything...", 2, 0x0050_505a);
+        screen.label(40, iy + 14, placeholder, 17, MUTED());
+    } else {
+        let mut shown = crate::apps::slice_str(&chat.input[..chat.input_len]);
+        while !shown.is_empty() && Screen::measure(shown, 17) > 346 {
+            shown = &shown[shown.chars().next().unwrap().len_utf8()..];
+        }
+        let end = screen.label(40, iy + 14, shown, 17, TEXT());
+        if osk {
+            screen.round_rect(end + 2, iy + 14, 2, 22, 1, ACCENT());
+        }
     }
-    let _ = osk;
-    let _ = SURFACE_HI;
+    let has_text = chat.input_len > 0 && !chat.streaming;
+    screen.square(iy + 25, |cy| {
+        screen.circle(width - 45, cy, 19, if has_text { ACCENT() } else { SURFACE_HI() });
+        screen.centered(width - 45, cy, "→", 18, if has_text { ON_ACCENT() } else { MUTED() });
+    });
 }

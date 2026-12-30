@@ -51,8 +51,13 @@ void rust_eh_personality(void) {}
 #ifndef WINDOW_FORMAT_BGRX_8888
 #define WINDOW_FORMAT_BGRX_8888 0x104
 #endif
-#define FB_W 1080
-#define FB_H 1920
+// The renderer uses the actual portrait surface. Keep input normalization
+// independent of the pixel count so restored surfaces use the same hit map.
+static int fb_width=1080, fb_height=1920;
+#define TOUCH_W 1080
+#define TOUCH_H 1920
+#define MAX_FRAME_PIXELS (1440 * 3200)
+static pthread_mutex_t display_lock = PTHREAD_MUTEX_INITIALIZER;
 
 extern void kimi_gui_start(void);
 
@@ -79,7 +84,7 @@ static jmethodID g_fetch_async_ex_slot_mid, g_fetch_progress_slot_mid;
 static jmethodID g_fetch_post_async_mid;
 static jmethodID g_fetch_mid, g_local_time_mid, g_location_mid, g_open_url_mid,
                  g_audio_mid, g_audio_query_mid, g_import_mid,
-                 g_sysinfo_mid, g_proclist_mid, g_brightness_mid;
+                 g_sysinfo_mid, g_proclist_mid, g_brightness_mid, g_connections_mid;
 static jmethodID g_web_init_mid, g_web_buf_mid, g_web_render_mid, g_web_touch_mid,
                  g_web_load_mid, g_web_back_mid, g_web_fwd_mid, g_web_reload_mid,
                  g_web_url_mid, g_web_title_mid, g_web_canback_mid, g_web_canfwd_mid,
@@ -308,10 +313,17 @@ static pthread_mutex_t input_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t pack_ev(uint16_t kind, uint16_t code, uint32_t val) {
     return ((uint64_t)kind << 48) | ((uint64_t)code << 32) | (uint64_t)val;
 }
-static void input_push(uint64_t e) {
+// Enqueue a whole sample atomically. Preserve a few slots for UP/CANCEL
+// when Android delivers a long history while the GUI is drawing.
+static void input_sample(const uint64_t *events, unsigned n, int boundary) {
     pthread_mutex_lock(&input_lock);
-    int next = (input_tail + 1) % 256;
-    if (next != input_head) { input_q[input_tail] = e; input_tail = next; }
+    unsigned room = (input_head - input_tail - 1) & 255;
+    if (room >= n + (boundary ? 0 : 12)) {
+        for (unsigned i=0; i<n; ++i) {
+            input_q[input_tail] = events[i];
+            input_tail = (input_tail + 1) & 255;
+        }
+    }
     pthread_mutex_unlock(&input_lock);
 }
 static uint64_t input_poll(void) {
@@ -321,38 +333,24 @@ static uint64_t input_poll(void) {
     pthread_mutex_unlock(&input_lock);
     return r;
 }
+static uint32_t input_axis(int x, int span) {
+    return (uint32_t)((int64_t)x * 32767 / (span - 1));
+}
 static void touch(int x, int y, int down) {
-    uint32_t ax = (uint32_t)((int64_t)x * 32767 / FB_W);
-    uint32_t ay = (uint32_t)((int64_t)y * 32767 / FB_H);
-    input_push(pack_ev(3, 0, ax));
-    input_push(pack_ev(3, 1, ay));
-    input_push(pack_ev(1, 0x14a, down ? 1 : 0));
+    uint64_t e[] = {pack_ev(3,0,input_axis(x,TOUCH_W)), pack_ev(3,1,input_axis(y,TOUCH_H)),
+                    pack_ev(1,0x14a,down < 0 ? 2 : (uint32_t)!!down)};
+    input_sample(e,3,1);
 }
 static void move(int x, int y) {
-    uint32_t ax = (uint32_t)((int64_t)x * 32767 / FB_W);
-    uint32_t ay = (uint32_t)((int64_t)y * 32767 / FB_H);
-    input_push(pack_ev(3, 0, ax));
-    input_push(pack_ev(3, 1, ay));
+    uint64_t e[] = {pack_ev(3,0,input_axis(x,TOUCH_W)),pack_ev(3,1,input_axis(y,TOUCH_H))};
+    input_sample(e,2,0);
 }
-
-// Two-finger state for pinch: pointer 0 keeps the plain ABS_X/ABS_Y stream, the
-// second finger rides the multi-touch axes, and ABS_MT_SLOT carries how many
-// fingers are down so the shell only measures a complete pair. `count == 1`
-// ends the gesture.
 static void pointers(int count, int x0, int y0, int x1, int y1) {
-    uint32_t ax0 = (uint32_t)((int64_t)x0 * 32767 / FB_W);
-    uint32_t ay0 = (uint32_t)((int64_t)y0 * 32767 / FB_H);
-    input_push(pack_ev(3, 0, ax0));
-    input_push(pack_ev(3, 1, ay0));
-    if (count >= 2) {
-        uint32_t ax1 = (uint32_t)((int64_t)x1 * 32767 / FB_W);
-        uint32_t ay1 = (uint32_t)((int64_t)y1 * 32767 / FB_H);
-        input_push(pack_ev(3, 0x35, ax1));
-        input_push(pack_ev(3, 0x36, ay1));
-        input_push(pack_ev(3, 0x2f, 2));
-    } else {
-        input_push(pack_ev(3, 0x2f, 1));
-    }
+    uint64_t e[] = {pack_ev(3,0,input_axis(x0,TOUCH_W)),pack_ev(3,1,input_axis(y0,TOUCH_H)),
+                    pack_ev(3,0x35,input_axis(x1,TOUCH_W)),pack_ev(3,0x36,input_axis(y1,TOUCH_H)),
+                    pack_ev(3,0x2f,count >= 2 ? 2 : 1)};
+    if (count >= 2) input_sample(e,5,0);
+    else input_sample(&e[4],1,1);
 }
 
 // ===================== display =====================
@@ -361,13 +359,13 @@ static void blit_to_window(void) {
     ANativeWindow_Buffer buf;
     if (ANativeWindow_lock(window, &buf, NULL) != 0) return;
     uint32_t *dst = (uint32_t *)buf.bits;
-    int w = FB_W < buf.width ? FB_W : buf.width;
-    int h = FB_H < buf.height ? FB_H : buf.height;
+    int w = fb_width < buf.width ? fb_width : buf.width;
+    int h = fb_height < buf.height ? fb_height : buf.height;
     // GUI pixels 0x00RRGGBB -> window RGBX_8888 via bswap32>>8 (R/B swap).
     // NEON processes 4 pixels/iteration (vrev32 = bswap32, then >>8).
     for (int y = 0; y < h; y++) {
         uint32_t *d = dst + (size_t)y * buf.stride;
-        const uint32_t *s = front + (size_t)y * FB_W;
+        const uint32_t *s = front + (size_t)y * fb_width;
         int x = 0;
 #if defined(__aarch64__)
         for (; x + 4 <= w; x += 4)
@@ -378,10 +376,14 @@ static void blit_to_window(void) {
     ANativeWindow_unlockAndPost(window);
 }
 static void fb_present(uint64_t x0, uint64_t y0, uint64_t x1, uint64_t y1) {
-    if (x1 > FB_W) x1 = FB_W; if (y1 > FB_H) y1 = FB_H;
+    if (x1 > fb_width) x1 = fb_width;
+    if (y1 > fb_height) y1 = fb_height;
+    if (x0 >= x1 || y0 >= y1) return;
+    pthread_mutex_lock(&display_lock);
     for (uint64_t y = y0; y < y1; y++)
-        memcpy(front + y * FB_W + x0, back + y * FB_W + x0, (size_t)(x1 - x0) * 4);
+        memcpy(front + y * fb_width + x0, back + y * fb_width + x0, (size_t)(x1 - x0) * 4);
     blit_to_window();
+    pthread_mutex_unlock(&display_lock);
 }
 
 // ===================== ramfs =====================
@@ -1536,11 +1538,11 @@ uint64_t kimi_host_syscall(uint64_t n, uint64_t a0, uint64_t a1, uint64_t a2, ui
     case 20: return (now_ns() - start_ns) / 1000000;
     case 21: { struct timespec t = { .tv_sec = a0 / 1000, .tv_nsec = (long)(a0 % 1000) * 1000000 }; nanosleep(&t, NULL); return 0; }
     case 26: { uint64_t *f = (uint64_t *)a0; time_t t = time(NULL); struct tm tm; gmtime_r(&t, &tm); f[0] = t; f[1] = tm.tm_year + 1900; f[2] = tm.tm_mon + 1; f[3] = tm.tm_mday; f[4] = tm.tm_hour; f[5] = tm.tm_min; f[6] = tm.tm_sec; return 0; }
-    case 16: { uint64_t *i = (uint64_t *)a0; i[0] = FB_W; i[1] = FB_H; i[2] = FB_W * 4; i[3] = 0; return 0; }
+    case 16: { uint64_t *i = (uint64_t *)a0; i[0] = fb_width; i[1] = fb_height; i[2] = fb_width * 4; i[3] = 0; return 0; }
     case 31: return (uint64_t)(uintptr_t)front;
     case 36: return (uint64_t)(uintptr_t)back;
     case 37: fb_present(a0, a1, a2, a3); return 0;
-    case 17: { uint64_t x = a0, y = a1, w = a2, h = a3; uint32_t c = (uint32_t)a4; for (uint64_t j = y; j < y + h && j < FB_H; j++) for (uint64_t i = x; i < x + w && i < FB_W; i++) back[j * FB_W + i] = c; return 0; }
+    case 17: { uint64_t x = a0, y = a1, w = a2, h = a3; uint32_t c = (uint32_t)a4; for (uint64_t j = y; j < y + h && j < fb_height; j++) for (uint64_t i = x; i < x + w && i < fb_width; i++) back[j * fb_width + i] = c; return 0; }
     case 32: return input_poll();
     case 33: return ERROR;
     case 39: return 0; // no instr mailbox on Android host
@@ -1716,6 +1718,7 @@ uint64_t kimi_host_syscall(uint64_t n, uint64_t a0, uint64_t a1, uint64_t a2, ui
     case 67: return fs_fetch_progress_slot(a0, a1);  // SYS_FETCH_PROGRESS_SLOT
     case 68: return fs_fetch_async_post_slot(a0);    // SYS_FETCH_ASYNC_POST
     case 69: return call_i_long(g_brightness_mid, (jint)a0); // SYS_SET_WINDOW_BRIGHTNESS
+    case 70: return call_i_long(g_connections_mid, (jint)a0); // SYS_DEVICE_CONNECTIONS
     default: LOG("unhandled syscall %llu", (unsigned long long)n); return ERROR;
     }
 }
@@ -1730,8 +1733,7 @@ Java_com_kimios_libos_KimiBridge_nativeInit(JNIEnv *env, jclass cls, jstring fil
     snprintf(diskRoot, sizeof diskRoot, "%s/disk", dir);
     (*env)->ReleaseStringUTFChars(env, filesDir, dir);
     mkdir_p(diskRoot);
-    if (!front) { front = calloc(FB_W * FB_H, 4); back = calloc(FB_W * FB_H, 4); }
-    start_ns = now_ns();
+    if (!start_ns) start_ns = now_ns();
     // Runs on a Java thread (app classloader): cache the bridge class + method
     // IDs once so GUI-pthread syscalls never need FindClass.
     if (!g_bridge) {
@@ -1759,6 +1761,7 @@ Java_com_kimios_libos_KimiBridge_nativeInit(JNIEnv *env, jclass cls, jstring fil
         g_sysinfo_mid     = (*env)->GetStaticMethodID(env, g_bridge, "nativeSysInfo",  "()[J");
         g_proclist_mid    = (*env)->GetStaticMethodID(env, g_bridge, "nativeProcList", "(I)[J");
         g_brightness_mid  = (*env)->GetStaticMethodID(env, g_bridge, "nativeSetWindowBrightness", "(I)J");
+        g_connections_mid = (*env)->GetStaticMethodID(env, g_bridge, "nativeConnections", "(I)J");
         g_web_init_mid     = (*env)->GetStaticMethodID(env, g_bridge, "nativeWebInit",        "(II)J");
         g_web_buf_mid      = (*env)->GetStaticMethodID(env, g_bridge, "nativeWebBuf",         "()Ljava/nio/ByteBuffer;");
         g_web_render_mid   = (*env)->GetStaticMethodID(env, g_bridge, "nativeWebRender",      "(Z)J");
@@ -1795,17 +1798,41 @@ Java_com_kimios_libos_KimiBridge_nativeInit(JNIEnv *env, jclass cls, jstring fil
 JNIEXPORT void JNICALL
 Java_com_kimios_libos_KimiBridge_nativeSetSurface(JNIEnv *env, jclass cls, jobject surface) {
     (void)cls;
-    if (window) { ANativeWindow_release(window); window = NULL; }
-    if (surface) {
-        window = ANativeWindow_fromSurface(env, surface);
-        if (window) ANativeWindow_setBuffersGeometry(window, FB_W, FB_H, WINDOW_FORMAT_RGBX_8888);
+    pthread_mutex_lock(&display_lock);
+    if (window) ANativeWindow_release(window);
+    window = surface ? ANativeWindow_fromSurface(env,surface) : NULL;
+    if (window) {
+        // Rust retains the buffer address until the process exits. Allocate
+        // once, before nativeStart; never invalidate it on a surface reattach.
+        if (!front) {
+            int w=ANativeWindow_getWidth(window), h=ANativeWindow_getHeight(window);
+            if (w>=320 && h>=w) {
+                while ((int64_t)w*h > MAX_FRAME_PIXELS) {
+                    w = w*15/16;
+                    h = h*15/16;
+                }
+                fb_width=w;
+                fb_height=h;
+            }
+            front=calloc((size_t)fb_width*fb_height,4);
+            back=calloc((size_t)fb_width*fb_height,4);
+            if (!front || !back) {
+                free(front); free(back);
+                front=back=NULL;
+                LOG("framebuffer allocation failed");
+            }
+            LOG("surface %dx%d",fb_width,fb_height);
+        }
+        ANativeWindow_setBuffersGeometry(window,fb_width,fb_height,WINDOW_FORMAT_RGBX_8888);
+        if (front && gui_started) blit_to_window();
     }
+    pthread_mutex_unlock(&display_lock);
 }
 
 JNIEXPORT void JNICALL
 Java_com_kimios_libos_KimiBridge_nativeStart(JNIEnv *env, jclass cls) {
     (void)env; (void)cls;
-    if (gui_started) return;
+    if (gui_started || !back) return;
     gui_started = 1;
     pthread_t th; pthread_create(&th, NULL, gui_thread, NULL);
     pthread_detach(th);

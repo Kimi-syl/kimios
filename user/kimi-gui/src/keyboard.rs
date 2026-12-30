@@ -5,17 +5,14 @@
 
 use crate::apps;
 use crate::draw::Screen;
-use crate::theme::{SURFACE_HI, SURFACE_MAX, OUTLINE, TEXT, MUTED, RED, RED_DIM, PANEL};
+use crate::theme::{SURFACE_HI, SURFACE_MAX, ON_ACCENT, TEXT, MUTED, ACCENT, ACCENT_DIM, PANEL};
 
 
 /// Top of the keyboard panel in app-space coordinates.
 pub const TOP: i64 = 452;
 
-/// Bottom of the keyboard panel in app-space coordinates, exclusive.
-///
-/// Below this is the gesture bar, which stays usable while the keyboard is up
-/// so the user can still swipe an app away instead of being trapped in it.
-pub const BOTTOM: i64 = 770;
+/// The panel occupies the full app space. Navigation is outside that space.
+pub const BOTTOM:i64=800;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Key {
@@ -31,7 +28,7 @@ pub enum Key {
     Letters,
 }
 
-const ROW_Y: [i64; 5] = [468, 526, 588, 650, 712];
+const ROW_Y: [i64; 5] = [472, 532, 596, 660, 724];
 const ROW_H: [i64; 5] = [52, 56, 56, 56, 56];
 
 const ROW0: [Key; 10] = [
@@ -130,8 +127,8 @@ pub fn hit(point: (i64, i64), symbols: bool) -> Option<Key> {
 }
 
 pub fn draw(screen: &Screen, shift: bool, symbols: bool, pressed: Option<(i64, i64)>) {
-    screen.round_rect(0, TOP, 480, 800 - TOP, 16, PANEL());
-    screen.round_rect(220, TOP + 5, 40, 4, 2, 0x0050_505a);
+    screen.round_rect(0, TOP, 480, 800 - TOP, 20, PANEL());
+    screen.fill(0, 780, 480, 20, PANEL());
 
     for row in 0..5usize {
         for (index, key) in row_keys(row, symbols).iter().enumerate() {
@@ -140,33 +137,33 @@ pub fn draw(screen: &Screen, shift: bool, symbols: bool, pressed: Option<(i64, i
                 p.0 >= x && p.0 < x + w && p.1 >= y && p.1 < y + h
             });
             let mut color = match key {
-                Key::Shift if shift => RED_DIM(),
-                Key::Char(28) => RED(),
+                Key::Shift if shift => ACCENT_DIM(),
+                Key::Char(28) => ACCENT(),
                 Key::Shift | Key::Hide | Key::Symbols | Key::Letters | Key::Char(14) => SURFACE_MAX(),
                 _ => SURFACE_HI(),
             };
             if is_pressed {
-                color = OUTLINE();
+                color = if *key==Key::Char(28) {ACCENT()} else {ACCENT_DIM()};
             }
-            screen.round_rect(x, y, w, h, 12, color);
+            screen.round_rect(x, y-if is_pressed {3}else{0}, w, h, 13, color);
             let cx = x + w / 2;
             let cy = y + h / 2;
             match key {
                 Key::Char(14) => draw_backspace(screen, cx, cy, TEXT()),
-                Key::Shift => draw_shift(screen, cx, cy, if shift { RED() } else { TEXT() }),
+                Key::Shift => draw_shift(screen, cx, cy, if shift { ACCENT() } else { TEXT() }),
                 Key::Hide => {
                     screen.line(cx - 9, cy - 4, cx, cy + 5, 2, MUTED());
                     screen.line(cx, cy + 5, cx + 9, cy - 4, 2, MUTED());
                 }
-                Key::Char(57) => screen.text_centered(cx, cy - 5, "space", 1, MUTED()),
-                Key::Char(28) => screen.text_centered(cx, cy - 5, "ENTER", 1, TEXT()),
-                Key::Symbols => screen.text_centered(cx, cy - 5, "?123", 1, TEXT()),
-                Key::Letters => screen.text_centered(cx, cy - 5, "ABC", 1, TEXT()),
+                Key::Char(57) => screen.centered(cx,cy,"space",16,MUTED()),
+                Key::Char(28) => screen.centered(cx,cy,"Enter",17,ON_ACCENT()),
+                Key::Symbols => screen.centered(cx,cy,"?123",15,TEXT()),
+                Key::Letters => screen.centered(cx,cy,"ABC",15,TEXT()),
                 Key::Sym(code, sh) => {
                     if let Some(byte) = apps::key_glyph(*code, *sh) {
                         let label = [byte];
                         if let Ok(text) = core::str::from_utf8(&label) {
-                            screen.text_centered(cx, cy - 8, text, 2, TEXT());
+                            screen.centered(cx,cy,text,22,TEXT());
                         }
                     }
                 }
@@ -174,7 +171,7 @@ pub fn draw(screen: &Screen, shift: bool, symbols: bool, pressed: Option<(i64, i
                     if let Some(byte) = apps::key_glyph(*code, shift) {
                         let label = [byte];
                         if let Ok(text) = core::str::from_utf8(&label) {
-                            screen.text_centered(cx, cy - 8, text, 2, TEXT());
+                            screen.centered(cx,cy,text,22,TEXT());
                         }
                     }
                 }

@@ -353,8 +353,150 @@ fn band(screen: &Screen, style: u8, y0: i64, y1: i64) {
     }
 }
 
-/// Paint the whole backdrop. `style` is taken modulo 5, so callers can pass a
-/// rota counter without clamping.
+pub const NAMES: [&str; 11] = [
+    "Indigo", "Aurora", "Dusk", "Graphite", "Night sky",
+    "Moonrise", "Spring", "Sunset", "Lantern", "Snowfall", "Rainy",
+];
+
+/// One backplate per display, plus small previews for the wallpaper picker.
+/// The GUI thread exclusively owns these buffers. Reuse the plate as the
+/// decoder destination during a cache miss instead of allocating another frame.
+const FRAME: usize = crate::draw::FRAME_PIXELS;
+const ART_COUNT: usize = (theme::MAX_WALLPAPER - theme::MOONRISE + 1) as usize;
+const PW: usize = 306;
+const PH: usize = 450;
+static mut PLATE: [u32; FRAME] = [0; FRAME];
+static mut KEY: Option<(u8, u32, i64, i64)> = None;
+static mut PREVIEWS: [[u32; PW * PH]; ART_COUNT] = [[0; PW * PH]; ART_COUNT];
+
+fn artwork(style: u8) -> Option<&'static [u8]> {
+    match style {
+        theme::MOONRISE => Some(include_bytes!("../assets/moonrise.png")),
+        theme::SPRING => Some(include_bytes!("../assets/spring.png")),
+        theme::SUNSET => Some(include_bytes!("../assets/sunset.png")),
+        theme::LANTERN => Some(include_bytes!("../assets/lantern.png")),
+        theme::SNOWFALL => Some(include_bytes!("../assets/snowfall.png")),
+        theme::RAINY => Some(include_bytes!("../assets/rainy.png")),
+        _ => None,
+    }
+}
+
+pub fn bright_sky(style: u8) -> bool {
+    matches!(style, theme::SPRING | theme::SNOWFALL) || (style == 2 && theme::is_light())
+}
+
+fn unpack(style: u8, plate: &mut [u32]) -> Option<(usize, usize)> {
+    let (w, h) = crate::web::image::full_png(artwork(style)?, plate)?;
+    let preview = unsafe {
+        &mut (*core::ptr::addr_of_mut!(PREVIEWS))[(style - theme::MOONRISE) as usize]
+    };
+    // Crop vertically to match the picker card's 136:200 aspect ratio while
+    // keeping both the upper sky accents and the lower-right subject framed,
+    // then box-average each source footprint so picker thumbnails stay crisp.
+    let crop_h = (w * PH / PW).min(h).max(1);
+    let y0_crop = (h - crop_h) / 4;
+    for py in 0..PH {
+        let sy0 = y0_crop + py * crop_h / PH;
+        let sy1 = (y0_crop + (py + 1) * crop_h / PH).max(sy0 + 1).min(h);
+        for px in 0..PW {
+            let sx0 = px * w / PW;
+            let sx1 = ((px + 1) * w / PW).max(sx0 + 1).min(w);
+            let (mut r, mut g, mut b, mut n) = (0u32, 0u32, 0u32, 0u32);
+            for sy in sy0..sy1 {
+                let row = sy * w;
+                for sx in sx0..sx1 {
+                    let c = plate[row + sx];
+                    r += (c >> 24) & 0xff;
+                    g += (c >> 16) & 0xff;
+                    b += (c >> 8) & 0xff;
+                    n += 1;
+                }
+            }
+            let n = n.max(1);
+            preview[py * PW + px] = ((r / n) << 24) | ((g / n) << 16) | ((b / n) << 8) | 0xff;
+        }
+    }
+    Some((w, h))
+}
+
+#[inline]
+fn interpolate(a: u32, b: u32, f: u32) -> u32 {
+    let rb = ((a & 0xff00ff) * (256-f) + (b & 0xff00ff) * f) >> 8;
+    let g = ((a & 0xff00) * (256-f) + (b & 0xff00) * f) >> 8;
+    (rb & 0xff00ff) | (g & 0xff00)
+}
+
+fn fit(screen: &Screen, src: &[u32], w: usize, h: usize) {
+    let (dw, dh) = screen.physical_size();
+    let step = ((w as i64 * 65536 / dw).min(h as i64 * 65536 / dh)).max(1);
+    let start_x = ((w as i64 * 65536 - dw * step) * 83/100 + step/2 - 32768).max(0);
+    // Keep the whole sky on compact screens. A centered vertical crop would
+    // move the subject behind the status bar.
+    let start_y = (step/2 - 32768).max(0);
+    for y in 0..dh {
+        let v = start_y + step*y;
+        let row = ((v >> 16) as usize).min(h - 1);
+        let a = row * w;
+        let b = (row+1).min(h-1) * w;
+        let fy = (v >> 8 & 255) as u32;
+        let dst = unsafe { screen.back_ptr().add((y * screen.stride_pixels()) as usize) };
+        for x in 0..dw {
+            let u = start_x + step*x;
+            let i = ((u >> 16) as usize).min(w - 1);
+            let j = (i+1).min(w-1);
+            let fx = (u >> 8 & 255) as u32;
+            let p = interpolate(src[a+i] >> 8, src[a+j] >> 8, fx);
+            let q = interpolate(src[b+i] >> 8, src[b+j] >> 8, fx);
+            unsafe { dst.add(x as usize).write(interpolate(p,q,fy)); }
+        }
+    }
+}
+
+/// Draw a wallpaper once at native resolution. Cache both the colour and
+/// geometry of procedurally shaded presets, even on smaller framebuffers.
+pub fn background(screen: &Screen, style: u8) {
+    let (w,h) = screen.physical_size();
+    let stride = screen.stride_pixels() as usize;
+    let count = (w * h) as usize;
+    let want = Some((style, if artwork(style).is_some() { 0 } else { theme::PANEL() }, w, h));
+    let pixels = screen.back_ptr();
+    let plate = unsafe { &mut *core::ptr::addr_of_mut!(PLATE) };
+    if unsafe { KEY } == want {
+        for y in 0..h as usize {
+            unsafe {
+                core::ptr::copy_nonoverlapping(plate.as_ptr().add(y*w as usize), pixels.add(y*stride), w as usize);
+            }
+        }
+    } else {
+        unsafe { KEY = None; }
+        if let Some((sw, sh)) = unpack(style, plate) {
+            fit(screen, plate, sw, sh);
+        } else {
+            draw(screen, style);
+        }
+        // Contrast behind the launcher and lock controls is part of the
+        // cached plate. No blur pass, no cumulative darkening on redraw.
+        let start = screen.logical_height() * 34 / 100;
+        let ramp = (screen.logical_height() / 5).max(1);
+        let depth = if bright_sky(style) { 168 } else if artwork(style).is_some() { 119 } else { 52 };
+        for y in start..screen.logical_height() {
+            let t = ((y-start)*256/ramp).min(256);
+            let t = t*t*(768-2*t)/65536;
+            screen.fill_alpha(0,y,screen.width(),1,0x080e2d,(t*depth/256) as u32);
+        }
+        if count <= FRAME {
+            for y in 0..h as usize {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(pixels.add(y*stride), plate.as_mut_ptr().add(y*w as usize), w as usize);
+                }
+            }
+            unsafe { KEY = want; }
+        }
+    }
+    screen.mark_full_dirty();
+}
+
+/// Paint a procedural backdrop.
 pub fn draw(screen: &Screen, style: u8) {
     band(screen, style, 0, screen.height());
 }
@@ -441,11 +583,20 @@ fn palette(style: u8) -> (u32, u32) {
 /// A miniature of `style` for the Settings wallpaper picker: rounded tile in the
 /// style's own two tones, so the swatch actually shows what it selects.
 pub fn swatch(screen: &Screen, style: u8, x: i64, y: i64, w: i64, h: i64) {
-    let (top, bottom) = palette(style);
-    screen.round_rect(x, y, w, h, 9, top);
-    // The lower band carries the bottom tone; overlapping the rounded base means
-    // the corners stay clean without needing a clip.
-    screen.round_rect(x, y + h * 55 / 100, w, h - h * 55 / 100, 9, bottom);
+    if artwork(style).is_some() {
+        let idx = (style - theme::MOONRISE) as usize;
+        if unsafe { PREVIEWS[idx][0] } == 0 {
+            unsafe {
+                KEY = None;
+                let _ = unpack(style, &mut *core::ptr::addr_of_mut!(PLATE));
+            }
+        }
+        let preview = unsafe { &(*core::ptr::addr_of!(PREVIEWS))[idx] };
+        screen.image_rounded(x, y, w, h, preview, PW as i64, PH as i64, 12, [x, y, x+w, y+h]);
+        return;
+    }
+    let (top,bottom)=palette(style);
+    screen.round_gradient(x,y,w,h,12,top,bottom);
 }
 
 // --- host contact sheet --------------------------------------------------

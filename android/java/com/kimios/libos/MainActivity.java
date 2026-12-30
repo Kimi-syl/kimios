@@ -26,7 +26,7 @@ import java.util.concurrent.TimeUnit;
 public class MainActivity extends Activity
         implements SurfaceHolder.Callback, View.OnTouchListener {
 
-    private KimiView view;
+    private SurfaceView view;
 
     /**
      * Counted down once the native library is initialised AND the GUI thread has
@@ -51,7 +51,7 @@ public class MainActivity extends Activity
         // window rather than a full-screen app.
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
-        view = new KimiView(this);
+        view = new SurfaceView(this);
         root.addView(view, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT, Gravity.CENTER));
@@ -64,7 +64,6 @@ public class MainActivity extends Activity
 
         KimiBridge.setContext(getApplicationContext());
         KimiBridge.setActivity(this);
-        requestLocationPermissions();
         KimiBridge.nativeInit(getFilesDir().getAbsolutePath());
         new Thread(new Runnable() {
             @Override public void run() { Toolbox.ensure(MainActivity.this); }
@@ -101,7 +100,10 @@ public class MainActivity extends Activity
         maybeRunGuest(getIntent());
     }
 
-    private void requestLocationPermissions() {
+    private boolean requestedLocation;
+    void requestLocationPermissions() {
+        if (requestedLocation || isFinishing() || isDestroyed()) return;
+        requestedLocation=true;
         if (checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION)
                 != android.content.pm.PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[]{
@@ -347,11 +349,17 @@ public class MainActivity extends Activity
         int y = clamp((int) (ev.getY() / h * 1920), 0, 1919);
         switch (ev.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
+                dragStartY = y;
+                KimiBridge.nativeTouch(x,y,1);
+                break;
             case MotionEvent.ACTION_POINTER_DOWN:
-                if (ev.getActionMasked() == MotionEvent.ACTION_DOWN) {
-                    dragStartY = y;
+                // Start a pinch without restarting the primary press.
+                if (ev.getPointerCount() == 2) {
+                    KimiBridge.nativePointers(2,x,y,
+                            clamp((int)(ev.getX(1)/w*1080),0,1079),
+                            clamp((int)(ev.getY(1)/h*1920),0,1919));
                 }
-                KimiBridge.nativeTouch(x, y, 1); break;
+                break;
             case MotionEvent.ACTION_MOVE:
                 // Android batches several samples into one MotionEvent when the
                 // app is slow to drain input; replaying only the newest sample
@@ -381,18 +389,17 @@ public class MainActivity extends Activity
                     KimiBridge.nativeMove(x, y);
                 }
                 break;
-            case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_POINTER_UP:
+                if (ev.getPointerCount() == 2) KimiBridge.nativePointers(1,x,y,x,y);
+                break;
+            case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_CANCEL:
-                if (ev.getPointerCount() >= 2) {
-                    KimiBridge.nativePointers(1, x, y, x, y);
-                }
-                KimiBridge.nativeTouch(x, y, 0);
+                KimiBridge.nativeTouch(x,y,ev.getActionMasked()==MotionEvent.ACTION_CANCEL ? -1 : 0);
                 // A swipe from the very top (or up from the bottom) makes
                 // Android reveal its transient status/navigation bars over the
                 // shell. KimiOS draws its own chrome, so put them away again as
                 // soon as the finger leaves the glass.
-                if (dragStartY >= 0 && (dragStartY <= 60 || dragStartY >= 1860)) {
+                if (dragStartY >= 0 && (dragStartY <= 95 || dragStartY >= 1785)) {
                     hideSystemBars();
                 }
                 dragStartY = -1;
@@ -413,20 +420,8 @@ public class MainActivity extends Activity
 
     private static int clamp(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
-    /** Where the current touch began, in the 1080x1920 guest space; -1 = none. */
+    /** Where the current touch began, in normalized 1080x1920 input units; -1 = none. */
     private int dragStartY = -1;
-
-    /** SurfaceView that measures itself to a 9:16 aspect fit inside its parent. */
-    private static class KimiView extends SurfaceView {
-        KimiView(android.content.Context c) { super(c); }
-        @Override protected void onMeasure(int widthSpec, int heightSpec) {
-            int pw = MeasureSpec.getSize(widthSpec), ph = MeasureSpec.getSize(heightSpec);
-            float aspect = 1080f / 1920f;
-            int w = pw, h = (int) (w / aspect);
-            if (h > ph) { h = ph; w = (int) (h * aspect); }
-            setMeasuredDimension(w, h);
-        }
-    }
 
     /**
      * Immersive full screen: no status bar, no navigation bar, and the guest may

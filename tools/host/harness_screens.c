@@ -10,8 +10,8 @@
  *
  * `root` is the host directory that guest `/disk` maps onto (the images land in
  * `<root>/screens`). With no screen numbers it renders the whole gallery:
- * 0..18 are app indices (see AppKind), 19 home page 1, 20 home page 2, 21 the
- * lock screen, 22 the recents switcher. Exit status is the number of failures.
+ * 0..18 are app indices (see AppKind). The remaining scenes cover navigation,
+ * notifications and each Settings page. The exit status counts failures.
  */
 #include <stdint.h>
 #include <stdio.h>
@@ -27,9 +27,15 @@ static const char *screen_name(int app) {
         "files", "weather", "terminal", "browser", "apk", "dvm", "market",
         "monitor", "plugins", "ai", "opencode", "pet",
     };
-    static const char *extra[] = {"home1", "home2", "lock", "recents"};
+    static const char *extra[] = {
+        "home1", "home2", "lock", "recents", "shade", "banner", "wallpaper",
+        "appearance", "display", "home-lock", "navigation", "notices", "about",
+        "wifi", "bluetooth", "search", "spring", "shortcuts", "pet-home",
+        "light", "lock-empty", "shade-empty", "edit",
+        "sunset", "lantern", "snowfall", "rainy",
+    };
     if (app >= 0 && app < 19) return apps[app];
-    if (app >= 19 && app <= 22) return extra[app - 19];
+    if (app >= 19 && app - 19 < (int)(sizeof extra / sizeof *extra)) return extra[app - 19];
     return "?";
 }
 
@@ -42,7 +48,7 @@ int main(int argc, char **argv) {
     snprintf(dir, sizeof dir, "%s/screens", root);
     mkdir(dir, 0755);
 
-    int first = 1, last = 22;
+    int first = 1, last = 45;
     if (argc > 2) {
         first = last = -1;
     }

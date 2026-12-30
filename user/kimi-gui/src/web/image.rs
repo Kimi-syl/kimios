@@ -790,7 +790,9 @@ impl<'a> PngSink<'a> {
         let depth = self.depth as usize;
         let ctype = self.ctype;
         let npx = self.px.len();
-        let d = scale_div(self.w, self.h);
+        // Web images may be budgeted down by the page arena. A caller that
+        // supplied a full-size destination (the shell wallpaper) needs every pixel.
+        let d = if npx >= self.w * self.h { 1 } else { scale_div(self.w, self.h) };
         let sw = if d > 0 { self.w / d } else { self.w };
         let mut i = 0;
         while i < pw {
@@ -1259,6 +1261,25 @@ fn png_zlib(src: &mut IdatSrc, sink: &mut PngSink) -> bool {
 }
 
 fn png_decode(d: &[u8], store: &mut ImageStore) -> Option<u16> {
+    let mut id = 0;
+    png_into(d, |w, h| {
+        let (_, sw, sh) = scale_of(w, h);
+        let (slot, off) = store.alloc_scaled(w as i32, h as i32, sw as i32, sh as i32)?;
+        id = slot;
+        Some(&mut store.px[off as usize..off as usize + sw * sh])
+    })?;
+    Some(id)
+}
+
+/// Decode directly into a caller-owned buffer without evicting web content or
+/// applying the page thumbnail budget. Each pixel is a 0xRRGGBBAA word.
+pub(crate) fn full_png(d: &[u8], out: &mut [u32]) -> Option<(usize, usize)> {
+    png_into(d, |w, h| out.get_mut(..w.checked_mul(h)?))
+}
+
+fn png_into<'a>(d: &[u8], allocate: impl FnOnce(usize, usize) -> Option<&'a mut [u32]>)
+    -> Option<(usize, usize)>
+{
     if d.len() < 8 || &d[..8] != PNG_SIG {
         return None;
     }
@@ -1356,16 +1377,7 @@ fn png_decode(d: &[u8], store: &mut ImageStore) -> Option<u16> {
     if hd.ctype == 3 && !have_plte {
         return None;
     }
-    let (_pd, _psw, _psh) = scale_of(hd.w, hd.h);
-    let n = _psw * _psh;
-    let (id, off) = store.alloc_scaled(
-        hd.w as i32,
-        hd.h as i32,
-        _psw as i32,
-        _psh as i32,
-    )?;
-    let off = off as usize;
-    let px = &mut store.px[off..off + n];
+    let px = allocate(hd.w, hd.h)?;
     let mut sink = PngSink::new(
         scratch(),
         px,
@@ -1384,7 +1396,7 @@ fn png_decode(d: &[u8], store: &mut ImageStore) -> Option<u16> {
     if !sink.done {
         return None;
     }
-    Some(id)
+    Some((hd.w, hd.h))
 }
 
 // ---------------------------------------------------------------------------

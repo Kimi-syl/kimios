@@ -1773,7 +1773,7 @@ impl MapApp {
                 self.draw_card(screen, area, plat, plon, sx, sy);
             }
         }
-        // Zoom chip.
+        // Zoom chip (crisp centered pill).
         let mut zbuf = [0u8; 8];
         let mut zn = 0;
         zbuf[zn] = b'z';
@@ -1786,13 +1786,11 @@ impl MapApp {
         zbuf[zn] = b'0' + d % 10;
         zn += 1;
         let label = core::str::from_utf8(&zbuf[..zn]).unwrap_or("z");
-        let chip_w = Screen::text_width(label, 1) + 16;
-        let chip = (ax + aw - chip_w - 10, ay + 10, chip_w, 18);
-        Self::panel(screen, chip.0, chip.1, chip.2, chip.3, 9);
-        screen.text(chip.0 + 8, chip.1 + 4, label, 1, theme::TEXT());
-        // Zoom transition chip: shows the current scale as a percentage while
-        // the zoom animation runs (100 % at rest) and fades out ~1.5 s after the
-        // last zoom input, so it costs no screen space in steady state.
+        let chip_w = Screen::measure(label, 14) + 22;
+        let chip = (ax + aw - chip_w - 14, ay + 12, chip_w, 28);
+        Self::panel(screen, chip.0, chip.1, chip.2, chip.3, 14);
+        screen.centered(chip.0 + chip.2 / 2, chip.1 + chip.3 / 2, label, 14, theme::TEXT());
+        // Zoom transition chip.
         let zage = k::uptime_ms().saturating_sub(self.zoom_ms);
         if self.zoom_ms != 0 && zage < ZOOM_CHIP_MS as u64 {
             let pct = self.zoom_pct();
@@ -1818,86 +1816,73 @@ impl MapApp {
             pb[pn] = b'%';
             pn += 1;
             let plabel = core::str::from_utf8(&pb[..pn]).unwrap_or("");
-            let pw = Screen::text_width(plabel, 1) + 16;
-            let px = ax + 10;
-            let py = ay + 36;
-            // Fade over the last `ZOOM_CHIP_FADE_MS` of the chip's life.
+            let pw = Screen::measure(plabel, 14) + 22;
+            let px = ax + 14;
+            let py = ay + 48;
             let alpha = if zage + ZOOM_CHIP_FADE_MS as u64 > ZOOM_CHIP_MS as u64 {
                 ((ZOOM_CHIP_MS as u64 - zage) * 255 / ZOOM_CHIP_FADE_MS as u64) as u32
             } else {
-                255
+                235
             };
-            screen.round_rect_blend(px, py, pw, 18, 9, theme::SURFACE(), alpha);
-            screen.text(px + 8, py + 4, plabel, 1, theme::TEXT());
+            screen.round_rect_blend(px, py, pw, 26, 13, theme::SURFACE(), alpha);
+            screen.centered(px + pw / 2, py + 13, plabel, 13, theme::TEXT());
         }
-        // Map controls: +, -, recentre.
-        let bw = 30;
-        let bx = ax + aw - bw - 10;
-        let gap = 6;
-        // Keep the column clear of the shell's bottom gesture strip: with the
-        // recentre button 8 px from the edge a slightly low tap started a
-        // swipe-up and sent the user to the home screen instead of recentring.
-        let bottom = ay + ah - 44 - bw;
+        // Map controls: +, -, recentre (comfortable 42x42 rounded buttons).
+        let bw = 42;
+        let bx = ax + aw - bw - 14;
+        let gap = 8;
+        let bottom = ay + ah - 70 - bw;
         self.btn_zoom_in = (bx, bottom - 2 * (bw + gap), bw, bw);
         self.btn_zoom_out = (bx, bottom - (bw + gap), bw, bw);
         self.btn_recentre = (bx, bottom, bw, bw);
         self.draw_button(screen, self.btn_zoom_in, b"+");
         self.draw_button(screen, self.btn_zoom_out, b"-");
         self.draw_button(screen, self.btn_recentre, b"o");
-        // Layer chip: Esri World Imagery is the basemap (OSM raster is only a
-        // per-tile fallback), so name the layer here.
+        // Layer chip (top-left).
         let layer = "Satellite";
-        let lw = Screen::text_width(layer, 1) + 16;
-        Self::panel(screen, ax + 10, ay + 10, lw, 18, 9);
-        screen.text(ax + 18, ay + 14, layer, 1, theme::TEXT());
-        // Scale bar, bottom-left: a bar sized to a round metric distance with
-        // the equivalent in feet, which is what makes the screen read as a map.
+        let lw = Screen::measure(layer, 14) + 24;
+        Self::panel(screen, ax + 14, ay + 12, lw, 28, 14);
+        screen.centered(ax + 14 + lw / 2, ay + 26, layer, 14, theme::TEXT());
+        // Scale bar, bottom-left — cleanly above the attribution strip so nothing overlaps.
         let (metres, bar_px) = self.scale_bar();
         let mut sbuf = [0u8; 40];
         let n = scale_label(metres, &mut sbuf);
         let label = core::str::from_utf8(&sbuf[..n]).unwrap_or("");
-        let sy = ay + ah - 46;
-        if bar_px > 0 && label.len() > 0 {
-            let lw = Screen::text_width(label, 1);
-            let panel_w = bar_px.max(lw) + 12;
-            Self::panel(screen, ax + 6, sy - 20, panel_w, 36, 5);
-            screen.text(ax + 10, sy - 16, label, 1, theme::TEXT());
-            screen.line(ax + 10, sy + 8, ax + 10 + bar_px, sy + 8, 2, theme::TEXT());
-            screen.fill(ax + 10, sy + 3, 2, 8, theme::TEXT());
-            screen.fill(ax + 10 + bar_px - 1, sy + 3, 2, 8, theme::TEXT());
+        let sy = ay + ah - 56;
+        if bar_px > 0 && !label.is_empty() {
+            let lw = Screen::measure(label, 12);
+            let panel_w = bar_px.max(lw) + 20;
+            Self::panel(screen, ax + 14, sy - 22, panel_w, 34, 12);
+            screen.label(ax + 24, sy - 17, label, 12, theme::TEXT());
+            screen.line(ax + 24, sy + 4, ax + 24 + bar_px, sy + 4, 2, theme::ACCENT());
+            screen.fill(ax + 24, sy - 1, 2, 7, theme::ACCENT());
+            screen.fill(ax + 24 + bar_px - 1, sy - 1, 2, 7, theme::ACCENT());
         }
-        // Imagery attribution is required by Esri's terms; it lives opposite
-        // the scale bar so both are always on screen.
-        let attr = "\u{a9} Esri, Maxar, Earthstar Geographics";
-        let tw = Screen::text_width(attr, 1);
-        let pad = 4;
-        // Sits just above the shell's centre-coordinate chip, which is painted
-        // after the app and would otherwise cover the credits.
-        let axr = ax + aw - tw - pad * 2 - 44;
-        Self::panel(screen, axr, ay + ah - 54, tw + pad * 2, 14, 4);
-        screen.text(axr + pad, ay + ah - 52, attr, 1, theme::MUTED());
-        // OSM raster is the per-tile fallback, and its licence asks for visible
-        // attribution too. This chip is also a control: tapping it opens the
-        // copyright page (the rect is recorded for `tap`).
+        // Single-row clean attribution bar along the very bottom — zero collisions.
+        let attr = "\u{a9} Esri, Maxar";
+        let tw = Screen::measure(attr, 12);
+        let pad = 10;
+        let ay_bar = ay + ah - 32;
+        let axr = ax + aw - tw - pad * 2 - 14;
+        Self::panel(screen, axr, ay_bar, tw + pad * 2, 22, 11);
+        screen.centered(axr + (tw + pad * 2) / 2, ay_bar + 11, attr, 12, theme::MUTED());
         let osm = "\u{a9} OpenStreetMap";
-        let ow = Screen::text_width(osm, 1) + pad * 2;
-        let oxr = (axr - ow - 4).max(ax + 6);
-        Self::panel(screen, oxr, ay + ah - 54, ow, 14, 4);
-        screen.text(oxr + pad, ay + ah - 52, osm, 1, theme::MUTED());
-        self.attr_rect = (oxr, ay + ah - 54, ow, 14);
-        // North indicator: this map is always north-up, and a small compass is
-        // the cue that says so at a glance (below the zoom chip so nothing
-        // overlaps).
-        let nx = ax + aw - 40;
-        let ny = ay + 34;
-        Self::panel(screen, nx, ny, 30, 36, 5);
+        let ow = Screen::measure(osm, 12) + pad * 2;
+        let oxr = (axr - ow - 8).max(ax + 14);
+        Self::panel(screen, oxr, ay_bar, ow, 22, 11);
+        screen.centered(oxr + ow / 2, ay_bar + 11, osm, 12, theme::MUTED());
+        self.attr_rect = (oxr, ay_bar, ow, 22);
+        // North indicator below the zoom chip.
+        let nx = ax + aw - 50;
+        let ny = ay + 48;
+        Self::panel(screen, nx, ny, 36, 42, 12);
         let mut row = 0i64;
-        while row < 9 {
+        while row < 10 {
             let half = row / 2 + 1;
-            screen.fill(nx + 15 - half, ny + 3 + row, half * 2, 1, theme::TEXT());
+            screen.fill(nx + 18 - half, ny + 6 + row, half * 2, 1, theme::RED());
             row += 1;
         }
-        screen.text(nx + 10, ny + 20, "N", 1, theme::TEXT());
+        screen.centered(nx + 18, ny + 30, "N", 13, theme::TEXT());
     }
 
     /// Distance the scale bar represents (metres) and its pixel width, picking

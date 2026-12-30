@@ -603,14 +603,49 @@ public final class KimiBridge {
         }
     }
 
-    /** Called from C (SYS_LOCATION): layered fix as
-     *  [lat_f64_bits, lon_f64_bits, accuracy_m, has_fix]. No fix -> has_fix=0.
-     *  Order: fresh last-known (gps/network/passive) -> cached fix (5 min) ->
-     *  active requestLocationUpdates (8 s timeout) -> ipwho.is / ipapi.co IP
-     *  geolocation (no permission, works with zero GPS) -> stale last-known /
-     *  any cached fix. May block the calling (GUI) thread up to ~10 s for a
-     *  fix; never blocks forever. */
+    // Location is polled by both Maps and Weather. Never wait for a provider
+    // on the render thread. Request access when a location app is first opened.
+    private static final java.util.concurrent.atomic.AtomicBoolean locating =
+            new java.util.concurrent.atomic.AtomicBoolean();
+    private static volatile long retryLocationAt;
+    private static final long[] NO_LOCATION = {0,0,0,0};
     public static long[] nativeLocation() {
+        Context ctx=appContext;
+        if (ctx==null) return NO_LOCATION;
+        long now=System.currentTimeMillis();
+        if (ctx.checkSelfPermission(android.Manifest.permission.ACCESS_COARSE_LOCATION)
+                != PackageManager.PERMISSION_GRANTED &&
+                ctx.checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION)
+                != PackageManager.PERMISSION_GRANTED) {
+            final Activity current=activity;
+            if (current instanceof MainActivity && now>=retryLocationAt) {
+                retryLocationAt=now+3000;
+                current.runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        ((MainActivity)current).requestLocationPermissions();
+                    }
+                });
+            }
+            return NO_LOCATION;
+        }
+        long[] latest=cachedFix;
+        if ((latest==null || now-cachedFixAt>=CACHE_REUSE_MS) && now>=retryLocationAt
+                && locating.compareAndSet(false,true)) {
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    try {
+                        resolveLocation();
+                    } finally {
+                        retryLocationAt=System.currentTimeMillis()+15000;
+                        locating.set(false);
+                    }
+                }
+            }, "kimi-location").start();
+        }
+        return latest==null ? NO_LOCATION : latest.clone();
+    }
+
+    private static long[] resolveLocation() {
         final long[] none = new long[] {0, 0, 0, 0};
         Context ctx = appContext;
         if (ctx == null) return cachedFix != null ? cachedFix.clone() : none;
@@ -703,16 +738,44 @@ public final class KimiBridge {
         }
     }
 
+    /** Reports only the active transport. The device owns pairing, network
+     *  selection and credentials. No location or nearby-device access needed. */
+    public static long nativeConnections(int action) {
+        try {
+            Context ctx = appContext;
+            if (ctx == null) return -1;
+            if (action == 0) {
+                android.net.ConnectivityManager cm = (android.net.ConnectivityManager)
+                        ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+                if (cm == null || android.os.Build.VERSION.SDK_INT < 23) return -1;
+                android.net.NetworkCapabilities caps = cm.getNetworkCapabilities(cm.getActiveNetwork());
+                return caps != null && caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)
+                        ? 1 : 0;
+            }
+            if (action != 1 && action != 2) return -1;
+            Activity a = activity;
+            if (a == null) return -1;
+            a.startActivity(new Intent(action == 1
+                    ? android.provider.Settings.ACTION_WIFI_SETTINGS
+                    : android.provider.Settings.ACTION_BLUETOOTH_SETTINGS));
+            return 1;
+        } catch (RuntimeException unavailable) {
+            return -1;
+        }
+    }
+
     /** Called from C (SYS_SET_WINDOW_BRIGHTNESS=69): apply 0..100 to the current
      *  window (not the system setting, so no WRITE_SETTINGS permission). The
-     *  value maps to screenBrightness 0.01..1.0 (0 is never "follow system").
+     *  value maps to screenBrightness 0.01..1.0. 101 restores system control.
      *  Returns 1 when the window accepted the change, 0 otherwise. Idempotent. */
     public static long nativeSetWindowBrightness(int percent) {
         Activity a = activity;
         if (a == null) return 0;
         final Activity act = a;
         final int p = Math.max(0, Math.min(100, percent));
-        final float v = p <= 0 ? 0.01f : (p >= 100 ? 1.0f : p / 100.0f);
+        final float v = percent == 101
+                ? android.view.WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                : Math.max(0.01f, p / 100.0f);
         final java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
         final boolean[] ok = new boolean[1];
         act.runOnUiThread(new Runnable() {

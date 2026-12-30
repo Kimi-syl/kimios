@@ -673,6 +673,18 @@ impl WeatherApp {
         take(&mut self.dirty)
     }
 
+    /// The mobile host can publish its first fix after the initial forecast.
+    /// Retry once for that fix without disturbing a manually selected city.
+    pub fn check_location(&mut self)->bool {
+        if self.manual || self.has_fix || self.fetching || crate::apps::map_location_x7().is_none() {
+            return false;
+        }
+        self.last_fail=0;
+        self.force=true;
+        self.poll();
+        true
+    }
+
     fn start(&mut self, now: u64) {
         let _ = k::mkdir("/disk/tmp");
         // Re-read the fix on every attempt: the app can be opened before the
@@ -842,153 +854,82 @@ impl WeatherApp {
         }
         let sky = Sky::of(self.code);
         let skin = &SKINS[sky.index()][if self.night { 1 } else { 0 }];
-        screen.gradient(ax, ay, aw, ah, skin.top, skin.bottom);
-        let pad = 18;
+        // Seamless OS backdrop matching the shell header; the weather sky tint
+        // lives cleanly inside the hero card so there is no jarring full-bleed seam.
+        screen.fill(ax, ay, aw, ah, crate::theme::BLACK());
+        let pad = 20;
 
-        // Ink comes from the sky under the text, not from the shell theme: the
-        // hero, strip and chips sit high on the gradient, the five-day list and
-        // the footer lower down where a bright day sky has gone pale enough
-        // that white ink would wash out.
-        let (ink_hh, dim_hh, _) = band_inks(skin, 12, 135);
-        let (ink_hi, dim_hi, _) = band_inks(skin, 33, 130);
-        let (ink_lo, dim_lo, _) = band_inks(skin, 72, 135);
-        // The footer is 11 px, so on a pale horizon it gets the strongest
-        // ink the sky allows rather than a dim tier that would sit at 3:1.
-        let (ink_ft, _, _) = band_inks(skin, 97, 100);
-        let (dim_ft, faint_ft) = (ink_ft, ink_ft);
-        let skin_hh = Skin { ink: ink_hh, dim: dim_hh, ..*skin };
-        let skin_hi = Skin { ink: ink_hi, dim: dim_hi, ..*skin };
-        let skin_ft = Skin { ink: ink_ft, dim: dim_ft, ..*skin };
+        // 1. Hero Weather Card with sky-tinted rounded gradient.
+        let hero_card_y = ay + 6;
+        let hero_card_h = 166;
+        screen.round_gradient(ax + pad, hero_card_y, aw - 2 * pad, hero_card_h, 26, skin.top, skin.bottom);
+        let (ink_hh, dim_hh, _) = band_inks(skin, 20, 145);
 
-        // Hint line: location state, or that a refresh is running. One line
-        // of small text, so a missing fix is explained instead of printed as
-        // coordinates the app does not have.
-        // The freshness line under the hero now owns "Updating...", so the
-        // hint only explains a state that has no data to describe.
+        // Hint line if data is missing.
         let hint = if !self.valid && self.failed {
-            "No data - retrying later"
+            "No data — retrying later"
         } else if !self.valid {
             "Fetching weather..."
-        } else if !self.manual && !self.has_fix {
-            "Location unavailable - using a default city"
         } else {
             ""
         };
         if !hint.is_empty() {
-            let ink = if !self.valid && self.failed { warn_ink(&skin_hh) } else { dim_hh };
-            screen.text(ax + pad, ay + 8, hint, 1, ink);
+            let ink = if !self.valid && self.failed { warn_ink(skin) } else { dim_hh };
+            screen.label(ax + pad + 18, hero_card_y + 12, hint, 13, ink);
         }
 
-        // Refresh pill, top right of the header. The only control the app has;
-        // `tap` hit-tests exactly this rectangle as recorded here.
-        let pill_w = 74;
-        let pill_h = 22;
-        let pill = (ax + aw - pad - pill_w, ay + 6, pill_w, pill_h);
-        unsafe {
-            REFRESH_RECT = pill;
-        }
-        chip(screen, pill.0, pill.1, pill.2, pill.3, &skin_hh);
-        let label = if self.fetching {
-            "WAIT"
-        } else if self.failed {
-            "RETRY"
-        } else {
-            "REFRESH"
-        };
-        // A failed fetch turns the pill into the retry affordance, so it has to
-        // look different from an idle pill: amber ink is the only warning hue
-        // the palette has that stays legible on all seven skies.
-        let pill_ink = if self.failed && !self.fetching {
-            warn_ink(&skin_hh)
-        } else {
-            ink_hh
-        };
-        screen.text_centered(pill.0 + pill.2 / 2, pill.1 + 7, label, 1, pill_ink);
+        // Top-right controls inside hero card: °C/°F toggle + Refresh pill.
+        let pill_w = 82;
+        let pill_h = 30;
+        let pill = (ax + aw - pad - 14 - pill_w, hero_card_y + 14, pill_w, pill_h);
+        unsafe { REFRESH_RECT = pill; }
+        screen.round_rect_blend(pill.0, pill.1, pill.2, pill.3, 15, 0x0000_0000, if skin.pale { 34 } else { 78 });
+        let label = if self.fetching { "Wait" } else if self.failed { "Retry" } else { "Refresh" };
+        let pill_ink = if self.failed && !self.fetching { warn_ink(skin) } else { ink_hh };
+        screen.centered(pill.0 + pill.2 / 2, pill.1 + pill.3 / 2, label, 13, pill_ink);
 
-        // Units: a two-segment control on the header row, just left of the
-        // pill. The degree sign is geometry because the atlas has no U+00B0,
-        // and the active half is lifted rather than inverted so it reads on
-        // night and snow skins alike.
-        let seg_w = 62;
+        let seg_w = 72;
         let seg = (pill.0 - 8 - seg_w, pill.1, seg_w, pill_h);
-        chip(screen, seg.0, seg.1, seg.2, seg.3, &skin_hh);
+        screen.round_rect_blend(seg.0, seg.1, seg.2, seg.3, 15, 0x0000_0000, if skin.pale { 34 } else { 78 });
         let half = seg_w / 2;
         let active = if self.units_f { 1 } else { 0 };
-        let mut u = 0;
-        while u < 2 {
+        for u in 0..2usize {
             let sx = seg.0 + half * u as i64;
             if u == active {
-                screen.round_rect_blend(
-                    sx + 2,
-                    seg.1 + 2,
-                    half - 4,
-                    seg.3 - 4,
-                    8,
-                    0x00ff_ffff,
-                    if skin.night { 34 } else { 26 },
-                );
+                screen.round_rect_blend(sx + 3, seg.1 + 3, half - 6, seg.3 - 6, 12, 0x00ff_ffff, if skin.pale { 110 } else { 48 });
             }
             let ink = if u == active { ink_hh } else { dim_hh };
-            let cx = sx + half / 2 - 7;
-            screen.ring(cx, seg.1 + 7, 3, 1, ink);
-            screen.text(cx + 5, seg.1 + 8, if u == 0 { "C" } else { "F" }, 1, ink);
-            // The drawn half is 31x22, which is too small to hit reliably with a
-            // thumb, so the touch target is grown to 34x44 around it: the two
-            // halves stay disjoint and the extra height overlaps the hero, where
-            // nothing else is tappable.
-            let ty = (seg.1 - 11).max(0);
-            unsafe {
-                UNITS_RECT[u] = (sx - if u == 0 { 3 } else { 0 }, ty, half + 3, seg.3 + 22);
-            }
-            u += 1;
+            screen.centered(sx + half / 2, seg.1 + seg.3 / 2, if u == 0 { "°C" } else { "°F" }, 13, ink);
+            unsafe { UNITS_RECT[u] = (sx - 2, (seg.1 - 8).max(0), half + 4, seg.3 + 16); }
         }
 
-        // Hero: the temperature at scale 6 (crisp from ~20 px up), the degree
-        // mark as geometry because the atlas has no such glyph, then the unit.
-        let hero_y = ay + 26;
+        // Hero temperature (using exact degree glyph, no double-offset gap!).
         let mut hero_buf = [0u8; 12];
-        let drawn = if self.valid {
-            let text = format_deg(to_unit(self.temp10, self.units_f), &mut hero_buf);
-            screen.text(ax + pad, hero_y, text, 6, ink_hh)
+        let mut temp_str_buf = [0u8; 18];
+        let mut tn = 0usize;
+        if self.valid {
+            push(&mut temp_str_buf, &mut tn, format_deg(to_unit(self.temp10, self.units_f), &mut hero_buf).as_bytes());
         } else {
-            screen.text(ax + pad, hero_y, "--", 6, dim_hh)
-        };
-        // The mark hugs the number: at 6x scale a 6 px gap plus the glyph's own
-        // side bearing left a hole wide enough to read as a separate field.
-        let mark_x = ax + pad + drawn + 3;
-        // The degree mark and the unit letter sit side by side on the cap
-        // line, the way a printed temperature reads: centring the letter
-        // under the ring instead made the two marks drift into a diagonal.
-        screen.ring(mark_x + 5, hero_y + 12, 5, 2, ink_hh);
-        screen.text(mark_x + 13, hero_y + 4, if self.units_f { "F" } else { "C" }, 2, dim_hh);
+            push(&mut temp_str_buf, &mut tn, b"--");
+        }
+        push(&mut temp_str_buf, &mut tn, "°".as_bytes());
+        let temp_str = core::str::from_utf8(&temp_str_buf[..tn]).unwrap_or("--°");
+        let end_x = screen.label(ax + pad + 18, hero_card_y + 18, temp_str, 58, if self.valid { ink_hh } else { dim_hh });
+        screen.label(end_x + 2, hero_card_y + 28, if self.units_f { "F" } else { "C" }, 20, dim_hh);
 
-        // Condition, and the big glyph on the right of the hero.
+        // Condition + city selector + freshness neatly aligned below temp.
         let cond = if self.valid { condition_text(self.code) } else { "" };
         if !cond.is_empty() {
-            screen.text(ax + pad, hero_y + 72, cond, 2, ink_hh);
+            screen.label(ax + pad + 20, hero_card_y + 84, cond, 19, ink_hh);
         }
-
-        // Location line, under the hero: which city this reading is for. It is
-        // the picker's tap target, so a caret says it opens something; the hit
-        // rectangle is taller than the text because 14 px is a small target.
-        let city_y = hero_y + 104;
+        let city_y = hero_card_y + 112;
         let city_name = self.city_name();
-        screen.text(ax + pad, city_y, city_name, 2, ink_hh);
-        let tw = Screen::text_width(city_name, 2);
-        let caret = ax + pad + tw + 9;
-        // A 5 px deep, 2 px stroke chevron centred on the cap line. Sitting at
-        // the baseline made it read as a stray mark under the word.
-        screen.line(caret, city_y + 7, caret + 5, city_y + 12, 2, dim_hh);
-        screen.line(caret + 10, city_y + 7, caret + 5, city_y + 12, 2, dim_hh);
-        unsafe {
-            // 40 px tall around a 16 px line: the row under it is the status
-            // line, which is not tappable, so the extra height costs nothing.
-            CITY_RECT = (ax + pad - 8, city_y - 8, tw + 34, 40);
-        }
+        let city_end = screen.label(ax + pad + 20, city_y, city_name, 17, ink_hh);
+        let caret = city_end + 8;
+        screen.line(caret, city_y + 7, caret + 4, city_y + 12, 2, dim_hh);
+        screen.line(caret + 8, city_y + 7, caret + 4, city_y + 12, 2, dim_hh);
+        unsafe { CITY_RECT = (ax + pad + 8, city_y - 6, (city_end - ax - pad) + 28, 36); }
 
-        // Freshness: the age of the number under it, or the state of the fetch
-        // when there is no number yet. Kept under the hero rather than in the
-        // footer because it explains the reading it sits beneath.
         let mut status = [0u8; 40];
         let status_text = status_line(
             k::uptime_ms().saturating_sub(self.last_ok),
@@ -998,27 +939,32 @@ impl WeatherApp {
             &mut status,
         );
         if !status_text.is_empty() {
-            screen.text(ax + pad, city_y + 26, status_text, 1, dim_hh);
+            screen.label(ax + pad + 20, city_y + 24, status_text, 13, dim_hh);
         }
         let glyph_r = 34;
-        let (gx, gy) = (ax + aw - pad - glyph_r, hero_y + 40);
+        let (gx, gy) = (ax + aw - pad - 54, hero_card_y + 98);
         if self.night && sky == Sky::Clear {
-            moon(screen, gx, gy, glyph_r, ink_hh, skin.top, skin.bottom, ay, ah);
+            moon(screen, gx, gy, glyph_r, ink_hh, skin.top, skin.bottom, hero_card_y, hero_card_h);
         } else {
             glyph(screen, sky, gx, gy, glyph_r, ink_hh);
         }
 
-        // Hourly strip, directly under the hero. One column per hour, six to a
-        // page: the offset lives in hour_off and only ever moves through
-        // drag, so there is no new state machine to get out of sync.
-        let strip_y = hero_y + 148;
+        // 2. Hourly forecast card in OS theme SURFACE().
+        let strip_y = hero_card_y + hero_card_h + 12;
         let strip = (ax + pad, strip_y, aw - 2 * pad, HOUR_STRIP_H);
-        unsafe {
-            STRIP_RECT = strip;
-        }
+        unsafe { STRIP_RECT = strip; }
+        screen.round_rect(strip.0, strip.1, strip.2, strip.3, 22, crate::theme::SURFACE());
+        let theme_skin = Skin {
+            top: crate::theme::SURFACE(),
+            bottom: crate::theme::SURFACE(),
+            ink: crate::theme::TEXT(),
+            dim: crate::theme::MUTED(),
+            night: !crate::theme::is_light(),
+            pale: crate::theme::is_light(),
+        };
         draw_hours(
             screen,
-            &skin_hi,
+            &theme_skin,
             &self.hours,
             self.hour_count,
             self.hour_off,
@@ -1026,69 +972,41 @@ impl WeatherApp {
             self.units_f,
         );
 
-        // Three stat chips.
+        // 3. Three metric cards row (Feels like / Humidity / Wind).
         let chips_y = strip_y + HOUR_STRIP_H + 12;
-        let gap = 8;
+        let gap = 10;
         let chip_w = (aw - 2 * pad - 2 * gap) / 3;
-        let chip_h = 56;
-        let mut vals = [[0u8; 16]; 3];
+        let chip_h = 68;
+        let mut vals = [[0u8; 20]; 3];
         let mut lens = [0usize; 3];
         if self.valid {
             let feels = to_unit(self.feels10, self.units_f);
             push(&mut vals[0], &mut lens[0], format_deg(feels, &mut [0u8; 12]).as_bytes());
+            push(&mut vals[0], &mut lens[0], "°".as_bytes());
             push(&mut vals[1], &mut lens[1], int_text(self.humidity.max(0) as i64, &mut [0u8; 12]).as_bytes());
             push(&mut vals[1], &mut lens[1], b"%");
             push(&mut vals[2], &mut lens[2], tenths_text(self.wind10, &mut [0u8; 12]).as_bytes());
+            push(&mut vals[2], &mut lens[2], b" km/h");
         }
-        let labels = ["FEELS", "HUMIDITY", "WIND"];
-        let mut i = 0;
-        while i < 3 {
+        let labels = ["Feels like", "Humidity", "Wind"];
+        for i in 0..3 {
             let x = ax + pad + (chip_w + gap) * i as i64;
-            chip(screen, x, chips_y, chip_w, chip_h, &skin_hi);
-            screen.text(x + 10, chips_y + 8, labels[i], 1, dim_hi);
+            screen.round_rect(x, chips_y, chip_w, chip_h, 20, crate::theme::SURFACE());
+            screen.label(x + 14, chips_y + 11, labels[i], 13, crate::theme::MUTED());
             let value = core::str::from_utf8(&vals[i][..lens[i]]).unwrap_or("--");
-            screen.text(x + 10, chips_y + 24, value, 2, ink_hi);
-            i += 1;
-        }
-        if self.valid {
-            // The wind chip carries its unit in a lighter tone so the number
-            // stays the loudest thing on the chip.
-            let x = ax + pad + (chip_w + gap) * 2;
-            let w = Screen::text_width(
-                core::str::from_utf8(&vals[2][..lens[2]]).unwrap_or("--"),
-                2,
-            );
-            // "km/h" with the slash drawn as geometry: the atlas has no '/'
-            // (printing it silently dropped the character and produced "kmh").
-            let ux = x + 10 + w + 5;
-            // `Screen::text` returns the pen (x + advance), not the advance, so
-            // adding `ux` to its result again pushed the slash and the "h"
-            // a whole column past the right edge of the screen.
-            let uw = Screen::text_width("km", 1);
-            screen.text(ux, chips_y + 30, "km", 1, dim_hi);
-            screen.line(ux + uw + 1, chips_y + 39, ux + uw + 5, chips_y + 29, 1, dim_hi);
-            screen.text(ux + uw + 7, chips_y + 30, "h", 1, dim_hi);
+            screen.label_fit(x + 14, chips_y + 33, value, 19, chip_w - 24, crate::theme::TEXT());
         }
 
-        // Five forecast rows. The row height is derived from the space that is
-        // actually left rather than fixed, so the last row lands just above the
-        // attribution: with a fixed 40 px a phone-height screen ended up with a
-        // band of empty sky under "Sun".
-        let rows_y = chips_y + chip_h + 14;
-        let row_h = ((ay + ah - 28 - rows_y) / DAYS as i64).clamp(38, 56);
+        // 4. Five-day forecast card.
+        let rows_y = chips_y + chip_h + 12;
+        let card_h = (ay + ah - 28 - rows_y).max(190);
+        screen.round_rect(ax + pad, rows_y, aw - 2 * pad, card_h, 24, crate::theme::SURFACE());
+        let row_h = ((card_h - 12) / DAYS as i64).clamp(36, 52);
         let mut row = 0;
         while row < DAYS {
-            let y = rows_y + row_h * row as i64;
-            if y + row_h > ay + ah {
-                break;
-            }
+            let y = rows_y + 6 + row_h * row as i64;
             if row > 0 {
-                // Night rules need more ink to read at all: the same 26 %
-                // mix that separates rows in daylight disappears on a dark
-                // sky, where the contrast between the two ends of the
-                // gradient collapses.
-                let rule = mix(skin.bottom, ink_lo, if skin.night { 48 } else { 26 });
-                screen.fill(ax + pad, y - 5, aw - 2 * pad, 1, rule);
+                screen.fill(ax + pad + 16, y, aw - 2 * pad - 32, 1, crate::theme::OUTLINE());
             }
             let day = self.days[row];
             let mut hi_buf = [0u8; 12];
@@ -1100,40 +1018,45 @@ impl WeatherApp {
             } else {
                 WDAY[(day.weekday % 7) as usize]
             };
-            let text_y = y + (row_h - 20) / 2;
-            screen.text(ax + pad, text_y, name, 2, ink_lo);
-            let small = 15;
-            let gx = ax + pad + 104;
+            let cy = y + row_h / 2;
+            screen.label(ax + pad + 18, cy - 10, name, 17, crate::theme::TEXT());
+            let small = 14;
+            let gx = ax + pad + 132;
             if day.named {
-                glyph(screen, Sky::of(day.code), gx + small, y + row_h / 2 - 4, small, ink_lo);
+                glyph(screen, Sky::of(day.code), gx, cy, small, crate::theme::ACCENT());
             }
-            let hi = if day.named {
-                format_deg(to_unit(day.max10, self.units_f), &mut hi_buf)
+            let mut hi_s = [0u8; 16];
+            let mut hn = 0usize;
+            let mut lo_s = [0u8; 16];
+            let mut ln = 0usize;
+            if day.named {
+                push(&mut hi_s, &mut hn, format_deg(to_unit(day.max10, self.units_f), &mut hi_buf).as_bytes());
+                push(&mut hi_s, &mut hn, "°".as_bytes());
+                push(&mut lo_s, &mut ln, format_deg(to_unit(day.min10, self.units_f), &mut lo_buf).as_bytes());
+                push(&mut lo_s, &mut ln, "°".as_bytes());
             } else {
-                "--"
-            };
-            let lo = if day.named {
-                format_deg(to_unit(day.min10, self.units_f), &mut lo_buf)
-            } else {
-                "--"
-            };
-            let hi_w = Screen::text_width(hi, 2);
-            let lo_w = Screen::text_width(lo, 2);
-            let right = ax + aw - pad;
-            screen.text(right - lo_w, text_y, lo, 2, dim_lo);
-            screen.text(right - lo_w - hi_w - 12, text_y, hi, 2, ink_lo);
+                push(&mut hi_s, &mut hn, b"--");
+                push(&mut lo_s, &mut ln, b"--");
+            }
+            let hi = core::str::from_utf8(&hi_s[..hn]).unwrap_or("--");
+            let lo = core::str::from_utf8(&lo_s[..ln]).unwrap_or("--");
+            let right = ax + aw - pad - 18;
+            let lo_w = Screen::measure(lo, 16);
+            let hi_w = Screen::measure(hi, 17);
+            screen.label(right - lo_w, cy - 9, lo, 16, crate::theme::MUTED());
+            screen.round_rect(right - 108, cy - 3, 56, 6, 3, crate::theme::SURFACE_HI());
+            screen.round_rect(right - 96, cy - 3, 32, 6, 3, crate::theme::ACCENT());
+            screen.label(right - 116 - hi_w, cy - 10, hi, 17, crate::theme::TEXT());
             row += 1;
         }
 
-        // The attribution keeps the bottom row to itself now that freshness
-        // moved up under the hero.
-        let credit = "Open-Meteo";
-        screen.text(
-            ax + aw - pad - Screen::text_width(credit, 1),
-            ay + ah - 18,
+        let credit = "Weather data · Open-Meteo";
+        screen.label(
+            ax + aw - pad - Screen::measure(credit, 12),
+            ay + ah - 20,
             credit,
-            1,
-            faint_ft,
+            12,
+            crate::theme::MUTED(),
         );
 
         // The picker last, so it covers everything including the footer.
