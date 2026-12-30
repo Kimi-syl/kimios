@@ -20,6 +20,10 @@
 #import <sys/stat.h>
 #import <dispatch/dispatch.h>
 
+// Rust's compiler_builtins carries a debug-info reference to the unwind
+// personality even under panic=abort (mirrors android/jni/kimios_jni.c).
+void rust_eh_personality(void) {}
+
 #if __has_include("kernel/init.h")
 #define KIMI_HAVE_ISH 1
 
