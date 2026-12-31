@@ -38,7 +38,19 @@ The embedding seam is two traits:
   `AndroidLayer::boot_image(config, image)` boots from it.
 - `examples/boot_proof.rs` — host proof harness: load image, boot
   `Machine`, open home/APK, step, report frames/log/exit.
-- C ABI `kimi_android_*` (`abi_version`, `create`, `destroy`, `step`,
+- `BootPack` (`.tdpack`, `src/pack.rs`) — on-demand pack format: the
+  image lives outside the base (base_bytes = 0 against the 100 MiB cap),
+  entries classified essential/optional (fonts/ICU/extra native libs),
+  boot materialises essential only, `seed_optional(prefix)` loads the
+  rest on demand. CRC32 per entry, path-escape rejected.
+  `examples/make_pack.rs` builds one from an unpacked `image/` tree and
+  prints trim accounting.
+- Boot dex dedupe: classpath dexes are no longer also seeded into the
+  guest fs — that was duplicating ~45 MiB of RAM.
+- `low_ram_config(w,h,dpi,budget_mb)` — clamps guest budget (upstream
+  50 MB / 512 MB device) and uses rgb565 framebuffer.
+- C ABI `kimi_android_*` v2 (`abi_version`, `create`,
+  `create_from_image_dir`, `create_from_pack`, `destroy`, `step`,
   `open`, `touch`), null-safe, for the GUI/kernel side.
 - `crate-type = ["rlib", "staticlib", "cdylib"]`: it is a library, not a
   launcher.
@@ -118,12 +130,14 @@ the order they will bite:
    KimiOS the interpreter paths are used — slower, but no W^X problem.
    Native ARM64 `.so` code could in principle run natively on aarch64
    instead of through `a64` translation; upstream does not do that today.
-3. **Boot image**: solved on host (`BootImage` + `boot_proof`), not in
-   the base: 100.9 MiB image vs the 100 MiB cap means on-demand pack or
-   hard trimming. `kimi_android_create` without an image still fails
-   cleanly with the reason; C ABI image loading is not exposed yet.
-4. **RAM**: upstream budget defaults to 50 MB, device RAM 512 MB
-   (`Config::default`). KimiOS kernel heap is 8 MiB today.
+3. **Boot image**: on-demand `.tdpack` implemented (`pack.rs` +
+   `make_pack` + C ABI `create_from_pack`/`create_from_image_dir`).
+   Base carries loader only. Still needs: download/hosting decision for
+   the pack (~37.5 MB compressed), and a real-image trim measurement
+   (run `make_pack` on the v0.11.5 tree) to confirm essential bytes.
+4. **RAM**: `low_ram_config` clamps budget + rgb565; boot dex dedupe
+   saves ~45 MiB duplicate. KimiOS kernel heap is 8 MiB today, so this
+   still runs as a user process, not in-kernel.
 5. **Platform services**: GL driver (software rendering works without),
    network sockets (KimiOS has smoltcp — map `Host::net_*` onto it),
    audio out (virtio-sound), fonts, persistent `/data` (diskfs),

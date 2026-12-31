@@ -39,6 +39,28 @@ use tinydroid_core::vm::Host;
 pub use tinydroid_core::machine::Config as AndroidConfig;
 pub use tinydroid_core::machine::Event as AndroidEvent;
 
+pub mod pack;
+pub use pack::{BootPack, PackClass, PackStats};
+
+/// Boot dex files are mapped as the classpath; seeding copies into the
+/// guest fs too would duplicate ~45 MiB of RAM. Skip them when seeding.
+pub(crate) fn is_boot_dex(rel: &str) -> bool {
+    let p = rel.trim_start_matches('/');
+    p == "system/framework/tinydroid.dex"
+        || (p.starts_with("system/framework/classes") && p.ends_with(".dex"))
+}
+
+/// Low-RAM config path: upstream defaults ram_mb=512, budget_mb=50.
+/// KimiOS kernel heap is 8 MiB today, so the layer must run as a user
+/// process; this clamps the guest budget to what the caller can spare
+/// and uses rgb565 framebuffer (half the pixels RAM of RGBA8888).
+pub fn low_ram_config(width: i32, height: i32, dpi: i32, budget_mb: u32) -> Config {
+    Config { w: width, h: height, dpi, rgb565: true,
+        ram_mb: (budget_mb * 4).clamp(64, 512),
+        budget_mb: budget_mb.clamp(8, 50),
+        cache: "/data/cache".into(), ..Config::default() }
+}
+
 /// Pixels the guest has drawn, shared between [`KimiHost`] (writer, called
 /// from inside `Machine::step`) and [`AndroidLayer`] (reader for the GUI).
 #[derive(Default)]
@@ -431,14 +453,18 @@ impl BootImage {
                 if path.is_dir() {
                     stack.push(path);
                 } else if let Ok(rel) = path.strip_prefix(dir) {
+                    let rel = rel.to_string_lossy().replace('\\', "/");
+                    // Boot dex already held in `boot`; do not duplicate
+                    // ~45 MiB into the guest fs (RAM cap).
+                    if is_boot_dex(&rel) { continue; }
                     let bytes = std::fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
-                    fs.seed(&format!("/{}", rel.to_string_lossy().replace('\\', "/")), bytes);
+                    fs.seed(&format!("/{rel}"), bytes);
                 }
             }
         }
         let dex_bytes = boot.iter().map(|(_, b)| b.len() as u64).sum();
         Ok(BootImage {
-            image_bytes: fs.total_bytes(),
+            image_bytes: fs.total_bytes() + boot.iter().map(|(_, b)| b.len() as u64).sum::<u64>(),
             file_count: fs.file_count(),
             boot,
             fs,
@@ -553,7 +579,7 @@ impl AndroidLayer {
 /// ABI version of the `kimi_android_*` surface.
 #[no_mangle]
 pub extern "C" fn kimi_android_abi_version() -> u32 {
-    1
+    2
 }
 
 /// Create a device with no boot classpath. This proves the native library
@@ -585,8 +611,59 @@ pub unsafe extern "C" fn kimi_android_create(
     }
 }
 
+
+fn write_err(err: *mut c_char, err_len: usize, e: &str) {
+    if !err.is_null() && err_len > 0 {
+        let n = e.len().min(err_len - 1);
+        unsafe {
+            std::ptr::copy_nonoverlapping(e.as_ptr(), err as *mut u8, n);
+            *err.add(n) = 0;
+        }
+    }
+}
+
+/// Create from a user-supplied image directory (on-demand pack unpacked
+/// outside the base). `budget_mb` clamps guest RAM (see low_ram_config).
+///
 /// # Safety
-/// `layer` must come from `kimi_android_create` and not be used after.
+/// `dir` must be a NUL-terminated path; `err` null or `err_len` writable.
+#[no_mangle]
+pub unsafe extern "C" fn kimi_android_create_from_image_dir(
+    dir: *const c_char, width: i32, height: i32, dpi: i32, budget_mb: u32,
+    err: *mut c_char, err_len: usize,
+) -> *mut AndroidLayer {
+    if dir.is_null() { write_err(err, err_len, "null image dir"); return std::ptr::null_mut(); }
+    let path = match CStr::from_ptr(dir).to_str() { Ok(p) => p, Err(_) => {
+        write_err(err, err_len, "image dir not utf8"); return std::ptr::null_mut(); } };
+    match BootImage::load(std::path::Path::new(path))
+        .and_then(|img| AndroidLayer::boot_image(low_ram_config(width, height, dpi, budget_mb), img)) {
+        Ok(layer) => Box::into_raw(Box::new(layer)),
+        Err(e) => { write_err(err, err_len, &e); std::ptr::null_mut() }
+    }
+}
+
+/// Create from a `.tdpack` file (see pack.rs). Essential entries only;
+/// optional payloads stay in the pack. Same safety contract as above.
+#[no_mangle]
+pub unsafe extern "C" fn kimi_android_create_from_pack(
+    file: *const c_char, width: i32, height: i32, dpi: i32, budget_mb: u32,
+    err: *mut c_char, err_len: usize,
+) -> *mut AndroidLayer {
+    if file.is_null() { write_err(err, err_len, "null pack file"); return std::ptr::null_mut(); }
+    let path = match CStr::from_ptr(file).to_str() { Ok(p) => p, Err(_) => {
+        write_err(err, err_len, "pack path not utf8"); return std::ptr::null_mut(); } };
+    let result = std::fs::read(path).map_err(|e| format!("read pack: {e}"))
+        .and_then(BootPack::open)
+        .and_then(|pack| pack.boot_image())
+        .and_then(|img| AndroidLayer::boot_image(low_ram_config(width, height, dpi, budget_mb), img));
+    match result {
+        Ok(layer) => Box::into_raw(Box::new(layer)),
+        Err(e) => { write_err(err, err_len, &e); std::ptr::null_mut() }
+    }
+}
+
+/// # Safety
+/// `layer` must come from a `kimi_android_create*` call and not be used after.
 #[no_mangle]
 pub unsafe extern "C" fn kimi_android_destroy(layer: *mut AndroidLayer) {
     if !layer.is_null() {
@@ -726,11 +803,34 @@ mod tests {
     }
 
     #[test]
+    fn low_ram_config_clamps_budget() {
+        let c = low_ram_config(720, 1280, 320, 16);
+        assert_eq!((c.budget_mb, c.ram_mb, c.rgb565), (16, 64, true));
+        let c = low_ram_config(720, 1280, 320, 999);
+        assert_eq!((c.budget_mb, c.ram_mb), (50, 512));
+        assert!(is_boot_dex("system/framework/classes3.dex"));
+        assert!(!is_boot_dex("system/framework/framework.jar"));
+    }
+
+    #[test]
+    fn c_abi_image_dir_missing_fails_cleanly() {
+        let mut err = [0 as c_char; 256];
+        let dir = std::ffi::CString::new("/nonexistent-kimios-image").unwrap();
+        let layer = unsafe { kimi_android_create_from_image_dir(
+            dir.as_ptr(), 720, 1280, 320, 16, err.as_mut_ptr(), err.len()) };
+        assert!(layer.is_null());
+        assert!(!unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy().is_empty());
+        let layer = unsafe { kimi_android_create_from_pack(
+            std::ptr::null(), 720, 1280, 320, 16, err.as_mut_ptr(), err.len()) };
+        assert!(layer.is_null());
+    }
+
+    #[test]
     fn core_links_and_config_defaults() {
         // Proves tinydroid-core is linked as a library, not launched.
         let c = Config::default();
         assert_eq!((c.w, c.h, c.dpi), (720, 1280, 320));
-        assert_eq!(kimi_android_abi_version(), 1);
+        assert_eq!(kimi_android_abi_version(), 2);
     }
 
     #[test]
