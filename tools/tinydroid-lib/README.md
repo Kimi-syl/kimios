@@ -32,6 +32,12 @@ The embedding seam is two traits:
 - `MemFs: Fs` — in-memory guest filesystem with copy-out `map`.
 - `AndroidLayer` — `new(config, boot_dexes, fs)`, `open(apk)`, `step(ns)`,
   `touch`, `key`, `events`, `framebuffer`.
+- `BootImage::load(dir)` — validates a real system image (below),
+  collects the boot classpath in upstream order, seeds `MemFs` with the
+  whole tree, and accounts size against the 100 MB base cap.
+  `AndroidLayer::boot_image(config, image)` boots from it.
+- `examples/boot_proof.rs` — host proof harness: load image, boot
+  `Machine`, open home/APK, step, report frames/log/exit.
 - C ABI `kimi_android_*` (`abi_version`, `create`, `destroy`, `step`,
   `open`, `touch`), null-safe, for the GUI/kernel side.
 - `crate-type = ["rlib", "staticlib", "cdylib"]`: it is a library, not a
@@ -49,6 +55,53 @@ Toolchain note: `tinydroid-core` needs `slice_as_chunks` (rustc ≥ ~1.88),
 while its transitive `arrayvec 0.7.9` no longer compiles on rustc 1.101.
 1.92 is the verified middle ground; upstream should bump `arrayvec`.
 
+## Boot image: where it comes from, what it costs
+
+The boot classpath is not in this repo or upstream's. Measured from the
+upstream v0.11.5 Linux release package (2026-12-29, personal use):
+
+| Asset | Size |
+|---|---|
+| Whole `image/` tree | 105,811,610 bytes (100.9 MiB, 336 files) |
+| `system/framework/tinydroid.dex` | 1.1 MB |
+| Framework `classes.dex` … `classes5.dex` + tinydroid.dex | 47,580,720 bytes (45.4 MiB) |
+| `system/app/home.apk` (smallest real app, default open) | 41 KB |
+| Release `.tar.xz` (program + image, compressed) | 37.5 MB |
+
+Required layout: `system/framework/tinydroid.dex`, contiguous
+`classes*.dex`, `system/app/home.apk`, `NOTICE.txt`, plus the rest of the
+tree (ICU data, fonts, native libraries) seeded into the guest fs.
+Two lawful ways to get it, neither committed here:
+
+1. Upstream release package: take `image/` out of the `.tar.xz`/`.zip`.
+   Tinydroid is PolyForm Noncommercial; image parts are Apache-2.0 /
+   GPL-Classpath / Unicode (see `image/NOTICE.txt`).
+2. Build it: upstream `tools/dev/setup.sh` (fetches 570 MB from Google,
+   asks you to accept the Android SDK licence — your call, not done for
+   you) then `tools/dev/java.sh`.
+
+**100 MB cap impact:** the image alone is 100.9 MiB, i.e. over
+entire KimiOS base budget before KimiOS itself (kernel ELF is already
+~100 MB with embedded user programs). Embedding it in the base is not
+viable. It must be an on-demand download / user-supplied pack outside
+the base, or trimmed hard (dex set alone is 45.7 MB; ICU/fonts/native
+libs are most of the rest). Compressed it is ~37 MB, which is the
+download size to plan around.
+
+Verified on host 2026-12-31 with the v0.11.5 image: `Machine::new` ok,
+`open("")` and `open("/system/app/home.apk")` both start
+`id.tinydroid.home/.Home`, framebuffer 720x1280, 10 frames drawn, no
+exit. That is a host proof only — no Android app runs on bare-metal
+KimiOS yet.
+
+Run the proof (image path is yours, nothing is downloaded for you):
+
+```sh
+cd tools/tinydroid-lib
+cargo +1.92.0 run --target x86_64-unknown-linux-gnu \
+  --example boot_proof -- /path/to/image "" 20
+```
+
 ## What this does NOT do yet
 
 No Android app runs on bare-metal KimiOS from this change. Blockers, in
@@ -65,9 +118,10 @@ the order they will bite:
    KimiOS the interpreter paths are used — slower, but no W^X problem.
    Native ARM64 `.so` code could in principle run natively on aarch64
    instead of through `a64` translation; upstream does not do that today.
-3. **Boot image**: `Machine::new` needs `tinydroid.dex` + Android 11
-   framework dexes (tens of MB) and ICU data, seeded into the guest fs.
-   `kimi_android_create` without them fails cleanly with the reason.
+3. **Boot image**: solved on host (`BootImage` + `boot_proof`), not in
+   the base: 100.9 MiB image vs the 100 MiB cap means on-demand pack or
+   hard trimming. `kimi_android_create` without an image still fails
+   cleanly with the reason; C ABI image loading is not exposed yet.
 4. **RAM**: upstream budget defaults to 50 MB, device RAM 512 MB
    (`Config::default`). KimiOS kernel heap is 8 MiB today.
 5. **Platform services**: GL driver (software rendering works without),

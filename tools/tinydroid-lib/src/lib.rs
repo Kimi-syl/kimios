@@ -165,14 +165,33 @@ pub struct MemFs {
 impl MemFs {
     pub fn new() -> Self {
         let mut fs = MemFs::default();
-        for d in ["/", "/system", "/system/framework", "/data", "/data/cache", "/sdcard"] {
+        for d in [
+            "/", "/system", "/system/framework", "/data", "/data/cache", "/data/system",
+            "/data/data", "/sdcard", "/storage", "/storage/emulated", "/storage/emulated/0",
+        ] {
             fs.dirs.push(d.to_string());
         }
         fs
     }
     /// Seed a file before boot (boot dex, APK, ICU data, ...).
+    /// Parent directories are created, so seeding a whole image tree works.
     pub fn seed(&mut self, path: &str, bytes: Vec<u8>) {
-        self.files.insert(normalise(path), bytes);
+        let path = normalise(path);
+        let mut parent = parent_of(&path);
+        while parent != "/" {
+            if !self.dirs.contains(&parent) {
+                self.dirs.push(parent.clone());
+            }
+            parent = parent_of(&parent);
+        }
+        self.files.insert(path, bytes);
+    }
+    /// Total bytes of seeded files (size accounting against the base cap).
+    pub fn total_bytes(&self) -> u64 {
+        self.files.values().map(|f| f.len() as u64).sum()
+    }
+    pub fn file_count(&self) -> usize {
+        self.files.len()
     }
     pub fn read_file(&self, path: &str) -> Option<&[u8]> {
         self.files.get(&normalise(path)).map(|v| v.as_slice())
@@ -344,12 +363,105 @@ impl Fs for MemFs {
     }
 }
 
+/// KimiOS long-term base-size cap. The Android boot image counts against
+/// it if embedded, which is exactly why it must not be: see README.
+pub const BASE_CAP_BYTES: u64 = 100 * 1024 * 1024;
+
+/// A validated Tinydroid system image (`image/` from an upstream release
+/// package, or made by upstream `tools/dev/setup.sh` + `java.sh`).
+///
+/// The image is NOT in either repository and must not be committed here:
+/// it is ~98 MB of Android 11 framework/ICU/fonts/native libraries
+/// (Apache-2.0/GPL-Classpath/Unicode licences, `image/NOTICE.txt`), and
+/// Tinydroid itself is PolyForm Noncommercial. Load it from wherever the
+/// user put it; this type only validates, accounts size, and seeds.
+pub struct BootImage {
+    /// Boot classpath in upstream order: tinydroid.dex first, then the
+    /// framework `classes*.dex` set, named as upstream names them.
+    pub boot: Vec<(String, Vec<u8>)>,
+    /// Guest filesystem seeded with the whole image tree.
+    pub fs: MemFs,
+    pub image_bytes: u64,
+    pub dex_bytes: u64,
+    pub file_count: usize,
+}
+
+impl BootImage {
+    /// Load and validate an image directory. Required layout (upstream
+    /// `host/src/main.rs::boot` + `tools/dist.sh`):
+    /// `system/framework/tinydroid.dex`, contiguous
+    /// `system/framework/classes.dex`, `classes2.dex`, ...,
+    /// `system/app/home.apk`, and `NOTICE.txt` (licences travel with it).
+    pub fn load(dir: &std::path::Path) -> Result<Self, String> {
+        let read = |rel: &str| -> Result<Vec<u8>, String> {
+            std::fs::read(dir.join(rel)).map_err(|e| format!("boot image missing {rel}: {e}"))
+        };
+        let own = read("system/framework/tinydroid.dex")?;
+        if own.len() < 8 || &own[..4] != b"dex\n" {
+            return Err("system/framework/tinydroid.dex is not a dex file".into());
+        }
+        let mut boot = vec![("/system/framework/tinydroid.jar".to_string(), own)];
+        for i in 1.. {
+            let name = if i == 1 { "classes.dex".into() } else { format!("classes{i}.dex") };
+            match std::fs::read(dir.join("system/framework").join(&name)) {
+                Ok(bytes) => {
+                    if bytes.len() < 8 || &bytes[..4] != b"dex\n" {
+                        return Err(format!("system/framework/{name} is not a dex file"));
+                    }
+                    boot.push(("/system/framework/framework.jar".to_string(), bytes));
+                }
+                Err(_) if i == 1 => {
+                    return Err("boot image missing system/framework/classes.dex".into())
+                }
+                Err(_) => break,
+            }
+        }
+        // home.apk is the smallest real app (41 KB in v0.11.5) and the
+        // default thing Boot opens; NOTICE.txt carries the licences.
+        let _home = read("system/app/home.apk")?;
+        let _notice = read("NOTICE.txt")?;
+
+        let mut fs = MemFs::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            let entries = std::fs::read_dir(&d).map_err(|e| format!("read {}: {e}", d.display()))?;
+            for entry in entries {
+                let entry = entry.map_err(|e| e.to_string())?;
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if let Ok(rel) = path.strip_prefix(dir) {
+                    let bytes = std::fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+                    fs.seed(&format!("/{}", rel.to_string_lossy().replace('\\', "/")), bytes);
+                }
+            }
+        }
+        let dex_bytes = boot.iter().map(|(_, b)| b.len() as u64).sum();
+        Ok(BootImage {
+            image_bytes: fs.total_bytes(),
+            file_count: fs.file_count(),
+            boot,
+            fs,
+            dex_bytes,
+        })
+    }
+
+    /// Size verdict against the 100 MB KimiOS base cap. The measured
+    /// v0.11.5 image is ~98 MB on its own, so embedding it would consume
+    /// essentially the whole base budget before KimiOS itself; it has to
+    /// be an on-demand download / user-supplied pack, or trimmed hard.
+    pub fn fits_base_cap(&self) -> bool {
+        self.image_bytes <= BASE_CAP_BYTES
+    }
+}
+
 /// One embedded Android device. Drive it from the KimiOS event loop:
 /// call [`AndroidLayer::step`] every frame, forward touch/key, then blit
 /// [`AndroidLayer::framebuffer`].
 pub struct AndroidLayer {
     machine: Machine,
     framebuffer: Arc<Mutex<Framebuffer>>,
+    log_lines: Arc<Mutex<Vec<String>>>,
 }
 
 impl AndroidLayer {
@@ -357,7 +469,7 @@ impl AndroidLayer {
     /// pairs, e.g. `("/system/framework/tinydroid.jar", tinydroid_dex)`
     /// followed by the framework dexes. Bytes are leaked to `'static`,
     /// matching upstream's mmap-the-image model.
-    pub fn new(config: Config, boot: Vec<(String, Vec<u8>)>, mut fs: MemFs) -> Result<Self, String> {
+    pub fn new(config: Config, boot: Vec<(String, Vec<u8>)>, fs: MemFs) -> Result<Self, String> {
         // Upstream panics (class.rs) on an empty/invalid boot classpath
         // instead of returning Err, so validate at our boundary: a library
         // must never abort its host process.
@@ -371,10 +483,14 @@ impl AndroidLayer {
         }
         let framebuffer = Arc::new(Mutex::new(Framebuffer::default()));
         let host = KimiHost::new(framebuffer.clone());
+        let log_lines = host.log_lines.clone();
         let boot_refs: Vec<(String, &'static [u8])> = boot
             .into_iter()
             .map(|(name, bytes)| {
-                fs.seed(&name, bytes.clone());
+                // Do not seed boot entries into the guest fs: names like
+                // framework.jar are real files in the image (645 KB jar),
+                // and clobbering them with dex bytes breaks guest
+                // classpath opens. Upstream maps dexes, fs stays separate.
                 (name, &*Box::leak(bytes.into_boxed_slice()))
             })
             .collect();
@@ -382,7 +498,12 @@ impl AndroidLayer {
             Machine::new(Box::new(host), Box::new(fs), &boot_refs, &config)
         }))
         .map_err(|_| "tinydroid-core panicked during boot (bad boot image?)".to_string())??;
-        Ok(AndroidLayer { machine, framebuffer })
+        Ok(AndroidLayer { machine, framebuffer, log_lines })
+    }
+
+    /// Boot from a validated [`BootImage`] (the real classpath path).
+    pub fn boot_image(config: Config, image: BootImage) -> Result<Self, String> {
+        Self::new(config, image.boot, image.fs)
     }
 
     /// Open an APK by guest path, or `""` for the home screen.
@@ -411,6 +532,11 @@ impl AndroidLayer {
 
     pub fn framebuffer(&self) -> Arc<Mutex<Framebuffer>> {
         self.framebuffer.clone()
+    }
+
+    /// Guest log lines captured so far (boot diagnostics).
+    pub fn log_lines(&self) -> Vec<String> {
+        self.log_lines.lock().map(|l| l.clone()).unwrap_or_default()
     }
 
     pub fn exit_code(&self) -> Option<i32> {
@@ -554,10 +680,49 @@ mod tests {
         fs.unmap(p, 5);
         fs.close(h);
         fs.rename("/data/hello.txt", "/data/world.txt").unwrap();
-        assert_eq!(fs.list("/data").unwrap(), vec!["cache".to_string(), "world.txt".to_string()]);
+        assert_eq!(fs.list("/data").unwrap(), vec!["cache".to_string(), "data".to_string(), "system".to_string(), "world.txt".to_string()]);
         fs.remove("/data/world.txt", None).unwrap();
         assert!(fs.stat("/data/world.txt", true).is_err());
         assert!(fs.open("/nope.txt", 0, 0).is_err());
+    }
+
+    #[test]
+    fn boot_image_validation_order_and_size() {
+        let dir = std::env::temp_dir().join(format!("kimios-td-img-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let put = |rel: &str, bytes: &[u8]| {
+            let p = dir.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, bytes).unwrap();
+        };
+        // Missing everything: error names the first required asset.
+        let err = BootImage::load(&dir).err().unwrap();
+        assert!(err.contains("tinydroid.dex"), "{err}");
+        put("system/framework/tinydroid.dex", b"dex\n035\0own");
+        // tinydroid.dex alone is not a classpath.
+        let err = BootImage::load(&dir).err().unwrap();
+        assert!(err.contains("classes.dex"), "{err}");
+        put("system/framework/classes.dex", b"dex\n035\0fw1");
+        put("system/framework/classes2.dex", b"dex\n035\0fw2");
+        put("system/framework/classes4.dex", b"dex\n035\0gap-is-ignored");
+        put("system/app/home.apk", b"PK\x03\x04home");
+        let err = BootImage::load(&dir).err().unwrap();
+        assert!(err.contains("NOTICE.txt"), "{err}");
+        put("NOTICE.txt", b"licences");
+        put("apex/com.android.i18n/etc/icu/icudt66l.dat", b"icu");
+        let mut img = BootImage::load(&dir).unwrap();
+        // Upstream order/names; the classes4 gap stops the scan.
+        let names: Vec<&str> = img.boot.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            ["/system/framework/tinydroid.jar", "/system/framework/framework.jar", "/system/framework/framework.jar"]
+        );
+        assert_eq!(img.dex_bytes, 33);
+        assert!(img.image_bytes > img.dex_bytes);
+        assert!(img.fits_base_cap());
+        assert_eq!(img.fs.read_file("/system/app/home.apk"), Some(&b"PK\x03\x04home"[..]));
+        assert!(img.fs.list("/apex/com.android.i18n/etc/icu").is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
