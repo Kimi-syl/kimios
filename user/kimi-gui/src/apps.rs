@@ -7861,7 +7861,6 @@ pub fn test_term(out: &mut [u8]) -> u64 {
     total as u64
 }
 
-#[cfg(not(target_os = "none"))]
 fn seed_label(prefix: &[u8], i: usize, buf: &mut [u8; 32]) -> usize {
     let mut n = 0;
     push_str(buf, &mut n, prefix);
@@ -7871,7 +7870,6 @@ fn seed_label(prefix: &[u8], i: usize, buf: &mut [u8; 32]) -> usize {
 }
 
 /// Host-only: seed an app with enough synthetic rows to exercise scrolling.
-#[cfg(not(target_os = "none"))]
 pub fn test_seed(apps: &mut Apps, app: AppKind) {
     let mut buf = [0u8; 32];
     match app {
