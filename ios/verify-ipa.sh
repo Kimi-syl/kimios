@@ -8,7 +8,9 @@ test -f "$IPA" || { echo "ERROR: $IPA not found"; exit 1; }
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
-unzip -q "$IPA" -d "$TMP"
+# ditto, not unzip: the bundled Alpine rootfs contains symlinks that
+# unzip refuses to extract ("symlink error: Permission denied").
+ditto -x -k "$IPA" "$TMP"
 APP="$TMP/Payload/KimiOS.app"
 test -d "$APP" || { echo "ERROR: Payload/KimiOS.app missing"; exit 1; }
 
