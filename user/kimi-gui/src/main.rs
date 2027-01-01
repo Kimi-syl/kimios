@@ -981,6 +981,7 @@ impl Ui {
 }
 
 fn gui_run() -> ! {
+    k::print("gui_run: start\n");
     let Some((width, height, stride, _)) = k::fb_info() else {
         k::print("gui: no framebuffer\n");
         k::exit(1);
@@ -990,12 +991,17 @@ fn gui_run() -> ! {
         k::exit(1);
     };
 
+    k::print("gui_run: fb ok\n");
     let screen = Screen::new(base, width, height, stride);
     theme::load();
+    k::print("gui_run: theme loaded\n");
     packs::restore();
+    k::print("gui_run: packs restored\n");
     INSTR.store(k::instr_map().unwrap_or(0), Ordering::Relaxed);
     while k::input_poll().is_some() {}
+    k::print("gui_run: Ui::new\n");
     let mut ui = Ui::new(screen.width(), screen.height());
+    k::print("gui_run: ui ready\n");
     ui.sync_persisted_settings();
     k::kplugin::start_services();
     // Pick up a VRoid Hub token from an earlier run, if one was stored.
@@ -1006,6 +1012,7 @@ fn gui_run() -> ! {
     let _ = font_store::init_ui24();
     // The lock-screen and header clocks draw at 44-55 px from the 48 px atlas.
     let _ = font_store::init_ui48();
+    k::print("gui_run: fonts ready\n");
     // One-shot atlas report: tells a bad bundled atlas (missing/box glyphs) apart
     // from a bad draw path on a device, where there is no debugger.
     font_store::diag(

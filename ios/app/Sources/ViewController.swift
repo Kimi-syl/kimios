@@ -61,6 +61,7 @@ final class ViewController: UIViewController {
 
         let t = Thread { KimiLog.write("gui thread: kimi_gui_start"); kimi_gui_start() }
         t.name = "kimios.gui"
+        t.stackSize = 64 << 20 // Ui + draw call chains overflow the 512KB default
         t.qualityOfService = .userInteractive
         t.start()
         guiThread = t

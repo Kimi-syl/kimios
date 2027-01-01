@@ -186,9 +186,12 @@ final class KimiHost {
             f[0] = UInt64(t); f[1] = UInt64(tmb.tm_year + 1900); f[2] = UInt64(tmb.tm_mon + 1)
             f[3] = UInt64(tmb.tm_mday); f[4] = UInt64(tmb.tm_hour); f[5] = UInt64(tmb.tm_min); f[6] = UInt64(tmb.tm_sec)
             return 0
-        case 1: // SYS_WRITE(fd,buf,len)
-            if let p = UnsafeMutableRawPointer(bitPattern: UInt(a1)) {
-                FileHandle.standardOutput.write(Data(bytes: p, count: Int(a2)))
+        case 1: // SYS_WRITE(fd,buf,len) -> kimios.log (stdout is invisible in LiveContainer)
+            if let p = UnsafeMutableRawPointer(bitPattern: UInt(a1)), a2 > 0, a2 < 65536 {
+                let text = String(decoding: Data(bytes: p, count: Int(a2)), as: UTF8.self)
+                for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
+                    KimiLog.write("gui: " + line)
+                }
             }
             return a2
         case 3: // SYS_READ
@@ -196,7 +199,7 @@ final class KimiHost {
         case 11: // SYS_GETPID
             return 1
         case 2: // SYS_EXIT
-            NSLog("[KimiOS] GUI exit(%llu)", a0)
+            KimiLog.write("gui: SYS_EXIT(\(a0))")
             pthread_exit(nil)
             return 0
         case 22: // SYS_BRK
