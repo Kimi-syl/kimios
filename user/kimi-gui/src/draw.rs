@@ -221,7 +221,9 @@ impl Screen {
     }
 
     pub fn app_y(&self, y: i64) -> i64 {
-        y * APP_HEIGHT / self.content_height()
+        // App space is painted at the same scale as x (see map_y), so a
+        // shell-space y is already the app-space y.
+        y
     }
 
     /// Compress a design-space y into the real logical height (home/lock).
@@ -255,7 +257,9 @@ impl Screen {
 
     pub fn map_y(&self, y: i64) -> i64 {
         if self.app_space.get() {
-            y * (self.content_height() * self.physical_height / self.logical_height) / APP_HEIGHT
+            // Uniform scale with x: stretching 800 app units over a taller
+            // content area distorted tiles/images vertically on iPad.
+            y * self.physical_width / LOGICAL_WIDTH
         } else {
             y * self.physical_height / self.logical_height
         }

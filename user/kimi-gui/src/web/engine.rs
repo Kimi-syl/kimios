@@ -24,7 +24,7 @@ pub const DEFAULT_LAYOUT_W: i64 = 980;
 /// CSS viewport width a `width=device-width` page is laid out at on a 480 px
 /// screen. Real mobile engines land at 320-350 CSS px (their default viewport
 /// is narrower than the physical screen so text is readable), so 340 here.
-pub const DEFAULT_MOBILE_W: i64 = 340;
+pub const DEFAULT_MOBILE_W: i64 = 480;
 /// Zoom limits honoured by [`Engine::set_zoom`], in per mille (33% - 300%).
 pub const MIN_ZOOM: i64 = 330;
 pub const MAX_ZOOM: i64 = 3000;

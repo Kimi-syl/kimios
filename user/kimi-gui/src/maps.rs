@@ -52,7 +52,7 @@ use crate::web::ImageStore;
 pub const TILE: i64 = 256;
 /// Zoom range: the OSM tile scheme supports 0..=19; 3 is the useful floor.
 pub const MIN_ZOOM: u8 = 3;
-pub const MAX_ZOOM: u8 = 19;
+pub const MAX_ZOOM: u8 = 18;
 
 /// Encoded-tile cache slots.
 // Encoded tiles kept. Must hold *two* zoom levels' worth of view: the first
