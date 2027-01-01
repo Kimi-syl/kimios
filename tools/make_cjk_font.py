@@ -16,7 +16,7 @@ import sys
 
 from PIL import ImageFont
 
-MAX_GLYPHS = 9216
+MAX_GLYPHS = 12288
 ALPHA_CAP = 4 * 1024 * 1024
 
 
@@ -48,6 +48,20 @@ def gb_level1():
     return out
 
 
+def big5_level1():
+    """Big5 level-1 hanzi (traditional Chinese, HK/TW) via Big5 rows."""
+    out = []
+    for hi in range(0xA4, 0xC7):
+        for lo in list(range(0x40, 0x7F)) + list(range(0xA1, 0xFF)):
+            try:
+                ch = bytes([hi, lo]).decode("big5")
+            except Exception:
+                continue
+            if len(ch) == 1 and ord(ch) > 0x2000:
+                out.append(ord(ch))
+    return out
+
+
 def codepoints():
     cps = set()
     cps.update(range(0x20, 0x7F))            # ASCII
@@ -68,6 +82,7 @@ def codepoints():
     cps.update((0x20AC, 0x2116, 0x2122, 0x2126))  # euro, numero, tm, ohm
     cps.update(jis_level1())
     cps.update(gb_level1())
+    cps.update(big5_level1())
     return sorted(cps)
 
 

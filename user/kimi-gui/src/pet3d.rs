@@ -224,10 +224,7 @@ fn ensure_model() {
     }
     let err = match load_from_disk("/disk/pet/model.glb") {
         Ok(()) => 0,
-        Err(e) => {
-            build_cube(1.0, Vec3::new(0.0, 1.0, 0.0));
-            e as u32
-        }
+        Err(e) => e as u32, // no model: draw nothing, not a checker cube
     };
     // A model can load "successfully" with most of its primitives dropped (the
     // loader skips geometry that would exceed a budget), which renders as an

@@ -74,7 +74,7 @@ impl Settings {
             brightness: 70,
             animations: true,
             pet: false,
-            pet3d: true,
+            pet3d: false,
             wallpaper: crate::theme::MOONRISE,
             labels: true,
             clock_24: true,
