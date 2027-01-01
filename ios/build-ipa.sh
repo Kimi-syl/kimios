@@ -5,8 +5,9 @@
 # for aarch64-apple-ios and linked into a Swift/UIKit/Metal shell that implements
 # the host syscall dispatcher. No QEMU, no EL1/MMU — native ARM64 on the iPad.
 #
-# Requires macOS + Xcode + Rust. The .ipa is unsigned; install via Sideloadly /
-# AltStore / StikDebug (re-signs with your Apple ID), or sign with your cert.
+# Requires macOS + Xcode + Rust. The .ipa is ad-hoc signed (embedded
+# frameworks included); install via Sideloadly / AltStore / LiveContainer
+# (re-signs with your Apple ID), or sign with your cert.
 set -euo pipefail
 export PATH="$HOME/.cargo/bin:$PATH"
 
@@ -56,6 +57,42 @@ APP="$BUILD_DIR/Build/Products/Release-iphoneos/KimiOS.app"
 test -d "$APP" || { echo "ERROR: $APP not found"; exit 1; }
 echo "[6b/7] bundling Alpine rootfs"
 cp -R "$ROOT/ios/deps/rootfs/alpine" "$APP/alpine-rootfs"
+
+echo "[6c/7] ad-hoc signing embedded frameworks, then app"
+# xcodebuild ran unsigned, and the embedded NodeMobile framework binary
+# shipped non-executable (100644) with no signature at all. Sideload /
+# LiveContainer re-signers that only sign the main executable then leave
+# dyld unable to load NodeMobile, so the app appears not to open.
+# Fix modes and ad-hoc sign inside-out so every Mach-O in the bundle is
+# executable and signed before zipping; the installer's own re-sign
+# replaces these signatures but keeps the structure valid.
+chmod +x "$APP/KimiOS"
+if [ -d "$APP/Frameworks" ]; then
+  find "$APP/Frameworks" -type f -perm -111 -print0 | while IFS= read -r -d '' f; do
+    chmod +x "$f"
+  done
+  # Framework binaries may lack the exec bit entirely; chmod by name.
+  for fw in "$APP"/Frameworks/*.framework; do
+    [ -d "$fw" ] || continue
+    name="$(basename "$fw" .framework)"
+    [ -f "$fw/$name" ] && chmod +x "$fw/$name"
+    codesign --force --sign - "$fw"
+  done
+  for dylib in "$APP"/Frameworks/*.dylib; do
+    [ -f "$dylib" ] || continue
+    chmod +x "$dylib"
+    codesign --force --sign - "$dylib"
+  done
+fi
+codesign --force --sign - "$APP"
+codesign --verify --deep "$APP"
+test -f "$APP/_CodeSignature/CodeResources" || {
+  echo "ERROR: _CodeSignature/CodeResources missing after signing"; exit 1; }
+if [ -f "$APP/Frameworks/NodeMobile.framework/NodeMobile" ]; then
+  test -x "$APP/Frameworks/NodeMobile.framework/NodeMobile" || {
+    echo "ERROR: NodeMobile binary not executable"; exit 1; }
+fi
+
 rm -rf "$BUILD_DIR/Payload"
 mkdir -p "$BUILD_DIR/Payload"
 cp -R "$APP" "$BUILD_DIR/Payload/"

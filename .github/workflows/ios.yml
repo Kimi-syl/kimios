@@ -50,6 +50,9 @@ jobs:
       - name: Build .ipa
         run: bash ios/build-ipa.sh
 
+      - name: Verify .ipa packaging (signing, exec modes, NodeMobile)
+        run: bash ios/verify-ipa.sh ios/build/KimiOS.ipa
+
       - name: Upload .ipa artifact
         uses: actions/upload-artifact@v4
         with:
