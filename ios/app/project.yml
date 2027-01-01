@@ -71,4 +71,5 @@ targets:
     dependencies:
       - framework: Vendor/NodeMobile.xcframework
         embed: true
+        link: false
     scheme: {}
