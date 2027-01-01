@@ -1,0 +1,20 @@
+[package]
+name = "kimios-tinydroid"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Tinydroid Android compatibility layer embedded as a native library for KimiOS (host proof; bare-metal port pending)"
+
+[lib]
+name = "kimios_tinydroid"
+crate-type = ["rlib", "staticlib", "cdylib"]
+
+[dependencies]
+# Tinydroid is already a library crate upstream: core = DEX VM/JIT, framework,
+# ARM64 translation and natives; host/ and web/ are just front ends over the
+# Host + Fs traits. We embed core directly instead of launching the .zip app.
+# PolyForm Noncommercial 1.0.0: personal/hobby use free, product use needs a
+# paid licence. See README.md in this directory.
+tinydroid-core = { git = "https://github.com/zhinea/tinydroid", rev = "ea993ef78d740dcbbffb0126f74e7457a9987401", default-features = false }
+
+[workspace]
