@@ -17,25 +17,28 @@ final class ViewController: UIViewController {
     override var prefersHomeIndicatorAutoHidden: Bool { true }
 
     override func viewDidLoad() {
+        KimiLog.write("viewDidLoad start")
         super.viewDidLoad()
         view.backgroundColor = .black
         view.isMultipleTouchEnabled = true
 
         guard let device = MTLCreateSystemDefaultDevice() else {
-            fatalError("Metal unavailable")
+            KimiLog.write("FATAL Metal unavailable"); return
         }
 
         let scale = UIScreen.main.scale
         let bounds = view.bounds
         let pxW = Int((min(bounds.width, bounds.height) * scale).rounded())
         let pxH = Int((max(bounds.width, bounds.height) * scale).rounded())
+        KimiLog.write("configure host px=\(pxW)x\(pxH)")
         KimiHost.shared.configure(device: device, width: pxW, height: pxH)
+        KimiLog.write("host configured fb=\(KimiHost.shared.width)x\(KimiHost.shared.height)")
         let fbW = KimiHost.shared.width
         let fbH = KimiHost.shared.height
         aspect = CGFloat(fbW) / CGFloat(max(1, fbH))
 
         guard let renderer = Renderer(device: device, width: fbW, height: fbH) else {
-            fatalError("Metal renderer unavailable")
+            KimiLog.write("FATAL Metal renderer unavailable"); return
         }
         self.renderer = renderer
 
@@ -56,11 +59,12 @@ final class ViewController: UIViewController {
             DispatchQueue.main.async { mv?.setNeedsDisplay() }
         }
 
-        let t = Thread { kimi_gui_start() }
+        let t = Thread { KimiLog.write("gui thread: kimi_gui_start"); kimi_gui_start() }
         t.name = "kimios.gui"
         t.qualityOfService = .userInteractive
         t.start()
         guiThread = t
+        KimiLog.write("viewDidLoad done, gui thread started")
 
         // Hub OAuth token refresh runs off the GUI thread (mirrors MainActivity.java).
         DispatchQueue.global(qos: .utility).async {

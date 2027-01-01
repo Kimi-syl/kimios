@@ -7,7 +7,6 @@
 
 import Foundation
 import Darwin
-import NodeMobile
 
 final class KimiNode {
     static let shared = KimiNode()
@@ -188,9 +187,27 @@ final class KimiNode {
         output.removeAll(keepingCapacity: true)
 
         Thread.detachNewThread { [weak self] in
+            // NodeMobile is embedded but NOT linked: a hard dyld dependency
+            // meant a bad re-sign of the framework killed the app before
+            // main() with no log. dlopen lazily; failure only disables the
+            // local OpenCode server, the OS still opens.
+            typealias NodeStart = @convention(c) (Int32, UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>) -> Int32
+            let fwPath = Bundle.main.bundlePath + "/Frameworks/NodeMobile.framework/NodeMobile"
+            guard let handle = dlopen(fwPath, RTLD_NOW),
+                  let sym = dlsym(handle, "node_start") else {
+                let err = String(cString: dlerror())
+                KimiLog.write("NodeMobile dlopen failed: \(err)")
+                guard let self else { return }
+                self.lock.lock(); self.failed = true
+                self.output.append(Data("NodeMobile load failed: \(err)\n".utf8))
+                self.lock.unlock()
+                return
+            }
+            let nodeStart = unsafeBitCast(sym, to: NodeStart.self)
+            KimiLog.write("NodeMobile loaded, starting node")
             var argv: [UnsafeMutablePointer<CChar>?] = args.map { strdup($0) }
             argv.append(nil)
-            let rc = node_start(Int32(args.count), &argv)
+            let rc = nodeStart(Int32(args.count), &argv)
             for p in argv { if let p { free(p) } }
             guard let self else { return }
             self.lock.lock()

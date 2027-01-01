@@ -742,6 +742,7 @@ final class KimiHost {
             memcpy(f + off, b + off, rowBytes)
         }
         presentCount &+= 1
+        if presentCount == 1 { KimiLog.write("first frame presented") }
         onPresent?()
     }
 
