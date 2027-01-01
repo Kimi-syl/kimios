@@ -37,7 +37,7 @@ enum KimiLog {
             signal(sig) { s in
                 // Async-signal-safe only: raw write to the pre-opened fd.
                 let msg = "FATAL SIGNAL "
-                _ = msg.withCString { write(KimiLog.rawFD, $0, strlen($0)) }
+                _ = msg.withCString { Darwin.write(KimiLog.rawFD, $0, strlen($0)) }
                 var n = s
                 var buf = [CChar](repeating: 0, count: 12)
                 var i = buf.count - 2
@@ -45,7 +45,7 @@ enum KimiLog {
                 while n > 0 && i >= 0 { buf[i] = CChar(48 + n % 10); n /= 10; i -= 1 }
                 buf[buf.count - 1] = 10
                 _ = buf.withUnsafeBufferPointer {
-                    write(KimiLog.rawFD, $0.baseAddress!.advanced(by: i + 1),
+                    Darwin.write(KimiLog.rawFD, $0.baseAddress!.advanced(by: i + 1),
                           buf.count - i - 1)
                 }
                 fsync(KimiLog.rawFD)
