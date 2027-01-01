@@ -163,7 +163,7 @@ impl BootPack {
             }
         }
         let dex_bytes = boot.iter().map(|(_, b)| b.len() as u64).sum();
-        Ok(BootImage { boot, fs, image_bytes: seeded, dex_bytes,
+        Ok(BootImage { boot, fs, image_bytes: seeded + dex_bytes, dex_bytes,
             file_count: self.entries.len() })
     }
 
